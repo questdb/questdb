@@ -183,6 +183,10 @@ struct Route {
     states: AcVec<u64>,
     /// The addresses of the states of the others. As long as the largest selection yet.
     addresses: AcVec<u64>,
+    /// Scratch row indices for `Inputs::add_range_each` sub-range updates.
+    range_rows: AcVec<u32>,
+    /// Scratch filtered state addresses for `Inputs::add_range_each` under `FILTER`.
+    range_addrs: AcVec<u64>,
     /// Whether `addresses` has been populated for the current selection (deferred on [`Way::Tally`]).
     has_addresses: bool,
 }
@@ -193,6 +197,8 @@ impl Renew for Route {
         self.ranges.renew(excess);
         self.states.renew(excess);
         self.addresses.renew(excess);
+        self.range_rows.renew(excess);
+        self.range_addrs.renew(excess);
         self.way = Way::Alone;
         self.has_addresses = false;
     }
@@ -207,6 +213,8 @@ impl Route {
             ranges: AcVec::new_in(allocator.clone()),
             states: AcVec::new_in(allocator.clone()),
             addresses: AcVec::new_in(allocator.clone()),
+            range_rows: AcVec::new_in(allocator.clone()),
+            range_addrs: AcVec::new_in(allocator.clone()),
             has_addresses: false,
         }
     }
@@ -727,6 +735,150 @@ impl Inputs {
             pos += 1;
         }
         Ok(first)
+    }
+
+    /// Adds every row `0..input.rows` of `input` (which has no failed cells) to its corresponding
+    /// state address `state_addrs[r]` (`state_addrs.len() == input.rows`), avoiding any indirect
+    /// row-index array on unfiltered aggregates.
+    ///
+    /// # Safety
+    /// As for [`Inputs::add`], `state_addrs.len() == input.rows`, and every address in
+    /// `state_addrs` points to an initialized state row of `spec` that no one else accesses.
+    pub(super) unsafe fn add_all_each(
+        &mut self,
+        spec: &GroupSpec,
+        input: &GroupInput,
+        state_addrs: &[u64],
+        heaps: &mut [Heap],
+    ) -> KernelResult<()> {
+        let len = input.rows;
+        if len == 0 {
+            return Ok(());
+        }
+        debug_assert_eq!(len, state_addrs.len());
+        for (aggregation, heap) in spec.aggregations.iter().zip(heaps) {
+            let kept = aggregation
+                .condition
+                .and_then(|index| self.kept.get(index as usize))
+                .filter(|kept| kept.count < len);
+            if let Some(kept) = kept {
+                let cond_rows = kept.rows.get(..kept.count).unwrap_or_default();
+                if cond_rows.is_empty() {
+                    continue;
+                }
+                self.route.range_addrs.clear();
+                self.route.range_addrs.reserve(cond_rows.len())?;
+                for &r in cond_rows {
+                    // SAFETY: `r < input.rows == state_addrs.len()`.
+                    let addr = unsafe { *state_addrs.get_unchecked(r as usize) };
+                    self.route.range_addrs.push(addr)?;
+                }
+                // SAFETY: forwarded to the caller.
+                unsafe {
+                    self.values.add_to_each(
+                        spec,
+                        aggregation,
+                        input,
+                        Sel::Rows(cond_rows),
+                        &self.route.range_addrs,
+                        0,
+                        heap,
+                    )?;
+                }
+                continue;
+            }
+            // SAFETY: forwarded to the caller.
+            unsafe {
+                self.values.add_to_each(
+                    spec,
+                    aggregation,
+                    input,
+                    Sel::All(len),
+                    state_addrs,
+                    0,
+                    heap,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds the strictly ascending selected row indices `row_indices` of `input` (which has no
+    /// failed cells) to the per-row state addresses `state_addrs` (`state_addrs.len() ==
+    /// row_indices.len()`). Used by G-2 [`EvictingTable`](super::evict::EvictingTable) to flush
+    /// hit batches and miss batches without per-row virtual dispatch.
+    ///
+    /// # Safety
+    /// As for [`Inputs::add`], every row index in `row_indices` is `< input.rows` in strictly
+    /// ascending order, and every address in `state_addrs` points to an initialized state row of
+    /// `spec` that no one else accesses.
+    pub(super) unsafe fn add_selected_each(
+        &mut self,
+        spec: &GroupSpec,
+        input: &GroupInput,
+        row_indices: &[u32],
+        state_addrs: &[u64],
+        heaps: &mut [Heap],
+    ) -> KernelResult<()> {
+        let len = row_indices.len();
+        if len == 0 {
+            return Ok(());
+        }
+        debug_assert_eq!(len, state_addrs.len());
+        let is_full_batch = len == input.rows;
+        for (aggregation, heap) in spec.aggregations.iter().zip(heaps) {
+            let kept = aggregation
+                .condition
+                .and_then(|index| self.kept.get(index as usize))
+                .filter(|kept| kept.count < input.rows);
+            if let Some(kept) = kept {
+                let cond_rows = kept.rows.get(..kept.count).unwrap_or_default();
+                self.route.range_rows.clear();
+                self.route.range_addrs.clear();
+                let mut ci = if let Some(&first_r) = row_indices.first() {
+                    cond_rows.partition_point(|&r| r < first_r)
+                } else {
+                    cond_rows.len()
+                };
+                for (pos, &r) in row_indices.iter().enumerate() {
+                    while ci < cond_rows.len() && cond_rows[ci] < r {
+                        ci += 1;
+                    }
+                    if ci < cond_rows.len() && cond_rows[ci] == r {
+                        self.route.range_rows.push(r)?;
+                        self.route.range_addrs.push(state_addrs[pos])?;
+                        ci += 1;
+                    }
+                }
+                if self.route.range_rows.is_empty() {
+                    continue;
+                }
+                // SAFETY: forwarded to the caller.
+                unsafe {
+                    self.values.add_to_each(
+                        spec,
+                        aggregation,
+                        input,
+                        Sel::Rows(&self.route.range_rows),
+                        &self.route.range_addrs,
+                        0,
+                        heap,
+                    )?;
+                }
+                continue;
+            }
+            let sel = if is_full_batch {
+                Sel::All(input.rows)
+            } else {
+                Sel::Rows(row_indices)
+            };
+            // SAFETY: forwarded to the caller.
+            unsafe {
+                self.values
+                    .add_to_each(spec, aggregation, input, sel, state_addrs, 0, heap)?;
+            }
+        }
+        Ok(())
     }
 
     /// Adds the rows `rows` of the batch, which has no failed cell, to the group at `group`.

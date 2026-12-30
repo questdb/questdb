@@ -179,6 +179,16 @@ impl RowLayout {
         })
     }
 
+    /// Creates a row layout with exact pre-computed `fields` and `stride` (used for G-3 hashless
+    /// compact pair rows where key fields sit at their shifted `offset - 8` positions).
+    pub(crate) fn from_fields_and_stride(
+        fields: AcVec<Field>,
+        stride: usize,
+        has_inline_texts: bool,
+    ) -> Self {
+        Self { fields, stride, has_inline_texts }
+    }
+
     /// Enables 12-byte inline short-text storage for `VARCHAR` and `STRING` fields in this layout.
     pub(crate) fn enable_inline_texts(&mut self) {
         self.has_inline_texts = true;

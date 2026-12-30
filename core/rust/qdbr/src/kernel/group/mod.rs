@@ -151,16 +151,19 @@ mod clusters;
 pub(crate) mod dict_cache;
 mod distinct;
 mod edges;
+mod evict;
 #[cfg(feature = "jni-exports")]
 mod ffi;
 mod fused;
 mod hash;
+mod inplace;
 mod inputs;
 mod part_distinct;
 mod read;
 mod sample;
 mod spec;
 mod stream;
+mod swwc;
 mod table;
 #[cfg(test)]
 mod tests;

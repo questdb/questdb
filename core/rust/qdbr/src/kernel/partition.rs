@@ -179,10 +179,59 @@ impl Spread {
         partitioning: Partitioning,
         allocator: &QdbAllocator,
     ) -> KernelResult<Self> {
+        Self::of_partitions_fixed_chunk(partitioning, 0, allocator)
+    }
+
+    /// One whose rows go to their partitions at once, capping each partition's subsequent chunks
+    /// at `fixed_chunk` bytes when non-zero (used by Grouping Guard 2 when `bits >= 10`).
+    pub fn of_partitions_fixed_chunk(
+        partitioning: Partitioning,
+        fixed_chunk: u32,
+        allocator: &QdbAllocator,
+    ) -> KernelResult<Self> {
         Ok(Self {
-            parts: empty_parts(partitioning.count(), allocator)?,
+            parts: empty_parts_fixed_chunk(partitioning.count(), fixed_chunk, allocator)?,
             rows: 0,
         })
+    }
+
+    /// The number of partition slots currently held by this spread.
+    #[inline(always)]
+    pub fn part_count(&self) -> usize {
+        self.parts.len()
+    }
+
+    /// Reserves 64 contiguous bytes in partition `part_idx` for a full SWWC cache-line flush
+    /// without touching `self.rows` (caller commits the batch total via [`Spread::add_rows`] once
+    /// after the scatter loop).
+    ///
+    /// # Safety
+    /// `part_idx < self.part_count()`.
+    #[inline(always)]
+    pub unsafe fn add_line_64_raw_unchecked(&mut self, part_idx: usize) -> KernelResult<*mut u8> {
+        debug_assert!(part_idx < self.parts.len());
+        // SAFETY: caller guarantees `part_idx < self.parts.len()`.
+        unsafe { self.parts.get_unchecked_mut(part_idx) }.add_line_64()
+    }
+
+    /// Advances `self.rows` by `rows` after batched [`Spread::add_line_64_raw_unchecked`] writes.
+    #[inline(always)]
+    pub fn add_rows(&mut self, rows: usize) {
+        self.rows += rows;
+    }
+
+    /// Reserves room for `rows` contiguous rows of `stride` bytes in partition `part_idx`
+    /// (for flushing partial SWWC cache lines), advancing `self.rows`.
+    pub fn add_run_part(
+        &mut self,
+        part_idx: usize,
+        stride: usize,
+        rows: usize,
+    ) -> KernelResult<*mut u8> {
+        let part = self.parts.get_mut(part_idx).ok_or_else(no_partition)?;
+        let ptr = part.add_run(stride, rows)?;
+        self.rows += rows;
+        Ok(ptr)
     }
 
     /// One for a row of `stride` bytes for each of `keys`, rows of `key_stride` bytes that start
@@ -512,7 +561,9 @@ impl Spread {
         let allocator = self.parts.allocator().clone();
         let mut rows = 0;
         for part in self.parts.get_mut(own).unwrap_or_default() {
-            let buffer = std::mem::replace(&mut part.0, RowBuffer::new(&allocator));
+            let fixed = part.0.fixed_chunk();
+            let buffer =
+                std::mem::replace(&mut part.0, RowBuffer::new_fixed_chunk(fixed, &allocator));
             let count = buffer.count(stride);
             if count > 0 {
                 rows += count;
@@ -655,8 +706,18 @@ unsafe fn move_rows(
 }
 
 fn empty_parts(count: usize, allocator: &QdbAllocator) -> KernelResult<AcVec<Part>> {
+    empty_parts_fixed_chunk(count, 0, allocator)
+}
+
+fn empty_parts_fixed_chunk(
+    count: usize,
+    fixed_chunk: u32,
+    allocator: &QdbAllocator,
+) -> KernelResult<AcVec<Part>> {
     let mut parts = AcVec::with_capacity_in(count, allocator.clone())?;
-    parts.resize_with(count, || Part(RowBuffer::new(allocator)))?;
+    parts.resize_with(count, || {
+        Part(RowBuffer::new_fixed_chunk(fixed_chunk, allocator))
+    })?;
     Ok(parts)
 }
 

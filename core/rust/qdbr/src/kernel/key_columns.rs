@@ -91,12 +91,15 @@ use std::hint::select_unpredictable;
 use std::ops::{Deref, DerefMut};
 use std::simd::cmp::SimdPartialEq;
 use std::simd::num::{SimdFloat, SimdUint};
-use std::simd::{f64x8, u8x16};
+use std::simd::{f64x8, u64x8, u8x16};
 use std::slice;
 pub use symbols::{
     has_place_for_each, BuildSymbols, Name, SymbolIndex, SymbolKeys, Translation, Translator,
 };
-pub(crate) use texts::{hash_utf8, hash_utf8_chunk, word_of_utf8};
+pub(crate) use texts::{
+    hash_utf8, hash_utf8_chunk, is_same_stored_inline_varchar,
+    is_same_varchar_view_and_stored_inline, word_of_utf8,
+};
 
 /// A column of a key.
 #[derive(Copy, Clone, Debug)]
@@ -412,6 +415,336 @@ pub fn is_pair(layout: &RowLayout) -> bool {
             && field.offset + field.width <= PAIR_AT + size_of::<[u64; 2]>()
     };
     layout.fields().iter().all(is_inside)
+}
+
+/// Fast-path hash specialization for common hashless compact pair layouts (G-3).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum PairHashKind {
+    /// Two columns: 8B at shifted offset 0, then 4B at shifted offset 8 (e.g., `(LONG, INT/IPv4)`).
+    U64U32,
+    /// Two columns: 4B at shifted offset 8, then 8B at shifted offset 0 (e.g., `(INT/IPv4, LONG)`).
+    U32U64,
+    /// Two columns: 8B at shifted offset 0, then 8B at shifted offset 8 (e.g., `(LONG, LONG)`), or single 16B (`UUID`/`LONG128`).
+    U64U64,
+    /// Three 4B columns in offset order 0, 4, 8 (e.g., `(INT, INT, INT)`).
+    U32U32U32,
+    /// Arbitrary combination of fixed-width columns summing to `<= 16` bytes.
+    Generic,
+}
+
+/// Compact hash and byte-mask descriptor for a hashless fixed-width inline pair key (`<= 16` bytes
+/// packed at row offset `0..key_end`), producing hashes bit-for-bit identical to
+/// [`KeyReader::fill_words`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CompactPairHash {
+    /// Bitmask over `[u64; 2]` keeping `0xFF` for key field bytes and `0x00` for padding/arg bytes.
+    pub pair_mask: [u64; 2],
+    /// `(shifted_offset, width)` of each key column in `KeyShape::columns()` fold order.
+    fields: [(u8, u8); 16],
+    /// Number of active entries in `fields`.
+    len: u8,
+    fast_kind: PairHashKind,
+}
+
+impl CompactPairHash {
+    /// Builds a descriptor from a `KeyForm::Hash` layout satisfying [`is_pair`].
+    pub fn from_pair_layout(layout: &RowLayout) -> Self {
+        debug_assert!(is_pair(layout));
+        let mut mask_bytes = [0u8; 16];
+        let mut fields = [(0u8, 0u8); 16];
+        let mut len = 0usize;
+        for field in layout.fields() {
+            let off = field.offset - PAIR_AT;
+            debug_assert!(off + field.width <= 16 && len < 16);
+            fields[len] = (off as u8, field.width as u8);
+            len += 1;
+            for b in &mut mask_bytes[off..off + field.width] {
+                *b = 0xFF;
+            }
+        }
+        let pair_mask = [
+            u64::from_le_bytes(mask_bytes[0..8].try_into().unwrap_or([0; 8])),
+            u64::from_le_bytes(mask_bytes[8..16].try_into().unwrap_or([0; 8])),
+        ];
+        let fast_kind = match &fields[..len] {
+            [(0, 8), (8, 4)] => PairHashKind::U64U32,
+            [(8, 4), (0, 8)] => PairHashKind::U32U64,
+            [(0, 8), (8, 8)] | [(0, 16)] => PairHashKind::U64U64,
+            [(0, 4), (4, 4), (8, 4)] => PairHashKind::U32U32U32,
+            _ => PairHashKind::Generic,
+        };
+        Self { pair_mask, fields, len: len as u8, fast_kind }
+    }
+
+    /// Masks raw `[u64; 2]` bytes from offset `0..16` of a compact pair row into the canonical
+    /// zero-padded pair key (clearing any argument or alignment padding bytes).
+    #[inline(always)]
+    pub fn mask_pair(&self, raw: [u64; 2]) -> [u64; 2] {
+        [raw[0] & self.pair_mask[0], raw[1] & self.pair_mask[1]]
+    }
+
+    /// Computes the exact 64-bit hash of a canonical masked pair key, bit-for-bit identical to
+    /// [`KeyReader::fill_words`].
+    #[inline(always)]
+    pub fn hash_pair(&self, pair: [u64; 2]) -> u64 {
+        match self.fast_kind {
+            PairHashKind::U64U32 => {
+                let h = fold_word(COLUMNS_SEED, pair[0]);
+                finish_columns(fold_word(h, pair[1] as u32 as u64))
+            }
+            PairHashKind::U32U64 => {
+                let h = fold_word(COLUMNS_SEED, pair[1] as u32 as u64);
+                finish_columns(fold_word(h, pair[0]))
+            }
+            PairHashKind::U64U64 => {
+                let h = fold_word(COLUMNS_SEED, pair[0]);
+                finish_columns(fold_word(h, pair[1]))
+            }
+            PairHashKind::U32U32U32 => {
+                let h = fold_word(COLUMNS_SEED, pair[0] as u32 as u64);
+                let h = fold_word(h, pair[0] >> 32);
+                finish_columns(fold_word(h, pair[1] as u32 as u64))
+            }
+            PairHashKind::Generic => {
+                let b0 = pair[0].to_le_bytes();
+                let b1 = pair[1].to_le_bytes();
+                let mut flat = [0u8; 16];
+                flat[..8].copy_from_slice(&b0);
+                flat[8..].copy_from_slice(&b1);
+                let mut h = COLUMNS_SEED;
+                for &(off, width) in &self.fields[..self.len as usize] {
+                    let o = off as usize;
+                    match width {
+                        1 => h = fold_word(h, flat[o] as u64),
+                        2 => {
+                            h = fold_word(h, u16::from_le_bytes([flat[o], flat[o + 1]]) as u64);
+                        }
+                        4 => {
+                            let v = u32::from_le_bytes([
+                                flat[o],
+                                flat[o + 1],
+                                flat[o + 2],
+                                flat[o + 3],
+                            ]);
+                            h = fold_word(h, v as u64);
+                        }
+                        8 => {
+                            let v = u64::from_le_bytes([
+                                flat[o],
+                                flat[o + 1],
+                                flat[o + 2],
+                                flat[o + 3],
+                                flat[o + 4],
+                                flat[o + 5],
+                                flat[o + 6],
+                                flat[o + 7],
+                            ]);
+                            h = fold_word(h, v);
+                        }
+                        16 => {
+                            h = fold_word(fold_word(h, pair[0]), pair[1]);
+                        }
+                        _ => {}
+                    }
+                }
+                finish_columns(h)
+            }
+        }
+    }
+
+    /// Computes exact 64-bit hashes for 8 canonical masked pairs in parallel using 8-lane SIMD
+    /// `fold_words` + `finish_hashes`, bit-for-bit identical to [`Self::hash_pair`].
+    #[inline(always)]
+    pub fn hash_pairs_8(&self, pairs: &[[u64; 2]; 8]) -> [u64; 8] {
+        let seed = u64x8::splat(COLUMNS_SEED);
+        match self.fast_kind {
+            PairHashKind::U64U32 => {
+                let w0 = u64x8::from_array([
+                    pairs[0][0],
+                    pairs[1][0],
+                    pairs[2][0],
+                    pairs[3][0],
+                    pairs[4][0],
+                    pairs[5][0],
+                    pairs[6][0],
+                    pairs[7][0],
+                ]);
+                let w1 = u64x8::from_array([
+                    pairs[0][1] as u32 as u64,
+                    pairs[1][1] as u32 as u64,
+                    pairs[2][1] as u32 as u64,
+                    pairs[3][1] as u32 as u64,
+                    pairs[4][1] as u32 as u64,
+                    pairs[5][1] as u32 as u64,
+                    pairs[6][1] as u32 as u64,
+                    pairs[7][1] as u32 as u64,
+                ]);
+                finish_hashes(fold_words(fold_words(seed, w0), w1)).to_array()
+            }
+            PairHashKind::U32U64 => {
+                let w0 = u64x8::from_array([
+                    pairs[0][1] as u32 as u64,
+                    pairs[1][1] as u32 as u64,
+                    pairs[2][1] as u32 as u64,
+                    pairs[3][1] as u32 as u64,
+                    pairs[4][1] as u32 as u64,
+                    pairs[5][1] as u32 as u64,
+                    pairs[6][1] as u32 as u64,
+                    pairs[7][1] as u32 as u64,
+                ]);
+                let w1 = u64x8::from_array([
+                    pairs[0][0],
+                    pairs[1][0],
+                    pairs[2][0],
+                    pairs[3][0],
+                    pairs[4][0],
+                    pairs[5][0],
+                    pairs[6][0],
+                    pairs[7][0],
+                ]);
+                finish_hashes(fold_words(fold_words(seed, w0), w1)).to_array()
+            }
+            PairHashKind::U64U64 => {
+                let w0 = u64x8::from_array([
+                    pairs[0][0],
+                    pairs[1][0],
+                    pairs[2][0],
+                    pairs[3][0],
+                    pairs[4][0],
+                    pairs[5][0],
+                    pairs[6][0],
+                    pairs[7][0],
+                ]);
+                let w1 = u64x8::from_array([
+                    pairs[0][1],
+                    pairs[1][1],
+                    pairs[2][1],
+                    pairs[3][1],
+                    pairs[4][1],
+                    pairs[5][1],
+                    pairs[6][1],
+                    pairs[7][1],
+                ]);
+                finish_hashes(fold_words(fold_words(seed, w0), w1)).to_array()
+            }
+            PairHashKind::U32U32U32 => {
+                let w0 = u64x8::from_array([
+                    pairs[0][0] as u32 as u64,
+                    pairs[1][0] as u32 as u64,
+                    pairs[2][0] as u32 as u64,
+                    pairs[3][0] as u32 as u64,
+                    pairs[4][0] as u32 as u64,
+                    pairs[5][0] as u32 as u64,
+                    pairs[6][0] as u32 as u64,
+                    pairs[7][0] as u32 as u64,
+                ]);
+                let w1 = u64x8::from_array([
+                    pairs[0][0] >> 32,
+                    pairs[1][0] >> 32,
+                    pairs[2][0] >> 32,
+                    pairs[3][0] >> 32,
+                    pairs[4][0] >> 32,
+                    pairs[5][0] >> 32,
+                    pairs[6][0] >> 32,
+                    pairs[7][0] >> 32,
+                ]);
+                let w2 = u64x8::from_array([
+                    pairs[0][1] as u32 as u64,
+                    pairs[1][1] as u32 as u64,
+                    pairs[2][1] as u32 as u64,
+                    pairs[3][1] as u32 as u64,
+                    pairs[4][1] as u32 as u64,
+                    pairs[5][1] as u32 as u64,
+                    pairs[6][1] as u32 as u64,
+                    pairs[7][1] as u32 as u64,
+                ]);
+                finish_hashes(fold_words(fold_words(fold_words(seed, w0), w1), w2)).to_array()
+            }
+            PairHashKind::Generic => [
+                self.hash_pair(pairs[0]),
+                self.hash_pair(pairs[1]),
+                self.hash_pair(pairs[2]),
+                self.hash_pair(pairs[3]),
+                self.hash_pair(pairs[4]),
+                self.hash_pair(pairs[5]),
+                self.hash_pair(pairs[6]),
+                self.hash_pair(pairs[7]),
+            ],
+        }
+    }
+}
+
+/// Computes the 64-bit hashes of `rows` (`<= CHUNK`) contiguous hashless compact pair rows
+/// starting at `start` (`stride >= 16`), matching [`KeyReader::fill_words`] bit for bit.
+///
+/// # Safety
+/// `start` holds `rows` readable rows `stride` bytes apart (`stride >= 16`).
+pub unsafe fn hash_compact_pair_rows(
+    tier: Tier,
+    start: u64,
+    stride: usize,
+    rows: usize,
+    desc: &CompactPairHash,
+    hashes: &mut [u64; CHUNK],
+) {
+    struct Task<'a> {
+        start: u64,
+        stride: usize,
+        desc: CompactPairHash,
+        hashes: &'a mut [u64],
+    }
+
+    impl SimdTask for Task<'_> {
+        type Output = ();
+
+        #[inline(always)]
+        fn run<S: Simd>(self, _simd: S) {
+            let Self { start, stride, desc, hashes } = self;
+            let n = hashes.len();
+            let s = stride as u64;
+            let mut p = start;
+            let mut i = 0;
+            while i + 8 <= n {
+                // SAFETY: `i + 8 <= n`; caller guarantees `stride >= 16` readable bytes per row.
+                let batch = unsafe {
+                    [
+                        desc.mask_pair((p as *const [u64; 2]).read_unaligned()),
+                        desc.mask_pair(((p + s) as *const [u64; 2]).read_unaligned()),
+                        desc.mask_pair(((p + 2 * s) as *const [u64; 2]).read_unaligned()),
+                        desc.mask_pair(((p + 3 * s) as *const [u64; 2]).read_unaligned()),
+                        desc.mask_pair(((p + 4 * s) as *const [u64; 2]).read_unaligned()),
+                        desc.mask_pair(((p + 5 * s) as *const [u64; 2]).read_unaligned()),
+                        desc.mask_pair(((p + 6 * s) as *const [u64; 2]).read_unaligned()),
+                        desc.mask_pair(((p + 7 * s) as *const [u64; 2]).read_unaligned()),
+                    ]
+                };
+                let hs = desc.hash_pairs_8(&batch);
+                hashes[i..i + 8].copy_from_slice(&hs);
+                p += 8 * s;
+                i += 8;
+            }
+            while i < n {
+                // SAFETY: `i < n`.
+                let raw = unsafe { (p as *const [u64; 2]).read_unaligned() };
+                hashes[i] = desc.hash_pair(desc.mask_pair(raw));
+                p += s;
+                i += 1;
+            }
+        }
+    }
+
+    let len = rows.min(CHUNK);
+    if len > 0 {
+        dispatch(
+            tier,
+            Task {
+                start,
+                stride,
+                desc: *desc,
+                hashes: &mut hashes[..len],
+            },
+        );
+    }
 }
 
 /// The values of a key whose row, of a layout that [`is_pair`], lies at `row`.
@@ -992,6 +1325,369 @@ impl Deref for KeyReader {
     }
 }
 
+/// Pre-extracted column kind for zero-dispatch per-row key compare & store in [`DirectKeyCols`].
+#[derive(Copy, Clone)]
+enum DirectColKind {
+    U8,
+    U16,
+    U32,
+    U64,
+    U128,
+    U256,
+    InlineText(SqlType),
+    View(SqlType),
+}
+
+#[derive(Copy, Clone)]
+struct DirectCol {
+    ptr: *const u8,
+    offset: usize,
+    kind: DirectColKind,
+    is_lasting: bool,
+}
+
+const MAX_DIRECT_KEY_COLS: usize = 8;
+
+/// Specialized zero-loop key probe shapes extracted from [`DirectKeyCols`] for common
+/// variable-width `GROUP BY` keys (single `VARCHAR`, `u64 + VARCHAR`, `u32 + VARCHAR`).
+#[derive(Copy, Clone)]
+pub enum DirectFastKey {
+    Varchar1 {
+        views: *const View,
+        offset: usize,
+        is_lasting: bool,
+    },
+    U64Varchar {
+        fixed: *const u64,
+        fixed_off: usize,
+        views: *const View,
+        text_off: usize,
+        is_lasting: bool,
+    },
+    U32Varchar {
+        fixed: *const u32,
+        fixed_off: usize,
+        views: *const View,
+        text_off: usize,
+        is_lasting: bool,
+    },
+}
+
+/// Pre-extracted key column pointers for zero-dispatch single-row comparison and storage inside
+/// fixed-size set-associative evicting group tables (G-2).
+#[derive(Copy, Clone)]
+pub struct DirectKeyCols {
+    cols: [DirectCol; MAX_DIRECT_KEY_COLS],
+    len: usize,
+    has_variable: bool,
+}
+
+impl DirectKeyCols {
+    /// Returns a specialized zero-loop probe descriptor when this key matches a common `VARCHAR`
+    /// shape (`VARCHAR`, `u64 + VARCHAR`, or `u32 + VARCHAR` in either column order).
+    #[inline(always)]
+    pub fn fast_key(&self) -> Option<DirectFastKey> {
+        match self.len {
+            1 => match self.cols[0].kind {
+                DirectColKind::InlineText(ty) if ty == SqlType::VARCHAR => {
+                    Some(DirectFastKey::Varchar1 {
+                        views: self.cols[0].ptr as *const View,
+                        offset: self.cols[0].offset,
+                        is_lasting: self.cols[0].is_lasting,
+                    })
+                }
+                _ => None,
+            },
+            2 => match (self.cols[0].kind, self.cols[1].kind) {
+                (DirectColKind::U64, DirectColKind::InlineText(ty)) if ty == SqlType::VARCHAR => {
+                    Some(DirectFastKey::U64Varchar {
+                        fixed: self.cols[0].ptr as *const u64,
+                        fixed_off: self.cols[0].offset,
+                        views: self.cols[1].ptr as *const View,
+                        text_off: self.cols[1].offset,
+                        is_lasting: self.cols[1].is_lasting,
+                    })
+                }
+                (DirectColKind::InlineText(ty), DirectColKind::U64) if ty == SqlType::VARCHAR => {
+                    Some(DirectFastKey::U64Varchar {
+                        fixed: self.cols[1].ptr as *const u64,
+                        fixed_off: self.cols[1].offset,
+                        views: self.cols[0].ptr as *const View,
+                        text_off: self.cols[0].offset,
+                        is_lasting: self.cols[0].is_lasting,
+                    })
+                }
+                (DirectColKind::U32, DirectColKind::InlineText(ty)) if ty == SqlType::VARCHAR => {
+                    Some(DirectFastKey::U32Varchar {
+                        fixed: self.cols[0].ptr as *const u32,
+                        fixed_off: self.cols[0].offset,
+                        views: self.cols[1].ptr as *const View,
+                        text_off: self.cols[1].offset,
+                        is_lasting: self.cols[1].is_lasting,
+                    })
+                }
+                (DirectColKind::InlineText(ty), DirectColKind::U32) if ty == SqlType::VARCHAR => {
+                    Some(DirectFastKey::U32Varchar {
+                        fixed: self.cols[1].ptr as *const u32,
+                        fixed_off: self.cols[1].offset,
+                        views: self.cols[0].ptr as *const View,
+                        text_off: self.cols[0].offset,
+                        is_lasting: self.cols[0].is_lasting,
+                    })
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether any key column is variable-width (`VARCHAR`, `STRING`, `BINARY`).
+    #[inline(always)]
+    pub fn has_variable_cols(&self) -> bool {
+        self.has_variable
+    }
+
+    /// Prefetches out-of-line variable-width payloads stored in row `stored`.
+    ///
+    /// # Safety
+    /// `stored` points to a valid key row matching the prepared `RowLayout`.
+    #[inline(always)]
+    pub unsafe fn prefetch_stored_texts(&self, stored: u64) {
+        // SAFETY: forwarded to the caller across all variable-width columns.
+        unsafe {
+            for col in &self.cols[..self.len] {
+                match col.kind {
+                    DirectColKind::InlineText(ty) => {
+                        texts::prefetch_inline_text_slot(ty, stored, col.offset);
+                    }
+                    DirectColKind::View(ty) => {
+                        let view = ((stored as usize + col.offset) as *const View).read_unaligned();
+                        let size = view.size(ty);
+                        if (ty.is_text() && size > 4) || (!ty.is_text() && size > 0) {
+                            let addr = view.address() as *const u8;
+                            prefetch_read(addr);
+                            if size > 64 {
+                                prefetch_read(addr.wrapping_add(64));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Compares batch row `row` against the stored row at `stored` (excluding the 8B hash at +0,
+    /// which the caller already matched). Uses direct [`View`] comparison on inline-text slots
+    /// without calling `pack_inline_text` on hits.
+    ///
+    /// # Safety
+    /// `row < rows` validated during [`KeyReader::prepare_direct_cols`], and `stored` points to a
+    /// valid key row matching the prepared `RowLayout` whose texts remain readable.
+    #[inline(always)]
+    pub unsafe fn compare_one(&self, row: usize, stored: u64) -> bool {
+        // SAFETY: forwarded to the caller across all arms.
+        unsafe {
+            for col in &self.cols[..self.len] {
+                let dst = stored + col.offset as u64;
+                let is_eq = match col.kind {
+                    DirectColKind::U8 => *col.ptr.add(row) == *(dst as *const u8),
+                    DirectColKind::U16 => {
+                        *(col.ptr as *const u16).add(row) == (dst as *const u16).read_unaligned()
+                    }
+                    DirectColKind::U32 => {
+                        *(col.ptr as *const u32).add(row) == (dst as *const u32).read_unaligned()
+                    }
+                    DirectColKind::U64 => {
+                        *(col.ptr as *const u64).add(row) == (dst as *const u64).read_unaligned()
+                    }
+                    DirectColKind::U128 => {
+                        *(col.ptr as *const [u64; 2]).add(row)
+                            == (dst as *const [u64; 2]).read_unaligned()
+                    }
+                    DirectColKind::U256 => {
+                        *(col.ptr as *const [u64; 4]).add(row)
+                            == (dst as *const [u64; 4]).read_unaligned()
+                    }
+                    DirectColKind::InlineText(ty) => {
+                        let v = *(col.ptr as *const View).add(row);
+                        let other = (dst as *const View).read_unaligned();
+                        texts::is_same_view_and_stored_inline(ty, v, other)
+                    }
+                    DirectColKind::View(ty) => {
+                        let v = *(col.ptr as *const View).add(row);
+                        let other = (dst as *const View).read_unaligned();
+                        if ty.is_text() {
+                            if (v.head() ^ other.head()) & KEY_MASK != 0 {
+                                false
+                            } else {
+                                let size = v.size(ty);
+                                size <= 4
+                                    || texts::equal_view_bytes(
+                                        v.address() as *const u8,
+                                        other.address() as *const u8,
+                                        size,
+                                    )
+                            }
+                        } else {
+                            // BINARY has no 4-byte prefix in `head`: full `head` equality checks
+                            // `NULL_FLAG` and all 62 length bits, and any non-empty payload
+                            // (`size > 0`) compares bytes.
+                            v.head() == other.head() && {
+                                let size = v.size(ty);
+                                size == 0
+                                    || texts::equal_view_bytes(
+                                        v.address() as *const u8,
+                                        other.address() as *const u8,
+                                        size,
+                                    )
+                            }
+                        }
+                    }
+                };
+                if !is_eq {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Writes `hash` at `dst + 0` and copies batch row `row`'s key fields into `dst` (packing
+    /// `<= 12`-byte inline texts and arena-copying non-lasting long texts).
+    ///
+    /// # Safety
+    /// `row < rows` validated during [`KeyReader::prepare_direct_cols`], and `dst` holds a
+    /// writable key row matching the prepared `RowLayout`.
+    #[inline(always)]
+    pub unsafe fn store_one(
+        &self,
+        row: usize,
+        hash: u64,
+        dst: u64,
+        mut arena: Option<&mut Arena>,
+    ) -> KernelResult<()> {
+        // SAFETY: forwarded to the caller across all arms.
+        unsafe {
+            (dst as *mut u64).write_unaligned(hash);
+            for col in &self.cols[..self.len] {
+                let out = dst + col.offset as u64;
+                match col.kind {
+                    DirectColKind::U8 => *(out as *mut u8) = *col.ptr.add(row),
+                    DirectColKind::U16 => {
+                        (out as *mut u16).write_unaligned(*(col.ptr as *const u16).add(row));
+                    }
+                    DirectColKind::U32 => {
+                        (out as *mut u32).write_unaligned(*(col.ptr as *const u32).add(row));
+                    }
+                    DirectColKind::U64 => {
+                        (out as *mut u64).write_unaligned(*(col.ptr as *const u64).add(row));
+                    }
+                    DirectColKind::U128 => {
+                        (out as *mut [u64; 2])
+                            .write_unaligned(*(col.ptr as *const [u64; 2]).add(row));
+                    }
+                    DirectColKind::U256 => {
+                        (out as *mut [u64; 4])
+                            .write_unaligned(*(col.ptr as *const [u64; 4]).add(row));
+                    }
+                    DirectColKind::InlineText(ty) => {
+                        let mut v = *(col.ptr as *const View).add(row);
+                        if v.size(ty) <= MAX_INLINE_TEXT_BYTES {
+                            v = pack_inline_text(v, ty);
+                        } else if !col.is_lasting {
+                            if let Some(a) = arena.as_deref_mut() {
+                                v = v.copy_to(ty, a)?;
+                            }
+                        }
+                        (out as *mut View).write_unaligned(v);
+                    }
+                    DirectColKind::View(ty) => {
+                        let mut v = *(col.ptr as *const View).add(row);
+                        if !col.is_lasting {
+                            if let Some(a) = arena.as_deref_mut() {
+                                v = v.copy_to(ty, a)?;
+                            }
+                        }
+                        (out as *mut View).write_unaligned(v);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl KeyReader {
+    /// Extracts raw key column pointers for `rows` rows once per batch so callers that probe keys
+    /// individually can avoid per-row SIMD dispatch and layout validation. Returns `Ok(None)` when
+    /// the key has more than 8 columns.
+    pub fn prepare_direct_cols(
+        &self,
+        layout: &RowLayout,
+        rows: usize,
+    ) -> KernelResult<Option<DirectKeyCols>> {
+        let len = self.readers.len();
+        if len > MAX_DIRECT_KEY_COLS {
+            return Ok(None);
+        }
+        let mut cols = [DirectCol {
+            ptr: std::ptr::null(),
+            offset: 0,
+            kind: DirectColKind::U8,
+            is_lasting: false,
+        }; MAX_DIRECT_KEY_COLS];
+        let mut has_variable = false;
+        for (index, (reader, translation)) in self
+            .readers
+            .iter()
+            .zip(self.translations.iter())
+            .enumerate()
+        {
+            let field = layout.field(index)?;
+            let is_lasting = self.is_lasting.get(index) == Some(&true);
+            let (ptr, kind) = if let Some(keys) = translation.keys() {
+                if keys.len() < rows {
+                    return Ok(None);
+                }
+                (keys.as_ptr() as *const u8, DirectColKind::U32)
+            } else {
+                let vector = reader.vector();
+                match Column::of(vector, field.ty)? {
+                    Column::One(s) if s.len() >= rows => (s.as_ptr(), DirectColKind::U8),
+                    Column::Two(s) if s.len() >= rows => {
+                        (s.as_ptr() as *const u8, DirectColKind::U16)
+                    }
+                    Column::Four(s) if s.len() >= rows => {
+                        (s.as_ptr() as *const u8, DirectColKind::U32)
+                    }
+                    Column::Eight(s) if s.len() >= rows => {
+                        (s.as_ptr() as *const u8, DirectColKind::U64)
+                    }
+                    Column::Sixteen(s) if s.len() >= rows => {
+                        (s.as_ptr() as *const u8, DirectColKind::U128)
+                    }
+                    Column::ThirtyTwo(s) if s.len() >= rows => {
+                        (s.as_ptr() as *const u8, DirectColKind::U256)
+                    }
+                    Column::Views(s) if s.len() >= rows && field.ty.tag() != tag::ARRAY => {
+                        has_variable = true;
+                        let kind = if field.ty.is_text() && layout.uses_inline_text(field.ty) {
+                            DirectColKind::InlineText(field.ty)
+                        } else {
+                            DirectColKind::View(field.ty)
+                        };
+                        (s.as_ptr() as *const u8, kind)
+                    }
+                    _ => return Ok(None),
+                }
+            };
+            cols[index] = DirectCol { ptr, offset: field.offset, kind, is_lasting };
+        }
+        Ok(Some(DirectKeyCols { cols, len, has_variable }))
+    }
+}
+
 impl DerefMut for KeyReader {
     fn deref_mut(&mut self) -> &mut KeyWords {
         &mut self.words
@@ -1152,6 +1848,9 @@ pub struct StoredKeys {
     /// [`StoredKeys::read_stride_pairs`] (avoids materializing `self.rows` on hot merge loops).
     contig_start: u64,
     contig_stride: usize,
+    /// Whether the current batch holds G-3 hashless compact pair rows whose canonical `[u64; 2]`
+    /// pairs were decoded into `self.words.pairs` (without an 8-byte stored hash at offset 0).
+    is_compact_pairs: bool,
 }
 
 impl Renew for StoredKeys {
@@ -1160,6 +1859,7 @@ impl Renew for StoredKeys {
         self.rows.renew(excess);
         self.contig_start = 0;
         self.contig_stride = 0;
+        self.is_compact_pairs = false;
     }
 }
 
@@ -1170,6 +1870,7 @@ impl StoredKeys {
             rows: AcVec::new_in(allocator.clone()),
             contig_start: 0,
             contig_stride: 0,
+            is_compact_pairs: false,
         }
     }
 
@@ -1181,6 +1882,7 @@ impl StoredKeys {
         debug_assert!(rows == 0 || stride > 0);
         self.contig_start = start;
         self.contig_stride = stride;
+        self.is_compact_pairs = false;
         let form = self.words.form;
         let words = self.words.begin(rows)?;
         // SAFETY: `start` holds `rows` readable rows `stride` bytes apart starting with their word.
@@ -1304,6 +2006,7 @@ impl StoredKeys {
         debug_assert!(stride >= 24);
         self.contig_start = start;
         self.contig_stride = stride;
+        self.is_compact_pairs = false;
         let _ = self.words.begin(rows)?;
         let padded = rows.next_multiple_of(CHUNK);
         let pairs = room_for(padded, &mut self.words.pairs)?;
@@ -1313,6 +2016,97 @@ impl StoredKeys {
         dispatch(
             tier,
             Task { start, stride, words, pairs: &mut pairs[..rows] },
+        );
+        self.words.has_pairs = true;
+        self.words.end();
+        Ok(())
+    }
+
+    /// Single-pass SIMD-dispatched read of hashless compact pair rows (`[pair0, pair1 | args]`
+    /// starting at offset 0, `stride >= 16`), masking canonical 16-byte pairs into `pairs` and
+    /// recomputing bit-for-bit exact 64-bit hashes into `words`.
+    ///
+    /// # Safety
+    /// `start` holds `rows` readable rows `stride` bytes apart (`stride >= 16`).
+    pub unsafe fn read_stride_compact_pairs(
+        &mut self,
+        start: u64,
+        stride: usize,
+        rows: usize,
+        desc: &CompactPairHash,
+        tier: Tier,
+    ) -> KernelResult<()> {
+        struct Task<'a> {
+            start: u64,
+            stride: usize,
+            desc: CompactPairHash,
+            words: &'a mut [u64],
+            pairs: &'a mut [[u64; 2]],
+        }
+
+        impl SimdTask for Task<'_> {
+            type Output = ();
+
+            #[inline(always)]
+            fn run<S: Simd>(self, _simd: S) {
+                let Self { start, stride, desc, words, pairs } = self;
+                let n = words.len().min(pairs.len());
+                let s = stride as u64;
+                let mut i = 0;
+                let mut p = start;
+                while i + 8 <= n {
+                    // SAFETY: `i + 8 <= n`, each row has at least 16 readable bytes.
+                    let batch = unsafe {
+                        [
+                            desc.mask_pair((p as *const [u64; 2]).read_unaligned()),
+                            desc.mask_pair(((p + s) as *const [u64; 2]).read_unaligned()),
+                            desc.mask_pair(((p + 2 * s) as *const [u64; 2]).read_unaligned()),
+                            desc.mask_pair(((p + 3 * s) as *const [u64; 2]).read_unaligned()),
+                            desc.mask_pair(((p + 4 * s) as *const [u64; 2]).read_unaligned()),
+                            desc.mask_pair(((p + 5 * s) as *const [u64; 2]).read_unaligned()),
+                            desc.mask_pair(((p + 6 * s) as *const [u64; 2]).read_unaligned()),
+                            desc.mask_pair(((p + 7 * s) as *const [u64; 2]).read_unaligned()),
+                        ]
+                    };
+                    let hs = desc.hash_pairs_8(&batch);
+                    pairs[i..i + 8].copy_from_slice(&batch);
+                    words[i..i + 8].copy_from_slice(&hs);
+                    p += 8 * s;
+                    i += 8;
+                }
+                while i < n {
+                    // SAFETY: `i < n`.
+                    unsafe {
+                        let r = desc.mask_pair((p as *const [u64; 2]).read_unaligned());
+                        *pairs.get_unchecked_mut(i) = r;
+                        *words.get_unchecked_mut(i) = desc.hash_pair(r);
+                    }
+                    p += s;
+                    i += 1;
+                }
+            }
+        }
+
+        debug_assert_eq!(self.words.form, KeyForm::Hash);
+        debug_assert!(stride >= 16);
+        self.contig_start = start;
+        self.contig_stride = stride;
+        self.is_compact_pairs = true;
+        let _ = self.words.begin(rows)?;
+        let padded = rows.next_multiple_of(CHUNK);
+        let pairs = room_for(padded, &mut self.words.pairs)?;
+        // SAFETY: `self.words.words` has room for `rows` words (allocated by `begin`).
+        let words =
+            unsafe { slice::from_raw_parts_mut(self.words.words.as_mut_ptr() as *mut u64, rows) };
+        dispatch(
+            tier,
+            Task {
+                start,
+                stride,
+                desc: *desc,
+                words,
+                pairs: &mut pairs[..rows],
+            },
         );
         self.words.has_pairs = true;
         self.words.end();
@@ -1329,6 +2123,7 @@ impl StoredKeys {
     ) -> KernelResult<()> {
         self.contig_start = 0;
         self.contig_stride = 0;
+        self.is_compact_pairs = false;
         let addresses = room_for(rows.len(), &mut self.rows)?;
         for (address, row) in addresses.iter_mut().zip(rows.clone()) {
             *address = row;
@@ -1348,6 +2143,7 @@ impl StoredKeys {
     pub unsafe fn read_at(&mut self, rows: impl Iterator<Item = u64>) -> KernelResult<()> {
         self.contig_start = 0;
         self.contig_stride = 0;
+        self.is_compact_pairs = false;
         self.rows.clear();
         let hint = rows.size_hint().1.map_or(crate::kernel::BATCH_ROWS, |hi| {
             hi.min(crate::kernel::BATCH_ROWS)
@@ -1442,6 +2238,17 @@ impl Keys for StoredKeys {
         rows: &[u64],
         is_equal: &mut [bool],
     ) -> KernelResult<()> {
+        if self.is_compact_pairs {
+            let pairs = self.words.pairs();
+            for ((&at, &row), is_equal) in at.iter().zip(rows).zip(is_equal.iter_mut()) {
+                // SAFETY: `row` holds `[hash, pair0, pair1]` at `PAIR_AT == 8`, and `at < pairs.len()`.
+                let other =
+                    unsafe { ((row as usize + PAIR_AT) as *const [u64; 2]).read_unaligned() };
+                let mine = unsafe { value_of(pairs, at) };
+                *is_equal = select_unpredictable(mine == other, *is_equal, false);
+            }
+            return Ok(());
+        }
         let has_non_inline_var = layout
             .fields()
             .iter()
@@ -1526,6 +2333,7 @@ impl Keys for StoredKeys {
         rows: &[u64],
         _arena: Option<&mut Arena>,
     ) -> KernelResult<()> {
+        debug_assert!(!self.is_compact_pairs);
         for (&at, &row) in at.iter().zip(rows) {
             let from = self.row(at) as *const u8;
             // SAFETY: both rows start with a key of the layout, and lie in different tables

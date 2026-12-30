@@ -2055,3 +2055,46 @@ fn wave4a_max_u32_compress_and_non_decreasing_across_all_tiers() {
         }
     }
 }
+
+#[test]
+fn stream_line_64_writes_exact_bytes_across_all_tiers() {
+    #[repr(C, align(64))]
+    struct AlignedLines([[u8; 64]; 4]);
+
+    struct StreamTask<'a> {
+        src: &'a [[u8; 64]; 4],
+        dst: &'a mut AlignedLines,
+    }
+
+    impl SimdTask for StreamTask<'_> {
+        type Output = ();
+
+        #[inline(always)]
+        fn run<S: Simd>(self, simd: S) {
+            for i in 0..4 {
+                // SAFETY: `dst.0[i]` is 64-byte aligned with 64 writable bytes; `src[i]` has 64
+                // readable bytes disjoint from `dst`.
+                unsafe {
+                    simd.stream_line_64(self.dst.0[i].as_mut_ptr(), self.src[i].as_ptr());
+                }
+            }
+            simd.stream_fence();
+        }
+    }
+
+    let mut rng = StdRng::seed_from_u64(test_seed());
+    let mut src = [[0u8; 64]; 4];
+    for line in &mut src {
+        for b in line.iter_mut() {
+            *b = rng.random();
+        }
+    }
+
+    let mut all_tiers = tiers();
+    all_tiers.push(Tier::new(Isa::Scalar).unwrap());
+    for tier in all_tiers {
+        let mut dst = AlignedLines([[0xAA; 64]; 4]);
+        dispatch(tier, StreamTask { src: &src, dst: &mut dst });
+        assert_eq!(dst.0, src, "tier={}", tier.isa().name());
+    }
+}

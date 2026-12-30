@@ -82,7 +82,7 @@ use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier, CHUNK};
 use std::hint::select_unpredictable;
 use std::simd::cmp::{SimdOrd, SimdPartialEq};
 use std::simd::num::SimdUint;
-use std::simd::{simd_swizzle, u32x8, u64x2, u64x4, u64x8};
+use std::simd::{simd_swizzle, u32x8, u64x2, u64x4, u64x8, u8x16};
 use std::slice;
 
 /// The bytes that a view has of its text.
@@ -740,6 +740,147 @@ impl<V: Iterator<Item = *const View>, const UNIT: u32> SimdTask
     }
 }
 
+/// Compares `len` readable bytes at `a` and `b` using a closure-free `#[inline(always)]` SIMD
+/// loop (safe inside `#[target_feature]` `SimdTask::run` with zero outlined helpers).
+///
+/// # Safety
+/// Both `a` and `b` point to at least `len` readable bytes.
+#[inline(always)]
+pub unsafe fn equal_view_bytes(a: *const u8, b: *const u8, len: usize) -> bool {
+    if a == b {
+        return true;
+    }
+    // SAFETY: caller guarantees `a` and `b` point to at least `len` readable bytes.
+    unsafe {
+        if len >= 16 {
+            let mut i = 0usize;
+            while i + 16 <= len {
+                let va = u8x16::from_array((a.add(i) as *const [u8; 16]).read_unaligned());
+                let vb = u8x16::from_array((b.add(i) as *const [u8; 16]).read_unaligned());
+                if va != vb {
+                    return false;
+                }
+                i += 16;
+            }
+            if i < len {
+                let tail = len - 16;
+                let va = u8x16::from_array((a.add(tail) as *const [u8; 16]).read_unaligned());
+                let vb = u8x16::from_array((b.add(tail) as *const [u8; 16]).read_unaligned());
+                return va == vb;
+            }
+            return true;
+        }
+        if len >= 8 {
+            return (a as *const u64).read_unaligned() == (b as *const u64).read_unaligned()
+                && (a.add(len - 8) as *const u64).read_unaligned()
+                    == (b.add(len - 8) as *const u64).read_unaligned();
+        }
+        if len >= 4 {
+            return (a as *const u32).read_unaligned() == (b as *const u32).read_unaligned()
+                && (a.add(len - 4) as *const u32).read_unaligned()
+                    == (b.add(len - 4) as *const u32).read_unaligned();
+        }
+        for i in 0..len {
+            if *a.add(i) != *b.add(i) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Compares an input `VARCHAR` [`View`] against an inline-packed stored key-row slot without
+/// `pack_inline_text` or `SqlType::STRING` branching.
+///
+/// # Safety
+/// `value` is a readable `VARCHAR` input view and `other` is an inline-packed stored `VARCHAR`
+/// view whose out-of-line payload (when `len > 12`) remains readable.
+#[inline(always)]
+pub unsafe fn is_same_varchar_view_and_stored_inline(value: View, other: View) -> bool {
+    if (value.head() ^ other.head()) & KEY_MASK != 0 {
+        return false;
+    }
+    let len = value.len();
+    if len <= PREFIX_BYTES {
+        true
+    } else if len <= MAX_INLINE_TEXT_BYTES {
+        // SAFETY: `value` is a live input view of `len` bytes; `other.address()` holds bytes
+        // `4..len` zero-padded in LE.
+        unsafe { read_inline_tail(value.address(), len) == other.address() }
+    } else {
+        // SAFETY: `len > 12`, so both views point to `len` readable bytes.
+        unsafe {
+            equal_view_bytes(
+                value.address() as *const u8,
+                other.address() as *const u8,
+                len,
+            )
+        }
+    }
+}
+
+/// Compares a live input [`View`] directly against an inline-packed stored key-row [`View`] of
+/// type `ty` without calling `pack_inline_text` on hits.
+///
+/// # Safety
+/// `value` is a valid live input [`View`] of type `ty`, and `other` is a valid inline-packed
+/// key-row slot of type `ty` whose out-of-line payload (when `len > 12`) remains readable.
+#[inline(always)]
+pub unsafe fn is_same_view_and_stored_inline(ty: SqlType, value: View, other: View) -> bool {
+    let has_same_head = (value.head() ^ other.head()) & KEY_MASK == 0;
+    if !has_same_head {
+        return false;
+    }
+    let len = if ty == SqlType::STRING {
+        value.len() << 1
+    } else {
+        value.len()
+    };
+    if len <= PREFIX_BYTES {
+        true
+    } else if len <= MAX_INLINE_TEXT_BYTES {
+        // SAFETY: `value` is a live input view of `len` bytes; `other.address()` holds bytes
+        // `4..len` zero-padded in LE.
+        unsafe { read_inline_tail(value.address(), len) == other.address() }
+    } else {
+        // SAFETY: `len > 12`, so both views point to `len` readable bytes.
+        unsafe {
+            equal_view_bytes(
+                value.address() as *const u8,
+                other.address() as *const u8,
+                len,
+            )
+        }
+    }
+}
+
+/// Prefetches the out-of-line text payload of an inline-packed stored key-row slot at `row + offset`.
+///
+/// # Safety
+/// `row + offset` holds a valid inline-packed `View` slot of type `ty`.
+#[inline(always)]
+pub unsafe fn prefetch_inline_text_slot(ty: SqlType, row: u64, offset: usize) {
+    // SAFETY: forwarded to the caller.
+    unsafe {
+        if ty == SqlType::STRING {
+            prefetch_inline_slot::<1>(row, offset);
+        } else {
+            prefetch_inline_slot::<0>(row, offset);
+        }
+    }
+}
+
+/// Compares two 16-byte inline-packed `VARCHAR` slots (`a` and `b`) without `SqlType` branching.
+///
+/// # Safety
+/// Both pointers reference 16-byte inline-packed key-row `VARCHAR` slots whose out-of-line
+/// payloads (when `len > 12`) remain readable.
+#[inline(always)]
+pub unsafe fn is_same_stored_inline_varchar(a: *const u8, b: *const u8) -> bool {
+    // SAFETY: forwarded to the caller.
+    unsafe { is_same_stored_inline_unit::<0>(a as *const [u64; 2], b as *const [u64; 2]) }
+}
+
 /// Compares two 16-byte inline-packed text slots (`a` and `b`) of type `ty`.
 ///
 /// # Safety
@@ -776,12 +917,7 @@ unsafe fn is_same_stored_inline_unit<const UNIT: u32>(
     }
     let b = vb.to_array();
     // SAFETY: `len > 12` and heads match, so word 1 in both slots is a valid pointer to `len` bytes.
-    unsafe {
-        equal_bytes(
-            slice::from_raw_parts(a[1] as *const u8, len),
-            slice::from_raw_parts(b[1] as *const u8, len),
-        )
-    }
+    unsafe { equal_view_bytes(a[1] as *const u8, b[1] as *const u8, len) }
 }
 
 #[cfg(test)]

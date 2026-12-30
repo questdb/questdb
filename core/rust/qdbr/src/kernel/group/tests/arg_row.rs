@@ -3757,7 +3757,7 @@ fn clickbench_fixed_width_fast_paths_sizing_and_parity() {
     let tas = TestAllocatorState::new();
     let alloc = &tas.allocator();
     {
-        // Q33 shape: (LONG, IPv4) -> Pair key + COUNT(*), SUM(SHORT), AVG(SHORT) => 32B arg row!
+        // Compact pair key `(LONG, IPv4)` + COUNT(*), SUM(SHORT), AVG(SHORT) => 16B arg row.
         let q33_keys = [(0u32, SqlType::LONG), (1u32, SqlType::IPV4)];
         let q33_a_ref = [(2u32, SqlType::SHORT)];
         let q33_a_short = [(3u32, SqlType::SHORT)];
@@ -3767,7 +3767,7 @@ fn clickbench_fixed_width_fast_paths_sizing_and_parity() {
             call(Function::Avg, &q33_a_short, SqlType::DOUBLE, None, 2),
         ];
         let q33_spec = shared_spec(GroupSpec::new(&q33_keys, &q33_calls, alloc).unwrap(), alloc);
-        assert_eq!(q33_spec.arg_row_size(), Some(32));
+        assert_eq!(q33_spec.arg_row_size(), Some(16));
         assert!(q33_spec.row_size() >= 64);
 
         let rows = 8_192usize;
@@ -4312,9 +4312,9 @@ fn scatter_pair_0_keys_only_and_sole_count_star_parity() {
             *oracle.entry((k0, k1)).or_insert(0) += 1;
         }
 
-        // 1. Pair + 0 aggs (`Apart::add_keys_only` -> `scatter_pair_0`), both count-only and full read.
+        // 1. Pair + 0 aggs (G-3 hashless compact pair shrinks 32B -> 16B), both count-only and full read.
         let spec0 = shared_spec(GroupSpec::new(&pair_keys, &[], alloc).unwrap(), alloc);
-        assert_eq!(spec0.arg_row_size(), None);
+        assert_eq!(spec0.arg_row_size(), Some(16));
         assert_eq!(spec0.row_size(), 32);
         {
             let mut grouping =
@@ -4401,13 +4401,13 @@ fn scatter_pair_0_keys_only_and_sole_count_star_parity() {
             }
         }
 
-        // 2. Pair + sole `COUNT(*)` (`Apart::add_arg_rows` -> `scatter_pair_0` + `is_sole_count_star`).
+        // 2. Pair + sole `COUNT(*)` (G-3 hashless compact pair shrinks 32B -> 16B).
         let calls_cnt = [call(Function::CountStar, &[], SqlType::LONG, None, 0)];
         let spec_cnt = shared_spec(
             GroupSpec::new(&pair_keys, &calls_cnt, alloc).unwrap(),
             alloc,
         );
-        assert_eq!(spec_cnt.arg_row_size(), Some(32));
+        assert_eq!(spec_cnt.arg_row_size(), Some(16));
         let mut grouping = Grouping::new(Arc::clone(&spec_cnt), 2, 0, 0, alloc).unwrap();
         grouping.limits = aggressive_skip_limits(1 << 20);
         let mut d0 = GroupDriver::new(Arc::clone(&spec_cnt), alloc).unwrap();
@@ -4648,9 +4648,9 @@ fn scatter_packed8_single_multi_arg_signed_and_null_parity() {
             }
         }
 
-        // --- B. Pair single-arg arms: run1::<1>, run1::<2>, run1::<4>, run1::<8> (SUM(LONG) at offset 24) ---
+        // --- B. Pair single-arg arms: 32B hashed pair for 8B arg, 16B hashless pair for <=4B arg ---
         let pair_key = [(0u32, SqlType::LONG), (1u32, SqlType::IPV4)];
-        // B1: width=8 (Pair + Sum(LONG) + CountStar -> 32B arg row, offset 24, width 8!)
+        // B1: width=8 (Pair + Sum(LONG) + CountStar -> 32B hashed arg row, offset 24, width 8!)
         {
             let a_l = [(2u32, SqlType::LONG)];
             let calls = [
@@ -4689,7 +4689,7 @@ fn scatter_packed8_single_multi_arg_signed_and_null_parity() {
                 assert_eq!((sum, cs), oracle[&(k0, k1)]);
             }
         }
-        // B2: width=4 (Pair + Sum(INT) + Count(INT) -> 32B arg row, run1::<4>)
+        // B2: width=4 (Pair 12B + Sum(INT) at offset 12 -> 16B arg row)
         {
             let a_i = [(2u32, SqlType::INT)];
             let calls = [
@@ -4697,7 +4697,7 @@ fn scatter_packed8_single_multi_arg_signed_and_null_parity() {
                 call(Function::Count, &a_i, SqlType::LONG, None, 1),
             ];
             let spec = shared_spec(GroupSpec::new(&pair_key, &calls, alloc).unwrap(), alloc);
-            assert_eq!(spec.arg_row_size(), Some(32));
+            assert_eq!(spec.arg_row_size(), Some(16));
             let mut oracle: HashMap<(i64, i32), (Option<i64>, i64)> = HashMap::new();
             for r in 0..rows {
                 let e = oracle.entry((k_long[r], k_ip[r])).or_insert((None, 0));
@@ -4728,7 +4728,7 @@ fn scatter_packed8_single_multi_arg_signed_and_null_parity() {
                 assert_eq!((sum, ci), oracle[&(k0, k1)]);
             }
         }
-        // B3: width=1 (Pair + BitOr(BYTE) + BitXor(BYTE) + CountStar -> 32B arg row, run1::<1>)
+        // B3: width=1 (Pair 12B + BitOr(BYTE) at offset 12 -> 16B arg row)
         {
             let a_b = [(2u32, SqlType::BYTE)];
             let calls = [
@@ -4737,7 +4737,7 @@ fn scatter_packed8_single_multi_arg_signed_and_null_parity() {
                 call(Function::CountStar, &[], SqlType::LONG, None, 2),
             ];
             let spec = shared_spec(GroupSpec::new(&pair_key, &calls, alloc).unwrap(), alloc);
-            assert_eq!(spec.arg_row_size(), Some(32));
+            assert_eq!(spec.arg_row_size(), Some(16));
             let mut oracle: HashMap<(i64, i32), (i8, i8, i64)> = HashMap::new();
             for r in 0..rows {
                 let e = oracle.entry((k_long[r], k_ip[r])).or_insert((0, 0, 0));
@@ -4798,6 +4798,7 @@ fn scatter_packed8_single_multi_arg_signed_and_null_parity() {
                 GroupSpec::new(&pair_key, &calls_pair, alloc).unwrap(),
                 alloc,
             );
+            // Power-of-2 hashed pair keeps 32B arg row (4B+2B+1B+1B = 8B packed at offset 24..32).
             assert_eq!(spec_pair.arg_row_size(), Some(32));
 
             type FourArgAgg = (Option<i64>, i64, i8, u8, i64);
@@ -4904,26 +4905,27 @@ fn pair_32b_arg_row_keymap_degrades_to_held_tag_under_tight_memory() {
         ];
         let spec = GroupSpec::new(&pair_keys, &calls, alloc).unwrap();
         let arg_row = spec.arg_row.as_ref().unwrap();
-        assert_eq!(arg_row.row_size, 32);
+        // Under G-3 compact hashless pair layout, `(LONG, IPV4) + 2x SHORT` packs into 16B:
+        // `[w: i64 (0..8), ip: u32 (8..12) | s0: i16 (12..14) | s1: i16 (14..16)]`.
+        assert_eq!(arg_row.row_size, 16);
+        assert!(arg_row.is_hashless_pair);
 
-        // Build 4,096 packed 32B arg rows (`[hash: u64, w: i64, ip_pad: u64, packed_args: u64]`)
-        // with repeats across chunks so `StoredKeys::compare` and `StoredKeys::write` both run
-        // after `KeyMap::make_room` degrades `IndexKind::Pair` -> `IndexKind::Hash` (`Held::Tag`).
         let n_unique = 16_384usize;
         let total_rows = n_unique * 2;
-        let mut raw_rows: Vec<[u64; 4]> = Vec::with_capacity(total_rows);
+        let mut raw_rows: Vec<[u64; 2]> = Vec::with_capacity(total_rows);
         let mut oracle: HashMap<(i64, i32), (i64, i64, i64)> = HashMap::new();
-        let off0 = arg_row.fields[0].offset - 24;
-        let off1 = arg_row.fields[1].offset - 24;
+        let off0 = arg_row.fields[0].offset - 8;
+        let off1 = arg_row.fields[1].offset - 8;
         for r in 0..total_rows {
             let g = (r % n_unique) as i64;
             let w = mix(g as u64 + 1) as i64;
             let ip = ((g * 17 + 5) as i32).max(1);
-            let h = mix((w as u64) ^ (ip as u32 as u64));
             let s0 = ((r % 7) as i16) - 3;
             let s1 = ((r % 100) as i16) - 50;
-            let packed = ((s0 as u16 as u64) << (off0 * 8)) | ((s1 as u16 as u64) << (off1 * 8));
-            raw_rows.push([h, w as u64, ip as u32 as u64, packed]);
+            let word1 = (ip as u32 as u64)
+                | ((s0 as u16 as u64) << (off0 * 8))
+                | ((s1 as u16 as u64) << (off1 * 8));
+            raw_rows.push([w as u64, word1]);
             let e = oracle.entry((w, ip)).or_insert((0, 0, 0));
             e.0 += 1;
             e.1 += s0 as i64;

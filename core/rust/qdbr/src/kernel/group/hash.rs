@@ -52,9 +52,15 @@ use crate::kernel::expr::errors::{CellError, CellErrors};
 use crate::kernel::expr::input::layout;
 use crate::kernel::group::apart::Apart;
 use crate::kernel::group::capped;
+use crate::kernel::group::evict::{is_evicting_eligible, EvictingTable};
 use crate::kernel::group::fused::{
     ConsumeCursor, ConsumeStep, ConsumerKind, FinishProgress, FusedConsumer, FusedOuterAgg,
     FusedTopN,
+};
+use crate::kernel::group::inplace::{
+    count_distinct_inplace, is_inplace_eligible, is_retained_compaction_needed,
+    merge_arg_buffers_inplace, merge_state_buffers_inplace, InPlaceArgGroups, InPlaceScratch,
+    InPlaceStateGroups, MAX_INPLACE_ROWS,
 };
 use crate::kernel::group::inputs::{GroupInput, Inputs, Target};
 use crate::kernel::group::part_distinct::{
@@ -62,11 +68,12 @@ use crate::kernel::group::part_distinct::{
     KeySource, L1PairFilter, PartDistinctScratch, PartDistinctSource, SpreadDistinctMerge,
 };
 use crate::kernel::group::spec::{GroupSpec, PartDistinctSpec};
+use crate::kernel::group::swwc::SwwcBuffer;
 use crate::kernel::group::table::{
     add_empty, arg_merge_chunk_rows, merge_states, GroupMergeState, GroupRun, Groups, Merging,
     StoredGroups,
 };
-use crate::kernel::key_columns::{hash_rows, KeyReader, SymbolKeys};
+use crate::kernel::key_columns::{hash_compact_pair_rows, hash_rows, KeyReader, Keys, SymbolKeys};
 use crate::kernel::key_map::NO_NUMBER;
 use crate::kernel::key_spec::KeySpec;
 use crate::kernel::lists::{pop, Excess, Renew};
@@ -78,7 +85,7 @@ use crate::kernel::row_store::{copy_stride_to_targets, RowArray, RowBatch, RowBu
 use crate::kernel::simd::{Tier, CHUNK};
 use crate::kernel::BATCH_ROWS;
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 /// When the drivers of a GROUP BY change how they treat their rows.
@@ -197,9 +204,43 @@ const PARALLEL_BYTES: usize = 1 << 22;
 /// The rows of a part of a result that is not partitioned.
 const PART_GROUPS: usize = 1 << 16;
 
-/// Keep initial scatter at <= 256 partitions so drivers stay dTLB-friendly. Larger partitions
-/// re-split dynamically during merge into L2-resident sub-partitions.
+/// Keep base scatter at <= 256 partitions for small/medium queries so drivers stay dTLB-friendly.
+/// Adaptive G-4 Guard 1 scales up to 1,024 (`bits = 10`) or 2,048 (`bits = 11`) only when expected
+/// input exceeds per-partition merge residency (`256 * target_per_part`) within memory bounds;
+/// larger partitions still re-split dynamically during merge.
 const SCATTER_MAX_BITS: u32 = 8;
+/// Guard 1: partition bits for medium-large or filtered high-row-count inputs (`1,024` partitions).
+const SCATTER_MEDIUM_BITS: u32 = 10;
+/// Guard 1: partition bits for very large inputs exceeding `1,024 * target_per_part` (`2,048` parts).
+const SCATTER_LARGE_BITS: u32 = 11;
+/// Guard 1: filtered row threshold for scaling up to 1,024 partitions.
+const SCATTER_FILTERED_MIN_ROWS: u64 = 20_000_000;
+/// Guard 2: fixed 64B-aligned 8 KiB chunk cap on `RowBuffer` when `bits >= 10`.
+const SCATTER_FIXED_CHUNK_BYTES: u32 = 8 << 10;
+/// Minimum local-table spills before switching a skewed stream into `Pass::Evict`.
+const EVICT_MIN_SPILLS: u32 = 2;
+/// Unlimited per-driver text-arena threshold (`32 MiB`) before `Pass::Evict` triggers compaction
+/// to bound non-lasting out-of-line VARCHAR/STRING eviction churn.
+const EVICT_TEXT_CAP_BYTES: usize = 32 << 20;
+
+/// Returns the per-driver text-arena compaction budget while `Pass::Evict` is active.
+#[inline(always)]
+fn evict_text_cap(drivers: usize, query_limit: Option<usize>) -> usize {
+    match query_limit {
+        Some(limit) => (limit / 8 / drivers.max(1)).clamp(512 << 10, 16 << 20),
+        None => EVICT_TEXT_CAP_BYTES,
+    }
+}
+
+/// Returns the Guard 2 fixed chunk byte size (`8 KiB` when `bits >= 10`, `0` otherwise).
+#[inline(always)]
+fn fixed_chunk_for(partitioning: Partitioning) -> u32 {
+    if partitioning.bits >= 10 {
+        SCATTER_FIXED_CHUNK_BYTES
+    } else {
+        0
+    }
+}
 
 /// Target L2 memory footprint (4 MiB total: ~2 MiB hash lines + ~2 MiB keys/states, i.e. ~64K
 /// narrow groups) for a single partition merge before triggering a second-level hash re-split
@@ -258,17 +299,30 @@ enum Pass {
     /// Makes a group of each run in the next `rows` rows, for its partition: see [`Apart`].
     /// `limit` records the dynamic table size cap to restore when [`Sample::finds_repeats`] fires.
     Skip { rows: usize, limit: usize },
+    /// Fixed-size 4-way set-associative evicting group table with Second-Chance CLOCK eviction.
+    /// `limit` records the sample limit if hit rate drops below threshold and exits to `Pass::Skip`.
+    Evict { limit: usize },
 }
 
 /// Spilled per-partition rows of a driver that left its local table. Boxed lazily on [`Collected`]
-/// so queries that stay in the local table pay only a single nullable pointer instead of two inline
-/// [`Spread`] structs.
+/// so queries that stay in the local table pay only a single nullable pointer instead of inline
+/// [`Spread`] / [`SwwcBuffer`] structs.
 struct Spilled {
     /// Packed `(key, state)` rows by partition.
     rows: Option<Spread>,
+    /// Optional SWWC write-combining buffer for `rows` (Guards 3 & 4, active at `bits >= 10`).
+    rows_swwc: Option<SwwcBuffer>,
+    /// Whether `rows_swwc` allocation has already been attempted for this execution.
+    has_tried_rows_swwc: bool,
     /// Compact `(key, deduplicated fixed-width args [+ conditions])` rows written during
     /// `Pass::Skip` when [`GroupSpec::arg_row`] is `Some`.
     arg_rows: Option<Spread>,
+    /// Optional SWWC write-combining buffer for `arg_rows` (Guards 3 & 4, active at `bits >= 10`).
+    arg_swwc: Option<SwwcBuffer>,
+    /// Whether `arg_swwc` allocation has already been attempted for this execution.
+    has_tried_arg_swwc: bool,
+    /// Total bytes spilled by this driver across `rows` and `arg_rows` (Guard 4 adaptive NT threshold).
+    spilled_bytes: usize,
     /// Radix-partitioned `(group_key, distinct_val)` pairs when single-stage partitioned distinct
     /// activated on this driver.
     part_distinct: Option<Box<PartDistinctSource, QdbAllocator>>,
@@ -276,15 +330,120 @@ struct Spilled {
 
 impl Spilled {
     fn new() -> Self {
-        Self { rows: None, arg_rows: None, part_distinct: None }
+        Self {
+            rows: None,
+            rows_swwc: None,
+            has_tried_rows_swwc: false,
+            arg_rows: None,
+            arg_swwc: None,
+            has_tried_arg_swwc: false,
+            spilled_bytes: 0,
+            part_distinct: None,
+        }
     }
 
     fn rows(&self) -> usize {
-        self.rows.as_ref().map_or(0, Spread::rows) + self.arg_rows.as_ref().map_or(0, Spread::rows)
+        self.rows.as_ref().map_or(0, Spread::rows)
+            + self.rows_swwc.as_ref().map_or(0, SwwcBuffer::pending_rows)
+            + self.arg_rows.as_ref().map_or(0, Spread::rows)
+            + self.arg_swwc.as_ref().map_or(0, SwwcBuffer::pending_rows)
     }
 
     fn has_rows(&self) -> bool {
         self.rows.is_some() || self.arg_rows.is_some()
+    }
+
+    /// Flushes all pending SWWC lines into their backing [`Spread`] buffers and issues the
+    /// streaming store fence if any non-temporal stores ran.
+    fn flush_all(&mut self, tier: Tier) -> KernelResult<()> {
+        if let (Some(swwc), Some(rows)) = (&mut self.rows_swwc, &mut self.rows) {
+            swwc.flush_all(tier, rows, &mut self.spilled_bytes)?;
+        }
+        if let (Some(swwc), Some(arg_rows)) = (&mut self.arg_swwc, &mut self.arg_rows) {
+            swwc.flush_all(tier, arg_rows, &mut self.spilled_bytes)?;
+        }
+        Ok(())
+    }
+
+    fn ensure_rows(
+        &mut self,
+        partitioning: Partitioning,
+        allocator: &QdbAllocator,
+    ) -> KernelResult<&mut Spread> {
+        Ok(match &mut self.rows {
+            Some(rows) => rows,
+            none => none.insert(Spread::of_partitions_fixed_chunk(
+                partitioning,
+                fixed_chunk_for(partitioning),
+                allocator,
+            )?),
+        })
+    }
+
+    fn ensure_rows_with_swwc(
+        &mut self,
+        partitioning: Partitioning,
+        stride: usize,
+        has_swwc_support: bool,
+        allocator: &QdbAllocator,
+    ) -> KernelResult<(&mut Spread, Option<&mut SwwcBuffer>, &mut usize)> {
+        if self.rows.is_none() {
+            self.rows = Some(Spread::of_partitions_fixed_chunk(
+                partitioning,
+                fixed_chunk_for(partitioning),
+                allocator,
+            )?);
+        }
+        let is_swwc_active = has_swwc_support && partitioning.bits >= SCATTER_MEDIUM_BITS;
+        if is_swwc_active && !self.has_tried_rows_swwc {
+            self.has_tried_rows_swwc = true;
+            self.rows_swwc = SwwcBuffer::try_new(partitioning, stride, allocator)?;
+        }
+        let swwc = if is_swwc_active {
+            self.rows_swwc
+                .as_mut()
+                .filter(|s| s.stride() == stride && s.part_count() == partitioning.count())
+        } else {
+            None
+        };
+        let rows = self
+            .rows
+            .as_mut()
+            .ok_or_else(|| KernelError::invalid("missing spilled rows spread"))?;
+        Ok((rows, swwc, &mut self.spilled_bytes))
+    }
+
+    fn ensure_arg_rows_with_swwc(
+        &mut self,
+        partitioning: Partitioning,
+        stride: usize,
+        has_swwc_support: bool,
+        allocator: &QdbAllocator,
+    ) -> KernelResult<(&mut Spread, Option<&mut SwwcBuffer>, &mut usize)> {
+        if self.arg_rows.is_none() {
+            self.arg_rows = Some(Spread::of_partitions_fixed_chunk(
+                partitioning,
+                fixed_chunk_for(partitioning),
+                allocator,
+            )?);
+        }
+        let is_swwc_active = has_swwc_support && partitioning.bits >= SCATTER_MEDIUM_BITS;
+        if is_swwc_active && !self.has_tried_arg_swwc {
+            self.has_tried_arg_swwc = true;
+            self.arg_swwc = SwwcBuffer::try_new(partitioning, stride, allocator)?;
+        }
+        let swwc = if is_swwc_active {
+            self.arg_swwc
+                .as_mut()
+                .filter(|s| s.stride() == stride && s.part_count() == partitioning.count())
+        } else {
+            None
+        };
+        let arg_rows = self
+            .arg_rows
+            .as_mut()
+            .ok_or_else(|| KernelError::invalid("missing spilled arg rows spread"))?;
+        Ok((arg_rows, swwc, &mut self.spilled_bytes))
     }
 }
 
@@ -420,6 +579,7 @@ impl Source {
                 .saturating_add(unsafe { part_distinct::count_run_sets(pd, groups.run(), tier) });
         }
         if let Some(spilled) = self.collected.spilled.as_deref_mut() {
+            spilled.flush_all(tier)?;
             if let Some(rows) = spilled.rows.as_mut() {
                 // SAFETY: `rows` holds valid packed `(key, state)` rows of `spec`.
                 total = total.saturating_add(unsafe {
@@ -453,6 +613,7 @@ impl Source {
             unsafe { part_distinct::drain_run_sets(pd, groups.run(), &mut target) }?;
         }
         if let Some(spilled) = self.collected.spilled.as_deref_mut() {
+            spilled.flush_all(Tier::detect())?;
             if let Some(rows) = spilled.rows.as_mut() {
                 // SAFETY: `rows` holds valid packed `(key, state)` rows of `spec`.
                 unsafe {
@@ -562,6 +723,19 @@ pub struct GroupDriver {
     distinct_filter: Option<Box<L1PairFilter, QdbAllocator>>,
     /// Lazily allocated reusable dedup scratch for distinct-partition merge tasks.
     distinct_scratch: Option<Box<PartDistinctScratch, QdbAllocator>>,
+    /// Lazily allocated fixed-size 4-way evicting group table for skewed high-cardinality streams.
+    evicting: Option<Box<EvictingTable, QdbAllocator>>,
+    /// Number of local-table spills in this execution (`>= EVICT_MIN_SPILLS` gates `Pass::Evict`).
+    spill_count: u32,
+    /// `groups.texts().allocated()` threshold at which `Pass::Evict` triggers compaction to bound
+    /// non-lasting out-of-line text arena growth under eviction churn.
+    evict_text_compact_at: usize,
+    /// Set by `EvictingTable::push_batch` when hit rate falls below 25%, triggering exit to
+    /// `Pass::Skip`.
+    is_exiting_evict: bool,
+    /// Set while `Pass::Evict` is active and non-lasting text arena growth reached
+    /// `evict_text_compact_at`, triggering compaction (advancing the threshold if compaction skips).
+    has_evict_text_pressure: bool,
 }
 
 /// What a thread needs to merge groups by a key.
@@ -570,6 +744,8 @@ struct Merger {
     /// memory of its index.
     groups: Groups,
     input: MergeInput,
+    /// Reusable worker-local scratch for G-1 in-place partition merges.
+    inplace: InPlaceScratch,
 }
 
 /// Resumable progress of merging a single partition's state buffers and arg buffers.
@@ -623,6 +799,7 @@ impl Merger {
                 #[cfg(test)]
                 merged_rows: 0,
             },
+            inplace: InPlaceScratch::new(spec, allocator)?,
         })
     }
 
@@ -943,11 +1120,13 @@ impl Collected {
     ) -> KernelResult<()> {
         let allocator = self.heaps.allocator().clone();
         let spilled = self.spilled_mut()?;
-        let rows = match &mut spilled.rows {
-            Some(rows) => rows,
-            none => none.insert(Spread::of_partitions(partitioning, &allocator)?),
-        };
-        groups.spread(spec, partitioning, most, rows)
+        let row_count = groups.len();
+        let rows = spilled.ensure_rows(partitioning, &allocator)?;
+        groups.spread(spec, partitioning, most, rows)?;
+        spilled.spilled_bytes = spilled
+            .spilled_bytes
+            .saturating_add(row_count.saturating_mul(spec.row_size()));
+        Ok(())
     }
 }
 
@@ -977,6 +1156,11 @@ impl GroupDriver {
             capped_scratch: None,
             distinct_filter: None,
             distinct_scratch: None,
+            evicting: None,
+            spill_count: 0,
+            evict_text_compact_at: 0,
+            is_exiting_evict: false,
+            has_evict_text_pressure: false,
             spec,
         })
     }
@@ -1030,6 +1214,19 @@ impl GroupDriver {
                 self.distinct_scratch = None;
             }
         }
+        if let Some(cache) = &mut self.evicting {
+            cache.renew(excess);
+            if !cache.is_allocated()
+                || !cache.matches_budget(grouping.drivers, self.counted.allocator().query_limit())
+                || excess.takes(size_of::<EvictingTable>())
+            {
+                self.evicting = None;
+            }
+        }
+        self.spill_count = 0;
+        self.evict_text_compact_at = 0;
+        self.is_exiting_evict = false;
+        self.has_evict_text_pressure = false;
     }
 
     /// Makes what the driver finds its groups in, before the first ones.
@@ -1298,6 +1495,41 @@ impl GroupDriver {
         matches!(self.pass, Pass::Skip { .. })
     }
 
+    /// Whether the driver uses the fixed-size 4-way evicting group table (G-2).
+    pub(super) fn is_evicting(&self) -> bool {
+        matches!(self.pass, Pass::Evict { .. })
+    }
+
+    #[cfg(test)]
+    pub(super) fn evicting_stats(&self) -> Option<(usize, usize, usize, usize)> {
+        self.evicting.as_deref().map(|c| {
+            let (hits, misses, evictions) = c.stats();
+            (c.capacity(), hits, misses, evictions)
+        })
+    }
+
+    /// Flushes all resident entries from `self.evicting` into `source.collected.spilled.rows`.
+    fn flush_evicting(&mut self, partitioning: Partitioning) -> KernelResult<()> {
+        let Some(cache) = self.evicting.as_deref_mut() else {
+            return Ok(());
+        };
+        if cache.is_empty() {
+            return Ok(());
+        }
+        let allocator = self.counted.allocator().clone();
+        let spec = &*self.spec;
+        let tier = self.tier;
+        let source = &mut **self.source.as_mut().ok_or_else(ended)?;
+        let spilled = source.collected.spilled_mut()?;
+        let (rows, swwc, spilled_bytes) = spilled.ensure_rows_with_swwc(
+            partitioning,
+            spec.row_size(),
+            !spec.merges_in_order,
+            &allocator,
+        )?;
+        cache.flush_all(tier, partitioning, rows, swwc, spilled_bytes)
+    }
+
     /// Returns whether this driver has transitioned to single-stage partitioned distinct scatter.
     #[cfg(test)]
     pub(crate) fn is_part_distinct_active(&self) -> bool {
@@ -1432,8 +1664,16 @@ impl GroupDriver {
         let Some(source) = self.source.as_deref() else {
             return false;
         };
-        source.groups.is_some()
-            && source.collected.has_rows()
+        if source.groups.is_none() {
+            return false;
+        }
+        if self.has_evict_text_pressure
+            && (source.collected.has_rows()
+                || self.evicting.as_deref().is_some_and(|c| !c.is_empty()))
+        {
+            return true;
+        }
+        source.collected.has_rows()
             && source.collected.rows() >= self.compact_at.max(grouping.limits.compacted_rows)
     }
 
@@ -1462,8 +1702,12 @@ impl GroupDriver {
             return Err(ended());
         }
         self.is_ended = true;
-        let progress =
-            self.compact_step(spec, grouping.partitioning, grouping.limits.compacted_rows)?;
+        let progress = self.compact_step(
+            spec,
+            grouping.effective_partitioning(),
+            grouping.limits.compacted_rows,
+            grouping.drivers,
+        )?;
         self.is_ended = false;
         Ok(progress)
     }
@@ -1629,6 +1873,14 @@ impl GroupDriver {
             return Ok(failure);
         }
         let is_skipping = self.is_skipping();
+        if self.is_evicting() && !self.inputs.is_intact() {
+            // Failed input cells require exact `CellError` ordering on the standard path.
+            self.flush_evicting(grouping.effective_partitioning())?;
+            self.pass = Pass::Group { limit: 0 };
+            self.is_exiting_evict = false;
+            self.has_evict_text_pressure = false;
+        }
+        let is_evicting = self.is_evicting();
         let Self {
             keys,
             inputs,
@@ -1637,6 +1889,10 @@ impl GroupDriver {
             counted,
             tier,
             distinct_filter,
+            evicting,
+            evict_text_compact_at,
+            is_exiting_evict,
+            has_evict_text_pressure,
             ..
         } = self;
         let allocator = counted.allocator();
@@ -1665,6 +1921,7 @@ impl GroupDriver {
         let pd_active = spec.part_distinct.filter(|_| has_part_distinct);
         if pd_active.is_none()
             && !is_skipping
+            && !is_evicting
             && unsafe { groups.find_known(spec, keys, columns, rows) }?
         {
             let (numbers, states) = (groups.numbers(rows), groups.states());
@@ -1674,6 +1931,67 @@ impl GroupDriver {
         let failure = unsafe { keys.read_columns(&key.shape, columns, &key.columns, rows, *tier) }?;
         if failure.is_some() {
             return Ok(failure);
+        }
+        if is_evicting && pd_active.is_none() {
+            let partitioning = grouping.effective_partitioning();
+            if keys.unequal().is_none() {
+                if let Some(cache) = evicting.as_deref_mut().filter(|c| c.is_allocated()) {
+                    let texts = groups.texts();
+                    let _ = collected.spilled_mut()?;
+                    let Collected { spilled, heaps, .. } = collected;
+                    let spilled = spilled
+                        .as_deref_mut()
+                        .ok_or_else(|| KernelError::invalid("missing spilled buffer"))?;
+                    let (partitions, swwc, spilled_bytes) = spilled.ensure_rows_with_swwc(
+                        partitioning,
+                        spec.row_size(),
+                        !spec.merges_in_order,
+                        allocator,
+                    )?;
+                    // SAFETY: `keys` and `inputs` are intact for `input`; `texts` outlives cache & spill.
+                    let outcome = unsafe {
+                        cache.push_batch(
+                            spec,
+                            *tier,
+                            partitioning,
+                            keys,
+                            inputs,
+                            input,
+                            partitions,
+                            swwc,
+                            spilled_bytes,
+                            texts,
+                            heaps,
+                        )?
+                    };
+                    *is_exiting_evict = outcome.is_low_hit;
+                    if *evict_text_compact_at > 0 && texts.allocated() >= *evict_text_compact_at {
+                        *has_evict_text_pressure = true;
+                    }
+                    return Ok(None);
+                }
+            }
+            // Unequal key rows (e.g. sub-microsecond TIMESTAMP_NANO converted to TIMESTAMP) must
+            // never fall through to `groups.find` while `Pass::Evict` is active (since `groups`
+            // was freed and `compact_step` clears `groups.texts()`). Flush resident evicting
+            // entries and route this batch through `apart.add` into spilled partitions.
+            if let Some(cache) = evicting.as_deref_mut() {
+                if !cache.is_empty() {
+                    let spilled = collected.spilled_mut()?;
+                    let (rows_spread, swwc, spilled_bytes) = spilled.ensure_rows_with_swwc(
+                        partitioning,
+                        spec.row_size(),
+                        !spec.merges_in_order,
+                        allocator,
+                    )?;
+                    cache.flush_all(*tier, partitioning, rows_spread, swwc, spilled_bytes)?;
+                }
+            }
+            let texts = groups.texts();
+            let spilled = collected.spilled_mut()?;
+            let partitions = spilled.ensure_rows(partitioning, allocator)?;
+            let target = unsafe { apart.add(spec, partitioning, keys, rows, partitions, texts) }?;
+            return unsafe { inputs.add(spec, input, target, &mut collected.heaps) };
         }
         if let Some(pd) = pd_active {
             let filter = match distinct_filter.as_deref_mut() {
@@ -1698,13 +2016,10 @@ impl GroupDriver {
                 }?;
                 (err, had_pending_dict, false)
             } else {
-                let partitioning = grouping.partitioning;
+                let partitioning = grouping.effective_partitioning();
                 let texts = groups.texts();
                 let spilled = collected.spilled_mut()?;
-                let partitions = match &mut spilled.rows {
-                    Some(partitions) => partitions,
-                    none => none.insert(Spread::of_partitions(partitioning, allocator)?),
-                };
+                let partitions = spilled.ensure_rows(partitioning, allocator)?;
                 let target =
                     unsafe { apart.add(spec, partitioning, keys, rows, partitions, texts) }?;
                 let err = unsafe {
@@ -1771,17 +2086,19 @@ impl GroupDriver {
             let target = Target::Numbered { numbers, states };
             return unsafe { inputs.add(spec, input, target, &mut collected.heaps) };
         }
-        let partitioning = grouping.partitioning;
+        let partitioning = grouping.effective_partitioning();
         let texts = groups.texts();
         if let Some(arg_row) = spec.arg_row.as_ref() {
             if inputs.is_intact() && inputs.has_all_conditions_active() {
                 keys.fill_words(rows, SymbolKeys::Own, *tier)?;
                 if apart.should_use_arg_rows(spec, arg_row, keys, rows) {
                     let spilled = collected.spilled_mut()?;
-                    let arg_partitions = match &mut spilled.arg_rows {
-                        Some(partitions) => partitions,
-                        none => none.insert(Spread::of_partitions(partitioning, allocator)?),
-                    };
+                    let (arg_partitions, swwc, spilled_bytes) = spilled.ensure_arg_rows_with_swwc(
+                        partitioning,
+                        arg_row.row_size,
+                        !spec.merges_in_order,
+                        allocator,
+                    )?;
                     unsafe {
                         apart.add_arg_rows(
                             spec,
@@ -1791,16 +2108,15 @@ impl GroupDriver {
                             inputs,
                             input,
                             arg_partitions,
+                            swwc,
+                            spilled_bytes,
                             texts,
                         )?;
                     }
                     return Ok(None);
                 }
                 let spilled = collected.spilled_mut()?;
-                let partitions = match &mut spilled.rows {
-                    Some(partitions) => partitions,
-                    none => none.insert(Spread::of_partitions(partitioning, allocator)?),
-                };
+                let partitions = spilled.ensure_rows(partitioning, allocator)?;
                 let target =
                     unsafe { apart.add_filled(spec, partitioning, keys, rows, partitions, texts) }?;
                 return unsafe { inputs.add(spec, input, target, &mut collected.heaps) };
@@ -1809,26 +2125,35 @@ impl GroupDriver {
         if spec.aggregations.is_empty() && inputs.is_intact() {
             keys.fill_words(rows, SymbolKeys::Own, *tier)?;
             let spilled = collected.spilled_mut()?;
-            let partitions = match &mut spilled.rows {
-                Some(partitions) => partitions,
-                none => none.insert(Spread::of_partitions(partitioning, allocator)?),
-            };
             if !apart.is_run_heavy(keys, rows) {
+                let (partitions, swwc, spilled_bytes) = spilled.ensure_rows_with_swwc(
+                    partitioning,
+                    spec.row_size(),
+                    !spec.merges_in_order,
+                    allocator,
+                )?;
                 // SAFETY: `keys` words are filled and `spec.state_size == 0`.
                 unsafe {
-                    apart.add_keys_only(spec, partitioning, keys, rows, partitions, texts)?;
+                    apart.add_keys_only(
+                        spec,
+                        partitioning,
+                        keys,
+                        rows,
+                        partitions,
+                        swwc,
+                        spilled_bytes,
+                        texts,
+                    )?;
                 }
                 return Ok(None);
             }
+            let partitions = spilled.ensure_rows(partitioning, allocator)?;
             let target =
                 unsafe { apart.add_filled(spec, partitioning, keys, rows, partitions, texts) }?;
             return unsafe { inputs.add(spec, input, target, &mut collected.heaps) };
         }
         let spilled = collected.spilled_mut()?;
-        let partitions = match &mut spilled.rows {
-            Some(partitions) => partitions,
-            none => none.insert(Spread::of_partitions(partitioning, allocator)?),
-        };
+        let partitions = spilled.ensure_rows(partitioning, allocator)?;
         let target = unsafe { apart.add(spec, partitioning, keys, rows, partitions, texts) }?;
         unsafe { inputs.add(spec, input, target, &mut collected.heaps) }
     }
@@ -1840,7 +2165,23 @@ impl GroupDriver {
             self.bypassed_rows = self.bypassed_rows.saturating_add(rows);
         }
         let query_limit = self.allocator().query_limit();
-        let Source { groups, collected, .. } = &mut **self.source.as_mut().ok_or_else(ended)?;
+        let allocator = self.counted.allocator().clone();
+        let tier = self.tier;
+        let seen_rows = self.seen_rows;
+        let scanned_rows = self.scanned_rows;
+        let Self {
+            pass,
+            source,
+            apart,
+            prev_est_groups,
+            evicting,
+            spill_count,
+            evict_text_compact_at,
+            is_exiting_evict,
+            has_evict_text_pressure,
+            ..
+        } = self;
+        let Source { groups, collected, .. } = &mut **source.as_mut().ok_or_else(ended)?;
         let Some(groups) = groups else {
             return Ok(());
         };
@@ -1850,16 +2191,16 @@ impl GroupDriver {
         let known_bound = grouping.key_cardinality_bound() as usize;
         let raw_expected = grouping.expected_rows() as usize;
         let expected_rows =
-            if raw_expected > 0 && grouping.is_expected_rows_filtered() && self.scanned_rows > 0 {
-                ((raw_expected as u128 * self.seen_rows as u128) / self.scanned_rows as u128)
+            if raw_expected > 0 && grouping.is_expected_rows_filtered() && scanned_rows > 0 {
+                ((raw_expected as u128 * seen_rows as u128) / scanned_rows as u128)
                     .min(usize::MAX as u128) as usize
             } else {
                 raw_expected
             };
         let driver_rows = if expected_rows > 0 {
-            (expected_rows / grouping.drivers.max(1)).max(self.seen_rows)
+            (expected_rows / grouping.drivers.max(1)).max(seen_rows)
         } else {
-            self.seen_rows
+            seen_rows
         };
         let budget_for = |cand_groups: Option<usize>| -> (bool, usize, usize) {
             let is_array = match cand_groups {
@@ -1891,7 +2232,7 @@ impl GroupDriver {
             let mem_max_groups = (driver_budget / bytes_per_group).min(hard_cap);
             (is_array, min_ratio, mem_max_groups)
         };
-        self.pass = match self.pass {
+        *pass = match *pass {
             Pass::Group { limit } if groups.len() < limit.max(limits.run_groups) => {
                 return Ok(());
             }
@@ -1907,7 +2248,7 @@ impl GroupDriver {
                         known_bound <= cap
                     };
                     if known_bound <= mem_max_groups && has_known_reduction {
-                        self.pass = Pass::Group { limit: known_bound.saturating_add(1) };
+                        *pass = Pass::Group { limit: known_bound.saturating_add(1) };
                         return Ok(());
                     }
                 }
@@ -1917,7 +2258,7 @@ impl GroupDriver {
                 let (new_runs, old_runs) = count_runs(groups.numbers(rows), known as u32);
                 let (rows, runs, old) = (seen + rows, runs + new_runs, old + old_runs);
                 let added = groups.len() - known;
-                let are_new = added * 5 >= runs * 4;
+                let are_all_new = added * 5 >= runs * 4;
                 let grace_cap = cap.saturating_mul(2);
                 if rows < limits.watched_rows {
                     Pass::Watch { known, rows, runs, old }
@@ -1950,9 +2291,9 @@ impl GroupDriver {
                     // Guard against hot+cold Zipf tails where a small hot set keeps `old` high
                     // while cold unique keys keep inflating `est_groups` proportionally to `known`.
                     let is_diverging = groups.len() >= cap
-                        && self.prev_est_groups > 0
+                        && *prev_est_groups > 0
                         && added * 10 >= runs
-                        && est_groups > self.prev_est_groups.saturating_mul(8) / 5;
+                        && est_groups > prev_est_groups.saturating_mul(8) / 5;
                     let has_reduction = est_groups < usize::MAX
                         && driver_rows >= est_groups.saturating_mul(min_ratio);
                     let is_within_memory =
@@ -1978,7 +2319,7 @@ impl GroupDriver {
                     }
 
                     if groups.len() < limits.watched_groups
-                        && (is_kept || !(are_new && (is_shared || 2 * runs <= rows)))
+                        && (is_kept || !(are_all_new && (is_shared || 2 * runs <= rows)))
                     {
                         // the table of a lone driver is the result, and only a run of several rows
                         // costs less without it
@@ -1989,7 +2330,7 @@ impl GroupDriver {
                     } else if is_kept {
                         // high reduction ratio (N/G >= 5, or >= 2 for dense INT array) and fits
                         // driver memory share: grow the table instead of spilling early
-                        self.prev_est_groups = est_groups;
+                        *prev_est_groups = est_groups;
                         let next_limit = (2 * groups.len())
                             .max(cap.saturating_mul(2))
                             .min(mem_max_groups);
@@ -2003,14 +2344,15 @@ impl GroupDriver {
                                 .min(grace_cap),
                         }
                     } else {
-                        self.prev_est_groups = 0;
+                        *prev_est_groups = 0;
+                        *spill_count = spill_count.saturating_add(1);
                         collected.add(
                             spec,
-                            grouping.partitioning,
+                            grouping.effective_partitioning(),
                             cap.min(mem_max_groups),
                             groups,
                         )?;
-                        if are_new {
+                        if are_all_new {
                             if is_shared || query_limit.is_some() {
                                 // Release the now-empty table's index, key, and state buffers when
                                 // entering bypass so drivers do not retain idle local hash tables
@@ -2018,36 +2360,108 @@ impl GroupDriver {
                                 groups.free_table();
                             }
                             if (is_shared || expected_rows > 0) && sample_limit > 0 {
-                                self.apart.sample.begin(sample_limit)?;
+                                apart.sample.begin(sample_limit)?;
                             }
                             Pass::Skip { rows: limits.skipped_rows, limit: sample_limit }
+                        } else if *spill_count >= EVICT_MIN_SPILLS && is_evicting_eligible(spec) {
+                            // G-2: sustained multi-spill skewed stream where hot keys keep hitting
+                            // while cold keys exceed the local table cap: release the local table
+                            // and switch to a fixed-size 4-way evicting table with Second-Chance
+                            // CLOCK eviction instead of dumping and rebuilding repeatedly.
+                            groups.free_table();
+                            let ready = match evicting.as_deref_mut() {
+                                Some(cache)
+                                    if cache.is_allocated()
+                                        && cache.matches_budget(grouping.drivers, query_limit) =>
+                                {
+                                    cache.clear_metadata();
+                                    true
+                                }
+                                _ => {
+                                    *evicting = None;
+                                    match EvictingTable::try_new(
+                                        spec,
+                                        grouping.drivers,
+                                        &allocator,
+                                    )? {
+                                        Some(cache) => {
+                                            *evicting = Some(Box::try_new_in(cache, allocator)?);
+                                            true
+                                        }
+                                        None => false,
+                                    }
+                                }
+                            };
+                            *is_exiting_evict = false;
+                            *has_evict_text_pressure = false;
+                            let cap_bytes = evict_text_cap(grouping.drivers, query_limit);
+                            *evict_text_compact_at =
+                                groups.texts().allocated().saturating_add(cap_bytes);
+                            if ready {
+                                Pass::Evict { limit: sample_limit }
+                            } else {
+                                Pass::Group { limit: 0 }
+                            }
                         } else {
-                            // hot keys keep hit rate high while cold keys exceed the L2 cap:
-                            // restart from an empty L2-sized table so hot keys keep collapsing in L1/L2
+                            // hot keys keep hit rate high while cold keys exceed the local cap:
+                            // restart from an empty local table so hot keys keep collapsing
                             Pass::Group { limit: 0 }
                         }
                     }
                 }
             }
-            Pass::Skip { rows: left, limit } if self.apart.sample.finds_repeats() => {
+            Pass::Evict { limit } => {
+                if *is_exiting_evict {
+                    *is_exiting_evict = false;
+                    *has_evict_text_pressure = false;
+                    let partitioning = grouping.effective_partitioning();
+                    if let Some(cache) = evicting.as_deref_mut() {
+                        if !cache.is_empty() {
+                            let spilled = collected.spilled_mut()?;
+                            let (rows_spread, swwc, spilled_bytes) = spilled
+                                .ensure_rows_with_swwc(
+                                    partitioning,
+                                    spec.row_size(),
+                                    !spec.merges_in_order,
+                                    &allocator,
+                                )?;
+                            cache.flush_all(
+                                tier,
+                                partitioning,
+                                rows_spread,
+                                swwc,
+                                spilled_bytes,
+                            )?;
+                        }
+                    }
+                    *evicting = None;
+                    if (is_shared || expected_rows > 0) && limit > 0 {
+                        apart.sample.begin(limit)?;
+                    }
+                    Pass::Skip { rows: limits.skipped_rows, limit }
+                } else {
+                    Pass::Evict { limit }
+                }
+            }
+            Pass::Skip { rows: left, limit } if apart.sample.finds_repeats() => {
                 // Estimate total distinct keys from sampled hits/misses so key sets up to 2x
                 // `sample_limit` do not bounce back to a local table prematurely (M1).
-                let est_keys = self.apart.sample.estimated_keys().unwrap_or(usize::MAX);
+                let est_keys = apart.sample.estimated_keys().unwrap_or(usize::MAX);
                 let (_, min_ratio, mem_max_groups) = budget_for(Some(est_keys));
                 let fits_budget = est_keys <= mem_max_groups && est_keys <= limit;
                 let pays_off = expected_rows == 0
-                    || driver_rows.saturating_sub(self.seen_rows)
+                    || driver_rows.saturating_sub(seen_rows)
                         >= est_keys.saturating_mul(min_ratio.saturating_sub(1).max(1));
                 if fits_budget && pays_off {
-                    self.apart.sample.end();
+                    apart.sample.end();
                     Pass::Group { limit: limit.max(1) }
                 } else if left > rows {
                     Pass::Skip { rows: left - rows, limit }
                 } else if (is_shared || expected_rows > 0) && limit > 0 {
-                    self.apart.sample.begin(limit)?;
+                    apart.sample.begin(limit)?;
                     Pass::Skip { rows: limits.skipped_rows, limit }
                 } else {
-                    self.apart.sample.end();
+                    apart.sample.end();
                     Pass::Group { limit: LATER * limits.run_groups }
                 }
             }
@@ -2059,10 +2473,10 @@ impl GroupDriver {
                     // Re-arm the L1-resident hash sample instead of unconditionally rebuilding a
                     // large local hash table: high-cardinality inputs stay in bypass with minimal
                     // overhead while distribution shifts to repeating keys recapture into `Pass::Group`.
-                    self.apart.sample.begin(limit)?;
+                    apart.sample.begin(limit)?;
                     Pass::Skip { rows: limits.skipped_rows, limit }
                 } else {
-                    self.apart.sample.end();
+                    apart.sample.end();
                     Pass::Group { limit: LATER * limits.run_groups }
                 }
             }
@@ -2082,6 +2496,7 @@ impl GroupDriver {
         spec: &GroupSpec,
         partitioning: Partitioning,
         compacted_rows: usize,
+        drivers: usize,
     ) -> KernelResult<Progress> {
         const COMPACT_STEP_ROWS: usize = 65_536;
         let has_query_limit = self.allocator().query_limit().is_some();
@@ -2165,6 +2580,9 @@ impl GroupDriver {
             }
             return Ok(Progress::NeedsInput);
         }
+        if state.partition == 0 && state.in_partition.is_none() {
+            self.flush_evicting(partitioning)?;
+        }
         let input = &mut Merger::of(&mut self.merger, spec, self.tier, allocator)?.input;
         if state.partition == 0 && state.in_partition.is_none() {
             input.last = None;
@@ -2177,7 +2595,13 @@ impl GroupDriver {
         };
         if !own.has_rows() && state.in_partition.is_none() {
             self.compact_state = None;
+            self.has_evict_text_pressure = false;
             return Ok(Progress::NeedsInput);
+        }
+        if state.partition == 0 && state.in_partition.is_none() {
+            if let Some(spilled) = own.spilled.as_deref_mut() {
+                spilled.flush_all(self.tier)?;
+            }
         }
         let total_partitions = partitioning.count();
         if own.merged.len() < total_partitions {
@@ -2253,6 +2677,19 @@ impl GroupDriver {
                     2 * own.rows()
                 };
                 self.compact_state = None;
+                if self.has_evict_text_pressure {
+                    // Compaction skipped because spilled keys are mostly unique; advance the text
+                    // compaction threshold (like `self.compact_at`) so `Pass::Evict` keeps
+                    // collapsing hot keys without spin-looping compaction.
+                    let cur_texts = table.texts().allocated();
+                    let cap_bytes = evict_text_cap(drivers, allocator.query_limit());
+                    self.evict_text_compact_at = if has_query_limit {
+                        cur_texts.saturating_add(cap_bytes)
+                    } else {
+                        cur_texts.saturating_mul(2).max(cap_bytes)
+                    };
+                    self.has_evict_text_pressure = false;
+                }
                 return Ok(Progress::NeedsInput);
             }
             state.partition += 1;
@@ -2264,6 +2701,8 @@ impl GroupDriver {
         }
         // no row is left that points at them
         table.clear_texts();
+        self.evict_text_compact_at = evict_text_cap(drivers, allocator.query_limit());
+        self.has_evict_text_pressure = false;
         // as many rows as groups bring those of a partition to the caches together; under a query
         // memory limit, cap the next buffer at `compacted_rows` so buffered rows stay bounded
         self.compact_at = if has_query_limit {
@@ -2276,7 +2715,7 @@ impl GroupDriver {
     }
 
     /// Ends the input of the driver, and hands over what it found, if it found any.
-    fn finish(&mut self) -> KernelResult<Option<Found>> {
+    fn finish(&mut self, partitioning: Partitioning) -> KernelResult<Option<Found>> {
         if self.is_ended {
             return Err(ended());
         }
@@ -2288,6 +2727,7 @@ impl GroupDriver {
         if let Some(merger) = &mut self.merger {
             merger.input.reset_partition();
             merger.input.last = None;
+            merger.inplace.last_ratio = None;
         }
         if self.allocator().query_limit().is_some() {
             // Drop compaction scratch before cross-driver merge so finished drivers do not retain
@@ -2299,6 +2739,17 @@ impl GroupDriver {
             return Err(KernelError::invalid(
                 "a driver of a GROUP BY ended mid-partition compaction",
             ));
+        }
+        if self.source.is_some() {
+            self.flush_evicting(partitioning)?;
+        }
+        if self.allocator().query_limit().is_some() {
+            self.evicting = None;
+        }
+        if let Some(source) = self.source.as_deref_mut() {
+            if let Some(spilled) = source.collected.spilled.as_deref_mut() {
+                spilled.flush_all(self.tier)?;
+            }
         }
         let Some(mut source) = self.source.take_if(|source| source.groups() > 0) else {
             return Ok(None);
@@ -2312,9 +2763,51 @@ impl GroupDriver {
     }
 }
 
+/// Merged partition backing storage: either contiguous [`StoredGroups`] or G-1 in-place
+/// spilled buffers.
+enum MergedGroups {
+    Contiguous(StoredGroups),
+    InPlaceState(InPlaceStateGroups),
+    InPlaceArg(Box<InPlaceArgGroups, QdbAllocator>),
+}
+
+impl MergedGroups {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        match self {
+            Self::Contiguous(g) => g.states.len(),
+            Self::InPlaceState(g) => g.len(),
+            Self::InPlaceArg(g) => g.len(),
+        }
+    }
+
+    fn free(&mut self) {
+        match self {
+            Self::Contiguous(g) => {
+                let all = &mut Excess::new(usize::MAX);
+                g.keys.renew(all);
+                g.states.renew(all);
+            }
+            Self::InPlaceState(g) => g.free(),
+            Self::InPlaceArg(g) => g.free(),
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Contiguous(StoredGroups { keys, states }) => keys
+                .capacity()
+                .saturating_mul(keys.stride())
+                .saturating_add(states.capacity().saturating_mul(states.stride())),
+            Self::InPlaceState(g) => g.bytes(),
+            Self::InPlaceArg(g) => g.bytes(),
+        }
+    }
+}
+
 /// The groups of a partition.
 struct Merged {
-    groups: StoredGroups,
+    groups: MergedGroups,
     /// The memory of the states that grow.
     heaps: AcVec<Heap>,
     /// The texts of the keys that a driver merged. Those of others stay with the sources.
@@ -2324,19 +2817,16 @@ struct Merged {
 impl Merged {
     /// Drops the groups, and leaves the partition without any.
     fn free(&mut self) {
-        let all = &mut Excess::new(usize::MAX);
-        self.groups.keys.renew(all);
-        self.groups.states.renew(all);
+        self.groups.free();
         self.heaps = AcVec::new_in(self.heaps.allocator().clone());
         self.texts = None;
     }
 
     fn bytes(&self) -> usize {
-        let StoredGroups { keys, states } = &self.groups;
-        let rows = [keys, states].map(|rows| rows.capacity().saturating_mul(rows.stride()));
+        let rows = self.groups.bytes();
         let heaps = self.heaps.iter().map(Heap::allocated);
         let texts = self.texts.iter().map(Arena::allocated);
-        rows.into_iter()
+        std::iter::once(rows)
             .chain(heaps)
             .chain(texts)
             .fold(0usize, usize::saturating_add)
@@ -2639,6 +3129,9 @@ struct Merge {
 pub struct Grouping {
     pub(super) spec: Arc<GroupSpec, QdbAllocator>,
     pub(super) partitioning: Partitioning,
+    /// Adaptive Guard 1 override bits (`0` = use `self.partitioning.bits`; `8..=11` when scaled
+    /// up from `set_expected_rows_filtered` / `set_key_cardinality_bound`).
+    adaptive_partitioning_bits: AtomicU32,
     base_partitioning_bits: u32,
     is_expected_groups_unknown: bool,
     drivers: usize,
@@ -2678,6 +3171,13 @@ pub(super) struct Part {
     pub run: GroupRun,
     pub first: usize,
     pub groups: usize,
+}
+
+/// View over one readable partition of a completed [`Grouping`].
+pub(super) enum PartView<'a> {
+    Contiguous(Part),
+    InPlaceState(&'a InPlaceStateGroups),
+    InPlaceArg(&'a InPlaceArgGroups),
 }
 
 impl Grouping {
@@ -2842,6 +3342,7 @@ impl Grouping {
         Ok(Self {
             spec,
             partitioning,
+            adaptive_partitioning_bits: AtomicU32::new(0),
             base_partitioning_bits,
             is_expected_groups_unknown,
             drivers,
@@ -2975,6 +3476,7 @@ impl Grouping {
         self.expected_rows.store(rows, Ordering::Relaxed);
         self.is_expected_rows_filtered
             .store(is_filtered && rows > 0, Ordering::Relaxed);
+        self.refresh_adaptive_partitioning_bits();
     }
 
     /// The estimated total input rows across all drivers, or 0 when unknown.
@@ -2991,6 +3493,94 @@ impl Grouping {
     /// plus one for `NULL`), or 0 when unknown.
     pub fn set_key_cardinality_bound(&self, bound: u64) {
         self.key_cardinality_bound.store(bound, Ordering::Relaxed);
+        self.refresh_adaptive_partitioning_bits();
+    }
+
+    /// Effective scatter partitioning for this execution (Adaptive G-4 Guard 1).
+    #[inline(always)]
+    pub(super) fn effective_partitioning(&self) -> Partitioning {
+        let adaptive = self.adaptive_partitioning_bits.load(Ordering::Relaxed);
+        let bits = if adaptive > 0 {
+            adaptive
+        } else {
+            self.partitioning.bits
+        };
+        Partitioning { prior_bits: self.partitioning.prior_bits, bits }
+    }
+
+    /// Recomputes Guard 1 adaptive scatter partition bits (`8..=11`) from per-partition merge
+    /// residency (`target_per_part`), `expected_rows`, `is_expected_rows_filtered`,
+    /// `key_cardinality_bound`, `drivers`, and `query_limit`.
+    fn refresh_adaptive_partitioning_bits(&self) {
+        let base = self.partitioning.bits;
+        if self.spec.keys.is_none() || base < 5 {
+            self.adaptive_partitioning_bits.store(0, Ordering::Relaxed);
+            return;
+        }
+        // If caller explicitly passed a small known `expected_groups`, do not scale up.
+        if !self.is_expected_groups_unknown && self.base_partitioning_bits < SCATTER_MAX_BITS {
+            self.adaptive_partitioning_bits.store(0, Ordering::Relaxed);
+            return;
+        }
+        let scatter_row_size = self
+            .spec
+            .arg_row
+            .as_ref()
+            .map_or(self.spec.row_size(), |a| a.row_size)
+            .max(8);
+        // Match `Resplit`'s per-partition residency target so 256 partitions stay untouched when
+        // expected input already fits merge residency without re-splitting.
+        let target_per_part = (MERGE_L2_BYTES / scatter_row_size.saturating_add(32))
+            .clamp(RESPLIT_MIN_GROUPS, RESPLIT_MAX_GROUPS) as u64;
+        let parts_256_cap = 256u64.saturating_mul(target_per_part);
+        let parts_1024_cap = 1_024u64.saturating_mul(target_per_part);
+        let known_bound = self.key_cardinality_bound.load(Ordering::Relaxed);
+        if known_bound > 0 && known_bound <= parts_256_cap {
+            self.adaptive_partitioning_bits.store(0, Ordering::Relaxed);
+            return;
+        }
+        let expected_rows = self.expected_rows.load(Ordering::Relaxed);
+        let is_filtered = self.is_expected_rows_filtered.load(Ordering::Relaxed);
+        // Fan out above 256 partitions when SWWC write-combining collapses active scatter
+        // destinations (or when unfiltered volume exceeds 1,024 L2-resident partitions and would
+        // otherwise force Resplit). Non-SWWC wide rows below 1,024 * target_per_part stay at
+        // `base` so direct scatter stays dTLB-resident.
+        let has_swwc_support =
+            SwwcBuffer::supports_stride(scatter_row_size) && !self.spec.merges_in_order;
+        let desired = if !is_filtered {
+            if expected_rows > parts_1024_cap {
+                SCATTER_LARGE_BITS
+            } else if has_swwc_support && expected_rows > parts_256_cap {
+                SCATTER_MEDIUM_BITS
+            } else {
+                base
+            }
+        } else if has_swwc_support
+            && expected_rows > parts_256_cap
+            && expected_rows >= SCATTER_FILTERED_MIN_ROWS
+        {
+            SCATTER_MEDIUM_BITS
+        } else {
+            base
+        };
+        let max_bits = 60u32.saturating_sub(self.partitioning.prior_bits);
+        let mut bits = desired.min(max_bits);
+        if bits > base {
+            if let Some(limit) = self.spare.allocator().query_limit() {
+                let budget = (limit / 4) as u128;
+                let drivers = self.drivers.max(1) as u128;
+                while bits > base {
+                    let needed = drivers * (1u128 << bits) * (SCATTER_FIXED_CHUNK_BYTES as u128);
+                    if needed <= budget {
+                        break;
+                    }
+                    bits -= 1;
+                }
+            }
+        }
+        let store = if bits > base { bits } else { 0 };
+        self.adaptive_partitioning_bits
+            .store(store, Ordering::Relaxed);
     }
 
     /// Known upper bound on distinct group keys, or 0 when unknown.
@@ -3065,6 +3655,7 @@ impl Grouping {
             self.is_expected_groups_unknown,
             query_limit,
         );
+        self.adaptive_partitioning_bits.store(0, Ordering::Relaxed);
         (self.drivers, self.limits) = (
             drivers,
             Limits::for_row_size_with_limit(drivers, self.spec.row_size(), query_limit),
@@ -3127,7 +3718,7 @@ impl Grouping {
     pub fn finish(&self, driver: &mut GroupDriver) -> KernelResult<usize> {
         let bypassed = driver.bypassed_rows as u64;
         let seen = driver.seen_rows as u64;
-        let Some(source) = driver.finish()? else {
+        let Some(source) = driver.finish(self.effective_partitioning())? else {
             return Ok(0);
         };
         if bypassed > 0 {
@@ -3172,7 +3763,7 @@ impl Grouping {
             |sources| {
                 Merge::new(
                     &self.spec,
-                    self.partitioning,
+                    self.effective_partitioning(),
                     self.drivers,
                     self.distinct_seed,
                     total_seen_rows,
@@ -3318,7 +3909,7 @@ impl Grouping {
     }
 
     /// The part `index` of the result, once every round ended.
-    pub(super) fn part(&self, index: usize) -> KernelResult<Part> {
+    pub(super) fn part_view(&self, index: usize) -> KernelResult<PartView<'_>> {
         let grouped = self.rounds.result()?;
         if index >= self.parts()? {
             return Err(KernelError::invalid(format!(
@@ -3326,14 +3917,38 @@ impl Grouping {
             )));
         }
         if let Some(merged) = grouped.partition(index) {
-            let run = merged.groups.run();
-            return Ok(Part { run, first: 0, groups: run.rows });
+            return Ok(match &merged.groups {
+                MergedGroups::Contiguous(stored) => {
+                    let run = stored.run();
+                    PartView::Contiguous(Part { run, first: 0, groups: run.rows })
+                }
+                MergedGroups::InPlaceState(in_place) => PartView::InPlaceState(in_place),
+                MergedGroups::InPlaceArg(in_place) => PartView::InPlaceArg(in_place),
+            });
         }
         let (run, first) = (grouped.whole, index * PART_GROUPS);
-        Ok(Part {
+        Ok(PartView::Contiguous(Part {
             run,
             first,
             groups: PART_GROUPS.min(run.rows - first),
+        }))
+    }
+
+    /// Test helper returning the group count (and contiguous `run` when applicable) of part `index`.
+    #[cfg(test)]
+    pub(super) fn part(&self, index: usize) -> KernelResult<Part> {
+        Ok(match self.part_view(index)? {
+            PartView::Contiguous(part) => part,
+            PartView::InPlaceState(in_place) => Part {
+                run: GroupRun::EMPTY,
+                first: 0,
+                groups: in_place.len(),
+            },
+            PartView::InPlaceArg(in_place) => Part {
+                run: GroupRun::EMPTY,
+                first: 0,
+                groups: in_place.len(),
+            },
         })
     }
 
@@ -3548,12 +4163,12 @@ impl Merge {
                     }
                 }
                 Done::Merged(merged) => {
-                    result.group_count += merged.groups.states.len();
+                    result.group_count += merged.groups.len();
                     result.partitions.push(UnsafeCell::new(merged))?;
                 }
                 Done::MergedMany(mut parts) => {
                     while let Some(merged) = pop(&mut parts) {
-                        result.group_count += merged.groups.states.len();
+                        result.group_count += merged.groups.len();
                         result.partitions.push(UnsafeCell::new(merged))?;
                     }
                 }
@@ -3784,7 +4399,11 @@ impl Merge {
             Task::Spread { source, mut groups, rows } => {
                 let mut rows = match rows {
                     Some(rows) => rows,
-                    None => Spread::of_partitions(partitioning, allocator)?,
+                    None => Spread::of_partitions_fixed_chunk(
+                        partitioning,
+                        fixed_chunk_for(partitioning),
+                        allocator,
+                    )?,
                 };
                 groups.spread(spec, partitioning, 0, &mut rows)?;
                 groups.free_table();
@@ -3859,7 +4478,7 @@ impl Merge {
                     let est_groups = if max_table_len >= resplit_threshold {
                         Some(max_table_len.max(table_rows / 2))
                     } else if pending_rows > resplit_threshold {
-                        let Merger { groups: probe, input } = &mut *merger;
+                        let Merger { groups: probe, input, .. } = &mut *merger;
                         probe.clear();
                         // SAFETY: `buffers` hold packed `(key, state)` rows and `arg_buffers`
                         // hold packed `(key, args)` rows whose key texts live in `result.sources`.
@@ -3968,6 +4587,7 @@ impl Merge {
                         }
                     }
                     if let Some(sub_arg_spread) = &mut sub_arg_spread {
+                        let arg_pair_hash = spec.arg_row.as_ref().and_then(|a| a.pair_hash);
                         while let Some(mut buffer) = pop(&mut arg_buffers) {
                             runs.clear();
                             buffer.runs(arg_row_size, &mut runs)?;
@@ -3975,16 +4595,28 @@ impl Merge {
                                 for from in (0..run.rows).step_by(CHUNK) {
                                     let len = CHUNK.min(run.rows - from);
                                     let start = run.start as u64 + (from * arg_row_size) as u64;
-                                    // SAFETY: packed `(key, args)` rows start with their key word.
+                                    // SAFETY: packed `(key, args)` rows start with their key word
+                                    // or compact hashless pair.
                                     unsafe {
-                                        hash_rows(
-                                            spec.form(),
-                                            tier,
-                                            start,
-                                            arg_row_size,
-                                            len,
-                                            &mut hashes,
-                                        )
+                                        if let Some(pair_hash) = arg_pair_hash.as_ref() {
+                                            hash_compact_pair_rows(
+                                                tier,
+                                                start,
+                                                arg_row_size,
+                                                len,
+                                                pair_hash,
+                                                &mut hashes,
+                                            );
+                                        } else {
+                                            hash_rows(
+                                                spec.form(),
+                                                tier,
+                                                start,
+                                                arg_row_size,
+                                                len,
+                                                &mut hashes,
+                                            );
+                                        }
                                     };
                                     let targets = targets.get_mut(..len).unwrap_or_default();
                                     sub_arg_spread.place(sub, &hashes, arg_row_size, targets)?;
@@ -3997,9 +4629,11 @@ impl Merge {
                         }
                     }
                     merger.input.last = None;
+                    merger.inplace.last_ratio = None;
                     if is_count_only {
                         let result = (|| -> KernelResult<Done> {
-                            let Merger { groups: new, input } = &mut *merger;
+                            let is_inplace_enabled = is_inplace_eligible(spec);
+                            let Merger { groups: new, input, inplace } = &mut *merger;
                             let mut total_count = 0usize;
                             let mut heaps = [];
                             for sub_part in 0..sub.count() {
@@ -4018,12 +4652,104 @@ impl Merge {
                                 if input.buffers.is_empty() && input.arg_buffers.is_empty() {
                                     continue;
                                 }
+                                if is_inplace_enabled {
+                                    let sub_rows: usize = input
+                                        .buffers
+                                        .iter()
+                                        .map(|b| b.count(row_size))
+                                        .sum::<usize>()
+                                        .saturating_add(if arg_row_size > 0 {
+                                            input
+                                                .arg_buffers
+                                                .iter()
+                                                .map(|b| b.count(arg_row_size))
+                                                .sum()
+                                        } else {
+                                            0
+                                        });
+                                    if sub_rows < MAX_INPLACE_ROWS {
+                                        let est = inplace.estimate_groups(sub_rows);
+                                        let bufs = std::mem::replace(
+                                            &mut input.buffers,
+                                            AcVec::new_in(allocator.clone()),
+                                        );
+                                        let abufs = std::mem::replace(
+                                            &mut input.arg_buffers,
+                                            AcVec::new_in(allocator.clone()),
+                                        );
+                                        // SAFETY: buffers hold valid rows and `tables` stays live.
+                                        total_count += unsafe {
+                                            count_distinct_inplace(
+                                                spec, tier, bufs, abufs, est, inplace, allocator,
+                                            )?
+                                        };
+                                        continue;
+                                    }
+                                }
                                 new.clear();
                                 input.merge_into(new, spec, false, &mut heaps)?;
                                 total_count += new.len();
                                 new.clear();
                             }
                             input.last = None;
+                            inplace.last_ratio = None;
+                            drop(tables);
+                            Ok(Done::Consumed(total_count))
+                        })();
+                        if let Ok(done) = result {
+                            driver.merger = Some(merger);
+                            return Ok(StepOutcome::Done(done));
+                        }
+                        return result.map(StepOutcome::Done);
+                    }
+                    if is_streaming && is_inplace_eligible(spec) && total_rows < MAX_INPLACE_ROWS {
+                        let result = (|| -> KernelResult<Done> {
+                            let Merger { input, inplace, .. } = &mut *merger;
+                            let mut total_count = 0usize;
+                            for sub_part in 0..sub.count() {
+                                input.reset_partition();
+                                if let Some(sub_spread) = &mut sub_spread {
+                                    sub_spread.take(sub, sub_part, row_size, &mut input.buffers)?;
+                                }
+                                if let Some(sub_arg_spread) = &mut sub_arg_spread {
+                                    sub_arg_spread.take(
+                                        sub,
+                                        sub_part,
+                                        arg_row_size,
+                                        &mut input.arg_buffers,
+                                    )?;
+                                }
+                                if input.buffers.is_empty() && input.arg_buffers.is_empty() {
+                                    continue;
+                                }
+                                let bufs = std::mem::replace(
+                                    &mut input.buffers,
+                                    AcVec::new_in(allocator.clone()),
+                                );
+                                let abufs = std::mem::replace(
+                                    &mut input.arg_buffers,
+                                    AcVec::new_in(allocator.clone()),
+                                );
+                                // SAFETY: `tables` and `result.sources` stay live through consume.
+                                let (count, is_failed) = unsafe {
+                                    merge_buffers_inplace_streaming(
+                                        spec,
+                                        tier,
+                                        bufs,
+                                        abufs,
+                                        inplace,
+                                        worker_id,
+                                        consumer_lock,
+                                        fused_failure,
+                                        allocator,
+                                    )?
+                                };
+                                total_count += count;
+                                if is_failed {
+                                    break;
+                                }
+                            }
+                            inplace.last_ratio = None;
                             drop(tables);
                             Ok(Done::Consumed(total_count))
                         })();
@@ -4066,7 +4792,8 @@ impl Merge {
                         );
                     }
                     let result = (|| -> KernelResult<Done> {
-                        let Merger { groups: new, input } = &mut *merger;
+                        let is_inplace_enabled = is_inplace_eligible(spec) && !has_table_texts;
+                        let Merger { groups: new, input, inplace } = &mut *merger;
                         let mut out = AcVec::with_capacity_in(sub.count(), allocator.clone())?;
                         for sub_part in 0..sub.count() {
                             input.reset_partition();
@@ -4084,6 +4811,45 @@ impl Merge {
                             if input.buffers.is_empty() && input.arg_buffers.is_empty() {
                                 continue;
                             }
+                            let sub_rows: usize = input
+                                .buffers
+                                .iter()
+                                .map(|b| b.count(row_size))
+                                .sum::<usize>()
+                                .saturating_add(if arg_row_size > 0 {
+                                    input
+                                        .arg_buffers
+                                        .iter()
+                                        .map(|b| b.count(arg_row_size))
+                                        .sum()
+                                } else {
+                                    0
+                                });
+                            if is_inplace_enabled
+                                && sub_rows < MAX_INPLACE_ROWS
+                                && if input.arg_buffers.is_empty() {
+                                    inplace.prefers_inplace_state(false)
+                                } else {
+                                    inplace.prefers_inplace_arg(spec, false)
+                                }
+                            {
+                                let bufs = std::mem::replace(
+                                    &mut input.buffers,
+                                    AcVec::new_in(allocator.clone()),
+                                );
+                                let abufs = std::mem::replace(
+                                    &mut input.arg_buffers,
+                                    AcVec::new_in(allocator.clone()),
+                                );
+                                // SAFETY: `!has_table_texts` so texts live in `result.sources` or lasting.
+                                let merged = unsafe {
+                                    merge_buffers_inplace_to_merged(
+                                        spec, tier, bufs, abufs, inplace, allocator,
+                                    )?
+                                };
+                                out.push(merged)?;
+                                continue;
+                            }
                             let mut sub_heaps = new_heaps(spec.aggregations.len(), allocator)?;
                             sub_heaps.iter_mut().for_each(Heap::defer_large_merges);
                             new.clear();
@@ -4094,9 +4860,14 @@ impl Merge {
                             } else {
                                 (new.take()?, None)
                             };
-                            out.push(Merged { groups: stored, heaps: sub_heaps, texts })?;
+                            out.push(Merged {
+                                groups: MergedGroups::Contiguous(stored),
+                                heaps: sub_heaps,
+                                texts,
+                            })?;
                         }
                         input.last = None;
+                        inplace.last_ratio = None;
                         drop(tables);
                         Ok(Done::MergedMany(out))
                     })();
@@ -4112,7 +4883,26 @@ impl Merge {
                         if tables.is_empty() && buffers.is_empty() && arg_buffers.is_empty() {
                             return Ok(Done::Consumed(0));
                         }
-                        let Merger { groups: new, input } = &mut *merger;
+                        if tables.is_empty()
+                            && is_inplace_eligible(spec)
+                            && pending_rows < MAX_INPLACE_ROWS
+                        {
+                            let est = merger.inplace.estimate_groups(pending_rows);
+                            // SAFETY: buffers hold valid rows of `spec`; texts stay live.
+                            let count = unsafe {
+                                count_distinct_inplace(
+                                    spec,
+                                    tier,
+                                    buffers,
+                                    arg_buffers,
+                                    est,
+                                    &mut merger.inplace,
+                                    allocator,
+                                )?
+                            };
+                            return Ok(Done::Consumed(count));
+                        }
+                        let Merger { groups: new, input, .. } = &mut *merger;
                         let mut heaps = [];
                         // Keep the largest compacted table in place instead of re-inserting it.
                         tables.sort_unstable_by_key(Groups::len);
@@ -4159,6 +4949,36 @@ impl Merge {
                         return Ok(StepOutcome::Done(done));
                     }
                     return result.map(StepOutcome::Done);
+                }
+
+                if is_streaming
+                    && tables.is_empty()
+                    && is_inplace_eligible(spec)
+                    && pending_rows < MAX_INPLACE_ROWS
+                {
+                    if buffers.is_empty() && arg_buffers.is_empty() {
+                        driver.merger = Some(merger);
+                        return Ok(StepOutcome::Done(Done::Consumed(0)));
+                    }
+                    // SAFETY: `buffers` / `arg_buffers` hold valid rows; `result.sources` stays live.
+                    let result = unsafe {
+                        merge_buffers_inplace_streaming(
+                            spec,
+                            tier,
+                            buffers,
+                            arg_buffers,
+                            &mut merger.inplace,
+                            worker_id,
+                            consumer_lock,
+                            fused_failure,
+                            allocator,
+                        )
+                    };
+                    if let Ok((count, _)) = result {
+                        driver.merger = Some(merger);
+                        return Ok(StepOutcome::Done(Done::Consumed(count)));
+                    }
+                    return result.map(|(count, _)| StepOutcome::Done(Done::Consumed(count)));
                 }
 
                 if is_streaming || spec.has_growing_aggs {
@@ -4209,9 +5029,36 @@ impl Merge {
                     );
                 }
 
-                // Fast one-shot path for non-streaming fixed-size aggregates.
+                if tables.is_empty()
+                    && is_inplace_eligible(spec)
+                    && pending_rows < MAX_INPLACE_ROWS
+                    && if arg_buffers.is_empty() {
+                        merger.inplace.prefers_inplace_state(false)
+                    } else {
+                        merger.inplace.prefers_inplace_arg(spec, false)
+                    }
+                {
+                    // SAFETY: `buffers` / `arg_buffers` hold valid rows; `result.sources` stays live.
+                    let result = unsafe {
+                        merge_buffers_inplace_to_merged(
+                            spec,
+                            tier,
+                            buffers,
+                            arg_buffers,
+                            &mut merger.inplace,
+                            allocator,
+                        )
+                    };
+                    if let Ok(merged) = result {
+                        driver.merger = Some(merger);
+                        return Ok(StepOutcome::Done(Done::Merged(merged)));
+                    }
+                    return result.map(|m| StepOutcome::Done(Done::Merged(m)));
+                }
+
+                // Fast one-shot path for non-streaming fixed-size aggregates with compacted tables.
                 let result = (|| -> KernelResult<Done> {
-                    let Merger { groups: new, input } = &mut *merger;
+                    let Merger { groups: new, input, .. } = &mut *merger;
                     input.reset_partition();
                     input.buffers = buffers;
                     input.arg_buffers = arg_buffers;
@@ -4237,7 +5084,11 @@ impl Merge {
                         }
                         None => (new.take()?, None),
                     };
-                    Ok(Done::Merged(Merged { groups, heaps, texts }))
+                    Ok(Done::Merged(Merged {
+                        groups: MergedGroups::Contiguous(groups),
+                        heaps,
+                        texts,
+                    }))
                 })();
                 if let Ok(done) = result {
                     driver.merger = Some(merger);
@@ -4278,7 +5129,7 @@ fn step_active_merge(
         ActiveMerge::Direct(state) => loop {
             match &mut state.phase {
                 DirectPhase::MergeTables { table_idx, merge_state } => {
-                    let Merger { groups: new, input } = &mut *state.merger;
+                    let Merger { groups: new, input, .. } = &mut *state.merger;
                     let groups = state.largest.as_mut().unwrap_or(new);
                     while *table_idx < state.tables.len() {
                         let table = &mut state.tables[*table_idx];
@@ -4310,7 +5161,7 @@ fn step_active_merge(
                     state.phase = DirectPhase::MergeBuffers;
                 }
                 DirectPhase::MergeBuffers => {
-                    let Merger { groups: new, input } = &mut *state.merger;
+                    let Merger { groups: new, input, .. } = &mut *state.merger;
                     let groups = state.largest.as_mut().unwrap_or(new);
                     let max_rows = if spec.has_growing_aggs {
                         MERGE_TASK_STEP_ROWS
@@ -4340,7 +5191,7 @@ fn step_active_merge(
                         };
                         driver.merger = Some(merger);
                         return Ok(StepOutcome::Done(Done::Merged(Merged {
-                            groups: stored,
+                            groups: MergedGroups::Contiguous(stored),
                             heaps,
                             texts,
                         })));
@@ -4414,7 +5265,7 @@ fn step_active_merge(
                             }));
                         }
                         let sub_part = state.sub_part;
-                        let Merger { groups: new, input } = &mut *state.merger;
+                        let Merger { groups: new, input, .. } = &mut *state.merger;
                         input.reset_partition();
                         if let Some(sub_spread) = &mut state.sub_spread {
                             sub_spread.take(state.sub, sub_part, row_size, &mut input.buffers)?;
@@ -4439,7 +5290,7 @@ fn step_active_merge(
                         state.phase = ResplitPhase::MergeBuffers { sub_heaps };
                     }
                     ResplitPhase::MergeBuffers { sub_heaps } => {
-                        let Merger { groups: new, input } = &mut *state.merger;
+                        let Merger { groups: new, input, .. } = &mut *state.merger;
                         let keeps_texts = !state.is_streaming && state.has_table_texts;
                         let max_rows = if spec.has_growing_aggs {
                             MERGE_TASK_STEP_ROWS
@@ -4468,9 +5319,11 @@ fn step_active_merge(
                             } else {
                                 (state.merger.groups.take()?, None)
                             };
-                            state
-                                .out
-                                .push(Merged { groups: stored, heaps: sub_heaps, texts })?;
+                            state.out.push(Merged {
+                                groups: MergedGroups::Contiguous(stored),
+                                heaps: sub_heaps,
+                                texts,
+                            })?;
                             state.sub_part += 1;
                         }
                     }
@@ -4515,6 +5368,176 @@ fn step_active_merge(
             }
         }
     }
+}
+
+/// Merges `buffers` and `arg_buffers` in-place (G-1) into a retained [`Merged`] partition,
+/// compacting mostly-dead (`< 25%` live and `> COMPACT_DEAD_MIN_BYTES`) partitions into a tight
+/// [`StoredGroups`] so wasted buffer memory is freed immediately.
+///
+/// # Safety
+/// Every buffer holds valid rows of `spec` / `spec.arg_row` and key texts stay live for the
+/// lifetime of the returned [`Merged`].
+unsafe fn merge_buffers_inplace_to_merged(
+    spec: &GroupSpec,
+    tier: Tier,
+    buffers: AcVec<RowBuffer>,
+    arg_buffers: AcVec<RowBuffer>,
+    scratch: &mut InPlaceScratch,
+    allocator: &QdbAllocator,
+) -> KernelResult<Merged> {
+    let empty_heaps = AcVec::new_in(allocator.clone());
+    if buffers.is_empty() && arg_buffers.is_empty() {
+        return Ok(Merged {
+            groups: MergedGroups::Contiguous(StoredGroups {
+                keys: RowArray::new(spec.key_size(), allocator)?,
+                states: RowArray::new(spec.state_size, allocator)?,
+            }),
+            heaps: empty_heaps,
+            texts: None,
+        });
+    }
+    let row_size = spec.row_size();
+    let arg_row_size = spec.arg_row.as_ref().map_or(0, |a| a.row_size);
+    let total_rows: usize = buffers
+        .iter()
+        .map(|b| b.count(row_size))
+        .sum::<usize>()
+        .saturating_add(if arg_row_size > 0 {
+            arg_buffers.iter().map(|b| b.count(arg_row_size)).sum()
+        } else {
+            0
+        });
+    let est = scratch.estimate_groups(total_rows);
+    if !arg_buffers.is_empty() {
+        if let Some(arg_row) = spec.arg_row.as_ref() {
+            // SAFETY: forwarded to the caller.
+            let in_place = unsafe {
+                merge_arg_buffers_inplace(
+                    spec,
+                    arg_row,
+                    tier,
+                    buffers,
+                    arg_buffers,
+                    est,
+                    scratch,
+                    allocator,
+                )?
+            };
+            let groups = if in_place.len() == 0 {
+                MergedGroups::Contiguous(StoredGroups {
+                    keys: RowArray::new(spec.key_size(), allocator)?,
+                    states: RowArray::new(spec.state_size, allocator)?,
+                })
+            } else if is_retained_compaction_needed(
+                in_place.len(),
+                in_place.total_rows(),
+                in_place.bytes(),
+                in_place.buffer_bytes(),
+                row_size,
+            ) {
+                let work = scratch.arg_work_mut(spec, arg_row, allocator)?;
+                MergedGroups::Contiguous(
+                    in_place.compact_to_stored(spec, arg_row, tier, work, allocator)?,
+                )
+            } else {
+                MergedGroups::InPlaceArg(Box::try_new_in(in_place, allocator.clone())?)
+            };
+            return Ok(Merged { groups, heaps: empty_heaps, texts: None });
+        }
+    }
+    // SAFETY: forwarded to the caller.
+    let in_place =
+        unsafe { merge_state_buffers_inplace(spec, tier, buffers, est, scratch, allocator)? };
+    let groups = if in_place.len() == 0 {
+        MergedGroups::Contiguous(StoredGroups {
+            keys: RowArray::new(spec.key_size(), allocator)?,
+            states: RowArray::new(spec.state_size, allocator)?,
+        })
+    } else if is_retained_compaction_needed(
+        in_place.len(),
+        in_place.total_rows(),
+        in_place.bytes(),
+        in_place.buffer_bytes(),
+        row_size,
+    ) {
+        MergedGroups::Contiguous(in_place.compact_to_stored(spec, allocator)?)
+    } else {
+        MergedGroups::InPlaceState(in_place)
+    };
+    Ok(Merged { groups, heaps: empty_heaps, texts: None })
+}
+
+/// Merges `buffers` and `arg_buffers` in-place (G-1), streams directly into the active fused
+/// consumer, and drops the spilled buffers immediately. Returns `(group_count, is_cell_failed)`.
+///
+/// # Safety
+/// Every buffer holds valid rows of `spec` / `spec.arg_row` and key texts stay live for the call.
+#[allow(clippy::too_many_arguments)]
+unsafe fn merge_buffers_inplace_streaming(
+    spec: &GroupSpec,
+    tier: Tier,
+    buffers: AcVec<RowBuffer>,
+    arg_buffers: AcVec<RowBuffer>,
+    scratch: &mut InPlaceScratch,
+    worker_id: usize,
+    consumer_lock: &RwLock<FusedConsumer>,
+    fused_failure: &Mutex<CellErrors>,
+    allocator: &QdbAllocator,
+) -> KernelResult<(usize, bool)> {
+    if buffers.is_empty() && arg_buffers.is_empty() {
+        return Ok((0, false));
+    }
+    let row_size = spec.row_size();
+    let arg_row_size = spec.arg_row.as_ref().map_or(0, |a| a.row_size);
+    let total_rows: usize = buffers
+        .iter()
+        .map(|b| b.count(row_size))
+        .sum::<usize>()
+        .saturating_add(if arg_row_size > 0 {
+            arg_buffers.iter().map(|b| b.count(arg_row_size)).sum()
+        } else {
+            0
+        });
+    let est = scratch.estimate_groups(total_rows);
+    if !arg_buffers.is_empty() {
+        if let Some(arg_row) = spec.arg_row.as_ref() {
+            // SAFETY: forwarded to the caller.
+            let in_place = unsafe {
+                merge_arg_buffers_inplace(
+                    spec,
+                    arg_row,
+                    tier,
+                    buffers,
+                    arg_buffers,
+                    est,
+                    scratch,
+                    allocator,
+                )?
+            };
+            let count = in_place.len();
+            let consumer = consumer_lock
+                .read()
+                .map_err(|_| KernelError::invalid("fused consumer poisoned"))?;
+            // SAFETY: `in_place` and key texts stay live during consume.
+            let step = unsafe {
+                consumer.consume_inplace_arg(spec, arg_row, &in_place, worker_id, fused_failure)?
+            };
+            drop(consumer);
+            return Ok((count, step == ConsumeStep::CellFailed));
+        }
+    }
+    // SAFETY: forwarded to the caller.
+    let in_place =
+        unsafe { merge_state_buffers_inplace(spec, tier, buffers, est, scratch, allocator)? };
+    let count = in_place.len();
+    let consumer = consumer_lock
+        .read()
+        .map_err(|_| KernelError::invalid("fused consumer poisoned"))?;
+    // SAFETY: `in_place` and key texts stay live during consume.
+    let step =
+        unsafe { consumer.consume_inplace_state(spec, &in_place, worker_id, fused_failure)? };
+    drop(consumer);
+    Ok((count, step == ConsumeStep::CellFailed))
 }
 
 impl Grouped {

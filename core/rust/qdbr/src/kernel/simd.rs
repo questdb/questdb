@@ -729,6 +729,26 @@ pub trait Simd: Bytes {
         is_non_decreasing_i64_scalar(values, sentinel, prev, has_seen_sentinel)
     }
 
+    /// Writes a 64-byte cache line from `src` to 64-byte-aligned `dst` using a non-temporal
+    /// streaming store where supported (bypassing cache allocation), or a regular 64-byte copy
+    /// on tiers without streaming stores. Call [`Self::stream_fence`] once after a batch of
+    /// streaming stores before subsequent loads read `dst`.
+    ///
+    /// # Safety
+    /// `src` points to 64 readable bytes, `dst` is 64-byte aligned and points to 64 writable
+    /// bytes disjoint from `src`.
+    #[inline(always)]
+    unsafe fn stream_line_64(self, dst: *mut u8, src: *const u8) {
+        debug_assert!((dst as usize).is_multiple_of(64));
+        // SAFETY: forwarded to the caller.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, 64) };
+    }
+
+    /// Orders all preceding [`Self::stream_line_64`] non-temporal stores before subsequent
+    /// memory operations.
+    #[inline(always)]
+    fn stream_fence(self) {}
+
     /// Runs `task` in an out-of-line function compiled with this tier's target features,
     /// sharing one copy per `(tier, task)` across callers without dropping back to baseline SSE2.
     #[inline(never)]

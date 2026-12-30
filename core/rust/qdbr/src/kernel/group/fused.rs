@@ -36,16 +36,19 @@ use crate::kernel::expr::errors::{CellError, CellErrors};
 use crate::kernel::expr::input::{layout, ColumnDesc};
 use crate::kernel::expr::types::SqlType;
 use crate::kernel::group::hash::{GroupDriver, Grouping, RoundStep};
+use crate::kernel::group::inplace::{
+    ArgGatherWork, ArgGroupLocation, InPlaceArgGroups, InPlaceStateGroups,
+};
 use crate::kernel::group::inputs::GroupInput;
 use crate::kernel::group::read::{GroupColumns, GroupReader};
-use crate::kernel::group::spec::GroupSpec;
+use crate::kernel::group::spec::{ArgRowSpec, GroupSpec};
 use crate::kernel::group::spec_reads_tokens;
 use crate::kernel::group::table::{address_run, GroupRun};
 use crate::kernel::lists::{Excess, Renew};
 use crate::kernel::order_by::{self, OrderBy};
 use crate::kernel::progress::Progress;
 use crate::kernel::rounds::lock;
-use crate::kernel::row_store::RowBatch;
+use crate::kernel::row_store::{RowBatch, RowLayout};
 use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
 use crate::kernel::sort::driver::Limit;
 use crate::kernel::sort::keys::{flags as key_flags, KeyDesc};
@@ -257,6 +260,60 @@ impl FusedConsumer {
             },
             Self::OuterAgg(outer) => unsafe {
                 outer.consume_slice_step(spec, run, from, groups, worker_id, cursor, failure)
+            },
+            Self::None | Self::CountOnly => Ok(ConsumeStep::Done),
+        }
+    }
+
+    /// Streams a G-1 in-place merged `(key, state)` partition directly into this consumer.
+    ///
+    /// # Safety
+    /// `in_place` belongs to `spec` and stays live for this call, along with any registered
+    /// dictionaries.
+    pub(super) unsafe fn consume_inplace_state(
+        &self,
+        spec: &GroupSpec,
+        in_place: &InPlaceStateGroups,
+        worker_id: usize,
+        failure: &Mutex<CellErrors>,
+    ) -> KernelResult<ConsumeStep> {
+        if in_place.len() == 0 {
+            return Ok(ConsumeStep::Done);
+        }
+        match self {
+            Self::TopN(topn) => unsafe {
+                topn.consume_inplace_state(spec, in_place, worker_id, failure)
+            },
+            Self::OuterAgg(outer) => unsafe {
+                outer.consume_inplace_state(spec, in_place, worker_id, failure)
+            },
+            Self::None | Self::CountOnly => Ok(ConsumeStep::Done),
+        }
+    }
+
+    /// Streams a G-1/G-3 in-place merged compact argument-row partition (with lazy singleton
+    /// states) directly into this consumer.
+    ///
+    /// # Safety
+    /// `in_place` belongs to `spec` and `arg_row` and stays live for this call, along with any
+    /// registered dictionaries.
+    pub(super) unsafe fn consume_inplace_arg(
+        &self,
+        spec: &GroupSpec,
+        arg_row: &ArgRowSpec,
+        in_place: &InPlaceArgGroups,
+        worker_id: usize,
+        failure: &Mutex<CellErrors>,
+    ) -> KernelResult<ConsumeStep> {
+        if in_place.len() == 0 {
+            return Ok(ConsumeStep::Done);
+        }
+        match self {
+            Self::TopN(topn) => unsafe {
+                topn.consume_inplace_arg(spec, arg_row, in_place, worker_id, failure)
+            },
+            Self::OuterAgg(outer) => unsafe {
+                outer.consume_inplace_arg(spec, arg_row, in_place, worker_id, failure)
             },
             Self::None | Self::CountOnly => Ok(ConsumeStep::Done),
         }
@@ -515,6 +572,96 @@ impl ChunkReader {
         Ok(Some(self.patch_columns(plan, col_dicts)?))
     }
 
+    /// Materializes `len` groups whose key/state addresses are already populated in `self.keys`
+    /// and `self.states`, with an optional `key_layout` override for G-3 hashless compact pairs.
+    ///
+    /// # Safety
+    /// `self.keys[..len]` and `self.states[..len]` hold valid addresses for `spec` and `key_layout`
+    /// (when non-empty).
+    unsafe fn write_own_addrs(
+        &mut self,
+        spec: &GroupSpec,
+        plan: &ChunkPlan,
+        key_layout: Option<&RowLayout>,
+        len: usize,
+        is_far: bool,
+        col_dicts: &[u64],
+    ) -> KernelResult<&[ColumnDesc]> {
+        if plan.picked.is_empty() {
+            return Ok(&[]);
+        }
+        self.batch.clear();
+        self.columns.reset_write_progress();
+        loop {
+            // SAFETY: forwarded to the caller.
+            let done = match unsafe {
+                self.columns.write_step_with_layout(
+                    spec,
+                    key_layout,
+                    &self.keys,
+                    &self.states,
+                    is_far,
+                    &mut self.batch,
+                )
+            } {
+                Ok(done) => done,
+                Err(err) => {
+                    self.columns.reset_write_progress();
+                    return Err(err);
+                }
+            };
+            if done {
+                break;
+            }
+        }
+        self.batch.end(len, None)?;
+        debug_assert!(self.batch.failure().is_none());
+        self.patch_columns(plan, col_dicts)
+    }
+
+    /// Materializes `len` groups from [`InPlaceArgGroups`] via direct zero-state singleton
+    /// evaluation (`self.keys[..len]` holds compact arg-row addresses, `self.states[..len]` holds
+    /// non-zero duplicate state addresses or `0` for singletons).
+    ///
+    /// # Safety
+    /// `self.keys[..len]` holds valid compact arg rows of `arg_row` and non-zero entries of
+    /// `self.states[..len]` hold valid finalized state rows of `spec`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn write_own_arg_direct(
+        &mut self,
+        spec: &GroupSpec,
+        arg_row: &ArgRowSpec,
+        plan: &ChunkPlan,
+        key_layout: Option<&RowLayout>,
+        batch_dup_count: usize,
+        reads_keys: bool,
+        len: usize,
+        is_far: bool,
+        col_dicts: &[u64],
+    ) -> KernelResult<&[ColumnDesc]> {
+        if plan.picked.is_empty() {
+            return Ok(&[]);
+        }
+        self.batch.clear();
+        // SAFETY: forwarded to the caller.
+        unsafe {
+            self.columns.write_inplace_arg_direct(
+                spec,
+                arg_row,
+                key_layout,
+                &self.keys,
+                &self.states,
+                batch_dup_count,
+                reads_keys,
+                is_far,
+                &mut self.batch,
+            )?;
+        }
+        self.batch.end(len, None)?;
+        debug_assert!(self.batch.failure().is_none());
+        self.patch_columns(plan, col_dicts)
+    }
+
     fn patch_columns(
         &mut self,
         plan: &ChunkPlan,
@@ -653,6 +800,48 @@ impl DirectI64Heap {
                 sift_down::<false>(&mut self.entries, i);
             }
         }
+    }
+
+    /// Feeds one candidate `(val, group)` into this persistent Top-K heap.
+    #[inline(always)]
+    fn push_candidate(&mut self, val: i64, group: u64) -> KernelResult<()> {
+        if self.limit == 0 {
+            return Ok(());
+        }
+        if self.entries.len() < self.limit {
+            let seq = self.next_seq;
+            self.next_seq += 1;
+            self.entries.push(HeapEntry { val, seq, group })?;
+            if self.entries.len() == self.limit {
+                self.heapify();
+            }
+            return Ok(());
+        }
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let cutoff = self.entries[0].val;
+        if self.is_desc {
+            if val > cutoff {
+                replace_root::<true>(&mut self.entries, HeapEntry { val, seq, group });
+            }
+        } else if val < cutoff {
+            replace_root::<false>(&mut self.entries, HeapEntry { val, seq, group });
+        }
+        Ok(())
+    }
+
+    /// Drains all newly added group identifiers (those not yet marked `DIRECT_HEAP_PUSHED`) into
+    /// `locators` in ascending order and marks them pushed.
+    fn drain_new(&mut self, locators: &mut AcVec<u64>) -> KernelResult<()> {
+        locators.clear();
+        for entry in self.entries.iter_mut() {
+            if entry.group != DIRECT_HEAP_PUSHED {
+                locators.push(entry.group)?;
+                entry.group = DIRECT_HEAP_PUSHED;
+            }
+        }
+        locators.sort_unstable();
+        Ok(())
     }
 
     /// Scans `run[from..from + groups]` at `state_offset` using SIMD `i64x8` comparisons against
@@ -886,6 +1075,8 @@ struct TopNWorker {
     local_order: Option<Box<OrderBy, QdbAllocator>>,
     locators: Option<AcVec<u64>>,
     direct_heap: Option<Box<DirectI64Heap, QdbAllocator>>,
+    arg_work: Option<Box<ArgGatherWork, QdbAllocator>>,
+    singleton_ids: Option<AcVec<u32>>,
 }
 
 impl TopNWorker {
@@ -896,6 +1087,8 @@ impl TopNWorker {
             local_order: None,
             locators: None,
             direct_heap: None,
+            arg_work: None,
+            singleton_ids: None,
         }
     }
 
@@ -917,6 +1110,9 @@ impl TopNWorker {
         if let Some(heap) = self.direct_heap.as_mut() {
             heap.clear();
         }
+        if let Some(ids) = self.singleton_ids.as_mut() {
+            ids.clear();
+        }
     }
 
     fn drop_all(&mut self) {
@@ -925,6 +1121,8 @@ impl TopNWorker {
         self.local_order = None;
         self.locators = None;
         self.direct_heap = None;
+        self.arg_work = None;
+        self.singleton_ids = None;
     }
 
     fn renew(&mut self, excess: &mut Excess) {
@@ -955,6 +1153,18 @@ impl TopNWorker {
             keys.renew(excess);
             if excess.takes(size_of::<ChunkReader>()) {
                 self.keys = None;
+            }
+        }
+        if let Some(work) = self.arg_work.as_mut() {
+            work.renew(excess);
+            if excess.takes(size_of::<ArgGatherWork>()) {
+                self.arg_work = None;
+            }
+        }
+        if let Some(ids) = self.singleton_ids.as_mut() {
+            ids.renew(excess);
+            if excess.has_more() {
+                self.singleton_ids = None;
             }
         }
     }
@@ -1767,6 +1977,1271 @@ impl FusedTopN {
         }
     }
 
+    /// Pushes one materialized chunk into `self.order_by` under `self.workers[slot]`.
+    unsafe fn push_topn_chunk(
+        &self,
+        slot: usize,
+        cols: &[ColumnDesc],
+        rows: usize,
+        failure: &Mutex<CellErrors>,
+    ) -> KernelResult<Option<ConsumeStep>> {
+        let batch = order_by::Batch { columns: cols, rows, ids: None, id_base: 0 };
+        let _guard = lock(&self.workers[slot])?;
+        // SAFETY: `slot` is guarded by `self.workers[slot]` and `cols` stay live for the call.
+        let progress = unsafe { self.order_by.push(slot, slot as u64, &batch) }?;
+        match progress {
+            Progress::NeedsInput => Ok(None),
+            Progress::DoneEarly => Ok(Some(ConsumeStep::Done)),
+            Progress::Failed => {
+                // SAFETY: `self.workers[slot]` is held exclusively.
+                let err = unsafe { self.order_by.failure(slot)? };
+                if let Some(error) = err {
+                    record_fused_failure(failure, error)?;
+                    Ok(Some(ConsumeStep::CellFailed))
+                } else {
+                    Err(KernelError::invalid(
+                        "fused Top-N push failed without cell error",
+                    ))
+                }
+            }
+            _ => Err(KernelError::invalid(
+                "unexpected progress from fused Top-N push",
+            )),
+        }
+    }
+
+    /// Streams a G-1 in-place `(key, state)` partition directly into `self.order_by`.
+    ///
+    /// # Safety
+    /// `in_place` belongs to `spec` and stays live for this call, along with any dictionaries.
+    unsafe fn consume_inplace_state(
+        &self,
+        spec: &GroupSpec,
+        in_place: &InPlaceStateGroups,
+        worker_id: usize,
+        failure: &Mutex<CellErrors>,
+    ) -> KernelResult<ConsumeStep> {
+        if self.is_parked {
+            return Err(KernelError::invalid(
+                "fused Top-N must be renewed with fresh order spec before reuse",
+            ));
+        }
+        let total = in_place.len();
+        if self.order_by.is_limit_zero() || total == 0 {
+            return Ok(ConsumeStep::Done);
+        }
+        let allocator = self.workers.allocator();
+        let slot = worker_id % self.workers.len();
+        let (mut full_opt, mut keys_opt, mut local_order_opt, mut heap_opt, mut locators_opt) = {
+            let mut worker = lock(&self.workers[slot])?;
+            (
+                worker.full.take(),
+                worker.keys.take(),
+                worker.local_order.take(),
+                worker.direct_heap.take(),
+                worker.locators.take(),
+            )
+        };
+        let res = (|| -> KernelResult<ConsumeStep> {
+            let full = match full_opt.as_deref_mut() {
+                Some(r) => r,
+                None => full_opt.insert(Box::try_new_in(
+                    ChunkReader::new(spec, &self.plan, allocator)?,
+                    allocator.clone(),
+                )?),
+            };
+            let reads_keys = spec.keys.is_some() && !full.columns.has_no_keys();
+            let reads_calls = !full.columns.has_no_calls();
+            if let Some(direct) = self.direct_count {
+                let limit = self.limit.rows as usize;
+                let heap = match heap_opt.as_deref_mut() {
+                    Some(h) => {
+                        if h.limit != limit || h.is_desc != direct.is_desc {
+                            h.reset(limit, direct.is_desc)?;
+                        }
+                        h
+                    }
+                    None => heap_opt.insert(Box::try_new_in(
+                        DirectI64Heap::new(limit, direct.is_desc, allocator)?,
+                        allocator.clone(),
+                    )?),
+                };
+                let mut offset = 0usize;
+                let mut cursor = None;
+                while offset < total {
+                    let count = in_place.collect_range_cursor(
+                        offset,
+                        BATCH_ROWS,
+                        false,
+                        true,
+                        &mut cursor,
+                        &mut full.keys,
+                        &mut full.states,
+                    )?;
+                    for (i, &state_addr) in full.states.iter().take(count).enumerate() {
+                        // SAFETY: `direct.state_offset` holds a valid `i64` count state.
+                        let val = unsafe {
+                            ((state_addr + direct.state_offset) as *const i64).read_unaligned()
+                        };
+                        heap.push_candidate(val, (offset + i) as u64)?;
+                    }
+                    offset += count;
+                }
+                let locators = locators_opt.get_or_insert_with(|| AcVec::new_in(allocator.clone()));
+                heap.drain_new(locators)?;
+                let kept = locators.len();
+                let mut pos = 0usize;
+                while pos < kept {
+                    let len = BATCH_ROWS.min(kept - pos);
+                    full.keys.clear();
+                    full.states.clear();
+                    if reads_keys {
+                        full.keys.reserve(len)?;
+                    }
+                    if reads_calls {
+                        full.states.reserve(len)?;
+                    }
+                    for &rank in &locators[pos..pos + len] {
+                        let (k, s) = in_place.locate(rank as usize).ok_or_else(|| {
+                            KernelError::invalid("in-place top-n group rank out of bounds")
+                        })?;
+                        if reads_keys {
+                            full.keys.push(k)?;
+                        }
+                        if reads_calls {
+                            full.states.push(s)?;
+                        }
+                    }
+                    full.reset_chunk();
+                    // SAFETY: addresses live in `in_place` for the duration of this call.
+                    let cols = unsafe {
+                        full.write_own_addrs(
+                            spec,
+                            &self.plan,
+                            None,
+                            len,
+                            true,
+                            &self.column_dictionaries,
+                        )?
+                    };
+                    // SAFETY: `cols` stay live until `clear_chunk`.
+                    let outcome = unsafe { self.push_topn_chunk(slot, cols, len, failure) }?;
+                    full.clear_chunk();
+                    if let Some(step) = outcome {
+                        return Ok(step);
+                    }
+                    pos += len;
+                }
+                return Ok(ConsumeStep::Done);
+            }
+
+            if self.should_two_stage(total) {
+                let local_spec = self.local_order_spec(total);
+                let local_order = match local_order_opt.as_deref_mut() {
+                    Some(local) => {
+                        // SAFETY: `self.key_dictionaries` stay live until execution completes or parks.
+                        unsafe { local.renew(&local_spec) }?;
+                        local
+                    }
+                    None => {
+                        // SAFETY: `self.key_dictionaries` stay live until execution completes or parks.
+                        let local = unsafe { OrderBy::new(&local_spec, allocator) }?;
+                        local_order_opt.insert(Box::try_new_in(local, allocator.clone())?)
+                    }
+                };
+                let keys_reader = match keys_opt.as_deref_mut() {
+                    Some(r) => r,
+                    None => keys_opt.insert(Box::try_new_in(
+                        ChunkReader::new(spec, &self.key_plan, allocator)?,
+                        allocator.clone(),
+                    )?),
+                };
+                let k_reads_keys = spec.keys.is_some() && !keys_reader.columns.has_no_keys();
+                let k_reads_calls = !keys_reader.columns.has_no_calls();
+                let mut offset = 0usize;
+                let mut cursor = None;
+                while offset < total {
+                    let len = self.chunk_rows.min(total - offset);
+                    let collected = in_place.collect_range_cursor(
+                        offset,
+                        len,
+                        k_reads_keys,
+                        k_reads_calls,
+                        &mut cursor,
+                        &mut keys_reader.keys,
+                        &mut keys_reader.states,
+                    )?;
+                    debug_assert_eq!(collected, len);
+                    keys_reader.reset_chunk();
+                    // SAFETY: addresses live in `in_place` for this call.
+                    let cols = unsafe {
+                        keys_reader.write_own_addrs(
+                            spec,
+                            &self.key_plan,
+                            None,
+                            len,
+                            true,
+                            &self.column_dictionaries,
+                        )?
+                    };
+                    let batch = order_by::Batch {
+                        columns: cols,
+                        rows: len,
+                        ids: Some(&COUNTING_IDS),
+                        id_base: offset as u64,
+                    };
+                    // SAFETY: `local_order` is exclusively owned here; `cols` stay live until `clear_chunk`.
+                    let progress = unsafe { local_order.push(0, 0, &batch) }?;
+                    match progress {
+                        Progress::NeedsInput => keys_reader.clear_chunk(),
+                        Progress::DoneEarly => {
+                            keys_reader.clear_chunk();
+                            break;
+                        }
+                        Progress::Failed => {
+                            // SAFETY: `local_order` is exclusively owned here.
+                            let err = unsafe { local_order.failure(0)? };
+                            keys_reader.clear_chunk();
+                            if let Some(error) = err {
+                                record_fused_failure(failure, error)?;
+                                return Ok(ConsumeStep::CellFailed);
+                            }
+                            return Err(KernelError::invalid(
+                                "fused Top-N key prune push failed without cell error",
+                            ));
+                        }
+                        _ => {
+                            keys_reader.clear_chunk();
+                            return Err(KernelError::invalid(
+                                "unexpected progress from fused Top-N key prune push",
+                            ));
+                        }
+                    }
+                    offset += len;
+                }
+                // SAFETY: `local_order` is exclusively owned here and dictionaries stay live.
+                unsafe {
+                    local_order.finish(0)?;
+                    loop {
+                        let parts = local_order.next_round(&self.key_dictionaries)?;
+                        if parts == 0 {
+                            break;
+                        }
+                        for p in 0..parts {
+                            local_order.merge(p)?;
+                        }
+                    }
+                }
+                let kept = local_order.rows();
+                let locators = locators_opt.get_or_insert_with(|| AcVec::new_in(allocator.clone()));
+                locators.resize(kept, 0)?;
+                if kept > 0 {
+                    local_order.read_locators(0, &mut locators[..kept])?;
+                }
+                let mut pos = 0usize;
+                while pos < kept {
+                    let len = BATCH_ROWS.min(kept - pos);
+                    full.keys.clear();
+                    full.states.clear();
+                    if reads_keys {
+                        full.keys.reserve(len)?;
+                    }
+                    if reads_calls {
+                        full.states.reserve(len)?;
+                    }
+                    for &rank in &locators[pos..pos + len] {
+                        let (k, s) = in_place.locate(rank as usize).ok_or_else(|| {
+                            KernelError::invalid("in-place two-stage group rank out of bounds")
+                        })?;
+                        if reads_keys {
+                            full.keys.push(k)?;
+                        }
+                        if reads_calls {
+                            full.states.push(s)?;
+                        }
+                    }
+                    full.reset_chunk();
+                    // SAFETY: addresses live in `in_place` for this call.
+                    let cols = unsafe {
+                        full.write_own_addrs(
+                            spec,
+                            &self.plan,
+                            None,
+                            len,
+                            true,
+                            &self.column_dictionaries,
+                        )?
+                    };
+                    let outcome = unsafe { self.push_topn_chunk(slot, cols, len, failure) }?;
+                    full.clear_chunk();
+                    if let Some(step) = outcome {
+                        return Ok(step);
+                    }
+                    pos += len;
+                }
+                return Ok(ConsumeStep::Done);
+            }
+
+            let mut offset = 0usize;
+            let mut cursor = None;
+            while offset < total {
+                let len = self.chunk_rows.min(total - offset);
+                let collected = in_place.collect_range_cursor(
+                    offset,
+                    len,
+                    reads_keys,
+                    reads_calls,
+                    &mut cursor,
+                    &mut full.keys,
+                    &mut full.states,
+                )?;
+                debug_assert_eq!(collected, len);
+                full.reset_chunk();
+                // SAFETY: addresses live in `in_place` for this call.
+                let cols = unsafe {
+                    full.write_own_addrs(
+                        spec,
+                        &self.plan,
+                        None,
+                        len,
+                        true,
+                        &self.column_dictionaries,
+                    )?
+                };
+                // SAFETY: `cols` stay live until `clear_chunk`.
+                let outcome = unsafe { self.push_topn_chunk(slot, cols, len, failure) }?;
+                full.clear_chunk();
+                if let Some(step) = outcome {
+                    return Ok(step);
+                }
+                offset += len;
+            }
+            Ok(ConsumeStep::Done)
+        })();
+        let is_dropping_state = matches!(res, Ok(ConsumeStep::CellFailed) | Err(_));
+        if let Some(f) = full_opt.as_mut() {
+            f.reset_chunk();
+        }
+        if let Some(k) = keys_opt.as_mut() {
+            k.reset_chunk();
+        }
+        if let Some(l) = locators_opt.as_mut() {
+            l.clear();
+        }
+        if let Ok(mut worker) = self.workers[slot].lock() {
+            if worker.full.is_none() {
+                worker.full = full_opt;
+            }
+            if worker.keys.is_none() {
+                worker.keys = keys_opt;
+            }
+            if !is_dropping_state && worker.local_order.is_none() {
+                worker.local_order = local_order_opt;
+            }
+            if !is_dropping_state && worker.direct_heap.is_none() {
+                worker.direct_heap = heap_opt;
+            }
+            if worker.locators.is_none() {
+                worker.locators = locators_opt;
+            }
+        }
+        res
+    }
+
+    /// Streams a G-1/G-3 in-place compact argument-row partition directly into `self.order_by`,
+    /// using zero-singleton-materialization Top-K pruning on `ORDER BY COUNT(*) [ASC|DESC] LIMIT K`
+    /// and two-stage key-only pruning when [`Self::should_two_stage`] applies.
+    ///
+    /// # Safety
+    /// `in_place` belongs to `spec` and `arg_row` and stays live for this call, along with any
+    /// registered dictionaries.
+    unsafe fn consume_inplace_arg(
+        &self,
+        spec: &GroupSpec,
+        arg_row: &ArgRowSpec,
+        in_place: &InPlaceArgGroups,
+        worker_id: usize,
+        failure: &Mutex<CellErrors>,
+    ) -> KernelResult<ConsumeStep> {
+        const TAG_SHIFT: u32 = 62;
+        const TAG_STATE: u64 = 0 << TAG_SHIFT;
+        const TAG_DUP: u64 = 1 << TAG_SHIFT;
+        const TAG_SINGLETON: u64 = 2 << TAG_SHIFT;
+        const PAYLOAD_MASK: u64 = (1u64 << TAG_SHIFT) - 1;
+
+        if self.is_parked {
+            return Err(KernelError::invalid(
+                "fused Top-N must be renewed with fresh order spec before reuse",
+            ));
+        }
+        let total = in_place.len();
+        if self.order_by.is_limit_zero() || total == 0 {
+            return Ok(ConsumeStep::Done);
+        }
+        let allocator = self.workers.allocator();
+        let slot = worker_id % self.workers.len();
+        let (
+            mut full_opt,
+            mut keys_opt,
+            mut local_order_opt,
+            mut heap_opt,
+            mut locators_opt,
+            mut work_opt,
+            mut sing_ids_opt,
+        ) = {
+            let mut worker = lock(&self.workers[slot])?;
+            (
+                worker.full.take(),
+                worker.keys.take(),
+                worker.local_order.take(),
+                worker.direct_heap.take(),
+                worker.locators.take(),
+                worker.arg_work.take(),
+                worker.singleton_ids.take(),
+            )
+        };
+        let res = (|| -> KernelResult<ConsumeStep> {
+            let full = match full_opt.as_deref_mut() {
+                Some(r) => r,
+                None => full_opt.insert(Box::try_new_in(
+                    ChunkReader::new(spec, &self.plan, allocator)?,
+                    allocator.clone(),
+                )?),
+            };
+            let reads_keys = spec.keys.is_some() && !full.columns.has_no_keys();
+            let reads_calls = !full.columns.has_no_calls();
+            let is_full_direct = reads_calls && full.columns.has_direct_singletons(spec);
+            let arg_key_layout = if in_place.is_hashless_pair() {
+                arg_row.compact_key_layout.as_ref()
+            } else {
+                None
+            };
+
+            if let Some(direct) = self
+                .direct_count
+                .filter(|d| spec.is_unfiltered_count_star_at(d.state_offset))
+            {
+                let limit = self.limit.rows as usize;
+                let heap = match heap_opt.as_deref_mut() {
+                    Some(h) => {
+                        if h.limit != limit || h.is_desc != direct.is_desc {
+                            h.reset(limit, direct.is_desc)?;
+                        }
+                        h
+                    }
+                    None => heap_opt.insert(Box::try_new_in(
+                        DirectI64Heap::new(limit, direct.is_desc, allocator)?,
+                        allocator.clone(),
+                    )?),
+                };
+                // 1) Scan live early state rows.
+                let state_live = in_place.state_live_count();
+                let mut soff = 0usize;
+                let mut scursor = None;
+                while soff < state_live {
+                    let count = in_place.collect_state_range_cursor(
+                        soff,
+                        BATCH_ROWS,
+                        false,
+                        true,
+                        &mut scursor,
+                        &mut full.keys,
+                        &mut full.states,
+                    )?;
+                    for (i, &state_addr) in full.states.iter().take(count).enumerate() {
+                        // SAFETY: `direct.state_offset` holds an `i64` COUNT(*) state.
+                        let val = unsafe {
+                            ((state_addr + direct.state_offset) as *const i64).read_unaligned()
+                        };
+                        heap.push_candidate(val, TAG_STATE | ((soff + i) as u64))?;
+                    }
+                    soff += count;
+                }
+                if direct.is_desc {
+                    // 2) DESC: scan all duplicate groups (`count >= 2`) first.
+                    for dup_idx in 0..in_place.dup_count() {
+                        let state_addr = in_place.dup_state_addr(dup_idx);
+                        // SAFETY: `direct.state_offset` holds an `i64` COUNT(*) state.
+                        let val = unsafe {
+                            ((state_addr + direct.state_offset) as *const i64).read_unaligned()
+                        };
+                        heap.push_candidate(val, TAG_DUP | (dup_idx as u64))?;
+                    }
+                    // 3) DESC: only touch at most `limit - heap.entries.len()` singletons (count == 1).
+                    let need = limit.saturating_sub(heap.entries.len());
+                    if need > 0 {
+                        let ids =
+                            sing_ids_opt.get_or_insert_with(|| AcVec::new_in(allocator.clone()));
+                        in_place.collect_first_singleton_arg_ids(need, ids)?;
+                        for &arg_id in ids.iter() {
+                            heap.push_candidate(1, TAG_SINGLETON | (arg_id as u64))?;
+                        }
+                    }
+                } else {
+                    // 2) ASC: singletons have minimum possible count == 1; probe up to `limit` first.
+                    if heap.entries.len() < limit || heap.entries[0].val > 1 {
+                        let ids =
+                            sing_ids_opt.get_or_insert_with(|| AcVec::new_in(allocator.clone()));
+                        in_place.collect_first_singleton_arg_ids(limit, ids)?;
+                        for &arg_id in ids.iter() {
+                            heap.push_candidate(1, TAG_SINGLETON | (arg_id as u64))?;
+                        }
+                    }
+                    // 3) ASC: skip all `dup_states` (`count >= 2`) if heap is already full of `1`s.
+                    if heap.entries.len() < limit || heap.entries[0].val > 2 {
+                        for dup_idx in 0..in_place.dup_count() {
+                            let state_addr = in_place.dup_state_addr(dup_idx);
+                            // SAFETY: `direct.state_offset` holds an `i64` COUNT(*) state.
+                            let val = unsafe {
+                                ((state_addr + direct.state_offset) as *const i64).read_unaligned()
+                            };
+                            heap.push_candidate(val, TAG_DUP | (dup_idx as u64))?;
+                        }
+                    }
+                }
+
+                let locators = locators_opt.get_or_insert_with(|| AcVec::new_in(allocator.clone()));
+                heap.drain_new(locators)?;
+                if locators.is_empty() {
+                    return Ok(ConsumeStep::Done);
+                }
+                // `locators` is sorted ascending: `TAG_STATE` first, then `TAG_DUP`, then `TAG_SINGLETON`.
+                let state_end = locators.partition_point(|&id| (id >> TAG_SHIFT) == 0);
+                // Materialize surviving state-row winners with `&key.layout`.
+                let mut pos = 0usize;
+                while pos < state_end {
+                    let len = BATCH_ROWS.min(state_end - pos);
+                    full.keys.clear();
+                    full.states.clear();
+                    if reads_keys {
+                        full.keys.reserve(len)?;
+                    }
+                    if reads_calls {
+                        full.states.reserve(len)?;
+                    }
+                    for &id in &locators[pos..pos + len] {
+                        let rank = (id & PAYLOAD_MASK) as usize;
+                        let (k, s) = in_place.locate_state_group(rank).ok_or_else(|| {
+                            KernelError::invalid("in-place arg state rank out of bounds")
+                        })?;
+                        if reads_keys {
+                            full.keys.push(k)?;
+                        }
+                        if reads_calls {
+                            full.states.push(s)?;
+                        }
+                    }
+                    full.reset_chunk();
+                    // SAFETY: `in_place` stays live for this call.
+                    let cols = unsafe {
+                        full.write_own_addrs(
+                            spec,
+                            &self.plan,
+                            None,
+                            len,
+                            true,
+                            &self.column_dictionaries,
+                        )?
+                    };
+                    let outcome = unsafe { self.push_topn_chunk(slot, cols, len, failure) }?;
+                    full.clear_chunk();
+                    if let Some(step) = outcome {
+                        return Ok(step);
+                    }
+                    pos += len;
+                }
+                // Materialize surviving dup + singleton arg-row winners with `arg_key_layout`.
+                let arg_total_kept = locators.len() - state_end;
+                let mut apos = 0usize;
+                while apos < arg_total_kept {
+                    let len = BATCH_ROWS.min(arg_total_kept - apos);
+                    full.keys.clear();
+                    full.states.clear();
+                    let need_arg_addrs = reads_keys || is_full_direct;
+                    if need_arg_addrs {
+                        full.keys.reserve(len)?;
+                    }
+                    if reads_calls {
+                        full.states.reserve(len)?;
+                    }
+                    if let Some(work) = work_opt.as_deref_mut() {
+                        work.singleton_slots.clear();
+                    }
+                    let mut batch_dups = 0usize;
+                    for (batch_i, &id) in locators[state_end + apos..state_end + apos + len]
+                        .iter()
+                        .enumerate()
+                    {
+                        let tag = id >> TAG_SHIFT;
+                        let payload = (id & PAYLOAD_MASK) as usize;
+                        if tag == 1 {
+                            let (k, s) = in_place.dup_key_and_state(payload);
+                            if need_arg_addrs {
+                                full.keys.push(k)?;
+                            }
+                            if reads_calls {
+                                full.states.push(s)?;
+                                batch_dups += 1;
+                            }
+                        } else {
+                            let arg_addr = in_place.arg_row_addr(payload);
+                            if need_arg_addrs {
+                                full.keys.push(arg_addr)?;
+                            }
+                            if reads_calls {
+                                if is_full_direct {
+                                    full.states.push(0)?;
+                                } else {
+                                    let work = match work_opt.as_deref_mut() {
+                                        Some(w) => w,
+                                        None => work_opt.insert(Box::try_new_in(
+                                            ArgGatherWork::new(spec, arg_row, allocator)?,
+                                            allocator.clone(),
+                                        )?),
+                                    };
+                                    work.singleton_slots.push((batch_i, arg_addr))?;
+                                    full.states.push(0)?;
+                                }
+                            }
+                        }
+                    }
+                    full.reset_chunk();
+                    let cols = if is_full_direct {
+                        // SAFETY: `in_place` stays live for this call.
+                        unsafe {
+                            full.write_own_arg_direct(
+                                spec,
+                                arg_row,
+                                &self.plan,
+                                arg_key_layout,
+                                batch_dups,
+                                reads_keys,
+                                len,
+                                true,
+                                &self.column_dictionaries,
+                            )?
+                        }
+                    } else {
+                        if reads_calls {
+                            if let Some(work) = work_opt.as_deref_mut() {
+                                if !work.singleton_slots.is_empty() {
+                                    // SAFETY: every queued `arg_addr` lives in `in_place`.
+                                    unsafe {
+                                        work.materialize_singletons(
+                                            spec,
+                                            arg_row,
+                                            self.tier,
+                                            &mut full.states,
+                                        )?;
+                                    }
+                                }
+                            }
+                        }
+                        // SAFETY: `in_place` and `work.singleton_states` stay live for this call.
+                        unsafe {
+                            full.write_own_addrs(
+                                spec,
+                                &self.plan,
+                                arg_key_layout,
+                                len,
+                                true,
+                                &self.column_dictionaries,
+                            )?
+                        }
+                    };
+                    let outcome = unsafe { self.push_topn_chunk(slot, cols, len, failure) }?;
+                    full.clear_chunk();
+                    if let Some(step) = outcome {
+                        return Ok(step);
+                    }
+                    apos += len;
+                }
+                return Ok(ConsumeStep::Done);
+            }
+
+            if self.should_two_stage(total) {
+                let local_spec = self.local_order_spec(total);
+                let local_order = match local_order_opt.as_deref_mut() {
+                    Some(local) => {
+                        // SAFETY: `self.key_dictionaries` stay live until execution completes or parks.
+                        unsafe { local.renew(&local_spec) }?;
+                        local
+                    }
+                    None => {
+                        // SAFETY: `self.key_dictionaries` stay live until execution completes or parks.
+                        let local = unsafe { OrderBy::new(&local_spec, allocator) }?;
+                        local_order_opt.insert(Box::try_new_in(local, allocator.clone())?)
+                    }
+                };
+                let keys_reader = match keys_opt.as_deref_mut() {
+                    Some(r) => r,
+                    None => keys_opt.insert(Box::try_new_in(
+                        ChunkReader::new(spec, &self.key_plan, allocator)?,
+                        allocator.clone(),
+                    )?),
+                };
+                let k_reads_keys = spec.keys.is_some() && !keys_reader.columns.has_no_keys();
+                let k_reads_calls = !keys_reader.columns.has_no_calls();
+                let is_key_direct =
+                    k_reads_calls && keys_reader.columns.has_direct_singletons(spec);
+                let state_live = in_place.state_live_count();
+                let mut done_early = false;
+                let mut soff = 0usize;
+                let mut scursor = None;
+                while soff < state_live {
+                    let len = self.chunk_rows.min(state_live - soff);
+                    let collected = in_place.collect_state_range_cursor(
+                        soff,
+                        len,
+                        k_reads_keys,
+                        k_reads_calls,
+                        &mut scursor,
+                        &mut keys_reader.keys,
+                        &mut keys_reader.states,
+                    )?;
+                    debug_assert_eq!(collected, len);
+                    keys_reader.reset_chunk();
+                    // SAFETY: `in_place` stays live for this call.
+                    let cols = unsafe {
+                        keys_reader.write_own_addrs(
+                            spec,
+                            &self.key_plan,
+                            None,
+                            len,
+                            true,
+                            &self.column_dictionaries,
+                        )?
+                    };
+                    let batch = order_by::Batch {
+                        columns: cols,
+                        rows: len,
+                        ids: Some(&COUNTING_IDS),
+                        id_base: soff as u64,
+                    };
+                    // SAFETY: `local_order` is exclusively owned here; `cols` stay live until `clear_chunk`.
+                    let progress = unsafe { local_order.push(0, 0, &batch) }?;
+                    match progress {
+                        Progress::NeedsInput => keys_reader.clear_chunk(),
+                        Progress::DoneEarly => {
+                            keys_reader.clear_chunk();
+                            done_early = true;
+                            break;
+                        }
+                        Progress::Failed => {
+                            // SAFETY: `local_order` is exclusively owned here.
+                            let err = unsafe { local_order.failure(0)? };
+                            keys_reader.clear_chunk();
+                            if let Some(error) = err {
+                                record_fused_failure(failure, error)?;
+                                return Ok(ConsumeStep::CellFailed);
+                            }
+                            return Err(KernelError::invalid(
+                                "fused Top-N key prune push failed without cell error",
+                            ));
+                        }
+                        _ => {
+                            keys_reader.clear_chunk();
+                            return Err(KernelError::invalid(
+                                "unexpected progress from fused Top-N key prune push",
+                            ));
+                        }
+                    }
+                    soff += len;
+                }
+                if !done_early {
+                    let arg_live = in_place.arg_live_count();
+                    let mut empty_slots = AcVec::new_in(allocator.clone());
+                    let mut aoff = 0usize;
+                    let mut acursor = None;
+                    while aoff < arg_live {
+                        let len = self.chunk_rows.min(arg_live - aoff);
+                        let cols = if is_key_direct {
+                            let (collected, batch_dups) = in_place.collect_arg_range_cursor(
+                                aoff,
+                                len,
+                                true,
+                                true,
+                                false,
+                                &mut acursor,
+                                &mut keys_reader.keys,
+                                &mut keys_reader.states,
+                                &mut empty_slots,
+                            )?;
+                            debug_assert_eq!(collected, len);
+                            keys_reader.reset_chunk();
+                            // SAFETY: `in_place` stays live for this call.
+                            unsafe {
+                                keys_reader.write_own_arg_direct(
+                                    spec,
+                                    arg_row,
+                                    &self.key_plan,
+                                    arg_key_layout,
+                                    batch_dups,
+                                    k_reads_keys,
+                                    len,
+                                    true,
+                                    &self.column_dictionaries,
+                                )?
+                            }
+                        } else if k_reads_calls && !spec.aggregations.is_empty() {
+                            let work = match work_opt.as_deref_mut() {
+                                Some(w) => w,
+                                None => work_opt.insert(Box::try_new_in(
+                                    ArgGatherWork::new(spec, arg_row, allocator)?,
+                                    allocator.clone(),
+                                )?),
+                            };
+                            let (collected, _) = in_place.collect_arg_range_cursor(
+                                aoff,
+                                len,
+                                k_reads_keys,
+                                true,
+                                true,
+                                &mut acursor,
+                                &mut keys_reader.keys,
+                                &mut keys_reader.states,
+                                &mut work.singleton_slots,
+                            )?;
+                            debug_assert_eq!(collected, len);
+                            // SAFETY: `in_place` stays live for this call.
+                            unsafe {
+                                work.materialize_singletons(
+                                    spec,
+                                    arg_row,
+                                    self.tier,
+                                    &mut keys_reader.states,
+                                )?;
+                            }
+                            keys_reader.reset_chunk();
+                            // SAFETY: `in_place` and `work.singleton_states` stay live.
+                            unsafe {
+                                keys_reader.write_own_addrs(
+                                    spec,
+                                    &self.key_plan,
+                                    arg_key_layout,
+                                    len,
+                                    true,
+                                    &self.column_dictionaries,
+                                )?
+                            }
+                        } else {
+                            let (collected, _) = in_place.collect_arg_range_cursor(
+                                aoff,
+                                len,
+                                k_reads_keys,
+                                false,
+                                false,
+                                &mut acursor,
+                                &mut keys_reader.keys,
+                                &mut keys_reader.states,
+                                &mut empty_slots,
+                            )?;
+                            debug_assert_eq!(collected, len);
+                            keys_reader.reset_chunk();
+                            // SAFETY: `in_place` stays live for this call.
+                            unsafe {
+                                keys_reader.write_own_addrs(
+                                    spec,
+                                    &self.key_plan,
+                                    arg_key_layout,
+                                    len,
+                                    true,
+                                    &self.column_dictionaries,
+                                )?
+                            }
+                        };
+                        let batch = order_by::Batch {
+                            columns: cols,
+                            rows: len,
+                            ids: Some(&COUNTING_IDS),
+                            id_base: (state_live + aoff) as u64,
+                        };
+                        // SAFETY: `local_order` is exclusively owned here; `cols` live until `clear_chunk`.
+                        let progress = unsafe { local_order.push(0, 0, &batch) }?;
+                        match progress {
+                            Progress::NeedsInput => keys_reader.clear_chunk(),
+                            Progress::DoneEarly => {
+                                keys_reader.clear_chunk();
+                                break;
+                            }
+                            Progress::Failed => {
+                                // SAFETY: `local_order` is exclusively owned here.
+                                let err = unsafe { local_order.failure(0)? };
+                                keys_reader.clear_chunk();
+                                if let Some(error) = err {
+                                    record_fused_failure(failure, error)?;
+                                    return Ok(ConsumeStep::CellFailed);
+                                }
+                                return Err(KernelError::invalid(
+                                    "fused Top-N key prune push failed without cell error",
+                                ));
+                            }
+                            _ => {
+                                keys_reader.clear_chunk();
+                                return Err(KernelError::invalid(
+                                    "unexpected progress from fused Top-N key prune push",
+                                ));
+                            }
+                        }
+                        aoff += len;
+                    }
+                }
+                // SAFETY: `local_order` is exclusively owned here and dictionaries stay live.
+                unsafe {
+                    local_order.finish(0)?;
+                    loop {
+                        let parts = local_order.next_round(&self.key_dictionaries)?;
+                        if parts == 0 {
+                            break;
+                        }
+                        for p in 0..parts {
+                            local_order.merge(p)?;
+                        }
+                    }
+                }
+                let kept = local_order.rows();
+                let locators = locators_opt.get_or_insert_with(|| AcVec::new_in(allocator.clone()));
+                locators.resize(kept, 0)?;
+                if kept > 0 {
+                    local_order.read_locators(0, &mut locators[..kept])?;
+                    locators[..kept].sort_unstable();
+                }
+                let state_end = locators[..kept].partition_point(|&r| (r as usize) < state_live);
+                let mut pos = 0usize;
+                while pos < state_end {
+                    let len = BATCH_ROWS.min(state_end - pos);
+                    full.keys.clear();
+                    full.states.clear();
+                    if reads_keys {
+                        full.keys.reserve(len)?;
+                    }
+                    if reads_calls {
+                        full.states.reserve(len)?;
+                    }
+                    for &rank in &locators[pos..pos + len] {
+                        let (k, s) =
+                            in_place.locate_state_group(rank as usize).ok_or_else(|| {
+                                KernelError::invalid("in-place two-stage state rank out of bounds")
+                            })?;
+                        if reads_keys {
+                            full.keys.push(k)?;
+                        }
+                        if reads_calls {
+                            full.states.push(s)?;
+                        }
+                    }
+                    full.reset_chunk();
+                    // SAFETY: `in_place` stays live for this call.
+                    let cols = unsafe {
+                        full.write_own_addrs(
+                            spec,
+                            &self.plan,
+                            None,
+                            len,
+                            true,
+                            &self.column_dictionaries,
+                        )?
+                    };
+                    let outcome = unsafe { self.push_topn_chunk(slot, cols, len, failure) }?;
+                    full.clear_chunk();
+                    if let Some(step) = outcome {
+                        return Ok(step);
+                    }
+                    pos += len;
+                }
+                let arg_kept = kept - state_end;
+                let mut apos = 0usize;
+                while apos < arg_kept {
+                    let len = BATCH_ROWS.min(arg_kept - apos);
+                    full.keys.clear();
+                    full.states.clear();
+                    let need_arg_addrs = reads_keys || is_full_direct;
+                    if need_arg_addrs {
+                        full.keys.reserve(len)?;
+                    }
+                    if reads_calls {
+                        full.states.reserve(len)?;
+                    }
+                    if let Some(work) = work_opt.as_deref_mut() {
+                        work.singleton_slots.clear();
+                    }
+                    let mut batch_dups = 0usize;
+                    for (batch_i, &rank) in locators[state_end + apos..state_end + apos + len]
+                        .iter()
+                        .enumerate()
+                    {
+                        match in_place.locate_group(rank as usize).ok_or_else(|| {
+                            KernelError::invalid("in-place two-stage arg rank out of bounds")
+                        })? {
+                            ArgGroupLocation::DupArg { arg_addr, state_addr } => {
+                                if need_arg_addrs {
+                                    full.keys.push(arg_addr)?;
+                                }
+                                if reads_calls {
+                                    full.states.push(state_addr)?;
+                                    batch_dups += 1;
+                                }
+                            }
+                            ArgGroupLocation::SingletonArg { arg_addr } => {
+                                if need_arg_addrs {
+                                    full.keys.push(arg_addr)?;
+                                }
+                                if reads_calls {
+                                    if is_full_direct {
+                                        full.states.push(0)?;
+                                    } else {
+                                        let work = match work_opt.as_deref_mut() {
+                                            Some(w) => w,
+                                            None => work_opt.insert(Box::try_new_in(
+                                                ArgGatherWork::new(spec, arg_row, allocator)?,
+                                                allocator.clone(),
+                                            )?),
+                                        };
+                                        work.singleton_slots.push((batch_i, arg_addr))?;
+                                        full.states.push(0)?;
+                                    }
+                                }
+                            }
+                            ArgGroupLocation::State { .. } => {
+                                return Err(KernelError::invalid(
+                                    "unexpected state group in arg locator slice",
+                                ));
+                            }
+                        }
+                    }
+                    full.reset_chunk();
+                    let cols = if is_full_direct {
+                        // SAFETY: `in_place` stays live for this call.
+                        unsafe {
+                            full.write_own_arg_direct(
+                                spec,
+                                arg_row,
+                                &self.plan,
+                                arg_key_layout,
+                                batch_dups,
+                                reads_keys,
+                                len,
+                                true,
+                                &self.column_dictionaries,
+                            )?
+                        }
+                    } else {
+                        if reads_calls {
+                            if let Some(work) = work_opt.as_deref_mut() {
+                                if !work.singleton_slots.is_empty() {
+                                    // SAFETY: every queued `arg_addr` lives in `in_place`.
+                                    unsafe {
+                                        work.materialize_singletons(
+                                            spec,
+                                            arg_row,
+                                            self.tier,
+                                            &mut full.states,
+                                        )?;
+                                    }
+                                }
+                            }
+                        }
+                        // SAFETY: `in_place` and `work.singleton_states` stay live.
+                        unsafe {
+                            full.write_own_addrs(
+                                spec,
+                                &self.plan,
+                                arg_key_layout,
+                                len,
+                                true,
+                                &self.column_dictionaries,
+                            )?
+                        }
+                    };
+                    let outcome = unsafe { self.push_topn_chunk(slot, cols, len, failure) }?;
+                    full.clear_chunk();
+                    if let Some(step) = outcome {
+                        return Ok(step);
+                    }
+                    apos += len;
+                }
+                return Ok(ConsumeStep::Done);
+            }
+
+            // General streaming path (non-COUNT(*)-TopK, non-two-stage): stream state_live, then arg_live.
+            let state_live = in_place.state_live_count();
+            let mut soff = 0usize;
+            let mut scursor = None;
+            while soff < state_live {
+                let len = self.chunk_rows.min(state_live - soff);
+                let collected = in_place.collect_state_range_cursor(
+                    soff,
+                    len,
+                    reads_keys,
+                    reads_calls,
+                    &mut scursor,
+                    &mut full.keys,
+                    &mut full.states,
+                )?;
+                debug_assert_eq!(collected, len);
+                full.reset_chunk();
+                // SAFETY: `in_place` stays live for this call.
+                let cols = unsafe {
+                    full.write_own_addrs(
+                        spec,
+                        &self.plan,
+                        None,
+                        len,
+                        true,
+                        &self.column_dictionaries,
+                    )?
+                };
+                let outcome = unsafe { self.push_topn_chunk(slot, cols, len, failure) }?;
+                full.clear_chunk();
+                if let Some(step) = outcome {
+                    return Ok(step);
+                }
+                soff += len;
+            }
+            let arg_live = in_place.arg_live_count();
+            let mut empty_slots = AcVec::new_in(allocator.clone());
+            let mut aoff = 0usize;
+            let mut acursor = None;
+            while aoff < arg_live {
+                let len = self.chunk_rows.min(arg_live - aoff);
+                let cols = if is_full_direct {
+                    let (collected, batch_dups) = in_place.collect_arg_range_cursor(
+                        aoff,
+                        len,
+                        true,
+                        true,
+                        false,
+                        &mut acursor,
+                        &mut full.keys,
+                        &mut full.states,
+                        &mut empty_slots,
+                    )?;
+                    debug_assert_eq!(collected, len);
+                    full.reset_chunk();
+                    // SAFETY: `in_place` stays live for this call.
+                    unsafe {
+                        full.write_own_arg_direct(
+                            spec,
+                            arg_row,
+                            &self.plan,
+                            arg_key_layout,
+                            batch_dups,
+                            reads_keys,
+                            len,
+                            true,
+                            &self.column_dictionaries,
+                        )?
+                    }
+                } else if reads_calls && !spec.aggregations.is_empty() {
+                    let work = match work_opt.as_deref_mut() {
+                        Some(w) => w,
+                        None => work_opt.insert(Box::try_new_in(
+                            ArgGatherWork::new(spec, arg_row, allocator)?,
+                            allocator.clone(),
+                        )?),
+                    };
+                    let (collected, _) = in_place.collect_arg_range_cursor(
+                        aoff,
+                        len,
+                        reads_keys,
+                        true,
+                        true,
+                        &mut acursor,
+                        &mut full.keys,
+                        &mut full.states,
+                        &mut work.singleton_slots,
+                    )?;
+                    debug_assert_eq!(collected, len);
+                    // SAFETY: `in_place` stays live for this call.
+                    unsafe {
+                        work.materialize_singletons(spec, arg_row, self.tier, &mut full.states)?;
+                    }
+                    full.reset_chunk();
+                    // SAFETY: `in_place` and `work.singleton_states` stay live for this call.
+                    unsafe {
+                        full.write_own_addrs(
+                            spec,
+                            &self.plan,
+                            arg_key_layout,
+                            len,
+                            true,
+                            &self.column_dictionaries,
+                        )?
+                    }
+                } else {
+                    let (collected, _) = in_place.collect_arg_range_cursor(
+                        aoff,
+                        len,
+                        reads_keys,
+                        false,
+                        false,
+                        &mut acursor,
+                        &mut full.keys,
+                        &mut full.states,
+                        &mut empty_slots,
+                    )?;
+                    debug_assert_eq!(collected, len);
+                    full.reset_chunk();
+                    // SAFETY: `in_place` stays live for this call.
+                    unsafe {
+                        full.write_own_addrs(
+                            spec,
+                            &self.plan,
+                            arg_key_layout,
+                            len,
+                            true,
+                            &self.column_dictionaries,
+                        )?
+                    }
+                };
+                let outcome = unsafe { self.push_topn_chunk(slot, cols, len, failure) }?;
+                full.clear_chunk();
+                if let Some(step) = outcome {
+                    return Ok(step);
+                }
+                aoff += len;
+            }
+            Ok(ConsumeStep::Done)
+        })();
+        let is_dropping_state = matches!(res, Ok(ConsumeStep::CellFailed) | Err(_));
+        if let Some(f) = full_opt.as_mut() {
+            f.reset_chunk();
+        }
+        if let Some(k) = keys_opt.as_mut() {
+            k.reset_chunk();
+        }
+        if let Some(l) = locators_opt.as_mut() {
+            l.clear();
+        }
+        if let Some(ids) = sing_ids_opt.as_mut() {
+            ids.clear();
+        }
+        if let Ok(mut worker) = self.workers[slot].lock() {
+            if worker.full.is_none() {
+                worker.full = full_opt;
+            }
+            if worker.keys.is_none() {
+                worker.keys = keys_opt;
+            }
+            if !is_dropping_state && worker.local_order.is_none() {
+                worker.local_order = local_order_opt;
+            }
+            if !is_dropping_state && worker.direct_heap.is_none() {
+                worker.direct_heap = heap_opt;
+            }
+            if worker.locators.is_none() {
+                worker.locators = locators_opt;
+            }
+            if worker.arg_work.is_none() {
+                worker.arg_work = work_opt;
+            }
+            if worker.singleton_ids.is_none() {
+                worker.singleton_ids = sing_ids_opt;
+            }
+        }
+        res
+    }
+
     unsafe fn finish_step(&mut self) -> KernelResult<FinishProgress> {
         if self.is_parked {
             return Err(KernelError::invalid(
@@ -1823,6 +3298,7 @@ impl FusedTopN {
 
 struct OuterWorker {
     chunk: Option<Box<ChunkReader, QdbAllocator>>,
+    arg_work: Option<Box<ArgGatherWork, QdbAllocator>>,
     driver: Option<GroupDriver>,
 }
 
@@ -1907,7 +3383,11 @@ impl FusedOuterAgg {
         col_dicts.extend_from_slice(column_dictionaries)?;
         let mut workers = AcVec::with_capacity_in(worker_count, allocator.clone())?;
         for _ in 0..worker_count {
-            workers.push(Mutex::new(OuterWorker { chunk: None, driver: None }))?;
+            workers.push(Mutex::new(OuterWorker {
+                chunk: None,
+                arg_work: None,
+                driver: None,
+            }))?;
         }
         let reader = Mutex::new(GroupReader::new(Arc::clone(&outer_spec), None, allocator)?);
         Ok(Box::try_new_in(
@@ -1945,8 +3425,15 @@ impl FusedOuterAgg {
                     if let Some(chunk) = worker.chunk.as_mut() {
                         chunk.renew(excess);
                     }
+                    if let Some(work) = worker.arg_work.as_mut() {
+                        work.renew(excess);
+                        if excess.takes(size_of::<ArgGatherWork>()) {
+                            worker.arg_work = None;
+                        }
+                    }
                 } else {
                     worker.chunk = None;
+                    worker.arg_work = None;
                 }
                 if let Some(driver) = worker.driver.as_mut() {
                     driver.renew(&mut self.outer, excess);
@@ -1954,8 +3441,11 @@ impl FusedOuterAgg {
             }
         }
         while self.workers.len() < worker_count {
-            self.workers
-                .push(Mutex::new(OuterWorker { chunk: None, driver: None }))?;
+            self.workers.push(Mutex::new(OuterWorker {
+                chunk: None,
+                arg_work: None,
+                driver: None,
+            }))?;
         }
         self.workers.truncate(worker_count);
         if let Ok(reader) = self.reader.get_mut() {
@@ -1979,8 +3469,15 @@ impl FusedOuterAgg {
                             worker.chunk = None;
                         }
                     }
+                    if let Some(work) = worker.arg_work.as_mut() {
+                        work.renew(excess);
+                        if excess.takes(size_of::<ArgGatherWork>()) {
+                            worker.arg_work = None;
+                        }
+                    }
                 } else {
                     worker.chunk = None;
+                    worker.arg_work = None;
                 }
                 if let Some(driver) = worker.driver.as_mut() {
                     driver.renew(&mut self.outer, excess);
@@ -2122,6 +3619,315 @@ impl FusedOuterAgg {
         Ok(ConsumeStep::Done)
     }
 
+    unsafe fn push_outer_chunk(
+        &self,
+        slot: usize,
+        cols: &[ColumnDesc],
+        rows: usize,
+        failure: &Mutex<CellErrors>,
+    ) -> KernelResult<Option<ConsumeStep>> {
+        let allocator = self.workers.allocator();
+        let input = GroupInput {
+            columns: cols,
+            rows,
+            tokens: Tokens::From(0),
+            lasting: &[],
+        };
+        let mut worker = lock(&self.workers[slot])?;
+        let driver = match worker.driver.as_mut() {
+            Some(driver) => driver,
+            None => worker
+                .driver
+                .insert(GroupDriver::new(Arc::clone(&self.outer_spec), allocator)?),
+        };
+        // SAFETY: `cols` stay live for the call and `lasting` is empty.
+        let progress = unsafe { driver.push(&self.outer, &input) }?;
+        match progress {
+            Progress::NeedsInput => Ok(None),
+            Progress::Failed => {
+                if let Some(error) = driver.failure() {
+                    record_fused_failure(failure, error)?;
+                    Ok(Some(ConsumeStep::CellFailed))
+                } else {
+                    Err(KernelError::invalid(
+                        "fused outer aggregate push failed without cell error",
+                    ))
+                }
+            }
+            _ => Err(KernelError::invalid(
+                "unexpected progress from fused outer aggregate push",
+            )),
+        }
+    }
+
+    unsafe fn consume_inplace_state(
+        &self,
+        spec: &GroupSpec,
+        in_place: &InPlaceStateGroups,
+        worker_id: usize,
+        failure: &Mutex<CellErrors>,
+    ) -> KernelResult<ConsumeStep> {
+        if self.is_parked {
+            return Err(KernelError::invalid(
+                "fused outer aggregate must be renewed before reuse",
+            ));
+        }
+        let total = in_place.len();
+        if total == 0 {
+            return Ok(ConsumeStep::Done);
+        }
+        let allocator = self.workers.allocator();
+        let slot = worker_id % self.workers.len();
+        let mut chunk_opt = lock(&self.workers[slot])?.chunk.take();
+        let res = (|| -> KernelResult<ConsumeStep> {
+            let chunk = match chunk_opt.as_deref_mut() {
+                Some(c) => c,
+                None => chunk_opt.insert(Box::try_new_in(
+                    ChunkReader::new(spec, &self.plan, allocator)?,
+                    allocator.clone(),
+                )?),
+            };
+            let reads_keys = spec.keys.is_some() && !chunk.columns.has_no_keys();
+            let reads_calls = !chunk.columns.has_no_calls();
+            let mut offset = 0usize;
+            let mut cursor = None;
+            while offset < total {
+                let len = BATCH_ROWS.min(total - offset);
+                let collected = in_place.collect_range_cursor(
+                    offset,
+                    len,
+                    reads_keys,
+                    reads_calls,
+                    &mut cursor,
+                    &mut chunk.keys,
+                    &mut chunk.states,
+                )?;
+                debug_assert_eq!(collected, len);
+                chunk.reset_chunk();
+                // SAFETY: `in_place` stays live for this call.
+                let cols = unsafe {
+                    chunk.write_own_addrs(
+                        spec,
+                        &self.plan,
+                        None,
+                        len,
+                        true,
+                        &self.column_dictionaries,
+                    )?
+                };
+                let outcome = unsafe { self.push_outer_chunk(slot, cols, len, failure) }?;
+                chunk.clear_chunk();
+                if let Some(step) = outcome {
+                    return Ok(step);
+                }
+                offset += len;
+            }
+            Ok(ConsumeStep::Done)
+        })();
+        if let Some(c) = chunk_opt.as_mut() {
+            c.reset_chunk();
+        }
+        if let Ok(mut worker) = self.workers[slot].lock() {
+            if worker.chunk.is_none() {
+                worker.chunk = chunk_opt;
+            }
+        }
+        res
+    }
+
+    unsafe fn consume_inplace_arg(
+        &self,
+        spec: &GroupSpec,
+        arg_row: &ArgRowSpec,
+        in_place: &InPlaceArgGroups,
+        worker_id: usize,
+        failure: &Mutex<CellErrors>,
+    ) -> KernelResult<ConsumeStep> {
+        if self.is_parked {
+            return Err(KernelError::invalid(
+                "fused outer aggregate must be renewed before reuse",
+            ));
+        }
+        if in_place.len() == 0 {
+            return Ok(ConsumeStep::Done);
+        }
+        let allocator = self.workers.allocator();
+        let tier = Tier::detect();
+        let slot = worker_id % self.workers.len();
+        let (mut chunk_opt, mut work_opt) = {
+            let mut worker = lock(&self.workers[slot])?;
+            (worker.chunk.take(), worker.arg_work.take())
+        };
+        let res = (|| -> KernelResult<ConsumeStep> {
+            let chunk = match chunk_opt.as_deref_mut() {
+                Some(c) => c,
+                None => chunk_opt.insert(Box::try_new_in(
+                    ChunkReader::new(spec, &self.plan, allocator)?,
+                    allocator.clone(),
+                )?),
+            };
+            let reads_keys = spec.keys.is_some() && !chunk.columns.has_no_keys();
+            let reads_calls = !chunk.columns.has_no_calls();
+            let arg_key_layout = if in_place.is_hashless_pair() {
+                arg_row.compact_key_layout.as_ref()
+            } else {
+                None
+            };
+
+            let state_live = in_place.state_live_count();
+            let mut soff = 0usize;
+            let mut scursor = None;
+            while soff < state_live {
+                let len = BATCH_ROWS.min(state_live - soff);
+                let collected = in_place.collect_state_range_cursor(
+                    soff,
+                    len,
+                    reads_keys,
+                    reads_calls,
+                    &mut scursor,
+                    &mut chunk.keys,
+                    &mut chunk.states,
+                )?;
+                debug_assert_eq!(collected, len);
+                chunk.reset_chunk();
+                // SAFETY: `in_place` stays live for this call.
+                let cols = unsafe {
+                    chunk.write_own_addrs(
+                        spec,
+                        &self.plan,
+                        None,
+                        len,
+                        true,
+                        &self.column_dictionaries,
+                    )?
+                };
+                let outcome = unsafe { self.push_outer_chunk(slot, cols, len, failure) }?;
+                chunk.clear_chunk();
+                if let Some(step) = outcome {
+                    return Ok(step);
+                }
+                soff += len;
+            }
+            let arg_live = in_place.arg_live_count();
+            let is_direct = reads_calls && chunk.columns.has_direct_singletons(spec);
+            let mut empty_slots = AcVec::new_in(allocator.clone());
+            let mut aoff = 0usize;
+            let mut acursor = None;
+            while aoff < arg_live {
+                let len = BATCH_ROWS.min(arg_live - aoff);
+                let cols = if is_direct {
+                    let (collected, batch_dups) = in_place.collect_arg_range_cursor(
+                        aoff,
+                        len,
+                        true,
+                        true,
+                        false,
+                        &mut acursor,
+                        &mut chunk.keys,
+                        &mut chunk.states,
+                        &mut empty_slots,
+                    )?;
+                    debug_assert_eq!(collected, len);
+                    chunk.reset_chunk();
+                    // SAFETY: `in_place` stays live for this call.
+                    unsafe {
+                        chunk.write_own_arg_direct(
+                            spec,
+                            arg_row,
+                            &self.plan,
+                            arg_key_layout,
+                            batch_dups,
+                            reads_keys,
+                            len,
+                            true,
+                            &self.column_dictionaries,
+                        )?
+                    }
+                } else if reads_calls && !spec.aggregations.is_empty() {
+                    let work = match work_opt.as_deref_mut() {
+                        Some(w) => w,
+                        None => work_opt.insert(Box::try_new_in(
+                            ArgGatherWork::new(spec, arg_row, allocator)?,
+                            allocator.clone(),
+                        )?),
+                    };
+                    let (collected, _) = in_place.collect_arg_range_cursor(
+                        aoff,
+                        len,
+                        reads_keys,
+                        true,
+                        true,
+                        &mut acursor,
+                        &mut chunk.keys,
+                        &mut chunk.states,
+                        &mut work.singleton_slots,
+                    )?;
+                    debug_assert_eq!(collected, len);
+                    // SAFETY: `in_place` stays live for this call.
+                    unsafe {
+                        work.materialize_singletons(spec, arg_row, tier, &mut chunk.states)?;
+                    }
+                    chunk.reset_chunk();
+                    // SAFETY: `in_place` and `work.singleton_states` stay live for this call.
+                    unsafe {
+                        chunk.write_own_addrs(
+                            spec,
+                            &self.plan,
+                            arg_key_layout,
+                            len,
+                            true,
+                            &self.column_dictionaries,
+                        )?
+                    }
+                } else {
+                    let (collected, _) = in_place.collect_arg_range_cursor(
+                        aoff,
+                        len,
+                        reads_keys,
+                        false,
+                        false,
+                        &mut acursor,
+                        &mut chunk.keys,
+                        &mut chunk.states,
+                        &mut empty_slots,
+                    )?;
+                    debug_assert_eq!(collected, len);
+                    chunk.reset_chunk();
+                    // SAFETY: `in_place` stays live for this call.
+                    unsafe {
+                        chunk.write_own_addrs(
+                            spec,
+                            &self.plan,
+                            arg_key_layout,
+                            len,
+                            true,
+                            &self.column_dictionaries,
+                        )?
+                    }
+                };
+                let outcome = unsafe { self.push_outer_chunk(slot, cols, len, failure) }?;
+                chunk.clear_chunk();
+                if let Some(step) = outcome {
+                    return Ok(step);
+                }
+                aoff += len;
+            }
+            Ok(ConsumeStep::Done)
+        })();
+        if let Some(c) = chunk_opt.as_mut() {
+            c.reset_chunk();
+        }
+        if let Ok(mut worker) = self.workers[slot].lock() {
+            if worker.chunk.is_none() {
+                worker.chunk = chunk_opt;
+            }
+            if worker.arg_work.is_none() {
+                worker.arg_work = work_opt;
+            }
+        }
+        res
+    }
+
     fn finish_step(&mut self) -> KernelResult<FinishProgress> {
         if self.is_parked {
             return Err(KernelError::invalid(
@@ -2137,8 +3943,10 @@ impl FusedOuterAgg {
                     if let Some(chunk) = worker.chunk.as_mut() {
                         chunk.reset_chunk();
                     }
+                    worker.arg_work = None;
                 } else {
                     worker.chunk = None;
+                    worker.arg_work = None;
                 }
                 if let Some(driver) = worker.driver.as_mut() {
                     self.outer.finish(driver)?;

@@ -1891,7 +1891,7 @@ pub(crate) unsafe fn scatter_pair_0(tier: Tier, hashes: &[u64], pairs: &[[u64; 2
 
 /// Fused single-pass scatter for `KeyForm::Hash` pair keys (`[hash: 8B, pair: 16B]`) + 1..=4 dense
 /// fixed-width arg columns packed into bytes `24..32` (32-byte arg row, one `[u64; 4]` store per
-/// row — exact ClickBench Q33 shape).
+/// row).
 ///
 /// # Safety
 /// Every address in `rows` has 32 writable bytes, `hashes.len(), pairs.len() >= rows.len()`,
@@ -2116,6 +2116,181 @@ pub(crate) unsafe fn scatter_pair_packed8(
     }
 
     dispatch(tier, Task { hashes, pairs, args, rows });
+}
+
+/// Fused single-pass scatter for 8-byte `KeyForm::Word32` + 1..=4 dense fixed-width arg columns
+/// packed into bytes `4..8` (G-3 compact narrow-key row, one `u64` store per row).
+///
+/// # Safety
+/// Every address in `rows` has 8 writable bytes, `words.len() >= rows.len()`, `args` has
+/// `1..=4` entries with `shift` relative to offset `4` (`0..32`), and each `args[k].ptr` has at
+/// least `rows.len() * args[k].width` readable bytes disjoint from `rows`.
+pub(crate) unsafe fn scatter_word32_packed4(
+    tier: Tier,
+    words: &[u64],
+    args: &[PackedArg],
+    rows: &[u64],
+) {
+    struct Task<'a> {
+        words: &'a [u64],
+        args: &'a [PackedArg],
+        rows: &'a [u64],
+    }
+
+    impl SimdTask for Task<'_> {
+        type Output = ();
+
+        #[inline(always)]
+        fn run<S: Simd>(self, _simd: S) {
+            let Self { words, args, rows } = self;
+            let n = words.len().min(rows.len());
+            // SAFETY: forwarded from caller.
+            unsafe {
+                for i in 0..n {
+                    let mut p = 0u64;
+                    for &a in args {
+                        p |= load_packed_any(a, i);
+                    }
+                    let w = (*words.get_unchecked(i) as u32 as u64) | (p << 32);
+                    (*rows.get_unchecked(i) as *mut u64).write_unaligned(w);
+                }
+            }
+        }
+    }
+
+    dispatch(tier, Task { words, args, rows });
+}
+
+/// Fused single-pass scatter for 16-byte hashless compact pair rows (`[pair0, pair1 | args]`
+/// where `args` are packed into unused tail bytes of `pair[1]`, G-3).
+///
+/// # Safety
+/// Every address in `rows` has at least 16 writable bytes, `pairs.len() >= rows.len()`, and
+/// each `args[k].ptr` has at least `rows.len() * args[k].width` readable bytes disjoint from
+/// `rows` with `shift` relative to offset `8`.
+pub(crate) unsafe fn scatter_compact_pair_16(
+    tier: Tier,
+    pairs: &[[u64; 2]],
+    args: &[PackedArg],
+    rows: &[u64],
+) {
+    struct Task<'a> {
+        pairs: &'a [[u64; 2]],
+        args: &'a [PackedArg],
+        rows: &'a [u64],
+    }
+
+    impl SimdTask for Task<'_> {
+        type Output = ();
+
+        #[inline(always)]
+        fn run<S: Simd>(self, _simd: S) {
+            let Self { pairs, args, rows } = self;
+            let n = pairs.len().min(rows.len());
+            // SAFETY: forwarded from caller.
+            unsafe {
+                match args {
+                    [] => {
+                        for i in 0..n {
+                            let k = *pairs.get_unchecked(i);
+                            (*rows.get_unchecked(i) as *mut [u64; 2]).write_unaligned(k);
+                        }
+                    }
+                    [a0] => {
+                        let (p0, s0, w0) = (a0.ptr, a0.shift, a0.width);
+                        for i in 0..n {
+                            let mut k = *pairs.get_unchecked(i);
+                            let v = match w0 {
+                                1 => load_packed_arg::<1>(p0, i) << s0,
+                                2 => load_packed_arg::<2>(p0, i) << s0,
+                                4 => load_packed_arg::<4>(p0, i) << s0,
+                                _ => load_packed_arg::<8>(p0, i) << s0,
+                            };
+                            k[1] |= v;
+                            (*rows.get_unchecked(i) as *mut [u64; 2]).write_unaligned(k);
+                        }
+                    }
+                    [a0, a1] => {
+                        let (p0, s0, w0) = (a0.ptr, a0.shift, a0.width);
+                        let (p1, s1, w1) = (a1.ptr, a1.shift, a1.width);
+                        for i in 0..n {
+                            let mut k = *pairs.get_unchecked(i);
+                            let v0 = match w0 {
+                                1 => load_packed_arg::<1>(p0, i) << s0,
+                                2 => load_packed_arg::<2>(p0, i) << s0,
+                                4 => load_packed_arg::<4>(p0, i) << s0,
+                                _ => load_packed_arg::<8>(p0, i) << s0,
+                            };
+                            let v1 = match w1 {
+                                1 => load_packed_arg::<1>(p1, i) << s1,
+                                2 => load_packed_arg::<2>(p1, i) << s1,
+                                4 => load_packed_arg::<4>(p1, i) << s1,
+                                _ => load_packed_arg::<8>(p1, i) << s1,
+                            };
+                            k[1] |= v0 | v1;
+                            (*rows.get_unchecked(i) as *mut [u64; 2]).write_unaligned(k);
+                        }
+                    }
+                    _ => {
+                        for i in 0..n {
+                            let mut k = *pairs.get_unchecked(i);
+                            let mut v = 0u64;
+                            for &a in args {
+                                v |= load_packed_any(a, i);
+                            }
+                            k[1] |= v;
+                            (*rows.get_unchecked(i) as *mut [u64; 2]).write_unaligned(k);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    dispatch(tier, Task { pairs, args, rows });
+}
+
+/// Fused single-pass scatter for 24-byte hashless compact pair rows (`[pair0, pair1, packed_args]`
+/// where `args` are packed into bytes `16..24`, G-3).
+///
+/// # Safety
+/// Every address in `rows` has 24 writable bytes, `pairs.len() >= rows.len()`, and each
+/// `args[k].ptr` has at least `rows.len() * args[k].width` readable bytes disjoint from `rows`
+/// with `shift` relative to offset `16`.
+pub(crate) unsafe fn scatter_compact_pair_24(
+    tier: Tier,
+    pairs: &[[u64; 2]],
+    args: &[PackedArg],
+    rows: &[u64],
+) {
+    struct Task<'a> {
+        pairs: &'a [[u64; 2]],
+        args: &'a [PackedArg],
+        rows: &'a [u64],
+    }
+
+    impl SimdTask for Task<'_> {
+        type Output = ();
+
+        #[inline(always)]
+        fn run<S: Simd>(self, _simd: S) {
+            let Self { pairs, args, rows } = self;
+            let n = pairs.len().min(rows.len());
+            // SAFETY: forwarded from caller.
+            unsafe {
+                for i in 0..n {
+                    let k = *pairs.get_unchecked(i);
+                    let mut v = 0u64;
+                    for &a in args {
+                        v |= load_packed_any(a, i);
+                    }
+                    (*rows.get_unchecked(i) as *mut [u64; 3]).write_unaligned([k[0], k[1], v]);
+                }
+            }
+        }
+    }
+
+    dispatch(tier, Task { pairs, args, rows });
 }
 
 /// Fused 4-way unrolled scatter for `KeyForm::Word64` + 1 dense 8-byte arg column (16-byte arg row).

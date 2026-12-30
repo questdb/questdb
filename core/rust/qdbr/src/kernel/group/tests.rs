@@ -32,6 +32,7 @@ mod capped;
 mod clusters;
 mod distinct;
 mod hash;
+mod high_card;
 mod memory;
 mod stream;
 

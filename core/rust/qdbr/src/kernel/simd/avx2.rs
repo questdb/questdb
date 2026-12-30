@@ -1092,6 +1092,25 @@ impl Simd for Avx2 {
             is_non_decreasing_i64_scalar(&values[i..], sentinel, prev, has_seen_sentinel)
         }
     }
+
+    #[inline(always)]
+    unsafe fn stream_line_64(self, dst: *mut u8, src: *const u8) {
+        debug_assert!((dst as usize).is_multiple_of(64));
+        // SAFETY: `Avx2` proves AVX2; `dst` is 64-byte aligned (both 32-byte halves are 32-byte
+        // aligned) with 64 writable bytes and `src` holds 64 readable bytes disjoint from `dst`.
+        unsafe {
+            let v0 = _mm256_loadu_si256(src as *const __m256i);
+            let v1 = _mm256_loadu_si256(src.add(32) as *const __m256i);
+            _mm256_stream_si256(dst as *mut __m256i, v0);
+            _mm256_stream_si256(dst.add(32) as *mut __m256i, v1);
+        }
+    }
+
+    #[inline(always)]
+    fn stream_fence(self) {
+        // SAFETY: `_mm_sfence` is baseline SSE on x86-64.
+        unsafe { _mm_sfence() };
+    }
 }
 
 /// Probes 8 bit offsets in `d32` against the 256-bit table in `tbl` (8 x `u32`).

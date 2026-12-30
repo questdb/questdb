@@ -98,8 +98,9 @@ pub use writer::{column_of, Kept, RowWriter};
 
 pub(crate) use batch::compose;
 pub(crate) use columns::{
-    gather_columns_stride, prepare_dense_ptr, scatter, scatter_arg_columns, scatter_pair_0,
-    scatter_pair_packed8, scatter_word32_0, scatter_word64_0, scatter_word64_1x8,
+    contiguous_stride, gather_columns_stride, prepare_dense_ptr, scatter, scatter_arg_columns,
+    scatter_compact_pair_16, scatter_compact_pair_24, scatter_pair_0, scatter_pair_packed8,
+    scatter_word32_0, scatter_word32_packed4, scatter_word64_0, scatter_word64_1x8,
     scatter_word64_2x8, scatter_word64_packed8, with_value, PackedArg, MAX_STACK_COLUMNS,
 };
 #[cfg(test)]

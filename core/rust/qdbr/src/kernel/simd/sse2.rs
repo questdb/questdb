@@ -238,6 +238,30 @@ impl Simd for Sse2 {
             max
         }
     }
+
+    #[inline(always)]
+    unsafe fn stream_line_64(self, dst: *mut u8, src: *const u8) {
+        debug_assert!((dst as usize).is_multiple_of(64));
+        // SAFETY: SSE2 is baseline on x86-64; `dst` is 64-byte aligned (all four 16-byte chunks
+        // are 16-byte aligned) with 64 writable bytes and `src` holds 64 readable bytes disjoint
+        // from `dst`.
+        unsafe {
+            let v0 = _mm_loadu_si128(src as *const __m128i);
+            let v1 = _mm_loadu_si128(src.add(16) as *const __m128i);
+            let v2 = _mm_loadu_si128(src.add(32) as *const __m128i);
+            let v3 = _mm_loadu_si128(src.add(48) as *const __m128i);
+            _mm_stream_si128(dst as *mut __m128i, v0);
+            _mm_stream_si128(dst.add(16) as *mut __m128i, v1);
+            _mm_stream_si128(dst.add(32) as *mut __m128i, v2);
+            _mm_stream_si128(dst.add(48) as *mut __m128i, v3);
+        }
+    }
+
+    #[inline(always)]
+    fn stream_fence(self) {
+        // SAFETY: `_mm_sfence` is baseline SSE on x86-64.
+        unsafe { _mm_sfence() };
+    }
 }
 
 /// Set bits of each byte value: SSE2 has no instruction that counts them.

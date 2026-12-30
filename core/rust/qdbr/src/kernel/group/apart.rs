@@ -30,12 +30,14 @@ use crate::kernel::expr::arena::Arena;
 use crate::kernel::group::inputs::{GroupInput, Inputs, Runs, Target};
 use crate::kernel::group::sample::Sample;
 use crate::kernel::group::spec::{ArgRowSpec, GroupSpec};
+use crate::kernel::group::swwc::SwwcBuffer;
 use crate::kernel::key_columns::{is_pair, KeyForm, KeyReader, Keys, SymbolKeys};
 use crate::kernel::key_runs::{RunKeys, Starts, Told};
 use crate::kernel::lists::{Excess, Renew};
 use crate::kernel::partition::{Partitioning, Spread};
 use crate::kernel::row_store::{
-    fill_rows, scatter_arg_columns, scatter_pair_0, scatter_pair_packed8, scatter_word32_0,
+    fill_rows, scatter_arg_columns, scatter_compact_pair_16, scatter_compact_pair_24,
+    scatter_pair_0, scatter_pair_packed8, scatter_word32_0, scatter_word32_packed4,
     scatter_word64_0, scatter_word64_1x8, scatter_word64_2x8, scatter_word64_packed8, Field,
     PackedArg, MAX_STACK_COLUMNS,
 };
@@ -49,6 +51,8 @@ pub(super) struct Apart {
     ranges: AcVec<Range<usize>>,
     /// The row of the group of each in its partition.
     groups: AcVec<u64>,
+    /// Reusable L1 staging buffer (`<= CHUNK * 64` bytes) for generic SWWC row scatter.
+    stage_buf: AcVec<u8>,
     /// Some of the runs, by their keys.
     pub sample: Sample,
 }
@@ -57,6 +61,7 @@ impl Renew for Apart {
     fn renew(&mut self, excess: &mut Excess) {
         self.ranges.renew(excess);
         self.groups.renew(excess);
+        self.stage_buf.renew(excess);
         self.sample.renew(excess);
     }
 }
@@ -67,6 +72,7 @@ impl Apart {
             tier,
             ranges: AcVec::new_in(allocator.clone()),
             groups: AcVec::new_in(allocator.clone()),
+            stage_buf: AcVec::new_in(allocator.clone()),
             sample: Sample::new(allocator),
         }
     }
@@ -130,7 +136,9 @@ impl Apart {
     }
 
     /// Iterates `0..rows` in [`CHUNK`]-row batches, updates `self.sample`, places target row
-    /// addresses in `partitions`, and invokes `emit` to write each chunk's scattered rows.
+    /// addresses in `partitions` (or in `self.stage_buf` when `swwc` is active), invokes `emit`
+    /// to write each chunk's rows, and flushes staged rows through `swwc` when active.
+    #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     fn scatter_chunks(
         &mut self,
@@ -139,9 +147,46 @@ impl Apart {
         row_size: usize,
         partitioning: Partitioning,
         partitions: &mut Spread,
+        swwc: Option<&mut SwwcBuffer>,
+        spilled_bytes: &mut usize,
         mut emit: impl FnMut(Tier, usize, usize, usize, &[u64; CHUNK], &[u64]) -> KernelResult<()>,
     ) -> KernelResult<()> {
         let mut targets = [0u64; CHUNK];
+        if let Some(swwc) = swwc {
+            let need = CHUNK.min(rows).saturating_mul(row_size);
+            if self.stage_buf.len() < need {
+                self.stage_buf.resize(need, 0)?;
+            }
+            let stage_ptr = self.stage_buf.as_mut_ptr();
+            for first in (0..rows).step_by(CHUNK) {
+                let count = CHUNK.min(rows - first);
+                let chunk_idx = first / CHUNK;
+                let hashes = hash_chunks
+                    .get(chunk_idx)
+                    .ok_or_else(|| KernelError::invalid("rows without their hashes"))?;
+                self.sample.add_dedup_runs(self.tier, &hashes.0, count);
+                let dsts = targets.get_mut(..count).unwrap_or_default();
+                let mut addr = stage_ptr as u64;
+                for dst in dsts.iter_mut() {
+                    *dst = addr;
+                    addr += row_size as u64;
+                }
+                emit(self.tier, first, count, chunk_idx, &hashes.0, dsts)?;
+                // SAFETY: `stage_ptr` holds `count * row_size` initialized bytes written by `emit`.
+                unsafe {
+                    swwc.scatter_staged(
+                        self.tier,
+                        partitioning,
+                        &hashes.0,
+                        stage_ptr,
+                        count,
+                        partitions,
+                        spilled_bytes,
+                    )?;
+                }
+            }
+            return Ok(());
+        }
         for first in (0..rows).step_by(CHUNK) {
             let count = CHUNK.min(rows - first);
             let chunk_idx = first / CHUNK;
@@ -152,6 +197,28 @@ impl Apart {
             let dsts = targets.get_mut(..count).unwrap_or_default();
             partitions.place(partitioning, &hashes.0, row_size, dsts)?;
             emit(self.tier, first, count, chunk_idx, &hashes.0, dsts)?;
+            *spilled_bytes = spilled_bytes.saturating_add(count * row_size);
+        }
+        Ok(())
+    }
+
+    /// Iterates `0..rows` in [`CHUNK`]-row batches, updating `self.sample` and passing hashes to
+    /// `emit` directly (for fused SWWC scatter tasks that avoid a target-address array).
+    #[inline(always)]
+    fn scatter_chunks_swwc(
+        &mut self,
+        hash_chunks: &[crate::kernel::simd::Words],
+        rows: usize,
+        mut emit: impl FnMut(Tier, usize, usize, usize, &[u64; CHUNK]) -> KernelResult<()>,
+    ) -> KernelResult<()> {
+        for first in (0..rows).step_by(CHUNK) {
+            let count = CHUNK.min(rows - first);
+            let chunk_idx = first / CHUNK;
+            let hashes = hash_chunks
+                .get(chunk_idx)
+                .ok_or_else(|| KernelError::invalid("rows without their hashes"))?;
+            self.sample.add_dedup_runs(self.tier, &hashes.0, count);
+            emit(self.tier, first, count, chunk_idx, &hashes.0)?;
         }
         Ok(())
     }
@@ -163,6 +230,7 @@ impl Apart {
     ///
     /// # Safety
     /// As for [`Keys::store`].
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn add_keys_only(
         &mut self,
         spec: &GroupSpec,
@@ -170,6 +238,8 @@ impl Apart {
         keys: &mut KeyReader,
         rows: usize,
         partitions: &mut Spread,
+        mut swwc: Option<&mut SwwcBuffer>,
+        spilled_bytes: &mut usize,
         texts: &mut Arena,
     ) -> KernelResult<()> {
         debug_assert_eq!(spec.state_size, 0);
@@ -182,12 +252,33 @@ impl Apart {
 
         if keys.form() == KeyForm::Word64 && row_size == 8 {
             let word_chunks = keys.chunks();
+            if let Some(swwc) = swwc.as_deref_mut() {
+                return self.scatter_chunks_swwc(
+                    keys.hash_chunks(),
+                    rows,
+                    |tier, _, count, chunk_idx, hashes| {
+                        let words = word_chunks
+                            .get(chunk_idx)
+                            .ok_or_else(|| KernelError::invalid("rows without their keys"))?;
+                        swwc.scatter_word64_0(
+                            tier,
+                            partitioning,
+                            &hashes[..count],
+                            &words.0[..count],
+                            partitions,
+                            spilled_bytes,
+                        )
+                    },
+                );
+            }
             return self.scatter_chunks(
                 keys.hash_chunks(),
                 rows,
                 row_size,
                 partitioning,
                 partitions,
+                None,
+                spilled_bytes,
                 |tier, _, count, chunk_idx, _, dsts| {
                     let words = word_chunks
                         .get(chunk_idx)
@@ -200,12 +291,35 @@ impl Apart {
         }
         if keys.form() == KeyForm::Word32 && row_size >= 8 {
             let word_chunks = keys.chunks();
+            if row_size == 8 {
+                if let Some(swwc) = swwc.as_deref_mut() {
+                    return self.scatter_chunks_swwc(
+                        keys.hash_chunks(),
+                        rows,
+                        |tier, _, count, chunk_idx, hashes| {
+                            let words = word_chunks
+                                .get(chunk_idx)
+                                .ok_or_else(|| KernelError::invalid("rows without their keys"))?;
+                            swwc.scatter_word32_0(
+                                tier,
+                                partitioning,
+                                &hashes[..count],
+                                &words.0[..count],
+                                partitions,
+                                spilled_bytes,
+                            )
+                        },
+                    );
+                }
+            }
             return self.scatter_chunks(
                 keys.hash_chunks(),
                 rows,
                 row_size,
                 partitioning,
                 partitions,
+                swwc,
+                spilled_bytes,
                 |tier, _, count, chunk_idx, _, dsts| {
                     let words = word_chunks
                         .get(chunk_idx)
@@ -219,12 +333,36 @@ impl Apart {
         if keys.form() == KeyForm::Hash && is_pair(layout) && row_size >= 32 {
             keys.read_pairs(layout, self.tier)?;
             let pairs = keys.pairs();
+            if row_size == 32 {
+                if let Some(swwc) = swwc.as_deref_mut() {
+                    return self.scatter_chunks_swwc(
+                        keys.hash_chunks(),
+                        rows,
+                        |tier, first, count, _, hashes| {
+                            // SAFETY: `pairs` has `rows` entries and `args` is empty.
+                            unsafe {
+                                swwc.scatter_pair_32(
+                                    tier,
+                                    partitioning,
+                                    &hashes[..count],
+                                    &pairs[first..first + count],
+                                    &[],
+                                    partitions,
+                                    spilled_bytes,
+                                )
+                            }
+                        },
+                    );
+                }
+            }
             return self.scatter_chunks(
                 keys.hash_chunks(),
                 rows,
                 row_size,
                 partitioning,
                 partitions,
+                swwc,
+                spilled_bytes,
                 |tier, first, count, _, hashes, dsts| {
                     // SAFETY: `dsts` holds `count` writable rows of at least 32 bytes.
                     unsafe {
@@ -241,6 +379,8 @@ impl Apart {
             row_size,
             partitioning,
             partitions,
+            swwc,
+            spilled_bytes,
             |_, first, count, _, _, dsts| {
                 let at: [u32; CHUNK] = std::array::from_fn(|i| (first + i) as u32);
                 // SAFETY: `dsts` holds `count` newly placed rows with room for keys.
@@ -267,6 +407,8 @@ impl Apart {
         inputs: &mut Inputs,
         input: &GroupInput,
         arg_partitions: &mut Spread,
+        mut swwc: Option<&mut SwwcBuffer>,
+        spilled_bytes: &mut usize,
         texts: &mut Arena,
     ) -> KernelResult<()> {
         let rows = input.rows;
@@ -280,37 +422,144 @@ impl Apart {
         let row_size = arg_row.row_size;
         let layout = &spec.key()?.layout;
 
-        // Fast fused Word32 + 0 arg columns path (e.g. ClickBench Q36 `ClientIP, COUNT(*)`).
-        if keys.form() == KeyForm::Word32 && fields.is_empty() && row_size >= 8 {
-            let word_chunks = keys.chunks();
-            return self.scatter_chunks(
-                keys.hash_chunks(),
-                rows,
-                row_size,
-                partitioning,
-                arg_partitions,
-                |tier, _, count, chunk_idx, _, dsts| {
-                    let words = word_chunks
-                        .get(chunk_idx)
-                        .ok_or_else(|| KernelError::invalid("rows without their keys"))?;
-                    // SAFETY: `dsts` holds `count` writable rows of at least 8 bytes.
-                    unsafe { scatter_word32_0(tier, &words.0[..count], dsts) };
-                    Ok(())
-                },
-            );
-        }
-
-        // Fast fused Word64 paths: write key + 0, 1, 2, or packed 8-byte arg columns in one store
-        // per row without reloading the target address buffer.
-        if keys.form() == KeyForm::Word64 && spec.key_size() == 8 {
+        // Fast fused Word32 paths: 0 args (8B) or packed narrow args in bytes `4..8` (8B, G-3).
+        if keys.form() == KeyForm::Word32 && row_size == 8 {
             let word_chunks = keys.chunks();
             if fields.is_empty() {
+                if let Some(swwc) = swwc.as_deref_mut() {
+                    return self.scatter_chunks_swwc(
+                        keys.hash_chunks(),
+                        rows,
+                        |tier, _, count, chunk_idx, hashes| {
+                            let words = word_chunks
+                                .get(chunk_idx)
+                                .ok_or_else(|| KernelError::invalid("rows without their keys"))?;
+                            swwc.scatter_word32_0(
+                                tier,
+                                partitioning,
+                                &hashes[..count],
+                                &words.0[..count],
+                                arg_partitions,
+                                spilled_bytes,
+                            )
+                        },
+                    );
+                }
                 return self.scatter_chunks(
                     keys.hash_chunks(),
                     rows,
                     row_size,
                     partitioning,
                     arg_partitions,
+                    None,
+                    spilled_bytes,
+                    |tier, _, count, chunk_idx, _, dsts| {
+                        let words = word_chunks
+                            .get(chunk_idx)
+                            .ok_or_else(|| KernelError::invalid("rows without their keys"))?;
+                        // SAFETY: `dsts` holds `count` writable 8-byte rows.
+                        unsafe { scatter_word32_0(tier, &words.0[..count], dsts) };
+                        Ok(())
+                    },
+                );
+            }
+            if (1..=4).contains(&fields.len()) {
+                if let Some((packed, n_packed)) =
+                    collect_packed_args(spec, inputs, fields, 4, 4, rows)?
+                {
+                    if let Some(swwc) = swwc.as_deref_mut() {
+                        return self.scatter_chunks_swwc(
+                            keys.hash_chunks(),
+                            rows,
+                            |tier, first, count, chunk_idx, hashes| {
+                                let words = word_chunks.get(chunk_idx).ok_or_else(|| {
+                                    KernelError::invalid("rows without their keys")
+                                })?;
+                                let mut chunk_args = packed;
+                                for arg in chunk_args[..n_packed].iter_mut() {
+                                    // SAFETY: `collect_packed_args` validated `rows * arg.width` bytes.
+                                    arg.ptr = unsafe { arg.ptr.add(first * arg.width as usize) };
+                                }
+                                // SAFETY: `chunk_args` point to `count` readable elements each.
+                                unsafe {
+                                    swwc.scatter_word32_packed4(
+                                        tier,
+                                        partitioning,
+                                        &hashes[..count],
+                                        &words.0[..count],
+                                        &chunk_args[..n_packed],
+                                        arg_partitions,
+                                        spilled_bytes,
+                                    )
+                                }
+                            },
+                        );
+                    }
+                    return self.scatter_chunks(
+                        keys.hash_chunks(),
+                        rows,
+                        row_size,
+                        partitioning,
+                        arg_partitions,
+                        None,
+                        spilled_bytes,
+                        |tier, first, count, chunk_idx, _, dsts| {
+                            let words = word_chunks
+                                .get(chunk_idx)
+                                .ok_or_else(|| KernelError::invalid("rows without their keys"))?;
+                            let mut chunk_args = packed;
+                            for arg in chunk_args[..n_packed].iter_mut() {
+                                // SAFETY: `collect_packed_args` validated `rows * arg.width` bytes.
+                                arg.ptr = unsafe { arg.ptr.add(first * arg.width as usize) };
+                            }
+                            // SAFETY: `dsts` holds `count` writable 8-byte rows.
+                            unsafe {
+                                scatter_word32_packed4(
+                                    tier,
+                                    &words.0[..count],
+                                    &chunk_args[..n_packed],
+                                    dsts,
+                                );
+                            }
+                            Ok(())
+                        },
+                    );
+                }
+            }
+        }
+
+        // Fast fused Word64 paths: write key + 0, 1, 2, or packed 8-byte arg columns in one store
+        // per row without reloading the target address buffer.
+        if keys.form() == KeyForm::Word64 && spec.key_size() == 8 {
+            let word_chunks = keys.chunks();
+            if fields.is_empty() && row_size == 8 {
+                if let Some(swwc) = swwc.as_deref_mut() {
+                    return self.scatter_chunks_swwc(
+                        keys.hash_chunks(),
+                        rows,
+                        |tier, _, count, chunk_idx, hashes| {
+                            let words = word_chunks
+                                .get(chunk_idx)
+                                .ok_or_else(|| KernelError::invalid("rows without their keys"))?;
+                            swwc.scatter_word64_0(
+                                tier,
+                                partitioning,
+                                &hashes[..count],
+                                &words.0[..count],
+                                arg_partitions,
+                                spilled_bytes,
+                            )
+                        },
+                    );
+                }
+                return self.scatter_chunks(
+                    keys.hash_chunks(),
+                    rows,
+                    row_size,
+                    partitioning,
+                    arg_partitions,
+                    None,
+                    spilled_bytes,
                     |tier, _, count, chunk_idx, _, dsts| {
                         let words = word_chunks
                             .get(chunk_idx)
@@ -321,17 +570,41 @@ impl Apart {
                     },
                 );
             }
-            if fields.len() == 1 && fields[0].offset == 8 && fields[0].width == 8 {
+            if fields.len() == 1 && fields[0].offset == 8 && fields[0].width == 8 && row_size == 16
+            {
                 if let Some(v0) = inputs.arg_vector(spec, 0) {
                     if !v0.is_scalar() && !v0.is_compact() {
                         let vals0: &[u64] = v0.values()?;
                         if vals0.len() >= rows {
+                            if let Some(swwc) = swwc.as_deref_mut() {
+                                return self.scatter_chunks_swwc(
+                                    keys.hash_chunks(),
+                                    rows,
+                                    |tier, first, count, chunk_idx, hashes| {
+                                        let words =
+                                            word_chunks.get(chunk_idx).ok_or_else(|| {
+                                                KernelError::invalid("rows without their keys")
+                                            })?;
+                                        swwc.scatter_word64_1x8(
+                                            tier,
+                                            partitioning,
+                                            &hashes[..count],
+                                            &words.0[..count],
+                                            &vals0[first..first + count],
+                                            arg_partitions,
+                                            spilled_bytes,
+                                        )
+                                    },
+                                );
+                            }
                             return self.scatter_chunks(
                                 keys.hash_chunks(),
                                 rows,
                                 row_size,
                                 partitioning,
                                 arg_partitions,
+                                None,
+                                spilled_bytes,
                                 |tier, first, count, chunk_idx, _, dsts| {
                                     let words = word_chunks.get(chunk_idx).ok_or_else(|| {
                                         KernelError::invalid("rows without their keys")
@@ -356,12 +629,42 @@ impl Apart {
                 if let Some((packed, n_packed)) =
                     collect_packed8_args(spec, inputs, fields, 8, rows)?
                 {
+                    if let Some(swwc) = swwc.as_deref_mut() {
+                        return self.scatter_chunks_swwc(
+                            keys.hash_chunks(),
+                            rows,
+                            |tier, first, count, chunk_idx, hashes| {
+                                let words = word_chunks.get(chunk_idx).ok_or_else(|| {
+                                    KernelError::invalid("rows without their keys")
+                                })?;
+                                let mut chunk_args = packed;
+                                for arg in chunk_args[..n_packed].iter_mut() {
+                                    // SAFETY: `collect_packed8_args` validated `rows * arg.width` bytes.
+                                    arg.ptr = unsafe { arg.ptr.add(first * arg.width as usize) };
+                                }
+                                // SAFETY: `chunk_args` point to `count` readable elements each.
+                                unsafe {
+                                    swwc.scatter_word64_packed8(
+                                        tier,
+                                        partitioning,
+                                        &hashes[..count],
+                                        &words.0[..count],
+                                        &chunk_args[..n_packed],
+                                        arg_partitions,
+                                        spilled_bytes,
+                                    )
+                                }
+                            },
+                        );
+                    }
                     return self.scatter_chunks(
                         keys.hash_chunks(),
                         rows,
                         row_size,
                         partitioning,
                         arg_partitions,
+                        None,
+                        spilled_bytes,
                         |tier, first, count, chunk_idx, _, dsts| {
                             let words = word_chunks
                                 .get(chunk_idx)
@@ -390,6 +693,7 @@ impl Apart {
                 && fields[0].width == 8
                 && fields[1].offset == 16
                 && fields[1].width == 8
+                && row_size == 24
             {
                 if let (Some(v0), Some(v1)) =
                     (inputs.arg_vector(spec, 0), inputs.arg_vector(spec, 1))
@@ -404,6 +708,8 @@ impl Apart {
                                 row_size,
                                 partitioning,
                                 arg_partitions,
+                                None,
+                                spilled_bytes,
                                 |tier, first, count, chunk_idx, _, dsts| {
                                     let words = word_chunks.get(chunk_idx).ok_or_else(|| {
                                         KernelError::invalid("rows without their keys")
@@ -427,9 +733,160 @@ impl Apart {
             }
         }
 
-        // Fast fused Pair key (`KeyForm::Hash` with `is_pair(layout)`) paths: pack 2 key columns
-        // into contiguous L1-hot `pairs` once per batch, then write `[hash, pair0, pair1, args]`
-        // in ONE single 32-byte store per row (ClickBench Q33 shape).
+        // G-3 hashless compact pair paths (`KeyForm::Hash` with `is_pair(layout)`): omit the 8B
+        // stored hash and write `[pair0, pair1 | args]` starting at offset 0 (16B or 24B rows).
+        if arg_row.is_hashless_pair {
+            keys.read_pairs(layout, self.tier)?;
+            let pairs = keys.pairs();
+            if row_size == 16 && fields.is_empty() {
+                if let Some(swwc) = swwc.as_deref_mut() {
+                    return self.scatter_chunks_swwc(
+                        keys.hash_chunks(),
+                        rows,
+                        |tier, first, count, _, hashes| {
+                            // SAFETY: `pairs` has `rows` entries and `args` is empty.
+                            unsafe {
+                                swwc.scatter_compact_pair_16(
+                                    tier,
+                                    partitioning,
+                                    &hashes[..count],
+                                    &pairs[first..first + count],
+                                    &[],
+                                    arg_partitions,
+                                    spilled_bytes,
+                                )
+                            }
+                        },
+                    );
+                }
+                return self.scatter_chunks(
+                    keys.hash_chunks(),
+                    rows,
+                    row_size,
+                    partitioning,
+                    arg_partitions,
+                    None,
+                    spilled_bytes,
+                    |tier, first, count, _, _, dsts| {
+                        // SAFETY: `dsts` holds `count` writable 16-byte rows.
+                        unsafe {
+                            scatter_compact_pair_16(tier, &pairs[first..first + count], &[], dsts);
+                        }
+                        Ok(())
+                    },
+                );
+            }
+            if row_size == 16 && (1..=4).contains(&fields.len()) {
+                if let Some((packed, n_packed)) =
+                    collect_packed8_args(spec, inputs, fields, 8, rows)?
+                {
+                    if let Some(swwc) = swwc.as_deref_mut() {
+                        return self.scatter_chunks_swwc(
+                            keys.hash_chunks(),
+                            rows,
+                            |tier, first, count, _, hashes| {
+                                let mut chunk_args = packed;
+                                for arg in chunk_args[..n_packed].iter_mut() {
+                                    // SAFETY: `collect_packed8_args` validated `rows * arg.width` bytes.
+                                    arg.ptr = unsafe { arg.ptr.add(first * arg.width as usize) };
+                                }
+                                // SAFETY: `pairs` and `chunk_args` have `count` readable entries.
+                                unsafe {
+                                    swwc.scatter_compact_pair_16(
+                                        tier,
+                                        partitioning,
+                                        &hashes[..count],
+                                        &pairs[first..first + count],
+                                        &chunk_args[..n_packed],
+                                        arg_partitions,
+                                        spilled_bytes,
+                                    )
+                                }
+                            },
+                        );
+                    }
+                    return self.scatter_chunks(
+                        keys.hash_chunks(),
+                        rows,
+                        row_size,
+                        partitioning,
+                        arg_partitions,
+                        None,
+                        spilled_bytes,
+                        |tier, first, count, _, _, dsts| {
+                            let mut chunk_args = packed;
+                            for arg in chunk_args[..n_packed].iter_mut() {
+                                // SAFETY: `collect_packed8_args` validated `rows * arg.width` bytes.
+                                arg.ptr = unsafe { arg.ptr.add(first * arg.width as usize) };
+                            }
+                            // SAFETY: `dsts` holds `count` writable 16-byte rows.
+                            unsafe {
+                                scatter_compact_pair_16(
+                                    tier,
+                                    &pairs[first..first + count],
+                                    &chunk_args[..n_packed],
+                                    dsts,
+                                );
+                            }
+                            Ok(())
+                        },
+                    );
+                }
+            }
+            if row_size == 24 && (1..=4).contains(&fields.len()) {
+                if let Some((packed, n_packed)) =
+                    collect_packed8_args(spec, inputs, fields, 16, rows)?
+                {
+                    return self.scatter_chunks(
+                        keys.hash_chunks(),
+                        rows,
+                        row_size,
+                        partitioning,
+                        arg_partitions,
+                        None,
+                        spilled_bytes,
+                        |tier, first, count, _, _, dsts| {
+                            let mut chunk_args = packed;
+                            for arg in chunk_args[..n_packed].iter_mut() {
+                                // SAFETY: `collect_packed8_args` validated `rows * arg.width` bytes.
+                                arg.ptr = unsafe { arg.ptr.add(first * arg.width as usize) };
+                            }
+                            // SAFETY: `dsts` holds `count` writable 24-byte rows.
+                            unsafe {
+                                scatter_compact_pair_24(
+                                    tier,
+                                    &pairs[first..first + count],
+                                    &chunk_args[..n_packed],
+                                    dsts,
+                                );
+                            }
+                            Ok(())
+                        },
+                    );
+                }
+            }
+            // General fallback for any hashless compact pair arg row (scalar args, wide args,
+            // > 4 args, or args spanning both `key_end..16` and `16..row_size`): write the
+            // canonical zero-padded 16-byte pair to offset `0..16`, then scatter arg columns.
+            return self.scatter_chunks(
+                keys.hash_chunks(),
+                rows,
+                row_size,
+                partitioning,
+                arg_partitions,
+                swwc,
+                spilled_bytes,
+                |tier, first, count, _, _, dsts| {
+                    // SAFETY: `dsts` holds `count` writable rows of at least 16 bytes.
+                    unsafe {
+                        scatter_compact_pair_16(tier, &pairs[first..first + count], &[], dsts);
+                    }
+                    scatter_arg_fields(tier, spec, inputs, fields, first, row_size, dsts)
+                },
+            );
+        }
+
+        // Fast fused hashed Pair key paths (kept for any non-hashless pair layout).
         if keys.form() == KeyForm::Hash && is_pair(layout) && row_size >= 32 {
             if fields.is_empty() {
                 keys.read_pairs(layout, self.tier)?;
@@ -440,6 +897,8 @@ impl Apart {
                     row_size,
                     partitioning,
                     arg_partitions,
+                    swwc,
+                    spilled_bytes,
                     |tier, first, count, _, hashes, dsts| {
                         // SAFETY: `dsts` holds `count` writable rows of at least 32 bytes.
                         unsafe {
@@ -460,12 +919,39 @@ impl Apart {
                 {
                     keys.read_pairs(layout, self.tier)?;
                     let pairs = keys.pairs();
+                    if let Some(swwc) = swwc.as_deref_mut() {
+                        return self.scatter_chunks_swwc(
+                            keys.hash_chunks(),
+                            rows,
+                            |tier, first, count, _, hashes| {
+                                let mut chunk_args = packed;
+                                for arg in chunk_args[..n_packed].iter_mut() {
+                                    // SAFETY: `collect_packed8_args` validated `rows * arg.width` bytes.
+                                    arg.ptr = unsafe { arg.ptr.add(first * arg.width as usize) };
+                                }
+                                // SAFETY: `pairs` and `chunk_args` have `count` readable entries.
+                                unsafe {
+                                    swwc.scatter_pair_32(
+                                        tier,
+                                        partitioning,
+                                        &hashes[..count],
+                                        &pairs[first..first + count],
+                                        &chunk_args[..n_packed],
+                                        arg_partitions,
+                                        spilled_bytes,
+                                    )
+                                }
+                            },
+                        );
+                    }
                     return self.scatter_chunks(
                         keys.hash_chunks(),
                         rows,
                         row_size,
                         partitioning,
                         arg_partitions,
+                        None,
+                        spilled_bytes,
                         |tier, first, count, _, hashes, dsts| {
                             let mut chunk_args = packed;
                             for arg in chunk_args[..n_packed].iter_mut() {
@@ -495,32 +981,13 @@ impl Apart {
             row_size,
             partitioning,
             arg_partitions,
+            swwc,
+            spilled_bytes,
             |tier, first, count, _, _, dsts| {
                 let at: [u32; CHUNK] = std::array::from_fn(|i| (first + i) as u32);
                 // SAFETY: `dsts` holds `count` newly placed rows with room for keys and args.
                 unsafe { keys.store(layout, &at[..count], dsts, Some(texts)) }?;
-                for start in (0..fields.len()).step_by(MAX_STACK_COLUMNS) {
-                    let end = (start + MAX_STACK_COLUMNS).min(fields.len());
-                    let f_slice = &fields[start..end];
-                    let mut vecs =
-                        [std::mem::MaybeUninit::<&crate::kernel::expr::vector::Vector>::uninit();
-                            MAX_STACK_COLUMNS];
-                    for (i, slot) in (start..end).enumerate() {
-                        let vector = inputs.arg_vector(spec, slot).ok_or_else(|| {
-                            KernelError::invalid("missing arg vector for scatter")
-                        })?;
-                        vecs[i].write(vector);
-                    }
-                    // SAFETY: `0..f_slice.len()` were initialized above and `dsts` has room for `fields`.
-                    unsafe {
-                        let vecs_init = std::slice::from_raw_parts(
-                            vecs.as_ptr().cast::<&crate::kernel::expr::vector::Vector>(),
-                            f_slice.len(),
-                        );
-                        scatter_arg_columns(tier, f_slice, vecs_init, first, row_size, dsts)?;
-                    }
-                }
-                Ok(())
+                scatter_arg_fields(tier, spec, inputs, fields, first, row_size, dsts)
             },
         )
     }
@@ -607,6 +1074,39 @@ impl Apart {
     }
 }
 
+/// Scatters all argument and condition fields of one chunk into `dsts`.
+fn scatter_arg_fields(
+    tier: Tier,
+    spec: &GroupSpec,
+    inputs: &Inputs,
+    fields: &[Field],
+    first: usize,
+    row_size: usize,
+    dsts: &[u64],
+) -> KernelResult<()> {
+    for start in (0..fields.len()).step_by(MAX_STACK_COLUMNS) {
+        let end = (start + MAX_STACK_COLUMNS).min(fields.len());
+        let f_slice = &fields[start..end];
+        let mut vecs = [std::mem::MaybeUninit::<&crate::kernel::expr::vector::Vector>::uninit();
+            MAX_STACK_COLUMNS];
+        for (i, slot) in (start..end).enumerate() {
+            let vector = inputs
+                .arg_vector(spec, slot)
+                .ok_or_else(|| KernelError::invalid("missing arg vector for scatter"))?;
+            vecs[i].write(vector);
+        }
+        // SAFETY: `0..f_slice.len()` were initialized above and `dsts` has room for `fields`.
+        unsafe {
+            let vecs_init = std::slice::from_raw_parts(
+                vecs.as_ptr().cast::<&crate::kernel::expr::vector::Vector>(),
+                f_slice.len(),
+            );
+            scatter_arg_columns(tier, f_slice, vecs_init, first, row_size, dsts)?;
+        }
+    }
+    Ok(())
+}
+
 /// Collects 1..=4 dense, non-scalar, non-compact fixed-width arg columns that fit strictly within
 /// the 8-byte payload word `[base_offset..base_offset + 8)`, ordered widest-first so common pairs
 /// like `(2B, 1B)` match specialized zero-branch scatter loops.
@@ -617,6 +1117,19 @@ fn collect_packed8_args(
     base_offset: usize,
     rows: usize,
 ) -> KernelResult<Option<([PackedArg; 4], usize)>> {
+    collect_packed_args(spec, inputs, fields, base_offset, 8, rows)
+}
+
+/// Collects 1..=4 dense, non-scalar, non-compact fixed-width arg columns that fit strictly within
+/// `[base_offset..base_offset + span_bytes)`, ordered widest-first.
+fn collect_packed_args(
+    spec: &GroupSpec,
+    inputs: &Inputs,
+    fields: &[Field],
+    base_offset: usize,
+    span_bytes: usize,
+    rows: usize,
+) -> KernelResult<Option<([PackedArg; 4], usize)>> {
     if fields.is_empty() || fields.len() > 4 {
         return Ok(None);
     }
@@ -624,7 +1137,7 @@ fn collect_packed8_args(
     for (slot, field) in fields.iter().enumerate() {
         if !matches!(field.width, 1 | 2 | 4 | 8)
             || field.offset < base_offset
-            || field.offset + field.width > base_offset + 8
+            || field.offset + field.width > base_offset + span_bytes
         {
             return Ok(None);
         }

@@ -591,6 +591,9 @@ pub struct RowBuffer {
     end: *mut u8,
     /// The bytes of the chunks before the last.
     filled: usize,
+    /// Optional fixed chunk size for subsequent chunks (`0` uses standard exponential growth).
+    /// Used by Grouping when `bits >= 10` (Guard 2: fixed 8 KiB chunks instead of 16 KiB..1 MiB).
+    fixed_chunk: u32,
 }
 
 // SAFETY: the pointers lead into the buffer's own chunks.
@@ -633,12 +636,24 @@ impl RowBuffer {
     }
 
     pub fn new(allocator: &QdbAllocator) -> Self {
+        Self::new_fixed_chunk(0, allocator)
+    }
+
+    /// Creates a row buffer whose chunks after the first (`MIN_CHUNK`) are capped at `fixed_chunk`
+    /// bytes (when non-zero), instead of exponentially growing up to `MAX_CHUNK`.
+    pub fn new_fixed_chunk(fixed_chunk: u32, allocator: &QdbAllocator) -> Self {
         Self {
             chunks: AcVec::new_in(allocator.clone()),
             next: ptr::null_mut(),
             end: ptr::null_mut(),
             filled: 0,
+            fixed_chunk,
         }
+    }
+
+    #[inline(always)]
+    pub fn fixed_chunk(&self) -> u32 {
+        self.fixed_chunk
     }
 
     /// A buffer with room for `rows` rows of `stride` bytes, and no more.
@@ -663,13 +678,20 @@ impl RowBuffer {
     ) -> KernelResult<()> {
         self.close();
         let allocator = self.chunks.allocator().clone();
-        let mut own = std::mem::replace(self, Self::new(&allocator));
+        let fixed_chunk = self.fixed_chunk;
+        let mut own = std::mem::replace(self, Self::new_fixed_chunk(fixed_chunk, &allocator));
         for Chunk { block, used, .. } in own.chunks.iter_mut().filter(|chunk| chunk.used > 0) {
             let block = std::mem::replace(block, Block::empty(&allocator));
             let end = block.ptr().wrapping_add(*used);
             let mut chunks = AcVec::with_capacity_in(1, allocator.clone())?;
             chunks.push(Chunk { block, used: *used, room: *used })?;
-            add(Self { chunks, next: end, end, filled: *used })?;
+            add(Self {
+                chunks,
+                next: end,
+                end,
+                filled: *used,
+                fixed_chunk: 0,
+            })?;
         }
         Ok(())
     }
@@ -735,18 +757,62 @@ impl RowBuffer {
         Ok(first)
     }
 
-    /// Adds a chunk for `rows` rows, or for some of them.
+    /// Reserves 64 contiguous bytes for a full SWWC cache-line flush.
+    ///
+    /// Allocates a fresh 64-byte-aligned chunk when fewer than 64 bytes remain in the current
+    /// chunk. When earlier unaligned writes (`add_each` / `add_run`) leave `>= 64` bytes in the
+    /// current chunk, reuses the remaining capacity instead of abandoning the chunk; callers
+    /// emitting aligned non-temporal stores check `(ptr as usize) & 63 == 0` and fall back to a
+    /// regular 64-byte copy for the unaligned tail.
+    #[inline(always)]
+    pub fn add_line_64(&mut self) -> KernelResult<*mut u8> {
+        let rem = (self.end as usize).wrapping_sub(self.next as usize);
+        if rem < ALIGNMENT {
+            self.grow_line_64()?;
+        }
+        let line = self.next;
+        self.next = line.wrapping_add(ALIGNMENT);
+        Ok(line)
+    }
+
+    /// Adds a 64-byte-aligned chunk whose usable room is a non-zero multiple of 64 bytes.
     #[cold]
     #[inline(never)]
-    fn grow(&mut self, stride: usize, rows: usize) -> KernelResult<()> {
-        if stride == 0 {
-            return Err(KernelError::invalid("row buffer stride must not be zero"));
-        }
-        let req = rows
-            .checked_mul(stride)
-            .ok_or_else(|| KernelError::invalid("row buffer size overflow"))?;
+    fn grow_line_64(&mut self) -> KernelResult<()> {
         self.close();
-        let (min_chunk, growth_shift, small_cap) = match self.chunks.allocator().query_limit() {
+        let size = self.next_chunk_size(ALIGNMENT, ALIGNMENT);
+        let size = (size & !(ALIGNMENT - 1)).max(ALIGNMENT);
+        match self.add_chunk(size, size) {
+            Err(error) if error.is_out_of_memory() && size > ALIGNMENT => {
+                let fallback = ((size / 4) & !(ALIGNMENT - 1)).clamp(ALIGNMENT, size - ALIGNMENT);
+                self.add_chunk(fallback, fallback).or_else(|err| {
+                    if err.is_out_of_memory() && fallback > ALIGNMENT {
+                        self.add_chunk(ALIGNMENT, ALIGNMENT)
+                    } else {
+                        Err(err)
+                    }
+                })
+            }
+            result => result,
+        }
+    }
+
+    /// Computes the next chunk byte size for `min_size` bytes with `req` requested bytes.
+    fn next_chunk_size(&self, req: usize, min_size: usize) -> usize {
+        let query_limit = self.chunks.allocator().query_limit();
+        if self.fixed_chunk > 0 {
+            let fixed = self.fixed_chunk as usize;
+            let target = if self.chunks.is_empty() {
+                MIN_CHUNK
+            } else {
+                match query_limit {
+                    Some(limit) => (limit / 4096).clamp(MIN_CHUNK, fixed),
+                    None => fixed,
+                }
+            };
+            return target.max(min_size);
+        }
+        let (min_chunk, growth_shift, small_cap) = match query_limit {
             Some(limit) => (
                 if self.chunks.is_empty() {
                     MIN_CHUNK
@@ -773,8 +839,22 @@ impl RowBuffer {
             .min(small_cap)
             .max(self.filled >> growth_shift)
             .max(req);
+        ahead.clamp(min_chunk, MAX_CHUNK).max(min_size)
+    }
+
+    /// Adds a chunk for `rows` rows, or for some of them.
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, stride: usize, rows: usize) -> KernelResult<()> {
+        if stride == 0 {
+            return Err(KernelError::invalid("row buffer stride must not be zero"));
+        }
+        let req = rows
+            .checked_mul(stride)
+            .ok_or_else(|| KernelError::invalid("row buffer size overflow"))?;
+        self.close();
         let min_size = req.max(stride);
-        let size = ahead.clamp(min_chunk, MAX_CHUNK).max(min_size);
+        let size = self.next_chunk_size(req, min_size);
         match self.add_chunk(size, size / stride * stride) {
             Err(error) if error.is_out_of_memory() && size > min_size => {
                 let fallback = (size / 4).clamp(min_size, size - 1);
@@ -819,6 +899,12 @@ impl RowBuffer {
             self.next as usize - chunk.block.ptr() as usize - chunk.used
         });
         (self.filled + last) / stride
+    }
+
+    /// The number of allocated backing chunks (upper bound on runs emitted by [`Self::runs`]).
+    #[inline(always)]
+    pub fn chunk_count(&self) -> usize {
+        self.chunks.len()
     }
 
     /// Adds the runs of the rows to `runs`, in order.

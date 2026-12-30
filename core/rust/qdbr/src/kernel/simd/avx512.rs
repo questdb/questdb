@@ -1275,6 +1275,23 @@ impl Simd for Avx512 {
             is_non_decreasing_i64_scalar(&values[i..], sentinel, prev, has_seen_sentinel)
         }
     }
+
+    #[inline(always)]
+    unsafe fn stream_line_64(self, dst: *mut u8, src: *const u8) {
+        debug_assert!((dst as usize).is_multiple_of(64));
+        // SAFETY: `Avx512` proves AVX-512F; `dst` is 64-byte aligned with 64 writable bytes and
+        // `src` holds 64 readable bytes disjoint from `dst`.
+        unsafe {
+            let v = _mm512_loadu_si512(src as *const __m512i);
+            _mm512_stream_si512(dst as *mut __m512i, v);
+        }
+    }
+
+    #[inline(always)]
+    fn stream_fence(self) {
+        // SAFETY: `_mm_sfence` is baseline SSE on x86-64.
+        unsafe { _mm_sfence() };
+    }
 }
 
 /// Adds `ones` to `acc` in lanes where `k` is set, emitting a single masked `vpaddq`

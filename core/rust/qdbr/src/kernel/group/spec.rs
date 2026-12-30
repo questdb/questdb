@@ -32,9 +32,9 @@ use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::input::is_lent_for;
 use crate::kernel::expr::types::{tag, SqlType};
 use crate::kernel::group::inputs::GroupInput;
-use crate::kernel::key_columns::{is_pair, KeyForm};
+use crate::kernel::key_columns::{is_pair, CompactPairHash, KeyForm};
 use crate::kernel::key_spec::KeySpec;
-use crate::kernel::row_store::{ColumnReader, Field, NULL_FLAG};
+use crate::kernel::row_store::{ColumnReader, Field, RowLayout, NULL_FLAG};
 use crate::kernel::simd::Tier;
 use std::ops::Range;
 
@@ -62,6 +62,86 @@ impl AggregateCall<'_> {
     }
 }
 
+/// Inline state-update op for G-2 [`EvictingTable`](super::evict::EvictingTable), allowing hot
+/// hits and fresh miss installs to update fixed-width aggregate states in the same L1 cache line
+/// as the matched key without a second scatter pass.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum InlineEvictOp {
+    /// Unfiltered `COUNT(*)` or `COUNT(SHORT)` (`i64` at `offset`).
+    CountOne,
+    /// Unfiltered `COUNT(INT | SYMBOL)` (`i64` at `offset`).
+    CountI32(u32),
+    /// Unfiltered `COUNT(IPV4)` (`i64` at `offset`).
+    CountIpv4(u32),
+    /// Unfiltered `COUNT(LONG | DATE | TIMESTAMP)` (`i64` at `offset`).
+    CountI64(u32),
+    /// Unfiltered `COUNT(FLOAT)` (`i64` at `offset`).
+    CountF32(u32),
+    /// Unfiltered `COUNT(DOUBLE)` (`i64` at `offset`).
+    CountF64(u32),
+    /// Unfiltered `SUM(SHORT)` (`SumNarrow<Short>`, `i64` at `offset`).
+    SumNarrowShort(u32),
+    /// Unfiltered `SUM(INT)` (`SumNarrow<i32>`, `i64` at `offset`).
+    SumNarrowInt(u32),
+    /// Unfiltered `SumCounted<i32>` (`[sum: i64, count: i64]` at `offset`).
+    SumCountedInt(u32),
+    /// Unfiltered `SUM(LONG)` / `SumCounted<i64>` (`[sum: i64, count: i64]` at `offset`).
+    SumCountedLong(u32),
+}
+
+impl InlineEvictOp {
+    fn of_aggregation(
+        states: Function,
+        condition: Option<u32>,
+        args: &[u32],
+        inputs: &[InputColumn],
+        state_size: usize,
+    ) -> Option<Self> {
+        if condition.is_some() {
+            return None;
+        }
+        match states {
+            Function::CountStar if args.is_empty() && state_size == 8 => Some(Self::CountOne),
+            Function::Count if args.len() == 1 && state_size == 8 => {
+                let input = args[0];
+                let col = inputs.get(input as usize)?;
+                if col.is_null_only {
+                    return None;
+                }
+                match col.ty.tag() {
+                    tag::BOOLEAN | tag::BYTE | tag::SHORT => Some(Self::CountOne),
+                    tag::INT | tag::SYMBOL => Some(Self::CountI32(input)),
+                    tag::IPV4 => Some(Self::CountIpv4(input)),
+                    tag::LONG | tag::DATE | tag::TIMESTAMP => Some(Self::CountI64(input)),
+                    tag::FLOAT => Some(Self::CountF32(input)),
+                    tag::DOUBLE => Some(Self::CountF64(input)),
+                    _ => None,
+                }
+            }
+            Function::Sum if args.len() == 1 => {
+                let input = args[0];
+                let col = inputs.get(input as usize)?;
+                match (col.ty.tag(), state_size) {
+                    (tag::SHORT, 8) => Some(Self::SumNarrowShort(input)),
+                    (tag::INT, 8) => Some(Self::SumNarrowInt(input)),
+                    (tag::LONG, 16) => Some(Self::SumCountedLong(input)),
+                    _ => None,
+                }
+            }
+            Function::SumCounted if args.len() == 1 && state_size == 16 => {
+                let input = args[0];
+                let col = inputs.get(input as usize)?;
+                match col.ty.tag() {
+                    tag::INT => Some(Self::SumCountedInt(input)),
+                    tag::LONG => Some(Self::SumCountedLong(input)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
 /// An aggregate, and where its state lies among those of a group. Several calls may read it.
 pub(super) struct Aggregation {
     pub aggregate: Box<dyn Aggregate>,
@@ -80,6 +160,8 @@ pub(super) struct Aggregation {
     pub is_non_null_count: bool,
     /// Whether this aggregation supports cooperative bounded `merge_step` (e.g., `mode()`).
     pub is_stepped_merge: bool,
+    /// Optional fused inline update descriptor for [`EvictingTable`](super::evict::EvictingTable).
+    pub inline_evict: Option<InlineEvictOp>,
     /// The condition, by its place in [`GroupSpec::conditions`].
     pub condition: Option<u32>,
     pub offset: u64,
@@ -87,6 +169,120 @@ pub(super) struct Aggregation {
     pub position: i32,
     /// See [`Call::shared_states`].
     shared: Option<(Function, i64)>,
+}
+
+/// Zero-state singleton evaluation op for G-1/G-3 [`InPlaceArgGroups`] readers:
+/// emits an aggregate's final output directly from a singleton compact argument row without
+/// allocating, initializing, or updating any temporary aggregate state.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum DirectSingletonOp {
+    /// Unfiltered `COUNT(*)` or `COUNT(non-nullable)` (`BOOLEAN`/`BYTE`/`SHORT`): always `1i64`.
+    ConstOne,
+    /// Unfiltered `COUNT(CHAR)`: `0` if `0u16` else `1`.
+    CountChar(u32),
+    /// Unfiltered `COUNT(INT | SYMBOL)`: `0` if `i32::MIN` else `1`.
+    CountI32(u32),
+    /// Unfiltered `COUNT(IPV4)`: `0` if `0u32` else `1`.
+    CountIpv4(u32),
+    /// Unfiltered `COUNT(LONG | DATE | TIMESTAMP)`: `0` if `i64::MIN` else `1`.
+    CountI64(u32),
+    /// Unfiltered `COUNT(FLOAT)`: `1` if `is_finite()` else `0`.
+    CountF32(u32),
+    /// Unfiltered `COUNT(DOUBLE)`: `1` if `is_finite()` else `0`.
+    CountF64(u32),
+    /// Unfiltered `SUM(SHORT)` -> `i64`.
+    SumShort(u32),
+    /// Unfiltered `SUM(INT)` -> `i64` (`i32::MIN` -> `i64::MIN`).
+    SumInt(u32),
+    /// Unfiltered `SUM(LONG)` -> `i64`.
+    SumLong(u32),
+    /// Unfiltered `SUM(FLOAT)` -> `f32` (canonicalizing NaN).
+    SumFloat(u32),
+    /// Unfiltered `SUM(DOUBLE)` -> `f64` (canonicalizing NaN).
+    SumDouble(u32),
+    /// Unfiltered `AVG(SHORT)` -> `f64`.
+    AvgShort(u32),
+    /// Unfiltered `AVG(INT)` -> `f64` (`i32::MIN` -> `f64::NAN`).
+    AvgInt(u32),
+    /// Unfiltered `AVG(LONG)` -> `f64` (`i64::MIN` -> `f64::NAN`).
+    AvgLong(u32),
+    /// Unfiltered `AVG(DOUBLE)` -> `f64` (canonicalizing NaN).
+    AvgDouble(u32),
+    /// Unfiltered `MIN`/`MAX` on fixed non-float ordered type (`width` in `{2, 4, 8}`).
+    ExtremeCopy { input: u32, width: u8 },
+    /// Unfiltered `MIN`/`MAX` on `FLOAT`: `v` if `is_finite()` else `f32::NAN`.
+    ExtremeF32(u32),
+    /// Unfiltered `MIN`/`MAX` on `DOUBLE`: `v` if `is_finite()` else `f64::NAN`.
+    ExtremeF64(u32),
+}
+
+impl DirectSingletonOp {
+    fn of_call(call: &AggregateCall, args: &[u32], inputs: &[InputColumn]) -> Option<Self> {
+        if call.condition.is_some() {
+            return None;
+        }
+        match call.function {
+            Function::CountStar if call.result.tag() == tag::LONG => Some(Self::ConstOne),
+            Function::Count if call.result.tag() == tag::LONG && args.len() == 1 => {
+                let input = args[0];
+                let col = inputs.get(input as usize)?;
+                if col.is_null_only {
+                    return None;
+                }
+                match col.ty.tag() {
+                    tag::BOOLEAN | tag::BYTE | tag::SHORT => Some(Self::ConstOne),
+                    tag::CHAR => Some(Self::CountChar(input)),
+                    tag::INT | tag::SYMBOL => Some(Self::CountI32(input)),
+                    tag::IPV4 => Some(Self::CountIpv4(input)),
+                    tag::LONG | tag::DATE | tag::TIMESTAMP => Some(Self::CountI64(input)),
+                    tag::FLOAT => Some(Self::CountF32(input)),
+                    tag::DOUBLE => Some(Self::CountF64(input)),
+                    _ => None,
+                }
+            }
+            Function::Sum if args.len() == 1 => {
+                let input = args[0];
+                let col = inputs.get(input as usize)?;
+                match (col.ty.tag(), call.result.tag()) {
+                    (tag::SHORT, tag::LONG) => Some(Self::SumShort(input)),
+                    (tag::INT, tag::LONG) => Some(Self::SumInt(input)),
+                    (tag::LONG, tag::LONG) => Some(Self::SumLong(input)),
+                    (tag::FLOAT, tag::FLOAT) => Some(Self::SumFloat(input)),
+                    (tag::DOUBLE, tag::DOUBLE) => Some(Self::SumDouble(input)),
+                    _ => None,
+                }
+            }
+            Function::Avg if args.len() == 1 && call.result.tag() == tag::DOUBLE => {
+                let input = args[0];
+                let col = inputs.get(input as usize)?;
+                match col.ty.tag() {
+                    tag::SHORT => Some(Self::AvgShort(input)),
+                    tag::INT => Some(Self::AvgInt(input)),
+                    tag::LONG => Some(Self::AvgLong(input)),
+                    tag::DOUBLE => Some(Self::AvgDouble(input)),
+                    _ => None,
+                }
+            }
+            Function::Min | Function::Max if args.len() == 1 => {
+                let input = args[0];
+                let col = inputs.get(input as usize)?;
+                if col.ty != call.result {
+                    return None;
+                }
+                match col.ty.tag() {
+                    tag::CHAR => Some(Self::ExtremeCopy { input, width: 2 }),
+                    tag::INT | tag::IPV4 => Some(Self::ExtremeCopy { input, width: 4 }),
+                    tag::LONG | tag::DATE | tag::TIMESTAMP => {
+                        Some(Self::ExtremeCopy { input, width: 8 })
+                    }
+                    tag::FLOAT => Some(Self::ExtremeF32(input)),
+                    tag::DOUBLE => Some(Self::ExtremeF64(input)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
 }
 
 /// The results of a call.
@@ -97,6 +293,8 @@ pub(super) struct Results {
     pub finish: Option<Box<dyn Finish>>,
     pub ty: SqlType,
     pub position: i32,
+    /// Optional zero-state direct singleton evaluator for G-1/G-3 [`InPlaceArgGroups`] readers.
+    pub direct_singleton: Option<DirectSingletonOp>,
 }
 
 /// A column of a batch that aggregates read.
@@ -164,14 +362,33 @@ impl Results {
 /// heap-free, order-independent, and reads only fixed-width scalar columns, and storing
 /// `(key, deduplicated args [, deduplicated FILTER conditions])` is strictly smaller than
 /// `(key, aggregate states)`.
+///
+/// Under G-3 compact layout:
+/// - Narrow `Word32` keys pack arg fields starting at offset `4` instead of `8`.
+/// - Fixed-width `<= 16B` inline pair keys (`KeyForm::Hash && is_pair`) omit the 8-byte stored
+///   hash and pack keys at `0..key_end` (`<= 16`), with args directly behind `key_end`.
+/// - Variable-width (`VARCHAR`/`STRING`/`BINARY`) and wide hash keys ALWAYS keep their 8-byte
+///   stored hash at offset `0`.
 pub(super) struct ArgRowSpec {
     /// Total byte stride of an argument row, aligned to 8 bytes and strictly less than
     /// [`GroupSpec::row_size`].
     pub row_size: usize,
-    /// Packed payload fields behind `key_size`: `0..spec.inputs.len()` correspond 1-to-1 with
+    /// Packed payload fields behind `key_end`: `0..spec.inputs.len()` correspond 1-to-1 with
     /// [`GroupSpec::inputs`], followed by `spec.conditions.len()` 1-byte `BOOLEAN` fields
     /// corresponding 1-to-1 with [`GroupSpec::conditions`].
     pub fields: AcVec<Field>,
+    /// Whether this arg row omits the 8-byte stored hash and stores a `<= 16B` fixed-width pair
+    /// key directly at offset `0..key_end`.
+    pub is_hashless_pair: bool,
+    /// End byte offset of key payload inside the arg row (`4` for `Word32`, `8` for `Word64`,
+    /// `<= 16` for hashless compact pair, `spec.key_size()` otherwise).
+    #[cfg(test)]
+    pub key_end: usize,
+    /// Shifted key layout (`offset - 8`) for gathering keys directly from an in-place hashless
+    /// compact pair arg row.
+    pub compact_key_layout: Option<RowLayout>,
+    /// Bit-for-bit hash & mask descriptor when `is_hashless_pair` is true.
+    pub pair_hash: Option<CompactPairHash>,
 }
 
 impl ArgRowSpec {
@@ -216,8 +433,11 @@ impl ArgRowSpec {
     }
 
     fn try_new(spec: &GroupSpec, allocator: &QdbAllocator) -> KernelResult<Option<Self>> {
-        if spec.keys.is_none()
-            || spec.aggregations.is_empty()
+        let Some(key) = spec.keys.as_ref() else {
+            return Ok(None);
+        };
+        let is_pair_candidate = spec.form() == KeyForm::Hash && is_pair(&key.layout);
+        if (spec.aggregations.is_empty() && !is_pair_candidate)
             || spec.merges_in_order
             || spec.can_fail_update
         {
@@ -235,7 +455,7 @@ impl ArgRowSpec {
         }
         let input_count = spec.inputs.len();
         let total_fields = input_count + spec.conditions.len();
-        let mut order: AcVec<(usize, bool, usize, SqlType)> =
+        let mut pending: AcVec<(usize, bool, usize, SqlType, bool)> =
             AcVec::with_capacity_in(total_fields, allocator.clone())?;
         for (idx, input) in spec.inputs.iter().enumerate() {
             if input.is_null_only || input.ty.is_variable() || input.ty.tag() == tag::NULL {
@@ -247,14 +467,11 @@ impl ArgRowSpec {
             if input.ty.vector_width() != Some(width) {
                 return Ok(None);
             }
-            order.push((width, false, idx, input.ty))?;
+            pending.push((width, false, idx, input.ty, false))?;
         }
         for idx in 0..spec.conditions.len() {
-            order.push((1, true, idx, SqlType::BOOLEAN))?;
+            pending.push((1, true, idx, SqlType::BOOLEAN, false))?;
         }
-        // Place widest fields first so all 8-byte columns sit contiguously (enabling 4x8 SIMD
-        // transpose) with zero internal alignment padding.
-        order.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
 
         let mut fields = AcVec::with_capacity_in(total_fields, allocator.clone())?;
         fields.resize_with(total_fields, || Field {
@@ -262,27 +479,137 @@ impl ArgRowSpec {
             width: 0,
             offset: 0,
         })?;
-        // Pair keys (`[hash: 8B, pair: 16B]`) have `RowLayout::stride() == 32` only because of
-        // power-of-2 padding: bytes `24..32` are unused by `KeyMap` and `GroupColumns`, so pack
-        // compact arg fields starting at offset `24` while keeping `row_size >= spec.key_size()`
-        // (sound even if `KeyMap` degrades to `Held::Tag` and copies `layout.stride()` bytes).
-        let is_pair_padded = spec
-            .keys
-            .as_ref()
-            .is_some_and(|key| spec.form() == KeyForm::Hash && is_pair(&key.layout))
-            && spec.key_size() == 32;
-        let mut end = if is_pair_padded { 24 } else { spec.key_size() };
-        for &(width, is_cond, idx, ty) in order.iter() {
-            end = end.next_multiple_of(width.min(8));
-            let slot = if is_cond { input_count + idx } else { idx };
-            fields[slot] = Field { ty, width, offset: end };
-            end += width;
-        }
-        let row_size = end.next_multiple_of(8).max(spec.key_size());
+        // Greedy gap-filling placement (matches `RowLayout::new`): pick the widest unplaced field
+        // aligned at `end`, or advance `end` to the smallest alignment needed by remaining fields.
+        let place_fields = |start: usize,
+                            pending: &mut [(usize, bool, usize, SqlType, bool)],
+                            fields: &mut [Field]|
+         -> usize {
+            for item in pending.iter_mut() {
+                item.4 = false;
+            }
+            let mut end = start;
+            let mut placed = 0usize;
+            while placed < total_fields {
+                let mut best: Option<usize> = None;
+                for (pos, &(width, is_cond, idx, _, is_done)) in pending.iter().enumerate() {
+                    if is_done {
+                        continue;
+                    }
+                    let align = width.min(8);
+                    if !end.is_multiple_of(align) {
+                        continue;
+                    }
+                    let is_better = match best {
+                        None => true,
+                        Some(prev) => {
+                            let (pw, pc, pidx, _, _) = pending[prev];
+                            (width, !is_cond, std::cmp::Reverse(idx))
+                                > (pw, !pc, std::cmp::Reverse(pidx))
+                        }
+                    };
+                    if is_better {
+                        best = Some(pos);
+                    }
+                }
+                if let Some(pos) = best {
+                    let (width, is_cond, idx, ty, _) = pending[pos];
+                    pending[pos].4 = true;
+                    let slot = if is_cond { input_count + idx } else { idx };
+                    fields[slot] = Field { ty, width, offset: end };
+                    end += width;
+                    placed += 1;
+                } else {
+                    let min_align = pending
+                        .iter()
+                        .filter(|p| !p.4)
+                        .map(|p| p.0.min(8))
+                        .min()
+                        .unwrap_or(1);
+                    end = end.next_multiple_of(min_align);
+                }
+            }
+            end
+        };
+
+        // G-3 compact key layout:
+        // - `KeyForm::Hash && is_pair`: omit the 8B stored hash ONLY when the compact row shrinks
+        //   to `<= 16` bytes (2x bandwidth cut `32B -> 16B`) or drops into a smaller power-of-2
+        //   stride (`40B -> 32B`), never turning a clean power-of-2 hashed row (32B) into a
+        //   non-power-of-2 row (24B) that loses stored hashes and SWWC alignment.
+        // - `KeyForm::Word32`: keys sit at `0..4`; narrow args pack directly into `4..8`.
+        // - `KeyForm::Word64` / variable-width / wide hash keys: start at `spec.key_size()`,
+        //   preserving the 8-byte stored hash on variable-width (`VARCHAR`/`STRING`/`BINARY`) keys.
+        #[cfg_attr(not(test), allow(unused_variables))]
+        let (is_hashless_pair, key_end, row_size) = if is_pair_candidate {
+            let pair_key_end = key
+                .layout
+                .fields()
+                .iter()
+                .map(|f| (f.offset - 8) + f.width)
+                .max()
+                .unwrap_or(0);
+            let compact_end = place_fields(pair_key_end, &mut pending, &mut fields);
+            let compact_row = compact_end.next_multiple_of(8).max(16);
+            // Pair keys (`[hash: 8B, pair: 16B]`) have `RowLayout::stride() == 32` only due to
+            // power-of-2 padding: bytes `24..32` are unused by `KeyMap` and `GroupColumns`, so
+            // hashed pair args pack starting at offset `24` (producing a clean 32-byte row for
+            // `<= 8` bytes of args while keeping `hashed_row >= spec.key_size()`).
+            let hashed_start = if spec.key_size() == 32 {
+                24
+            } else {
+                spec.key_size()
+            };
+            let hashed_end = place_fields(hashed_start, &mut pending, &mut fields);
+            let hashed_row = hashed_end.next_multiple_of(8).max(spec.key_size());
+            let is_hashless_enabled =
+                compact_row <= 16 || (compact_row.is_power_of_two() && compact_row < hashed_row);
+            if is_hashless_enabled {
+                let _ = place_fields(pair_key_end, &mut pending, &mut fields);
+                (true, pair_key_end, compact_row)
+            } else {
+                // `fields` already holds the hashed layout from `place_fields(hashed_start, ...)`.
+                (false, hashed_start, hashed_row)
+            }
+        } else {
+            let key_end = if spec.form() == KeyForm::Word32 {
+                4
+            } else {
+                spec.key_size()
+            };
+            let end = place_fields(key_end, &mut pending, &mut fields);
+            let row_size = end.next_multiple_of(8).max(spec.key_size());
+            (false, key_end, row_size)
+        };
         if row_size >= spec.row_size() {
             return Ok(None);
         }
-        Ok(Some(Self { row_size, fields }))
+        let (compact_key_layout, pair_hash) = if is_hashless_pair {
+            let mut shifted =
+                AcVec::with_capacity_in(key.layout.fields().len(), allocator.clone())?;
+            for field in key.layout.fields() {
+                shifted.push(Field {
+                    ty: field.ty,
+                    width: field.width,
+                    offset: field.offset - 8,
+                })?;
+            }
+            (
+                Some(RowLayout::from_fields_and_stride(shifted, row_size, false)),
+                Some(CompactPairHash::from_pair_layout(&key.layout)),
+            )
+        } else {
+            (None, None)
+        };
+        Ok(Some(Self {
+            row_size,
+            fields,
+            is_hashless_pair,
+            #[cfg(test)]
+            key_end,
+            compact_key_layout,
+            pair_hash,
+        }))
     }
 }
 
@@ -448,7 +775,7 @@ impl GroupSpec {
         } else {
             Some(KeySpec::new(keys, allocator)?)
         };
-        let mut is_arg_row_eligible = own.is_none() && keys.is_some() && !calls.is_empty();
+        let mut is_arg_row_eligible = own.is_none() && keys.is_some();
         let mut spec = Self {
             keys,
             inputs: AcVec::new_in(allocator.clone()),
@@ -484,6 +811,7 @@ impl GroupSpec {
                 is_count_distinct: false,
                 is_non_null_count: false,
                 is_stepped_merge: false,
+                inline_evict: None,
                 condition: None,
                 offset: 0,
                 position: 0,
@@ -598,11 +926,13 @@ impl GroupSpec {
             true => None,
             false => Some(results::<Views>(&kernel, states, Tier::detect())?),
         };
+        let direct_singleton = DirectSingletonOp::of_call(call, &args, &self.inputs);
         self.results.push(Results {
             aggregation: known.unwrap_or(self.aggregations.len()) as u32,
             finish,
             ty: call.result,
             position: call.position,
+            direct_singleton,
         })?;
         if known.is_some() {
             return Ok(());
@@ -623,6 +953,8 @@ impl GroupSpec {
             call.function,
             Function::StringAgg | Function::StringDistinctAgg
         );
+        let inline_evict =
+            InlineEvictOp::of_aggregation(states, condition, &args, &self.inputs, size);
         self.aggregations.push(Aggregation {
             aggregate,
             args,
@@ -633,6 +965,7 @@ impl GroupSpec {
             is_count_distinct: states == Function::CountDistinct,
             is_non_null_count: matches!(states, Function::CountStar | Function::Count),
             is_stepped_merge: grows && states == Function::Mode,
+            inline_evict,
             condition,
             offset: offset as u64,
             position: call.position,
@@ -716,5 +1049,17 @@ impl GroupSpec {
         let aggregation = self.aggregations.get(results.aggregation as usize)?;
         (aggregation.is_non_null_count && aggregation.aggregate.state_size() == size_of::<i64>())
             .then_some(aggregation.offset)
+    }
+
+    /// Returns whether the aggregation at `state_offset` is an unfiltered `COUNT(*)` (so every
+    /// singleton group has exact count `1` without initializing any aggregate state).
+    pub(super) fn is_unfiltered_count_star_at(&self, state_offset: u64) -> bool {
+        self.aggregations.iter().any(|agg| {
+            agg.offset == state_offset
+                && agg.is_non_null_count
+                && agg.args.is_empty()
+                && agg.condition.is_none()
+                && agg.aggregate.state_size() == size_of::<i64>()
+        })
     }
 }

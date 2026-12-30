@@ -924,7 +924,15 @@ impl Groups {
         let added = (|| -> KernelResult<()> {
             // SAFETY: forwarded to the caller.
             unsafe {
-                if self.map.is_pair_index() && arg_row.row_size >= 24 {
+                if let Some(pair_hash) = arg_row.pair_hash.as_ref() {
+                    work.keys.read_stride_compact_pairs(
+                        start,
+                        arg_row.row_size,
+                        rows,
+                        pair_hash,
+                        self.tier,
+                    )?;
+                } else if self.map.is_pair_index() && arg_row.row_size >= 24 {
                     work.keys
                         .read_stride_pairs(start, arg_row.row_size, rows, self.tier)?;
                 } else {
@@ -949,6 +957,9 @@ impl Groups {
                 cache.invalidate();
             }
             return Err(error);
+        }
+        if spec.aggregations.is_empty() {
+            return Ok(());
         }
         let all_new = self.map.added().len() == rows;
         if spec.is_sole_count_star {
@@ -1255,8 +1266,12 @@ impl Groups {
         let total_buffers = buffers.len() + arg_buffers.len();
         let per_buffer = max_rows.div_ceil(total_buffers.max(1)).max(1);
         let mut buf_idx = 0usize;
+        let arg_pair_hash = spec.arg_row.as_ref().and_then(|arg_row| arg_row.pair_hash);
         let result = (|| -> KernelResult<()> {
-            for (slice, stride) in [(buffers, row_size), (arg_buffers, arg_row_size)] {
+            for (is_arg, slice, stride) in [
+                (false, buffers, row_size),
+                (true, arg_buffers, arg_row_size),
+            ] {
                 if stride == 0 {
                     continue;
                 }
@@ -1291,7 +1306,18 @@ impl Groups {
                             let numbers = room_for(take, &mut work.numbers)?;
                             // SAFETY: forwarded to the caller.
                             unsafe {
-                                if self.map.is_pair_index() && stride >= 24 {
+                                if is_arg {
+                                    if let Some(pair_hash) = arg_pair_hash.as_ref() {
+                                        work.keys.read_stride_compact_pairs(
+                                            start, stride, take, pair_hash, self.tier,
+                                        )?;
+                                    } else if self.map.is_pair_index() && stride >= 24 {
+                                        work.keys
+                                            .read_stride_pairs(start, stride, take, self.tier)?;
+                                    } else {
+                                        work.keys.read(start, stride, take)?;
+                                    }
+                                } else if self.map.is_pair_index() && stride >= 24 {
                                     work.keys
                                         .read_stride_pairs(start, stride, take, self.tier)?;
                                 } else {

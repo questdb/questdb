@@ -1084,6 +1084,38 @@ impl Simd for Neon {
             is_non_decreasing_i64_scalar(&values[i..], sentinel, prev, has_seen_sentinel)
         }
     }
+
+    #[inline(always)]
+    unsafe fn stream_line_64(self, dst: *mut u8, src: *const u8) {
+        debug_assert!((dst as usize).is_multiple_of(64));
+        // SAFETY: NEON and `stnp` are baseline on AArch64; `src` holds 64 readable bytes and
+        // `dst` is 64-byte aligned with 64 writable bytes disjoint from `src`.
+        unsafe {
+            let v0 = vld1q_u8(src);
+            let v1 = vld1q_u8(src.add(16));
+            let v2 = vld1q_u8(src.add(32));
+            let v3 = vld1q_u8(src.add(48));
+            std::arch::asm!(
+                "stnp {v0:q}, {v1:q}, [{dst}]",
+                "stnp {v2:q}, {v3:q}, [{dst}, #32]",
+                v0 = in(vreg) v0,
+                v1 = in(vreg) v1,
+                v2 = in(vreg) v2,
+                v3 = in(vreg) v3,
+                dst = in(reg) dst,
+                options(nostack, preserves_flags),
+            );
+        }
+    }
+
+    #[inline(always)]
+    fn stream_fence(self) {
+        // SAFETY: `dmb ish` is baseline on AArch64 and provides full inner-shareable load/store
+        // ordering after non-temporal `stnp` writes.
+        unsafe {
+            std::arch::asm!("dmb ish", options(nostack, preserves_flags));
+        }
+    }
 }
 
 /// Looks up 64 bitset probes from `(byte_idx, bit_idx)` pairs against a 128-byte register-resident
