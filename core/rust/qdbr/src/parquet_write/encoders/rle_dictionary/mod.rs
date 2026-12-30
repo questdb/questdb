@@ -19,8 +19,8 @@ use rapidhash::RapidHashMap;
 use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
 use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet_write::encoders::helpers::{
-    column_chunk_row_count, lock_bloom_set, partition_chunk_slice, write_utf8_from_utf16_iter,
-    FlatValidity, DEFAULT_DICT_PAGE_ROWS, DEFAULT_PAGE_SIZE,
+    column_chunk_row_count, hash_native_bloom, lock_bloom_set, partition_chunk_slice,
+    write_utf8_from_utf16_iter, FlatValidity, DEFAULT_DICT_PAGE_ROWS, DEFAULT_PAGE_SIZE,
 };
 use crate::parquet_write::encoders::numeric::StatsUpdater;
 use crate::parquet_write::file::WriteOptions;
@@ -405,18 +405,13 @@ pub fn encode_designated_timestamp_strided(
 
     for pair in slice {
         let ts = pair[0];
-        let key = if let Some((prev_ts, prev_key)) = prev {
-            if ts == prev_ts {
-                prev_key
-            } else {
+        let key = match prev {
+            Some((prev_ts, prev_key)) if ts == prev_ts => prev_key,
+            _ => {
                 let k = upsert_dict_entry_no_stats::<i64>(&mut dict_map, &mut dict_entries, ts)?;
                 prev = Some((ts, k));
                 k
             }
-        } else {
-            let k = upsert_dict_entry_no_stats::<i64>(&mut dict_map, &mut dict_entries, ts)?;
-            prev = Some((ts, k));
-            k
         };
         row_keys.push(key);
     }
@@ -594,10 +589,9 @@ where
             } else {
                 let p = project(value);
                 let bytes = p.to_bytes();
-                let key = if let Some((prev_bytes, prev_key)) = prev {
-                    if bytes == prev_bytes {
-                        prev_key
-                    } else {
+                let key = match prev {
+                    Some((prev_bytes, prev_key)) if bytes == prev_bytes => prev_key,
+                    _ => {
                         let Some(k) = upsert_bounded_bytes::<P>(
                             &mut dict_map,
                             &mut dict_entries,
@@ -613,21 +607,6 @@ where
                         prev = Some((bytes, k));
                         k
                     }
-                } else {
-                    let Some(k) = upsert_bounded_bytes::<P>(
-                        &mut dict_map,
-                        &mut dict_entries,
-                        p,
-                        bytes,
-                        max_entries,
-                        max_dict_bytes,
-                        value_width,
-                    )?
-                    else {
-                        return Ok(None);
-                    };
-                    prev = Some((bytes, k));
-                    k
                 };
                 if run_len == 1 {
                     row_keys.push(key);
@@ -669,7 +648,7 @@ where
         for entry in &dict_entries {
             dict_buffer.extend_from_slice(entry.to_bytes().as_ref());
             if let Some(ref mut h) = bloom {
-                h.insert(hash_native(*entry));
+                h.insert(hash_native_bloom(*entry));
             }
         }
     }

@@ -1408,3 +1408,72 @@ fn dict_large_dictionary_above_65k_seen_bitmap_fallback_exact_per_page_stats() {
     }
     assert_eq!(row_off, N);
 }
+
+#[test]
+fn bloom_normalizes_negative_zero_for_f32_and_f64_in_dict_and_multi_view_plain() {
+    use crate::parquet_write::encoders::plain;
+
+    // 1. RleDictionary f32: -0.0 must insert the exact +0.0 Bloom hash, not the -0.0 hash.
+    let f32_neg_zero = vec![-0.0f32, -0.0f32, 1.5f32];
+    let col_f32 = make_column_with_top("f32_col", ColumnTypeTag::Float, &f32_neg_zero, 0, 0);
+    let pt_f32 = primitive_type_for(ColumnTypeTag::Float);
+    let bloom_f32 = Arc::new(Mutex::new(HashSet::new()));
+    encode_simd::<f32, false>(
+        &[col_f32],
+        0,
+        f32_neg_zero.len(),
+        &pt_f32,
+        write_options(),
+        Some(bloom_f32.clone()),
+    )
+    .expect("dict f32");
+    {
+        let hashes = bloom_f32.lock().unwrap();
+        assert!(hashes.contains(&hash_native(0.0f32)));
+        assert!(!hashes.contains(&hash_native(-0.0f32)));
+        assert!(hashes.contains(&hash_native(1.5f32)));
+    }
+
+    // 2. RleDictionary f64: -0.0 must insert the exact +0.0 Bloom hash.
+    let f64_neg_zero = vec![-0.0f64, 2.25f64, -0.0f64];
+    let col_f64 = make_column_with_top("f64_col", ColumnTypeTag::Double, &f64_neg_zero, 0, 0);
+    let pt_f64 = primitive_type_for(ColumnTypeTag::Double);
+    let bloom_f64 = Arc::new(Mutex::new(HashSet::new()));
+    encode_simd::<f64, false>(
+        &[col_f64],
+        0,
+        f64_neg_zero.len(),
+        &pt_f64,
+        write_options(),
+        Some(bloom_f64.clone()),
+    )
+    .expect("dict f64");
+    {
+        let hashes = bloom_f64.lock().unwrap();
+        assert!(hashes.contains(&hash_native(0.0f64)));
+        assert!(!hashes.contains(&hash_native(-0.0f64)));
+        assert!(hashes.contains(&hash_native(2.25f64)));
+    }
+
+    // 3. Multi-partition Plain (exercises `simd_segments_to_page` multi-view path).
+    let p1 = vec![-0.0f64];
+    let p2 = vec![3.5f64];
+    let c1 = make_column_with_top("f64_col", ColumnTypeTag::Double, &p1, 0, 0);
+    let c2 = make_column_with_top("f64_col", ColumnTypeTag::Double, &p2, 0, 0);
+    let bloom_plain = Arc::new(Mutex::new(HashSet::new()));
+    plain::encode_simd::<f64>(
+        &[c1, c2],
+        0,
+        p2.len(),
+        &pt_f64,
+        write_options(),
+        Some(bloom_plain.clone()),
+    )
+    .expect("plain multi-view f64");
+    {
+        let hashes = bloom_plain.lock().unwrap();
+        assert!(hashes.contains(&hash_native(0.0f64)));
+        assert!(!hashes.contains(&hash_native(-0.0f64)));
+        assert!(hashes.contains(&hash_native(3.5f64)));
+    }
+}

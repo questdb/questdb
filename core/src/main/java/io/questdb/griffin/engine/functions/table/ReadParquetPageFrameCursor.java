@@ -28,7 +28,6 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ParquetMetaFileReader;
-import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.idx.IndexReader;
 import io.questdb.cairo.sql.ColumnMapping;
 import io.questdb.cairo.sql.PageFrame;
@@ -56,12 +55,10 @@ import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.DirectLongList;
-import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
-import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
@@ -642,6 +639,14 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
     }
 
     public void of(LPSZ path, SqlExecutionContext executionContext) throws SqlException {
+        of(path, executionContext, true);
+    }
+
+    public void of(
+            LPSZ path,
+            SqlExecutionContext executionContext,
+            boolean isRecompileOnOversizedAllowed
+    ) throws SqlException {
         // Reopen the file, it could have changed
         Misc.free(decoder);
         closeMappedPages();
@@ -656,47 +661,18 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
         }
         final ParquetFooterCache footerCache = engine != null ? engine.getParquetFooterCache() : null;
         try {
-            if (footerCache != null) {
-                mappedPages = footerCache.acquire(ff, path, LOG);
-                decoder.of(mappedPages.getDecoder());
-            } else {
-                long openedFd = -1;
-                long mappedAddr = 0;
-                long size = 0;
-                ParquetFileDecoder ownedDecoder = null;
-                try {
-                    openedFd = TableUtils.openRO(ff, path, LOG);
-                    size = ff.length(openedFd);
-                    mappedAddr = TableUtils.mapRO(ff, openedFd, size, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
-                    if (size > 0) {
-                        ff.madvise(mappedAddr, size, Files.POSIX_MADV_RANDOM);
-                    }
-                    ownedDecoder = new ParquetFileDecoder();
-                    ownedDecoder.of(mappedAddr, size, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
-                    mappedPages = new CachedParquetFile(ff, openedFd, mappedAddr, size, ownedDecoder);
-                    openedFd = -1;
-                    mappedAddr = 0;
-                    ownedDecoder = null;
-                    decoder.of(mappedPages.getDecoder());
-                } catch (Throwable inner) {
-                    Misc.freeBestEffort(inner, ownedDecoder);
-                    if (openedFd != -1) {
-                        try {
-                            ff.close(openedFd);
-                        } catch (Throwable cleanup) {
-                            Misc.foldCleanupFailure(inner, cleanup);
-                        }
-                    }
-                    if (mappedAddr != 0) {
-                        try {
-                            ff.munmap(mappedAddr, size, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
-                        } catch (Throwable cleanup) {
-                            Misc.foldCleanupFailure(inner, cleanup);
-                        }
-                    }
-                    throw inner;
+            mappedPages = ParquetFooterCache.openSmallSnapshot(footerCache, ff, path, LOG);
+            if (mappedPages == null) {
+                if (isRecompileOnOversizedAllowed) {
+                    // File exceeds the bounded snapshot cap; recompile onto the streaming cursor.
+                    throw TableReferenceOutOfDateException.of(path);
                 }
+                throw CairoException.nonCritical()
+                        .put("parquet file exceeds page-frame snapshot size limit [path=").put(path)
+                        .put(", maxBytes=").put(ParquetFooterCache.getMaxSnapshotFileBytes())
+                        .put(']');
             }
+            decoder.of(mappedPages.getDecoder());
             columnMapping.clear();
             if (!canProjectMetadata(metadata, decoder, null, columnMapping, isBinaryAsString)) {
                 // We need to recompile the factory as the Parquet metadata has changed.

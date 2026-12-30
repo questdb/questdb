@@ -1620,6 +1620,7 @@ impl Entries {
             header: &header,
             descriptor: &descriptor,
             position: None,
+            delta_resume: None,
         };
         let values = &mut self.values;
         values.reset();

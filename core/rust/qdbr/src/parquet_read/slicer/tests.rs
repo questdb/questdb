@@ -1171,3 +1171,293 @@ fn test_delta_bytes_array_slicer_window_with_row_lo() {
         }
     }
 }
+
+#[test]
+fn test_delta_byte_array_rejects_prefix_longer_than_previous_value() {
+    // Prefix lengths: [0, 10] (second prefix 10 > first value length 3 "abc")!
+    let mut encoded = Vec::new();
+    parquet2::encoding::delta_bitpacked::encode([0i64, 10].into_iter(), &mut encoded);
+    parquet2::encoding::delta_bitpacked::encode([3i64, 2].into_iter(), &mut encoded);
+    encoded.extend_from_slice(b"abcde");
+
+    let mut slicer = DeltaBytesArraySlicer::try_new(&encoded, 2, 2).unwrap();
+    assert_eq!(slicer.next().unwrap(), b"abc");
+    let err = slicer
+        .next()
+        .expect_err("prefix_len > last_value.len() must fail cleanly");
+    assert!(
+        err.to_string().contains("exceeds previous value length"),
+        "{err}"
+    );
+
+    let tas = crate::allocator::TestAllocatorState::new();
+    let mut bufs = crate::parquet_read::ColumnChunkBuffers::new(tas.allocator());
+    let mut dec =
+        DeltaByteArrayVarcharSliceDecoder::try_new(&encoded, &mut bufs, false, None).unwrap();
+    let err = dec
+        .push_slice(2)
+        .expect_err("VarcharSlice decoder must reject oversized prefix_len");
+    assert!(
+        err.to_string().contains("exceeds previous value length"),
+        "{err}"
+    );
+
+    let mut aux_bufs = crate::parquet_read::ColumnChunkBuffers::new(tas.allocator());
+    let mut aux_dec =
+        DeltaByteArrayAuxOnlyDecoder::try_new(&encoded, &mut aux_bufs, false, None).unwrap();
+    let err = aux_dec
+        .push_slice(2)
+        .expect_err("AuxOnly decoder must reject oversized prefix_len");
+    assert!(
+        err.to_string().contains("exceeds previous value length"),
+        "{err}"
+    );
+}
+
+#[test]
+fn test_delta_byte_array_varchar_slice_windows_and_ascii_and_resume() {
+    use crate::parquet_read::column_sink::var::fixup_varchar_slice_spill_pointers;
+    use crate::parquet_read::column_sink::Pushable;
+    use crate::parquet_read::page::DeltaBytesResume;
+    use crate::parquet_write::varchar::HEADER_FLAG_ASCII;
+    use std::cell::RefCell;
+
+    // Mix of ASCII, non-ASCII UTF-8, shared prefixes, prefix resets, and empty strings across >32 packs.
+    let mut strings: Vec<String> = Vec::with_capacity(500);
+    for i in 0..500usize {
+        let s = match i % 11 {
+            0 => String::new(),
+            1 => format!("https://example.com/item/{i:04}"),
+            2 => format!("https://example.com/item/{i:04}/café"),
+            3 => format!("https://example.com/item/{i:04}/café/extra"),
+            4 => format!("https://example.com/item/{i:04}/plain"),
+            _ => format!("prefix_shared_{:03}_{i}", i / 7),
+        };
+        strings.push(s);
+    }
+    let mut encoded = Vec::new();
+    parquet2::encoding::delta_byte_array::encode(
+        strings.iter().map(|s| s.as_bytes()),
+        &mut encoded,
+    );
+
+    let tas = crate::allocator::TestAllocatorState::new();
+    let resume_cell: RefCell<Option<Box<DeltaBytesResume>>> = RefCell::new(None);
+    let mut pos = crate::parquet_read::page::ValuePosition::default();
+    let mut decoded: Vec<(Vec<u8>, bool)> = Vec::new();
+
+    // Decode in irregular window sizes that cross 32-value pack boundaries and include skips.
+    let windows = [1usize, 17, 32, 33, 64, 71, 100, 182];
+    assert_eq!(windows.iter().sum::<usize>(), strings.len());
+    let mut read = 0usize;
+    for &w in &windows {
+        let mut bufs = crate::parquet_read::ColumnChunkBuffers::new(tas.allocator());
+        let mut dec = DeltaByteArrayVarcharSliceDecoder::try_new(
+            &encoded,
+            &mut bufs,
+            false,
+            Some(&resume_cell),
+        )
+        .unwrap();
+        dec.resume(pos).unwrap();
+        dec.push_slice(w).unwrap();
+        read += w;
+        pos = dec.position(read);
+        assert_eq!(pos.values, read);
+        assert_eq!(pos.offset, 1, "expected O(1) resume sentinel");
+        drop(dec);
+        fixup_varchar_slice_spill_pointers(&mut bufs);
+
+        for entry in bufs.aux_vec.as_chunks::<16>().0 {
+            let hdr = u64::from_le_bytes(entry[..8].try_into().unwrap());
+            let ptr = u64::from_le_bytes(entry[8..].try_into().unwrap()) as *const u8;
+            let len = (hdr >> 4) as usize;
+            let ascii = (hdr & HEADER_FLAG_ASCII as u64) != 0;
+            let bytes = if len == 0 {
+                Vec::new()
+            } else {
+                // SAFETY: `fixup_varchar_slice_spill_pointers` pointed into `bufs.data_vec`.
+                unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec()
+            };
+            decoded.push((bytes, ascii));
+        }
+    }
+    assert_eq!(decoded.len(), strings.len());
+    for (i, ((bytes, ascii), expected)) in decoded.iter().zip(&strings).enumerate() {
+        assert_eq!(bytes.as_slice(), expected.as_bytes(), "mismatch at row {i}");
+        assert_eq!(
+            *ascii,
+            expected.is_ascii(),
+            "ascii flag mismatch at row {i}"
+        );
+    }
+
+    // Also test sparse skips + resume on VarcharSlice decoder.
+    let mut bufs = crate::parquet_read::ColumnChunkBuffers::new(tas.allocator());
+    let mut dec =
+        DeltaByteArrayVarcharSliceDecoder::try_new(&encoded, &mut bufs, false, None).unwrap();
+    let kept = [0usize, 2, 3, 35, 99, 250, 499];
+    let mut cursor = 0usize;
+    for &idx in &kept {
+        dec.skip(idx - cursor).unwrap();
+        dec.push().unwrap();
+        cursor = idx + 1;
+    }
+    drop(dec);
+    fixup_varchar_slice_spill_pointers(&mut bufs);
+    for (row_out, &src_idx) in kept.iter().enumerate() {
+        let entry = &bufs.aux_vec.as_chunks::<16>().0[row_out];
+        let hdr = u64::from_le_bytes(entry[..8].try_into().unwrap());
+        let ptr = u64::from_le_bytes(entry[8..].try_into().unwrap()) as *const u8;
+        let len = (hdr >> 4) as usize;
+        let bytes = if len == 0 {
+            &[][..]
+        } else {
+            // SAFETY: `fixup_varchar_slice_spill_pointers` pointed into `bufs.data_vec`.
+            unsafe { std::slice::from_raw_parts(ptr, len) }
+        };
+        assert_eq!(
+            bytes,
+            strings[src_idx].as_bytes(),
+            "sparse mismatch at {src_idx}"
+        );
+    }
+}
+
+#[test]
+fn test_delta_byte_array_aux_only_resume_does_not_poison_full_decoders() {
+    use crate::parquet_read::column_sink::var::fixup_varchar_slice_spill_pointers;
+    use crate::parquet_read::column_sink::Pushable;
+    use crate::parquet_read::page::DeltaBytesResume;
+    use crate::parquet_write::varchar::HEADER_FLAG_ASCII;
+    use std::cell::RefCell;
+
+    // Covers BOTH ASCII and non-ASCII pages, and BOTH prefix_len > 0 and prefix_len == 0
+    // across the window boundary between an aux-only decode and a subsequent full decode.
+    for is_ascii_col in [true, false] {
+        let mut strings: Vec<String> = Vec::new();
+        for i in 0..80usize {
+            let s = if is_ascii_col {
+                if i == 35 {
+                    // Explicit prefix_len == 0 boundary value
+                    format!("zzz_reset_{i}")
+                } else {
+                    format!("https://example.com/shared/prefix/{:03}", i)
+                }
+            } else if i == 35 {
+                format!("zzz_café_reset_{i}")
+            } else if i % 2 == 0 {
+                format!("https://example.com/café/prefix/{:03}", i)
+            } else {
+                format!("https://example.com/café/prefix/{:03}_ascii_tail", i)
+            };
+            strings.push(s);
+        }
+        let mut encoded = Vec::new();
+        parquet2::encoding::delta_byte_array::encode(
+            strings.iter().map(|s| s.as_bytes()),
+            &mut encoded,
+        );
+
+        let tas = crate::allocator::TestAllocatorState::new();
+        // Test window split at both prefix_len > 0 (split=33) and prefix_len == 0 (split=35).
+        for split in [33usize, 35] {
+            let resume_cell: RefCell<Option<Box<DeltaBytesResume>>> = RefCell::new(None);
+
+            // Window 1: aux-only decoder saves resume state with `has_last_value = false`.
+            let mut aux_bufs = crate::parquet_read::ColumnChunkBuffers::new(tas.allocator());
+            let mut aux_dec = DeltaByteArrayAuxOnlyDecoder::try_new(
+                &encoded,
+                &mut aux_bufs,
+                is_ascii_col,
+                Some(&resume_cell),
+            )
+            .unwrap();
+            aux_dec.push_slice(split).unwrap();
+            let pos = aux_dec.position(split);
+            assert_eq!(pos.values, split);
+            assert_eq!(pos.offset, 1);
+            {
+                let saved = resume_cell.borrow();
+                let saved = saved.as_ref().unwrap();
+                assert!(!saved.has_last_value);
+                assert_eq!(saved.last_is_ascii, is_ascii_col);
+            }
+            drop(aux_dec);
+
+            // Window 2a: full VarcharSlice decoder MUST NOT accept the aux-only empty `last_value`;
+            // it must fall back cleanly to skip() and reconstruct exact bytes and ASCII flags.
+            let mut full_bufs = crate::parquet_read::ColumnChunkBuffers::new(tas.allocator());
+            let mut full_dec = DeltaByteArrayVarcharSliceDecoder::try_new(
+                &encoded,
+                &mut full_bufs,
+                is_ascii_col,
+                Some(&resume_cell),
+            )
+            .unwrap();
+            full_dec.resume(pos).unwrap();
+            let rem = strings.len() - split;
+            full_dec.push_slice(rem).unwrap();
+            drop(full_dec);
+            fixup_varchar_slice_spill_pointers(&mut full_bufs);
+
+            for (j, entry) in full_bufs.aux_vec.as_chunks::<16>().0.iter().enumerate() {
+                let hdr = u64::from_le_bytes(entry[..8].try_into().unwrap());
+                let ptr = u64::from_le_bytes(entry[8..].try_into().unwrap()) as *const u8;
+                let len = (hdr >> 4) as usize;
+                let ascii = (hdr & HEADER_FLAG_ASCII as u64) != 0;
+                let bytes = if len == 0 {
+                    &[][..]
+                } else {
+                    // SAFETY: `fixup_varchar_slice_spill_pointers` pointed into `full_bufs.data_vec`.
+                    unsafe { std::slice::from_raw_parts(ptr, len) }
+                };
+                let expected = &strings[split + j];
+                assert_eq!(
+                    bytes,
+                    expected.as_bytes(),
+                    "full VarcharSlice mismatch is_ascii={is_ascii_col} split={split} row={}",
+                    split + j
+                );
+                assert_eq!(
+                    ascii,
+                    is_ascii_col || expected.is_ascii(),
+                    "ascii flag mismatch is_ascii={is_ascii_col} split={split} row={}",
+                    split + j
+                );
+            }
+
+            // Window 2b: DeltaBytesArraySlicer MUST ALSO reject aux-only resume and reconstruct exact bytes.
+            let mut slicer =
+                DeltaBytesArraySlicer::try_new_with_resume(&encoded, rem, Some(&resume_cell))
+                    .unwrap();
+            slicer.resume(pos).unwrap();
+            for j in 0..rem {
+                assert_eq!(
+                    slicer.next().unwrap(),
+                    strings[split + j].as_bytes(),
+                    "slicer mismatch is_ascii={is_ascii_col} split={split} row={}",
+                    split + j
+                );
+            }
+
+            // Window 2c: another aux-only decoder CAN still resume in O(1) from the aux-only state.
+            let mut aux_bufs2 = crate::parquet_read::ColumnChunkBuffers::new(tas.allocator());
+            let mut aux_dec2 = DeltaByteArrayAuxOnlyDecoder::try_new(
+                &encoded,
+                &mut aux_bufs2,
+                is_ascii_col,
+                Some(&resume_cell),
+            )
+            .unwrap();
+            aux_dec2.resume(pos).unwrap();
+            aux_dec2.push_slice(rem).unwrap();
+            drop(aux_dec2);
+            for (j, entry) in aux_bufs2.aux_vec.as_chunks::<16>().0.iter().enumerate() {
+                let hdr = u64::from_le_bytes(entry[..8].try_into().unwrap());
+                let len = (hdr >> 4) as usize;
+                assert_eq!(len, strings[split + j].len());
+            }
+        }
+    }
+}

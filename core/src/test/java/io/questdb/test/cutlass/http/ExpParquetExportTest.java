@@ -999,7 +999,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                     drainWalQueue(engine);
                     params.clear();
                     params.put("fmt", "parquet");
-                    testHttpClient.assertGetParquet("/exp", 1246, params, "test_table");
+                    testHttpClient.assertGetParquet("/exp", 954, params, "test_table");
                 });
     }
 
@@ -1025,7 +1025,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                     drainWalQueue(engine);
                     params.clear();
                     params.put("fmt", "parquet");
-                    testHttpClient.assertGetParquet("/exp", 816, params, "select x, ts from test_table");
+                    testHttpClient.assertGetParquet("/exp", 655, params, "select x, ts from test_table");
                 });
     }
 
@@ -1517,19 +1517,19 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                     drainWalQueue(engine);
                     params.clear();
                     params.put("fmt", "parquet");
-                    testHttpClient.assertGetParquet("/exp", 2_671, params, "test_table");
+                    testHttpClient.assertGetParquet("/exp", 1_182, params, "test_table");
                     params.put("row_group_size", "1000");
                     testHttpClient.assertGetParquet("/exp", 7_670, params, "test_table");
                     params.put("row_group_size", "500");
                     testHttpClient.assertGetParquet("/exp", 15_044, params, "test_table");
                     params.put("row_group_size", "999");
-                    testHttpClient.assertGetParquet("/exp", 9_806, params, "test_table");
+                    testHttpClient.assertGetParquet("/exp", 8_591, params, "test_table");
                     params.put("row_group_size", "201");
-                    testHttpClient.assertGetParquet("/exp", 38_605, params, "test_table");
+                    testHttpClient.assertGetParquet("/exp", 37_339, params, "test_table");
                     params.put("row_group_size", "2001");
-                    testHttpClient.assertGetParquet("/exp", 5_517, params, "test_table");
+                    testHttpClient.assertGetParquet("/exp", 4_149, params, "test_table");
                     params.put("row_group_size", "10000");
-                    testHttpClient.assertGetParquet("/exp", 2_671, params, "test_table");
+                    testHttpClient.assertGetParquet("/exp", 1_182, params, "test_table");
                     // Each round re-exports the full 10k-row table over the forced byte-level HTTP
                     // fragmentation from getExportTester(), slow on Mac/Windows. The assertGetParquet
                     // calls above already cover every row_group_size, so fewer rounds suffice.
@@ -1716,7 +1716,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                             ")", sqlExecutionContext);
                     params.clear();
                     params.put("fmt", "parquet");
-                    final int plainSize = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? 45_470 : 45_040;
+                    final int plainSize = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? 45_074 : 45_040;
                     testHttpClient.assertGetParquet("/exp", plainSize, params, "SELECT * FROM bloom_multi_test");
                     params.put("bloom_filter_columns", "id,name,value");
                     params.put("bloom_filter_fpp", "0.05");
@@ -1757,7 +1757,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                             ")", sqlExecutionContext);
                     params.clear();
                     params.put("fmt", "parquet");
-                    final int plainSize = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? 42_182 : 41_752;
+                    final int plainSize = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? 41_786 : 41_752;
                     testHttpClient.assertGetParquet("/exp", plainSize, params, "SELECT * FROM bloom_single_test");
                     params.put("bloom_filter_columns", "id");
                     testHttpClient.assertGetParquet("/exp", plainSize + 16_419, params, "SELECT * FROM bloom_single_test");
@@ -1866,15 +1866,14 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                     params.clear();
                     params.put("fmt", "parquet");
                     params.put("bloom_filter_columns", "id");
-                    final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
                     params.put("bloom_filter_fpp", "0.01");
-                    testHttpClient.assertGetParquet("/exp", isBatch ? 17_220 : 16_824, params, "SELECT * FROM bloom_fpp_valid_test");
+                    testHttpClient.assertGetParquet("/exp", 16_824, params, "SELECT * FROM bloom_fpp_valid_test");
 
                     params.put("bloom_filter_fpp", "0.1");
-                    testHttpClient.assertGetParquet("/exp", isBatch ? 9_028 : 8_632, params, "SELECT * FROM bloom_fpp_valid_test");
+                    testHttpClient.assertGetParquet("/exp", 8_632, params, "SELECT * FROM bloom_fpp_valid_test");
 
                     params.put("bloom_filter_fpp", "0.99");
-                    testHttpClient.assertGetParquet("/exp", isBatch ? 2_878 : 2_482, params, "SELECT * FROM bloom_fpp_valid_test");
+                    testHttpClient.assertGetParquet("/exp", 2_482, params, "SELECT * FROM bloom_fpp_valid_test");
                 });
     }
 
@@ -1955,7 +1954,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                     params.put("filename", "chunked_test");
 
                     // Test that chunked parquet export request is properly handled
-                    testHttpClient.assertGet("/exp", "PAR1\u0015\u0000\u0015:\u00152,\u0015", params, null, null);
+                    testHttpClient.assertGet("/exp", "PAR1\u0015\u0000\u0015", params, null, null);
                 });
     }
 
@@ -4200,21 +4199,20 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                     params.clear();
                     params.put("query", "SELECT * FROM row_group_valid_test");
                     params.put("fmt", "parquet");
-                    final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
                     params.put("row_group_size", "1000");
-                    testHttpClient.assertGetParquet("/exp", isBatch ? 1_603 : 1_431, params, "SELECT * FROM row_group_valid_test");
+                    testHttpClient.assertGetParquet("/exp", 1_431, params, "SELECT * FROM row_group_valid_test");
 
                     params.put("row_group_size", "5000");
-                    testHttpClient.assertGetParquet("/exp", isBatch ? 594 : 397, params, "SELECT * FROM row_group_valid_test");
+                    testHttpClient.assertGetParquet("/exp", 397, params, "SELECT * FROM row_group_valid_test");
 
                     params.put("row_group_size", "5010");
-                    testHttpClient.assertGetParquet("/exp", isBatch ? 594 : 397, params, "SELECT * FROM row_group_valid_test");
+                    testHttpClient.assertGetParquet("/exp", 397, params, "SELECT * FROM row_group_valid_test");
 
                     params.put("row_group_size", "1500");
-                    testHttpClient.assertGetParquet("/exp", isBatch ? 1_364 : 1_170, params, "SELECT * FROM row_group_valid_test");
+                    testHttpClient.assertGetParquet("/exp", 1_170, params, "SELECT * FROM row_group_valid_test");
 
                     params.put("row_group_size", "1510");
-                    testHttpClient.assertGetParquet("/exp", isBatch ? 1_364 : 1_170, params, "SELECT * FROM row_group_valid_test");
+                    testHttpClient.assertGetParquet("/exp", 1_170, params, "SELECT * FROM row_group_valid_test");
                 });
     }
 

@@ -4188,4 +4188,435 @@ mod tests {
         assert_eq!(ctx.extents, dummy_extents);
         assert_eq!(ctx.prefetch_lookahead_rgs, 0);
     }
+
+    fn build_nested_schema_parquet_bytes(depth: usize) -> Vec<u8> {
+        use parquet_format_safe::thrift::protocol::TCompactOutputProtocol;
+        use parquet_format_safe::{
+            FieldRepetitionType, FileMetaData, SchemaElement, Type as ThriftType,
+        };
+
+        let mut schema = Vec::with_capacity(depth + 1);
+        for i in 0..depth {
+            schema.push(SchemaElement {
+                type_: None,
+                type_length: None,
+                repetition_type: if i == 0 {
+                    None
+                } else {
+                    Some(FieldRepetitionType::OPTIONAL)
+                },
+                name: format!("g{i}"),
+                num_children: Some(1),
+                converted_type: None,
+                scale: None,
+                precision: None,
+                field_id: None,
+                logical_type: None,
+            });
+        }
+        schema.push(SchemaElement {
+            type_: Some(ThriftType::INT32),
+            type_length: None,
+            repetition_type: Some(FieldRepetitionType::OPTIONAL),
+            name: "leaf".to_string(),
+            num_children: None,
+            converted_type: None,
+            scale: None,
+            precision: None,
+            field_id: None,
+            logical_type: None,
+        });
+
+        let meta = FileMetaData {
+            version: 1,
+            schema,
+            num_rows: 0,
+            row_groups: vec![],
+            key_value_metadata: None,
+            created_by: None,
+            column_orders: None,
+            encryption_algorithm: None,
+            footer_signing_key_metadata: None,
+        };
+
+        let mut footer = Vec::new();
+        {
+            let mut proto = TCompactOutputProtocol::new(&mut footer);
+            meta.write_to_out_protocol(&mut proto)
+                .expect("serialize thrift metadata");
+        }
+        let footer_len = footer.len() as u32;
+        let mut out = Vec::with_capacity(4 + footer.len() + 8);
+        out.extend_from_slice(b"PAR1");
+        out.extend_from_slice(&footer);
+        out.extend_from_slice(&footer_len.to_le_bytes());
+        out.extend_from_slice(b"PAR1");
+        out
+    }
+
+    #[test]
+    fn p0_10_deeply_nested_schema_returns_clean_error_without_stack_overflow() -> ParquetResult<()>
+    {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+
+        // Depth 128 (root + 127 nested groups + leaf): at limit, must parse cleanly.
+        let ok_buf = build_nested_schema_parquet_bytes(parquet2::schema::MAX_SCHEMA_DEPTH);
+        let ok_len = ok_buf.len() as u64;
+        assert!(
+            ParquetDecoder::read(allocator.clone(), &mut Cursor::new(&ok_buf), ok_len).is_ok(),
+            "schema at MAX_SCHEMA_DEPTH should succeed"
+        );
+
+        // Depth 129: exceeds MAX_SCHEMA_DEPTH, must fail cleanly.
+        let over_buf = build_nested_schema_parquet_bytes(parquet2::schema::MAX_SCHEMA_DEPTH + 1);
+        let over_len = over_buf.len() as u64;
+        let err_over =
+            match ParquetDecoder::read(allocator.clone(), &mut Cursor::new(&over_buf), over_len) {
+                Ok(_) => panic!("schema exceeding MAX_SCHEMA_DEPTH must fail"),
+                Err(e) => e,
+            };
+        assert!(
+            err_over.to_string().contains("nesting depth"),
+            "unexpected error: {err_over}"
+        );
+
+        // Depth 2,500 (~20 KB hostile file): would stack-overflow without the depth guard.
+        let hostile_buf = build_nested_schema_parquet_bytes(2_500);
+        let hostile_len = hostile_buf.len() as u64;
+        let err_read = match ParquetDecoder::read(
+            allocator.clone(),
+            &mut Cursor::new(&hostile_buf),
+            hostile_len,
+        ) {
+            Ok(_) => panic!("2,500-deep schema must fail cleanly"),
+            Err(e) => e,
+        };
+        assert!(
+            err_read.to_string().contains("nesting depth"),
+            "unexpected error: {err_read}"
+        );
+
+        let footer_len = u32::from_le_bytes(
+            hostile_buf[hostile_buf.len() - 8..hostile_buf.len() - 4]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let footer_slice = &hostile_buf[4..4 + footer_len];
+        let err_footer = match ParquetDecoder::read_from_footer(allocator, footer_slice) {
+            Ok(_) => panic!("read_from_footer on 2,500-deep schema must fail cleanly"),
+            Err(e) => e,
+        };
+        assert!(
+            err_footer.to_string().contains("nesting depth"),
+            "unexpected error: {err_footer}"
+        );
+        Ok(())
+    }
+
+    fn forge_short_row_group_parquet(
+        actual_rows: usize,
+        declared_rg_rows: i64,
+        forge_chunk_num_values: Option<i64>,
+    ) -> ParquetResult<Vec<u8>> {
+        use parquet_format_safe::thrift::protocol::{
+            TCompactInputProtocol, TCompactOutputProtocol,
+        };
+        use parquet_format_safe::FileMetaData;
+
+        let fields = vec![
+            Arc::new(
+                Type::primitive_type_builder("x", PhysicalType::INT32)
+                    .with_repetition(parquet::basic::Repetition::OPTIONAL)
+                    .build()?,
+            ),
+            Arc::new(
+                Type::primitive_type_builder("v", PhysicalType::BYTE_ARRAY)
+                    .with_repetition(parquet::basic::Repetition::OPTIONAL)
+                    .with_logical_type(Some(LogicalType::String))
+                    .build()?,
+            ),
+        ];
+        let schema = Arc::new(
+            Type::group_type_builder("schema")
+                .with_fields(fields)
+                .build()?,
+        );
+        let props = Arc::new(
+            WriterProperties::builder()
+                .set_dictionary_enabled(false)
+                .build(),
+        );
+        let mut cursor = Cursor::new(Vec::new());
+        let mut fw = SerializedFileWriter::new(&mut cursor, schema, props)?;
+        let mut rg = fw.next_row_group()?;
+        {
+            let mut cw = rg.next_column()?.expect("col x");
+            let vals: Vec<i32> = (0..actual_rows as i32).collect();
+            let defs = vec![1i16; actual_rows];
+            cw.typed::<parquet::data_type::Int32Type>()
+                .write_batch(&vals, Some(&defs), None)?;
+            cw.close()?;
+        }
+        {
+            let mut cw = rg.next_column()?.expect("col v");
+            let owned: Vec<String> = (0..actual_rows)
+                .map(|i| format!("row_val_{i:04}"))
+                .collect();
+            let vals: Vec<ByteArray> = owned.iter().map(|s| ByteArray::from(s.as_str())).collect();
+            let defs = vec![1i16; actual_rows];
+            cw.typed::<ByteArrayType>()
+                .write_batch(&vals, Some(&defs), None)?;
+            cw.close()?;
+        }
+        rg.close()?;
+        fw.close()?;
+
+        let raw = cursor.into_inner();
+        let footer_len =
+            u32::from_le_bytes(raw[raw.len() - 8..raw.len() - 4].try_into().unwrap()) as usize;
+        let data_end = raw.len() - 8 - footer_len;
+        let mut footer_reader = Cursor::new(&raw[data_end..data_end + footer_len]);
+        let mut in_proto = TCompactInputProtocol::new(&mut footer_reader, usize::MAX);
+        let mut meta =
+            FileMetaData::read_from_in_protocol(&mut in_proto).expect("read thrift FileMetaData");
+
+        meta.num_rows = declared_rg_rows;
+        meta.row_groups[0].num_rows = declared_rg_rows;
+        if let Some(nv) = forge_chunk_num_values {
+            for col in &mut meta.row_groups[0].columns {
+                if let Some(ref mut md) = col.meta_data {
+                    md.num_values = nv;
+                }
+            }
+        }
+
+        let mut new_footer = Vec::new();
+        {
+            let mut out_proto = TCompactOutputProtocol::new(&mut new_footer);
+            meta.write_to_out_protocol(&mut out_proto)
+                .expect("write forged FileMetaData");
+        }
+        let mut forged = Vec::with_capacity(data_end + new_footer.len() + 8);
+        forged.extend_from_slice(&raw[..data_end]);
+        forged.extend_from_slice(&new_footer);
+        forged.extend_from_slice(&(new_footer.len() as u32).to_le_bytes());
+        forged.extend_from_slice(b"PAR1");
+        Ok(forged)
+    }
+
+    #[test]
+    fn p0_11_corrupt_short_row_group_fails_cleanly_in_all_decode_paths() -> ParquetResult<()> {
+        use crate::parquet_read::decode_progress::DecodeProgress;
+
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let columns = [
+            (0, ColumnTypeTag::Int.into_type()),
+            (1, ColumnTypeTag::VarcharSlice.into_type()),
+        ];
+
+        // Test both variants:
+        // (1) chunk.num_values = 50 while rg.num_rows = 100
+        // (2) forged chunk.num_values = 100 and rg.num_rows = 100 while page payloads hold only 50 rows
+        for (label, forge_nv) in [
+            ("short_chunk_num_values", None),
+            ("short_page_stream", Some(100)),
+        ] {
+            let buf = forge_short_row_group_parquet(50, 100, forge_nv)?;
+            let buf_len = buf.len() as u64;
+            let decoder = ParquetDecoder::read(allocator.clone(), &mut Cursor::new(&buf), buf_len)?;
+            assert_eq!(decoder.row_group_sizes[0], 100);
+
+            // 1. Full row-group range decode (0..100)
+            let mut rgb = RowGroupBuffers::new(allocator.clone());
+            let mut ctx = DecodeContext::new(buf.as_ptr(), buf_len);
+            assert!(
+                decoder
+                    .decode_row_group(&mut ctx, &mut rgb, &columns, 0, 0, 100)
+                    .is_err(),
+                "{label}: decode_row_group(0..100) must fail"
+            );
+
+            // 2. Tail slice decode (LIMIT -3 -> 97..100)
+            let mut rgb = RowGroupBuffers::new(allocator.clone());
+            let mut ctx = DecodeContext::new(buf.as_ptr(), buf_len);
+            assert!(
+                decoder
+                    .decode_row_group(&mut ctx, &mut rgb, &columns, 0, 97, 100)
+                    .is_err(),
+                "{label}: decode_row_group(97..100) [LIMIT -3] must fail"
+            );
+
+            // 3. Filtered decode (WHERE x = 5, compacting) matching row 5
+            let mut rgb = RowGroupBuffers::new(allocator.clone());
+            let mut ctx = DecodeContext::new(buf.as_ptr(), buf_len);
+            let res_early_filter = decoder.decode_row_group_filtered::<false>(
+                &mut ctx,
+                &mut rgb,
+                0,
+                &columns,
+                0,
+                0,
+                100,
+                &[5],
+            );
+            if forge_nv.is_none() {
+                assert!(
+                    res_early_filter.is_err(),
+                    "{label}: decode_row_group_filtered<false>(0..100, [5]) must fail when chunk.num_values < rg_row_count"
+                );
+            } else if let Ok(n) = res_early_filter {
+                // When chunk.num_values is forged to match rg_row_count, early-exit filtering on
+                // row 5 only touches page 0 (0..50) and must decode exact row 5 without OOB reads.
+                assert_eq!(n, 1);
+                assert_eq!(read_i32s(&rgb, 0), vec![5]);
+            }
+
+            // 4. Filtered decode matching rows past EOF (0, 5, 99)
+            let mut rgb = RowGroupBuffers::new(allocator.clone());
+            let mut ctx = DecodeContext::new(buf.as_ptr(), buf_len);
+            assert!(
+                decoder
+                    .decode_row_group_filtered::<false>(
+                        &mut ctx,
+                        &mut rgb,
+                        0,
+                        &columns,
+                        0,
+                        0,
+                        100,
+                        &[0, 5, 99],
+                    )
+                    .is_err(),
+                "{label}: decode_row_group_filtered<false>(0..100, [0, 5, 99]) must fail"
+            );
+
+            // 5. Filling filtered decode matching row 99 (and row 5 for short_chunk_num_values)
+            let mut rgb = RowGroupBuffers::new(allocator.clone());
+            let mut ctx = DecodeContext::new(buf.as_ptr(), buf_len);
+            assert!(
+                decoder
+                    .decode_row_group_filtered::<true>(
+                        &mut ctx,
+                        &mut rgb,
+                        0,
+                        &columns,
+                        0,
+                        0,
+                        100,
+                        if forge_nv.is_none() { &[5] } else { &[5, 99] },
+                    )
+                    .is_err(),
+                "{label}: decode_row_group_filtered<true> must fail"
+            );
+
+            // 6. Windowed (DecodeProgress) path: LIMIT -3 (97..100) and multi-window (0..50 then 50..100)
+            let mut progress = DecodeProgress::default();
+            let mut rgb = RowGroupBuffers::new(allocator.clone());
+            let mut ctx = DecodeContext::new(buf.as_ptr(), buf_len);
+            ctx.progress = &mut progress;
+            assert!(
+                decoder
+                    .decode_row_group(&mut ctx, &mut rgb, &columns, 0, 97, 100)
+                    .is_err(),
+                "{label}: windowed decode_row_group(97..100) must fail"
+            );
+            ctx.progress = std::ptr::null_mut();
+
+            let mut progress = DecodeProgress::default();
+            let mut rgb = RowGroupBuffers::new(allocator.clone());
+            let mut ctx = DecodeContext::new(buf.as_ptr(), buf_len);
+            ctx.progress = &mut progress;
+            let w1 = decoder.decode_row_group(&mut ctx, &mut rgb, &columns, 0, 0, 50);
+            let w2 = decoder.decode_row_group(&mut ctx, &mut rgb, &columns, 0, 50, 100);
+            assert!(
+                w1.is_err() || w2.is_err(),
+                "{label}: windowed scan across 0..50 and 50..100 must fail"
+            );
+            ctx.progress = std::ptr::null_mut();
+
+            // 7. Windowed filtered decode matching row 99 (and row 5)
+            let mut progress = DecodeProgress::default();
+            let mut rgb = RowGroupBuffers::new(allocator.clone());
+            let mut ctx = DecodeContext::new(buf.as_ptr(), buf_len);
+            ctx.progress = &mut progress;
+            assert!(
+                decoder
+                    .decode_row_group_filtered::<false>(
+                        &mut ctx,
+                        &mut rgb,
+                        0,
+                        &columns,
+                        0,
+                        0,
+                        100,
+                        &[0, 5, 99],
+                    )
+                    .is_err(),
+                "{label}: windowed filtered decode(0..100, [0, 5, 99]) must fail"
+            );
+            ctx.progress = std::ptr::null_mut();
+        }
+
+        // Control: valid 50-row file succeeds on all paths.
+        let valid_buf = forge_short_row_group_parquet(50, 50, None)?;
+        let valid_len = valid_buf.len() as u64;
+        let valid_decoder =
+            ParquetDecoder::read(allocator.clone(), &mut Cursor::new(&valid_buf), valid_len)?;
+        let mut rgb = RowGroupBuffers::new(allocator.clone());
+        let mut ctx = DecodeContext::new(valid_buf.as_ptr(), valid_len);
+        assert_eq!(
+            valid_decoder.decode_row_group(&mut ctx, &mut rgb, &columns, 0, 47, 50)?,
+            50
+        );
+        assert_eq!(read_i32s(&rgb, 0), vec![47, 48, 49]);
+        assert_eq!(
+            valid_decoder.decode_row_group_filtered::<false>(
+                &mut ctx,
+                &mut rgb,
+                0,
+                &columns,
+                0,
+                0,
+                50,
+                &[5, 49],
+            )?,
+            2
+        );
+        assert_eq!(read_i32s(&rgb, 0), vec![5, 49]);
+
+        // H1: valid empty-range decode (row_group_lo == row_group_hi) on a non-empty row group
+        // must succeed returning 0 and resetting column buffers (both non-windowed and windowed).
+        assert_eq!(
+            valid_decoder.decode_row_group(&mut ctx, &mut rgb, &columns, 0, 0, 0)?,
+            0
+        );
+        assert!(read_i32s(&rgb, 0).is_empty());
+        assert_eq!(
+            valid_decoder.decode_row_group(&mut ctx, &mut rgb, &columns, 0, 25, 25)?,
+            0
+        );
+        assert!(read_i32s(&rgb, 0).is_empty());
+        assert_eq!(
+            valid_decoder.decode_row_group(&mut ctx, &mut rgb, &columns, 0, 50, 50)?,
+            0
+        );
+        assert!(read_i32s(&rgb, 0).is_empty());
+
+        let mut progress = DecodeProgress::default();
+        ctx.progress = &mut progress;
+        assert_eq!(
+            valid_decoder.decode_row_group(&mut ctx, &mut rgb, &columns, 0, 10, 10)?,
+            0
+        );
+        assert!(read_i32s(&rgb, 0).is_empty());
+        ctx.progress = std::ptr::null_mut();
+
+        // Out-of-bounds empty range still fails cleanly.
+        assert!(valid_decoder
+            .decode_row_group(&mut ctx, &mut rgb, &columns, 0, 51, 51)
+            .is_err());
+        Ok(())
+    }
 }

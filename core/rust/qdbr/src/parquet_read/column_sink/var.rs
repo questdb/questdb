@@ -99,6 +99,20 @@ impl<T: DataPageSlicer, L: VarLayout> Pushable for VarColumnSink<'_, T, L> {
         self.layout.reserve(self.buffers, count, bytes)
     }
 
+    fn reserve_partial(
+        &mut self,
+        output_rows: usize,
+        value_rows: usize,
+        page_rows: usize,
+    ) -> ParquetResult<()> {
+        let bytes = if L::NEEDS_DATA_VEC {
+            self.slicer.data_size_for(value_rows, page_rows)?
+        } else {
+            0
+        };
+        self.layout.reserve(self.buffers, output_rows, bytes)
+    }
+
     fn push(&mut self) -> ParquetResult<()> {
         self.push_slice(1)
     }

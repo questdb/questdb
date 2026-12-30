@@ -24,6 +24,7 @@
 
 package io.questdb.cairo.sql;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.engine.table.parquet.ParquetDecodeProgress;
 import io.questdb.griffin.engine.table.parquet.ParquetDecoder;
@@ -188,6 +189,13 @@ public class ParquetFrameBuffers implements QuietCloseable {
             boolean allowUnalignedBorrowedData,
             boolean isBriefScan
     ) {
+        if (rowLo < 0 || rowHi < rowLo) {
+            throw CairoException.nonCritical()
+                    .put("invalid parquet decode row range [rowGroup=").put(rowGroup)
+                    .put(", rowLo=").put(rowLo)
+                    .put(", rowHi=").put(rowHi)
+                    .put(']');
+        }
         // This buffer is being repurposed for a new frame; drop the prior frame's pins.
         releaseDecodeResources();
         clearAddresses();
@@ -211,7 +219,16 @@ public class ParquetFrameBuffers implements QuietCloseable {
                 } else if (progress != null) {
                     decoder.decodeRowGroup(rowGroupBuffers, parquetColumns, rowGroup, rowLo, rowHi, progress);
                 } else {
-                    decoder.decodeRowGroup(rowGroupBuffers, parquetColumns, rowGroup, rowLo, rowHi);
+                    final int decoded = decoder.decodeRowGroup(rowGroupBuffers, parquetColumns, rowGroup, rowLo, rowHi);
+                    final int expectedRows = rowHi - rowLo;
+                    if (decoded < expectedRows) {
+                        throw CairoException.nonCritical()
+                                .put("parquet row group decoded fewer rows than requested [rowGroup=").put(rowGroup)
+                                .put(", rowLo=").put(rowLo)
+                                .put(", rowHi=").put(rowHi)
+                                .put(", decoded=").put(decoded)
+                                .put(']');
+                    }
                 }
             } finally {
                 if (isBriefScan) {

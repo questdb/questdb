@@ -32,9 +32,6 @@ use parquet2::schema::Repetition;
 
 use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet_write::array;
-use crate::parquet_write::decimal::{
-    Decimal128, Decimal16, Decimal256, Decimal32, Decimal64, Decimal8,
-};
 use crate::parquet_write::encoders::{
     adaptive, byte_stream_split, delta_binary_packed, delta_length_array,
     helpers::column_chunk_row_count, plain, rle_dictionary, symbol,
@@ -42,7 +39,6 @@ use crate::parquet_write::encoders::{
 use crate::parquet_write::file::WriteOptions;
 use crate::parquet_write::schema::Column;
 use crate::parquet_write::util::transmute_slice;
-use crate::parquet_write::{GeoByte, GeoInt, GeoLong, GeoShort, IPv4};
 use qdb_core::col_type::ColumnTypeTag;
 
 /// Encode a column chunk into Parquet pages, dispatching by physical type.
@@ -178,6 +174,7 @@ fn encode_column_chunk_inner(
                     last_partition_end,
                     total_rows,
                     options.compression,
+                    options.min_compression_ratio,
                 ) {
                     encoding = selected;
                 }
@@ -1720,25 +1717,10 @@ fn array_primitive_type(parquet_type: &ParquetType) -> Option<PrimitiveType> {
     primitive_type.cloned()
 }
 
-// Mark imports as intentionally available even though they are only used via
-// fully-qualified paths above (the unused warnings would otherwise fire).
-const _: () = {
-    let _ = std::mem::size_of::<Decimal8>();
-    let _ = std::mem::size_of::<Decimal16>();
-    let _ = std::mem::size_of::<Decimal32>();
-    let _ = std::mem::size_of::<Decimal64>();
-    let _ = std::mem::size_of::<Decimal128>();
-    let _ = std::mem::size_of::<Decimal256>();
-    let _ = std::mem::size_of::<IPv4>();
-    let _ = std::mem::size_of::<GeoByte>();
-    let _ = std::mem::size_of::<GeoShort>();
-    let _ = std::mem::size_of::<GeoInt>();
-    let _ = std::mem::size_of::<GeoLong>();
-};
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parquet_write::decimal::Decimal256;
     use crate::parquet_write::schema::column_type_to_parquet_type;
     use crate::parquet_write::tests::make_column_with_top;
     use parquet2::compression::CompressionOptions;

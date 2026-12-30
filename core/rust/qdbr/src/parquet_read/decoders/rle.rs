@@ -51,12 +51,6 @@ type BitpackedIterator<'a> = bitpacked::Decoder<'a, u32>;
 pub enum RleIterator<'a> {
     Bitpacked(BitpackedIterator<'a>),
     Rle(RepeatN),
-    /// Fast path for 8-bit bitpacked data: each byte is a dict index.
-    /// Avoids the unpack step entirely.
-    ByteIndices {
-        data: &'a [u8],
-        pos: usize,
-    },
 }
 
 #[allow(clippy::should_implement_trait)]
@@ -67,15 +61,6 @@ impl RleIterator<'_> {
         match self {
             RleIterator::Bitpacked(iter) => iter.next(),
             RleIterator::Rle(iter) => iter.next(),
-            RleIterator::ByteIndices { data, pos } => {
-                if *pos < data.len() {
-                    let val = data[*pos] as u32;
-                    *pos += 1;
-                    Some(val)
-                } else {
-                    None
-                }
-            }
         }
     }
 
@@ -84,12 +69,6 @@ impl RleIterator<'_> {
         match self {
             RleIterator::Bitpacked(iter) => iter.advance(n),
             RleIterator::Rle(iter) => iter.skip(n),
-            RleIterator::ByteIndices { data, pos } => {
-                let avail = data.len() - *pos;
-                let skipped = n.min(avail);
-                *pos += skipped;
-                skipped
-            }
         }
     }
 }

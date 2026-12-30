@@ -95,6 +95,7 @@ const BSS_MAX_RATIO_PCT: usize = 85;
 /// Returns `Some(Encoding::DeltaBinaryPacked)` or `Some(Encoding::ByteStreamSplit)` when the
 /// encoding clearly beats `PLAIN`, or `None` to keep the baseline encoding (`PLAIN` /
 /// `DELTA_LENGTH_BYTE_ARRAY`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn select_non_dict_encoding(
     pt: &PrimitiveType,
     column_tag: ColumnTypeTag,
@@ -103,185 +104,135 @@ pub(crate) fn select_non_dict_encoding(
     last_partition_end: usize,
     total_rows: usize,
     compression: CompressionOptions,
+    min_compression_ratio: f64,
 ) -> Option<Encoding> {
-    match (pt.physical_type, column_tag) {
-        // 64-bit integers / timestamps / dates / geohash-long (threshold <= 32 bits/val, >= 2x compression,
-        // stays inside fast <= 32-bit unpack paths in DeltaBinaryPackedDecoder).
+    let delta_ok = match (pt.physical_type, column_tag) {
         (
             PhysicalType::Int64,
             ColumnTypeTag::Long | ColumnTypeTag::Date | ColumnTypeTag::Timestamp,
         ) => {
-            if should_use_delta_i64(
+            let tier = Tier::detect();
+            should_use_delta_with::<i64>(
                 columns,
                 first_partition_start,
                 last_partition_end,
                 total_rows,
                 32,
-            ) {
-                Some(Encoding::DeltaBinaryPacked)
-            } else {
-                None
-            }
+                |slice, state, _| {
+                    dispatch(
+                        tier,
+                        DeltaSliceI64Task { slice, state, max_deltas: DELTA_BLOCK_VALUES },
+                    )
+                },
+            )
         }
         (PhysicalType::Int64, ColumnTypeTag::GeoLong) => {
-            if should_use_delta_generic::<GeoLong, i64, false>(
+            should_use_delta_generic::<GeoLong, i64, false>(
                 columns,
                 first_partition_start,
                 last_partition_end,
                 total_rows,
                 32,
-            ) {
-                Some(Encoding::DeltaBinaryPacked)
-            } else {
-                None
-            }
+            )
         }
-
-        // 32-bit integers / IPv4 / GeoInt (threshold <= 16 bits/val, >= 2x compression,
-        // stays inside the fastest 0..=16-bit SIMD unpack paths).
         (PhysicalType::Int32, ColumnTypeTag::Int) => {
-            if should_use_delta_i32(
+            let tier = Tier::detect();
+            should_use_delta_with::<i32>(
                 columns,
                 first_partition_start,
                 last_partition_end,
                 total_rows,
                 16,
-            ) {
-                Some(Encoding::DeltaBinaryPacked)
-            } else {
-                None
-            }
+                |slice, state, _| {
+                    dispatch(
+                        tier,
+                        DeltaSliceI32Task { slice, state, max_deltas: DELTA_BLOCK_VALUES },
+                    )
+                },
+            )
         }
-        (PhysicalType::Int32, ColumnTypeTag::IPv4) => {
-            if should_use_delta_generic::<IPv4, i32, true>(
-                columns,
-                first_partition_start,
-                last_partition_end,
-                total_rows,
-                16,
-            ) {
-                Some(Encoding::DeltaBinaryPacked)
-            } else {
-                None
-            }
-        }
+        (PhysicalType::Int32, ColumnTypeTag::IPv4) => should_use_delta_generic::<IPv4, i32, true>(
+            columns,
+            first_partition_start,
+            last_partition_end,
+            total_rows,
+            16,
+        ),
         (PhysicalType::Int32, ColumnTypeTag::GeoInt) => {
-            if should_use_delta_generic::<GeoInt, i32, true>(
+            should_use_delta_generic::<GeoInt, i32, true>(
                 columns,
                 first_partition_start,
                 last_partition_end,
                 total_rows,
                 16,
-            ) {
-                Some(Encoding::DeltaBinaryPacked)
-            } else {
-                None
-            }
+            )
         }
-
-        // 16-bit logical integers widened to INT32 in Parquet (threshold <= 8 bits/val:
-        // >= 2x smaller than logical 16-bit, >= 4x smaller than 32-bit PLAIN).
-        (PhysicalType::Int32, ColumnTypeTag::Short) => {
-            if should_use_delta_generic::<i16, i32, true>(
-                columns,
-                first_partition_start,
-                last_partition_end,
-                total_rows,
-                8,
-            ) {
-                Some(Encoding::DeltaBinaryPacked)
-            } else {
-                None
-            }
-        }
-        (PhysicalType::Int32, ColumnTypeTag::Char) => {
-            if should_use_delta_generic::<u16, i32, true>(
-                columns,
-                first_partition_start,
-                last_partition_end,
-                total_rows,
-                8,
-            ) {
-                Some(Encoding::DeltaBinaryPacked)
-            } else {
-                None
-            }
-        }
+        (PhysicalType::Int32, ColumnTypeTag::Short) => should_use_delta_generic::<i16, i32, true>(
+            columns,
+            first_partition_start,
+            last_partition_end,
+            total_rows,
+            8,
+        ),
+        (PhysicalType::Int32, ColumnTypeTag::Char) => should_use_delta_generic::<u16, i32, true>(
+            columns,
+            first_partition_start,
+            last_partition_end,
+            total_rows,
+            8,
+        ),
         (PhysicalType::Int32, ColumnTypeTag::GeoShort) => {
-            if should_use_delta_generic::<GeoShort, i32, true>(
+            should_use_delta_generic::<GeoShort, i32, true>(
                 columns,
                 first_partition_start,
                 last_partition_end,
                 total_rows,
                 8,
-            ) {
-                Some(Encoding::DeltaBinaryPacked)
-            } else {
-                None
-            }
+            )
         }
-
-        // 8-bit logical integers widened to INT32 in Parquet (threshold <= 4 bits/val:
-        // >= 2x smaller than logical 8-bit, >= 8x smaller than 32-bit PLAIN).
-        (PhysicalType::Int32, ColumnTypeTag::Byte) => {
-            if should_use_delta_generic::<i8, i32, true>(
-                columns,
-                first_partition_start,
-                last_partition_end,
-                total_rows,
-                4,
-            ) {
-                Some(Encoding::DeltaBinaryPacked)
-            } else {
-                None
-            }
-        }
+        (PhysicalType::Int32, ColumnTypeTag::Byte) => should_use_delta_generic::<i8, i32, true>(
+            columns,
+            first_partition_start,
+            last_partition_end,
+            total_rows,
+            4,
+        ),
         (PhysicalType::Int32, ColumnTypeTag::GeoByte) => {
-            if should_use_delta_generic::<GeoByte, i32, true>(
+            should_use_delta_generic::<GeoByte, i32, true>(
                 columns,
                 first_partition_start,
                 last_partition_end,
                 total_rows,
                 4,
-            ) {
-                Some(Encoding::DeltaBinaryPacked)
-            } else {
-                None
-            }
+            )
         }
-
-        // Floating-point columns: BYTE_STREAM_SPLIT only when page compression is enabled.
         (PhysicalType::Float, ColumnTypeTag::Float) => {
             let probe_codec = probe_compression_codec(compression)?;
-            if should_use_bss_f32(
+            return should_use_bss::<f32>(
                 columns,
                 first_partition_start,
                 last_partition_end,
                 total_rows,
                 probe_codec,
-            ) {
-                Some(Encoding::ByteStreamSplit)
-            } else {
-                None
-            }
+                min_compression_ratio,
+            )
+            .then_some(Encoding::ByteStreamSplit);
         }
         (PhysicalType::Double, ColumnTypeTag::Double) => {
             let probe_codec = probe_compression_codec(compression)?;
-            if should_use_bss_f64(
+            return should_use_bss::<f64>(
                 columns,
                 first_partition_start,
                 last_partition_end,
                 total_rows,
                 probe_codec,
-            ) {
-                Some(Encoding::ByteStreamSplit)
-            } else {
-                None
-            }
+                min_compression_ratio,
+            )
+            .then_some(Encoding::ByteStreamSplit);
         }
-
-        _ => None,
-    }
+        _ => return None,
+    };
+    delta_ok.then_some(Encoding::DeltaBinaryPacked)
 }
 
 /// Maps the column's effective compression codec to a fast bounded-effort probe codec,
@@ -631,127 +582,14 @@ impl SimdTask for DeltaSliceI32Task<'_> {
     }
 }
 
-fn should_use_delta_i64(
+fn should_use_delta_with<T: Copy>(
     columns: &[Column],
     first_partition_start: usize,
     last_partition_end: usize,
     total_rows: usize,
     max_avg_bits: usize,
+    mut scan_slice: impl FnMut(&[T], DeltaWindowState, usize) -> (DeltaWindowState, usize),
 ) -> bool {
-    if total_rows < ADAPTIVE_DELTA_MIN_ROWS {
-        return false;
-    }
-    let tier = Tier::detect();
-    let segments =
-        collect_typed_segments::<i64>(columns, first_partition_start, last_partition_end);
-    if segments.is_empty() {
-        return false;
-    }
-    let (starts, win_count) =
-        compute_window_starts::<DELTA_PROBE_WINDOWS>(total_rows, DELTA_BLOCK_VALUES);
-    let max_per_window_scan = DELTA_PROBE_MAX_SCAN_ROWS / win_count.max(1);
-
-    let mut total_deltas = 0usize;
-    let mut total_weighted_bits = 0usize;
-    let mut scanned = 0usize;
-
-    for (w, &win_start) in starts[..win_count].iter().enumerate() {
-        if scanned >= DELTA_PROBE_MAX_SCAN_ROWS {
-            break;
-        }
-        let next_start = if w + 1 < win_count {
-            starts[w + 1]
-        } else {
-            total_rows
-        };
-        let scan_end = next_start
-            .min(win_start + max_per_window_scan)
-            .min(total_rows);
-        let mut state = DeltaWindowState::new();
-        visit_range_slices(&segments, win_start, scan_end, |slice| {
-            let (next_state, consumed) = dispatch(
-                tier,
-                DeltaSliceI64Task { slice, state, max_deltas: DELTA_BLOCK_VALUES },
-            );
-            state = next_state;
-            scanned += consumed;
-            state.deltas < DELTA_BLOCK_VALUES && scanned < DELTA_PROBE_MAX_SCAN_ROWS
-        });
-        if state.deltas >= DELTA_MIN_WINDOW_DELTAS {
-            total_deltas += state.deltas;
-            total_weighted_bits += state.deltas * state.bit_width() + DELTA_BLOCK_HEADER_BITS;
-        }
-    }
-
-    total_deltas >= DELTA_MIN_TOTAL_DELTAS && total_weighted_bits <= total_deltas * max_avg_bits
-}
-
-fn should_use_delta_i32(
-    columns: &[Column],
-    first_partition_start: usize,
-    last_partition_end: usize,
-    total_rows: usize,
-    max_avg_bits: usize,
-) -> bool {
-    if total_rows < ADAPTIVE_DELTA_MIN_ROWS {
-        return false;
-    }
-    let tier = Tier::detect();
-    let segments =
-        collect_typed_segments::<i32>(columns, first_partition_start, last_partition_end);
-    if segments.is_empty() {
-        return false;
-    }
-    let (starts, win_count) =
-        compute_window_starts::<DELTA_PROBE_WINDOWS>(total_rows, DELTA_BLOCK_VALUES);
-    let max_per_window_scan = DELTA_PROBE_MAX_SCAN_ROWS / win_count.max(1);
-
-    let mut total_deltas = 0usize;
-    let mut total_weighted_bits = 0usize;
-    let mut scanned = 0usize;
-
-    for (w, &win_start) in starts[..win_count].iter().enumerate() {
-        if scanned >= DELTA_PROBE_MAX_SCAN_ROWS {
-            break;
-        }
-        let next_start = if w + 1 < win_count {
-            starts[w + 1]
-        } else {
-            total_rows
-        };
-        let scan_end = next_start
-            .min(win_start + max_per_window_scan)
-            .min(total_rows);
-        let mut state = DeltaWindowState::new();
-        visit_range_slices(&segments, win_start, scan_end, |slice| {
-            let (next_state, consumed) = dispatch(
-                tier,
-                DeltaSliceI32Task { slice, state, max_deltas: DELTA_BLOCK_VALUES },
-            );
-            state = next_state;
-            scanned += consumed;
-            state.deltas < DELTA_BLOCK_VALUES && scanned < DELTA_PROBE_MAX_SCAN_ROWS
-        });
-        if state.deltas >= DELTA_MIN_WINDOW_DELTAS {
-            total_deltas += state.deltas;
-            total_weighted_bits += state.deltas * state.bit_width() + DELTA_BLOCK_HEADER_BITS;
-        }
-    }
-
-    total_deltas >= DELTA_MIN_TOTAL_DELTAS && total_weighted_bits <= total_deltas * max_avg_bits
-}
-
-fn should_use_delta_generic<T, P, const WRAP32: bool>(
-    columns: &[Column],
-    first_partition_start: usize,
-    last_partition_end: usize,
-    total_rows: usize,
-    max_avg_bits: usize,
-) -> bool
-where
-    T: Nullable + AsPrimitive<P> + Copy,
-    P: AsPrimitive<i64> + Copy + 'static,
-{
     if total_rows < ADAPTIVE_DELTA_MIN_ROWS {
         return false;
     }
@@ -781,20 +619,11 @@ where
             .min(total_rows);
         let mut state = DeltaWindowState::new();
         visit_range_slices(&segments, win_start, scan_end, |slice| {
-            for &raw in slice {
-                scanned += 1;
-                if !raw.is_null() {
-                    let pv: P = raw.as_();
-                    state.push_value::<WRAP32>(pv.as_());
-                    if state.deltas >= DELTA_BLOCK_VALUES {
-                        return false;
-                    }
-                }
-                if scanned >= DELTA_PROBE_MAX_SCAN_ROWS {
-                    return false;
-                }
-            }
-            true
+            let remaining_budget = DELTA_PROBE_MAX_SCAN_ROWS.saturating_sub(scanned);
+            let (next_state, consumed) = scan_slice(slice, state, remaining_budget);
+            state = next_state;
+            scanned += consumed;
+            state.deltas < DELTA_BLOCK_VALUES && scanned < DELTA_PROBE_MAX_SCAN_ROWS
         });
         if state.deltas >= DELTA_MIN_WINDOW_DELTAS {
             total_deltas += state.deltas;
@@ -805,91 +634,88 @@ where
     total_deltas >= DELTA_MIN_TOTAL_DELTAS && total_weighted_bits <= total_deltas * max_avg_bits
 }
 
+fn should_use_delta_generic<T, P, const WRAP32: bool>(
+    columns: &[Column],
+    first_partition_start: usize,
+    last_partition_end: usize,
+    total_rows: usize,
+    max_avg_bits: usize,
+) -> bool
+where
+    T: Nullable + AsPrimitive<P> + Copy,
+    P: AsPrimitive<i64> + Copy + 'static,
+{
+    should_use_delta_with::<T>(
+        columns,
+        first_partition_start,
+        last_partition_end,
+        total_rows,
+        max_avg_bits,
+        |slice, mut state, budget| {
+            let mut consumed = 0usize;
+            for &raw in slice {
+                consumed += 1;
+                if !raw.is_null() {
+                    let pv: P = raw.as_();
+                    state.push_value::<WRAP32>(pv.as_());
+                    if state.deltas >= DELTA_BLOCK_VALUES {
+                        break;
+                    }
+                }
+                if consumed >= budget {
+                    break;
+                }
+            }
+            (state, consumed)
+        },
+    )
+}
+
 // ============================================================================
 // Bounded-Sample Floating-Point BYTE_STREAM_SPLIT Compression Probe
 // ============================================================================
 
-fn should_use_bss_f32(
-    columns: &[Column],
-    first_partition_start: usize,
-    last_partition_end: usize,
-    total_rows: usize,
-    probe_codec: CompressionOptions,
-) -> bool {
-    if total_rows < ADAPTIVE_BSS_MIN_ROWS {
-        return false;
-    }
-    let segments =
-        collect_typed_segments::<f32>(columns, first_partition_start, last_partition_end);
-    if segments.is_empty() {
-        return false;
-    }
-    let per_window_target = BSS_PROBE_TARGET_VALUES / BSS_PROBE_WINDOWS;
-    let (starts, win_count) =
-        compute_window_starts::<BSS_PROBE_WINDOWS>(total_rows, per_window_target);
-    let max_per_window_scan = BSS_PROBE_MAX_SCAN_ROWS / win_count.max(1);
-
-    let mut sampled: Vec<f32> = Vec::with_capacity(BSS_PROBE_TARGET_VALUES);
-    let mut scanned = 0usize;
-    for (w, &win_start) in starts[..win_count].iter().enumerate() {
-        if sampled.len() >= BSS_PROBE_TARGET_VALUES || scanned >= BSS_PROBE_MAX_SCAN_ROWS {
-            break;
-        }
-        let next_start = if w + 1 < win_count {
-            starts[w + 1]
-        } else {
-            total_rows
-        };
-        let scan_end = next_start
-            .min(win_start + max_per_window_scan)
-            .min(total_rows);
-        let window_limit = (sampled.len() + per_window_target).min(BSS_PROBE_TARGET_VALUES);
-        visit_range_slices(&segments, win_start, scan_end, |slice| {
-            for &v in slice {
-                scanned += 1;
-                if !v.is_nan() {
-                    sampled.push(v);
-                    if sampled.len() >= window_limit {
-                        return false;
-                    }
-                }
-                if scanned >= BSS_PROBE_MAX_SCAN_ROWS {
-                    return false;
-                }
-            }
-            true
-        });
-    }
-
-    if sampled.len() < BSS_PROBE_MIN_VALUES {
-        return false;
-    }
-
-    // SAFETY: Contiguous `&[f32]` viewed as initialized little-endian bytes (`u8` has align 1).
-    let plain_bytes = unsafe {
-        std::slice::from_raw_parts(
-            sampled.as_ptr() as *const u8,
-            std::mem::size_of_val(sampled.as_slice()),
-        )
-    };
-    let mut split_bytes = Vec::with_capacity(plain_bytes.len());
-    byte_stream_split::encode_bytes_f32(plain_bytes, &mut split_bytes);
-
-    compare_compressed_sample(plain_bytes, &split_bytes, probe_codec)
+trait BssProbeFloat: Copy {
+    fn is_nan_val(self) -> bool;
+    fn encode_bss_bytes(plain_bytes: &[u8], out: &mut Vec<u8>);
 }
 
-fn should_use_bss_f64(
+impl BssProbeFloat for f32 {
+    #[inline(always)]
+    fn is_nan_val(self) -> bool {
+        self.is_nan()
+    }
+
+    #[inline]
+    fn encode_bss_bytes(plain_bytes: &[u8], out: &mut Vec<u8>) {
+        byte_stream_split::encode_bytes_f32(plain_bytes, out);
+    }
+}
+
+impl BssProbeFloat for f64 {
+    #[inline(always)]
+    fn is_nan_val(self) -> bool {
+        self.is_nan()
+    }
+
+    #[inline]
+    fn encode_bss_bytes(plain_bytes: &[u8], out: &mut Vec<u8>) {
+        byte_stream_split::encode_bytes_f64(plain_bytes, out);
+    }
+}
+
+fn should_use_bss<T: BssProbeFloat>(
     columns: &[Column],
     first_partition_start: usize,
     last_partition_end: usize,
     total_rows: usize,
     probe_codec: CompressionOptions,
+    min_compression_ratio: f64,
 ) -> bool {
     if total_rows < ADAPTIVE_BSS_MIN_ROWS {
         return false;
     }
-    let segments =
-        collect_typed_segments::<f64>(columns, first_partition_start, last_partition_end);
+    let segments = collect_typed_segments::<T>(columns, first_partition_start, last_partition_end);
     if segments.is_empty() {
         return false;
     }
@@ -898,7 +724,7 @@ fn should_use_bss_f64(
         compute_window_starts::<BSS_PROBE_WINDOWS>(total_rows, per_window_target);
     let max_per_window_scan = BSS_PROBE_MAX_SCAN_ROWS / win_count.max(1);
 
-    let mut sampled: Vec<f64> = Vec::with_capacity(BSS_PROBE_TARGET_VALUES);
+    let mut sampled: Vec<T> = Vec::with_capacity(BSS_PROBE_TARGET_VALUES);
     let mut scanned = 0usize;
     for (w, &win_start) in starts[..win_count].iter().enumerate() {
         if sampled.len() >= BSS_PROBE_TARGET_VALUES || scanned >= BSS_PROBE_MAX_SCAN_ROWS {
@@ -916,7 +742,7 @@ fn should_use_bss_f64(
         visit_range_slices(&segments, win_start, scan_end, |slice| {
             for &v in slice {
                 scanned += 1;
-                if !v.is_nan() {
+                if !v.is_nan_val() {
                     sampled.push(v);
                     if sampled.len() >= window_limit {
                         return false;
@@ -934,7 +760,7 @@ fn should_use_bss_f64(
         return false;
     }
 
-    // SAFETY: Contiguous `&[f64]` viewed as initialized little-endian bytes (`u8` has align 1).
+    // SAFETY: Contiguous `&[T]` (`f32`/`f64`) viewed as initialized little-endian bytes (`u8` align 1).
     let plain_bytes = unsafe {
         std::slice::from_raw_parts(
             sampled.as_ptr() as *const u8,
@@ -942,9 +768,41 @@ fn should_use_bss_f64(
         )
     };
     let mut split_bytes = Vec::with_capacity(plain_bytes.len());
-    byte_stream_split::encode_bytes_f64(plain_bytes, &mut split_bytes);
+    T::encode_bss_bytes(plain_bytes, &mut split_bytes);
 
-    compare_compressed_sample(plain_bytes, &split_bytes, probe_codec)
+    compare_compressed_sample(
+        plain_bytes,
+        &split_bytes,
+        probe_codec,
+        min_compression_ratio,
+    )
+}
+
+#[inline]
+fn bss_sample_wins(
+    raw_len: usize,
+    plain_compressed: usize,
+    split_compressed: usize,
+    min_compression_ratio: f64,
+) -> bool {
+    if plain_compressed == 0 || split_compressed == 0 {
+        return false;
+    }
+    // Reject BYTE_STREAM_SPLIT if the page compressor would discard the compressed output
+    // for falling below `min_compression_ratio`, which would emit uncompressed split pages.
+    if min_compression_ratio > 1.0
+        && (raw_len as f64) < (split_compressed as f64) * min_compression_ratio
+    {
+        return false;
+    }
+    let effective_plain = if min_compression_ratio > 1.0
+        && (raw_len as f64) < (plain_compressed as f64) * min_compression_ratio
+    {
+        raw_len
+    } else {
+        plain_compressed
+    };
+    split_compressed.saturating_mul(100) <= effective_plain.saturating_mul(BSS_MAX_RATIO_PCT)
 }
 
 struct ZstdProbeState {
@@ -960,6 +818,7 @@ fn compare_compressed_sample(
     plain_bytes: &[u8],
     split_bytes: &[u8],
     probe_codec: CompressionOptions,
+    min_compression_ratio: f64,
 ) -> bool {
     if matches!(probe_codec, CompressionOptions::Zstd(_)) {
         return ZSTD_PROBE_STATE.with(|cell| {
@@ -984,17 +843,18 @@ fn compare_compressed_sample(
             else {
                 return false;
             };
-            if plain_compressed == 0 {
-                return false;
-            }
             let Ok(split_compressed) = state
                 .compressor
                 .compress_to_buffer(split_bytes, &mut state.scratch)
             else {
                 return false;
             };
-            split_compressed.saturating_mul(100)
-                <= plain_compressed.saturating_mul(BSS_MAX_RATIO_PCT)
+            bss_sample_wins(
+                split_bytes.len(),
+                plain_compressed,
+                split_compressed,
+                min_compression_ratio,
+            )
         });
     }
 
@@ -1003,15 +863,17 @@ fn compare_compressed_sample(
         return false;
     }
     let plain_compressed = comp_buf.len();
-    if plain_compressed == 0 {
-        return false;
-    }
     comp_buf.clear();
     if compress(probe_codec, split_bytes, &mut comp_buf).is_err() {
         return false;
     }
     let split_compressed = comp_buf.len();
-    split_compressed.saturating_mul(100) <= plain_compressed.saturating_mul(BSS_MAX_RATIO_PCT)
+    bss_sample_wins(
+        split_bytes.len(),
+        plain_compressed,
+        split_compressed,
+        min_compression_ratio,
+    )
 }
 
 #[cfg(test)]
@@ -1061,6 +923,7 @@ mod tests {
                 n,
                 n,
                 CompressionOptions::Lz4Raw,
+                0.0,
             ),
             Some(Encoding::DeltaBinaryPacked)
         );
@@ -1079,6 +942,7 @@ mod tests {
                 n,
                 n,
                 CompressionOptions::Uncompressed,
+                0.0,
             ),
             Some(Encoding::DeltaBinaryPacked)
         );
@@ -1104,6 +968,7 @@ mod tests {
                 n,
                 n,
                 CompressionOptions::Lz4Raw,
+                0.0,
             ),
             None
         );
@@ -1122,6 +987,7 @@ mod tests {
                 n,
                 n,
                 CompressionOptions::Lz4Raw,
+                0.0,
             ),
             Some(Encoding::DeltaBinaryPacked)
         );
@@ -1147,6 +1013,7 @@ mod tests {
                 n,
                 n,
                 CompressionOptions::Lz4Raw,
+                0.0,
             ),
             None
         );
@@ -1163,6 +1030,7 @@ mod tests {
                 n,
                 n,
                 CompressionOptions::Lz4Raw,
+                0.0,
             ),
             None
         );
@@ -1179,6 +1047,7 @@ mod tests {
                 127,
                 127,
                 CompressionOptions::Lz4Raw,
+                0.0,
             ),
             None
         );
@@ -1211,6 +1080,7 @@ mod tests {
                 n,
                 n,
                 CompressionOptions::Uncompressed,
+                0.0,
             ),
             None
         );
@@ -1231,11 +1101,57 @@ mod tests {
                     n,
                     n,
                     codec,
+                    0.0,
                 ),
                 Some(Encoding::ByteStreamSplit),
                 "expected ByteStreamSplit for smooth f64 under {codec:?}"
             );
         }
+
+        // L2: A high `min_compression_ratio` that the split page cannot satisfy MUST reject
+        // BYTE_STREAM_SPLIT so the writer never emits uncompressed split pages.
+        assert_eq!(
+            select_non_dict_encoding(
+                &pt_for(ColumnTypeTag::Double),
+                ColumnTypeTag::Double,
+                &[col],
+                0,
+                n,
+                n,
+                CompressionOptions::Lz4Raw,
+                50.0,
+            ),
+            None,
+            "impossibly high min_compression_ratio must reject BYTE_STREAM_SPLIT"
+        );
+        assert_eq!(
+            select_non_dict_encoding(
+                &pt_for(ColumnTypeTag::Double),
+                ColumnTypeTag::Double,
+                &[col],
+                0,
+                n,
+                n,
+                CompressionOptions::Zstd(ZstdLevel::try_new(1).ok()),
+                50.0,
+            ),
+            None,
+            "impossibly high min_compression_ratio must reject BYTE_STREAM_SPLIT under ZSTD"
+        );
+        assert_eq!(
+            select_non_dict_encoding(
+                &pt_for(ColumnTypeTag::Double),
+                ColumnTypeTag::Double,
+                &[col],
+                0,
+                n,
+                n,
+                CompressionOptions::Lz4Raw,
+                1.2,
+            ),
+            Some(Encoding::ByteStreamSplit),
+            "achievable min_compression_ratio must still select BYTE_STREAM_SPLIT"
+        );
 
         // Uniform random IEEE-754 bit noise (full exponent + mantissa entropy) -> MUST stay PLAIN
         let rand_f64: Vec<f64> = (0..n)
@@ -1263,6 +1179,7 @@ mod tests {
                     n,
                     n,
                     codec,
+                    0.0,
                 ),
                 None,
                 "random IEEE-754 noise must stay PLAIN under {codec:?}"
@@ -1293,6 +1210,7 @@ mod tests {
                     n,
                     n,
                     codec,
+                    0.0,
                 ),
                 None,
                 "codec {codec:?} must not select BYTE_STREAM_SPLIT"
@@ -1309,6 +1227,7 @@ mod tests {
                 n,
                 n,
                 CompressionOptions::Brotli(BrotliLevel::try_new(1).ok()),
+                0.0,
             ),
             Some(Encoding::ByteStreamSplit)
         );
@@ -1325,6 +1244,7 @@ mod tests {
                 small_f32.len(),
                 small_f32.len(),
                 CompressionOptions::Lz4Raw,
+                0.0,
             ),
             None
         );
@@ -1349,6 +1269,7 @@ mod tests {
                 sparse_f32.len(),
                 sparse_f32.len(),
                 CompressionOptions::Lz4Raw,
+                0.0,
             ),
             None
         );
@@ -1365,6 +1286,7 @@ mod tests {
                 smooth_f32.len(),
                 smooth_f32.len(),
                 CompressionOptions::Lz4Raw,
+                0.0,
             ),
             Some(Encoding::ByteStreamSplit)
         );

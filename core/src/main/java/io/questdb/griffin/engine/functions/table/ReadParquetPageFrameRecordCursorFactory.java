@@ -55,6 +55,7 @@ import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_DESC;
  * Factory for parallel read_parquet() SQL function.
  */
 public class ReadParquetPageFrameRecordCursorFactory extends ProjectableRecordCursorFactory implements BatchScanProvider {
+    private final @Nullable CairoConfiguration configuration;
     private final boolean isBinaryAsString;
     private PageFrameRecordCursorImpl cursor;
     private ReadParquetPageFrameCursor pageFrameCursor;
@@ -65,7 +66,7 @@ public class ReadParquetPageFrameRecordCursorFactory extends ProjectableRecordCu
             @Transient Path path,
             RecordMetadata metadata
     ) {
-        this(path, metadata, false);
+        this(null, path, metadata, false);
     }
 
     public ReadParquetPageFrameRecordCursorFactory(
@@ -73,7 +74,17 @@ public class ReadParquetPageFrameRecordCursorFactory extends ProjectableRecordCu
             RecordMetadata metadata,
             boolean isBinaryAsString
     ) {
+        this(null, path, metadata, isBinaryAsString);
+    }
+
+    public ReadParquetPageFrameRecordCursorFactory(
+            @Nullable CairoConfiguration configuration,
+            @Transient Path path,
+            RecordMetadata metadata,
+            boolean isBinaryAsString
+    ) {
         super(metadata);
+        this.configuration = configuration;
         this.path = new Path().of(path);
         this.isBinaryAsString = isBinaryAsString;
     }
@@ -157,7 +168,10 @@ public class ReadParquetPageFrameRecordCursorFactory extends ProjectableRecordCu
     }
 
     @Override
-    public TableScan newScan(RecordMetadata metadata, @Nullable ObjList<PushdownFilterCondition> conditions) {
+    public MorselScan newScan(RecordMetadata metadata, @Nullable ObjList<PushdownFilterCondition> conditions) {
+        if (configuration != null) {
+            return new IoParquetScan(configuration, this, path, metadata, conditions, isBinaryAsString);
+        }
         return new TableScan(metadata, new ReadParquetFrames(this, path, metadata, conditions, isBinaryAsString));
     }
 

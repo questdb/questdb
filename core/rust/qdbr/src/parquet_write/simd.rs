@@ -231,628 +231,16 @@ fn write_zero_bytes<W: Write>(writer: &mut W, mut count: usize) -> std::io::Resu
     Ok(())
 }
 
-// ============================================================================
-// i64 definition levels + SIMD stats
-// ============================================================================
-
-/// Encodes definition levels for `i64` slices using tiered SIMD (`NEON`/`AVX2`/`AVX-512`).
-pub fn encode_i64_def_levels<W: Write>(
-    writer: &mut W,
-    slice: &[i64],
-    column_top: usize,
-    compute_stats: bool,
-    bloom_hashes: Option<&mut HashSet<u64>>,
-) -> std::io::Result<DefLevelResult<i64>> {
-    encode_i64_def_levels_with_tier(
-        Tier::detect(),
-        writer,
-        slice,
-        column_top,
-        compute_stats,
-        bloom_hashes,
-    )
-}
-
-pub(crate) fn encode_i64_def_levels_with_tier<W: Write>(
-    tier: Tier,
-    writer: &mut W,
-    slice: &[i64],
-    column_top: usize,
-    compute_stats: bool,
-    mut bloom_hashes: Option<&mut HashSet<u64>>,
-) -> std::io::Result<DefLevelResult<i64>> {
-    if column_top == 0 {
-        if slice.is_empty() {
-            write_rle_all_ones(writer, 0)?;
-            return Ok(DefLevelResult { null_count: 0, max: None, min: None });
-        }
-        let scan = dispatch(tier, ScanI64Rle { slice, compute_stats });
-        match scan.kind {
-            RleKind::AllPresent => {
-                write_rle_all_ones(writer, slice.len())?;
-                if let Some(ref mut h) = bloom_hashes {
-                    for &val in slice {
-                        h.insert(hash_native(val));
-                    }
-                }
-                return Ok(DefLevelResult { null_count: 0, max: scan.max, min: scan.min });
-            }
-            RleKind::AllNull => {
-                write_rle_all_zeros(writer, slice.len())?;
-                return Ok(DefLevelResult { null_count: slice.len(), max: None, min: None });
-            }
-            RleKind::Mixed => {}
-        }
-    }
-
-    encode_i64_def_levels_bitpacked(tier, writer, slice, column_top, compute_stats, bloom_hashes)
-}
-
-struct ScanI64Rle<'a> {
-    slice: &'a [i64],
-    compute_stats: bool,
-}
-
-impl SimdTask for ScanI64Rle<'_> {
-    type Output = RleScan<i64>;
-
-    #[inline(always)]
-    fn run<S: Isa>(self, _simd: S) -> RleScan<i64> {
-        let Self { slice, compute_stats } = self;
-        let null_val = Simd::<i64, 8>::splat(i64::MIN);
-        let probe_len = slice.len().min(PROBE_SIZE_64);
-        let (probe_chunks, probe_rem) = slice[..probe_len].as_chunks::<8>();
-        let mut all_not_null = true;
-        let mut all_null = true;
-
-        for chunk in probe_chunks {
-            let values = Simd::<i64, 8>::from_array(*chunk);
-            let mask = values.simd_ne(null_val).to_bitmask();
-            if mask != 0xFF {
-                all_not_null = false;
-            }
-            if mask != 0x00 {
-                all_null = false;
-            }
-            if !all_not_null && !all_null {
-                return RleScan { kind: RleKind::Mixed, min: None, max: None };
-            }
-        }
-        for &val in probe_rem {
-            if val == i64::MIN {
-                all_not_null = false;
-            } else {
-                all_null = false;
-            }
-            if !all_not_null && !all_null {
-                return RleScan { kind: RleKind::Mixed, min: None, max: None };
-            }
-        }
-
-        let (rest_chunks, rest_rem) = slice[probe_len..].as_chunks::<8>();
-        if all_not_null {
-            let mut min_vec = Simd::<i64, 8>::splat(i64::MAX);
-            let mut max_vec = Simd::<i64, 8>::splat(i64::MIN + 1);
-            let mut min_rem = i64::MAX;
-            let mut max_rem = i64::MIN + 1;
-            if compute_stats {
-                for chunk in probe_chunks {
-                    let values = Simd::<i64, 8>::from_array(*chunk);
-                    min_vec = min_vec.simd_min(values);
-                    max_vec = max_vec.simd_max(values);
-                }
-                for &val in probe_rem {
-                    min_rem = min_rem.min(val);
-                    max_rem = max_rem.max(val);
-                }
-                for chunk in rest_chunks {
-                    let values = Simd::<i64, 8>::from_array(*chunk);
-                    if values.simd_ne(null_val).to_bitmask() != 0xFF {
-                        return RleScan { kind: RleKind::Mixed, min: None, max: None };
-                    }
-                    min_vec = min_vec.simd_min(values);
-                    max_vec = max_vec.simd_max(values);
-                }
-                for &val in rest_rem {
-                    if val == i64::MIN {
-                        return RleScan { kind: RleKind::Mixed, min: None, max: None };
-                    }
-                    min_rem = min_rem.min(val);
-                    max_rem = max_rem.max(val);
-                }
-                return RleScan {
-                    kind: RleKind::AllPresent,
-                    min: Some(min_vec.reduce_min().min(min_rem)),
-                    max: Some(max_vec.reduce_max().max(max_rem)),
-                };
-            }
-            for chunk in rest_chunks {
-                let values = Simd::<i64, 8>::from_array(*chunk);
-                if values.simd_ne(null_val).to_bitmask() != 0xFF {
-                    return RleScan { kind: RleKind::Mixed, min: None, max: None };
-                }
-            }
-            for &val in rest_rem {
-                if val == i64::MIN {
-                    return RleScan { kind: RleKind::Mixed, min: None, max: None };
-                }
-            }
-            RleScan { kind: RleKind::AllPresent, min: None, max: None }
-        } else {
-            for chunk in rest_chunks {
-                let values = Simd::<i64, 8>::from_array(*chunk);
-                if values.simd_ne(null_val).to_bitmask() != 0x00 {
-                    return RleScan { kind: RleKind::Mixed, min: None, max: None };
-                }
-            }
-            for &val in rest_rem {
-                if val != i64::MIN {
-                    return RleScan { kind: RleKind::Mixed, min: None, max: None };
-                }
-            }
-            RleScan { kind: RleKind::AllNull, min: None, max: None }
-        }
-    }
-}
-
-struct BitpackI64Block<'a> {
-    chunks: &'a [[i64; 8]],
-    out: &'a mut [u8],
-    compute_stats: bool,
-}
-
-impl SimdTask for BitpackI64Block<'_> {
-    type Output = (usize, i64, i64);
-
-    #[inline(always)]
-    fn run<S: Isa>(self, _simd: S) -> (usize, i64, i64) {
-        let Self { chunks, out, compute_stats } = self;
-        let null_val = Simd::<i64, 8>::splat(i64::MIN);
-        let max_sentinel = Simd::<i64, 8>::splat(i64::MAX);
-        let min_sentinel = Simd::<i64, 8>::splat(i64::MIN);
-        let mut min_vec = max_sentinel;
-        let mut max_vec = min_sentinel;
-        let mut null_count = 0usize;
-
-        if compute_stats {
-            for (chunk, dst) in chunks.iter().zip(out.iter_mut()) {
-                let values = Simd::<i64, 8>::from_array(*chunk);
-                let not_null = values.simd_ne(null_val);
-                let byte = not_null.to_bitmask() as u8;
-                *dst = byte;
-                null_count += 8 - byte.count_ones() as usize;
-                min_vec = min_vec.simd_min(not_null.select(values, max_sentinel));
-                max_vec = max_vec.simd_max(not_null.select(values, min_sentinel));
-            }
-        } else {
-            for (chunk, dst) in chunks.iter().zip(out.iter_mut()) {
-                let values = Simd::<i64, 8>::from_array(*chunk);
-                let byte = values.simd_ne(null_val).to_bitmask() as u8;
-                *dst = byte;
-                null_count += 8 - byte.count_ones() as usize;
-            }
-        }
-        (null_count, min_vec.reduce_min(), max_vec.reduce_max())
-    }
-}
-
-fn encode_i64_def_levels_bitpacked<W: Write>(
-    tier: Tier,
-    writer: &mut W,
-    slice: &[i64],
-    column_top: usize,
-    compute_stats: bool,
-    mut bloom_hashes: Option<&mut HashSet<u64>>,
-) -> std::io::Result<DefLevelResult<i64>> {
-    let mut data_null_count = 0usize;
-    let mut min_i = i64::MAX;
-    let mut max_i = i64::MIN;
-
-    let num_rows = column_top + slice.len();
-    write_bitpacked_header(writer, num_rows)?;
-    write_zero_bytes(writer, column_top / 8)?;
-
-    let mut bit_writer = BitWriter::new(writer, column_top % 8);
-    let (chunks, remainder) = slice.as_chunks::<8>();
-    let mut out_buf = [0u8; BITPACK_OUT_BYTES];
-
-    for block in chunks.chunks(BITPACK_CHUNKS_64) {
-        let out_slice = &mut out_buf[..block.len()];
-        let (block_nulls, bmin, bmax) = dispatch(
-            tier,
-            BitpackI64Block { chunks: block, out: out_slice, compute_stats },
-        );
-        data_null_count += block_nulls;
-        if compute_stats {
-            min_i = min_i.min(bmin);
-            max_i = max_i.max(bmax);
-        }
-        bit_writer.write_bytes(out_slice)?;
-        if let Some(ref mut h) = bloom_hashes {
-            if block_nulls < block.len() * 8 {
-                for chunk in block {
-                    for &val in chunk {
-                        if val != i64::MIN {
-                            h.insert(hash_native(val));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if !remainder.is_empty() {
-        let mut rem_byte: u8 = 0;
-        for (i, &val) in remainder.iter().enumerate() {
-            if val != i64::MIN {
-                rem_byte |= 1 << i;
-                if compute_stats {
-                    min_i = min_i.min(val);
-                    max_i = max_i.max(val);
-                }
-                if let Some(ref mut h) = bloom_hashes {
-                    h.insert(hash_native(val));
-                }
-            } else {
-                data_null_count += 1;
-            }
-        }
-        bit_writer.write_bits(rem_byte, remainder.len())?;
-    }
-
-    bit_writer.flush()?;
-
-    let has_stats = compute_stats && data_null_count < slice.len();
-    Ok(DefLevelResult {
-        null_count: data_null_count,
-        max: has_stats.then_some(max_i),
-        min: has_stats.then_some(min_i),
-    })
-}
-
-// ============================================================================
-// i32 definition levels + SIMD stats
-// ============================================================================
-
-/// Encodes definition levels for `i32` slices using tiered SIMD (`NEON`/`AVX2`/`AVX-512`).
-pub fn encode_i32_def_levels<W: Write>(
-    writer: &mut W,
-    slice: &[i32],
-    column_top: usize,
-    compute_stats: bool,
-    bloom_hashes: Option<&mut HashSet<u64>>,
-) -> std::io::Result<DefLevelResult<i32>> {
-    encode_i32_def_levels_with_tier(
-        Tier::detect(),
-        writer,
-        slice,
-        column_top,
-        compute_stats,
-        bloom_hashes,
-    )
-}
-
-pub(crate) fn encode_i32_def_levels_with_tier<W: Write>(
-    tier: Tier,
-    writer: &mut W,
-    slice: &[i32],
-    column_top: usize,
-    compute_stats: bool,
-    mut bloom_hashes: Option<&mut HashSet<u64>>,
-) -> std::io::Result<DefLevelResult<i32>> {
-    if column_top == 0 {
-        if slice.is_empty() {
-            write_rle_all_ones(writer, 0)?;
-            return Ok(DefLevelResult { null_count: 0, max: None, min: None });
-        }
-        let scan = dispatch(tier, ScanI32Rle { slice, compute_stats });
-        match scan.kind {
-            RleKind::AllPresent => {
-                write_rle_all_ones(writer, slice.len())?;
-                if let Some(ref mut h) = bloom_hashes {
-                    for &val in slice {
-                        h.insert(hash_native(val));
-                    }
-                }
-                return Ok(DefLevelResult { null_count: 0, max: scan.max, min: scan.min });
-            }
-            RleKind::AllNull => {
-                write_rle_all_zeros(writer, slice.len())?;
-                return Ok(DefLevelResult { null_count: slice.len(), max: None, min: None });
-            }
-            RleKind::Mixed => {}
-        }
-    }
-
-    encode_i32_def_levels_bitpacked(tier, writer, slice, column_top, compute_stats, bloom_hashes)
-}
-
-struct ScanI32Rle<'a> {
-    slice: &'a [i32],
-    compute_stats: bool,
-}
-
-impl SimdTask for ScanI32Rle<'_> {
-    type Output = RleScan<i32>;
-
-    #[inline(always)]
-    fn run<S: Isa>(self, _simd: S) -> RleScan<i32> {
-        let Self { slice, compute_stats } = self;
-        let null_val = Simd::<i32, 16>::splat(i32::MIN);
-        let probe_len = slice.len().min(PROBE_SIZE_32);
-        let (probe_chunks, probe_rem) = slice[..probe_len].as_chunks::<16>();
-        let mut all_not_null = true;
-        let mut all_null = true;
-
-        for chunk in probe_chunks {
-            let values = Simd::<i32, 16>::from_array(*chunk);
-            let mask = values.simd_ne(null_val).to_bitmask();
-            if mask != 0xFFFF {
-                all_not_null = false;
-            }
-            if mask != 0x0000 {
-                all_null = false;
-            }
-            if !all_not_null && !all_null {
-                return RleScan { kind: RleKind::Mixed, min: None, max: None };
-            }
-        }
-        for &val in probe_rem {
-            if val == i32::MIN {
-                all_not_null = false;
-            } else {
-                all_null = false;
-            }
-            if !all_not_null && !all_null {
-                return RleScan { kind: RleKind::Mixed, min: None, max: None };
-            }
-        }
-
-        let (rest_chunks, rest_rem) = slice[probe_len..].as_chunks::<16>();
-        if all_not_null {
-            let mut min_vec = Simd::<i32, 16>::splat(i32::MAX);
-            let mut max_vec = Simd::<i32, 16>::splat(i32::MIN + 1);
-            let mut min_rem = i32::MAX;
-            let mut max_rem = i32::MIN + 1;
-            if compute_stats {
-                for chunk in probe_chunks {
-                    let values = Simd::<i32, 16>::from_array(*chunk);
-                    min_vec = min_vec.simd_min(values);
-                    max_vec = max_vec.simd_max(values);
-                }
-                for &val in probe_rem {
-                    min_rem = min_rem.min(val);
-                    max_rem = max_rem.max(val);
-                }
-                for chunk in rest_chunks {
-                    let values = Simd::<i32, 16>::from_array(*chunk);
-                    if values.simd_ne(null_val).to_bitmask() != 0xFFFF {
-                        return RleScan { kind: RleKind::Mixed, min: None, max: None };
-                    }
-                    min_vec = min_vec.simd_min(values);
-                    max_vec = max_vec.simd_max(values);
-                }
-                for &val in rest_rem {
-                    if val == i32::MIN {
-                        return RleScan { kind: RleKind::Mixed, min: None, max: None };
-                    }
-                    min_rem = min_rem.min(val);
-                    max_rem = max_rem.max(val);
-                }
-                return RleScan {
-                    kind: RleKind::AllPresent,
-                    min: Some(min_vec.reduce_min().min(min_rem)),
-                    max: Some(max_vec.reduce_max().max(max_rem)),
-                };
-            }
-            for chunk in rest_chunks {
-                let values = Simd::<i32, 16>::from_array(*chunk);
-                if values.simd_ne(null_val).to_bitmask() != 0xFFFF {
-                    return RleScan { kind: RleKind::Mixed, min: None, max: None };
-                }
-            }
-            for &val in rest_rem {
-                if val == i32::MIN {
-                    return RleScan { kind: RleKind::Mixed, min: None, max: None };
-                }
-            }
-            RleScan { kind: RleKind::AllPresent, min: None, max: None }
-        } else {
-            for chunk in rest_chunks {
-                let values = Simd::<i32, 16>::from_array(*chunk);
-                if values.simd_ne(null_val).to_bitmask() != 0x0000 {
-                    return RleScan { kind: RleKind::Mixed, min: None, max: None };
-                }
-            }
-            for &val in rest_rem {
-                if val != i32::MIN {
-                    return RleScan { kind: RleKind::Mixed, min: None, max: None };
-                }
-            }
-            RleScan { kind: RleKind::AllNull, min: None, max: None }
-        }
-    }
-}
-
-struct BitpackI32Block<'a> {
-    chunks: &'a [[i32; 16]],
-    out: &'a mut [[u8; 2]],
-    compute_stats: bool,
-}
-
-impl SimdTask for BitpackI32Block<'_> {
-    type Output = (usize, i32, i32);
-
-    #[inline(always)]
-    fn run<S: Isa>(self, _simd: S) -> (usize, i32, i32) {
-        let Self { chunks, out, compute_stats } = self;
-        let null_val = Simd::<i32, 16>::splat(i32::MIN);
-        let max_sentinel = Simd::<i32, 16>::splat(i32::MAX);
-        let min_sentinel = Simd::<i32, 16>::splat(i32::MIN);
-        let mut min_vec = max_sentinel;
-        let mut max_vec = min_sentinel;
-        let mut null_count = 0usize;
-
-        if compute_stats {
-            for (chunk, dst) in chunks.iter().zip(out.iter_mut()) {
-                let values = Simd::<i32, 16>::from_array(*chunk);
-                let not_null = values.simd_ne(null_val);
-                let mask16 = not_null.to_bitmask() as u16;
-                *dst = mask16.to_le_bytes();
-                null_count += 16 - mask16.count_ones() as usize;
-                min_vec = min_vec.simd_min(not_null.select(values, max_sentinel));
-                max_vec = max_vec.simd_max(not_null.select(values, min_sentinel));
-            }
-        } else {
-            for (chunk, dst) in chunks.iter().zip(out.iter_mut()) {
-                let values = Simd::<i32, 16>::from_array(*chunk);
-                let mask16 = values.simd_ne(null_val).to_bitmask() as u16;
-                *dst = mask16.to_le_bytes();
-                null_count += 16 - mask16.count_ones() as usize;
-            }
-        }
-        (null_count, min_vec.reduce_min(), max_vec.reduce_max())
-    }
-}
-
-fn encode_i32_def_levels_bitpacked<W: Write>(
-    tier: Tier,
-    writer: &mut W,
-    slice: &[i32],
-    column_top: usize,
-    compute_stats: bool,
-    mut bloom_hashes: Option<&mut HashSet<u64>>,
-) -> std::io::Result<DefLevelResult<i32>> {
-    let mut data_null_count = 0usize;
-    let mut min_i = i32::MAX;
-    let mut max_i = i32::MIN;
-
-    let num_rows = column_top + slice.len();
-    write_bitpacked_header(writer, num_rows)?;
-    write_zero_bytes(writer, column_top / 8)?;
-
-    let mut bit_writer = BitWriter::new(writer, column_top % 8);
-    let (chunks, remainder) = slice.as_chunks::<16>();
-    let mut out_buf = [[0u8; 2]; BITPACK_CHUNKS_32];
-
-    for block in chunks.chunks(BITPACK_CHUNKS_32) {
-        let out_slice = &mut out_buf[..block.len()];
-        let (block_nulls, bmin, bmax) = dispatch(
-            tier,
-            BitpackI32Block { chunks: block, out: out_slice, compute_stats },
-        );
-        data_null_count += block_nulls;
-        if compute_stats {
-            min_i = min_i.min(bmin);
-            max_i = max_i.max(bmax);
-        }
-        bit_writer.write_bytes(out_slice.as_flattened())?;
-        if let Some(ref mut h) = bloom_hashes {
-            if block_nulls < block.len() * 16 {
-                for chunk in block {
-                    for &val in chunk {
-                        if val != i32::MIN {
-                            h.insert(hash_native(val));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if !remainder.is_empty() {
-        for rem_chunk in remainder.chunks(8) {
-            let mut rem_byte: u8 = 0;
-            for (i, &val) in rem_chunk.iter().enumerate() {
-                if val != i32::MIN {
-                    rem_byte |= 1 << i;
-                    if compute_stats {
-                        min_i = min_i.min(val);
-                        max_i = max_i.max(val);
-                    }
-                    if let Some(ref mut h) = bloom_hashes {
-                        h.insert(hash_native(val));
-                    }
-                } else {
-                    data_null_count += 1;
-                }
-            }
-            bit_writer.write_bits(rem_byte, rem_chunk.len())?;
-        }
-    }
-
-    bit_writer.flush()?;
-
-    let has_stats = compute_stats && data_null_count < slice.len();
-    Ok(DefLevelResult {
-        null_count: data_null_count,
-        max: has_stats.then_some(max_i),
-        min: has_stats.then_some(min_i),
-    })
-}
-
-// ============================================================================
-// f64 definition levels + SIMD stats
-// ============================================================================
-
-/// Encodes definition levels for `f64` slices using tiered SIMD (`NEON`/`AVX2`/`AVX-512`).
-/// NaN values are considered null.
-pub fn encode_f64_def_levels<W: Write>(
-    writer: &mut W,
-    slice: &[f64],
-    column_top: usize,
-    compute_stats: bool,
-    bloom_hashes: Option<&mut HashSet<u64>>,
-) -> std::io::Result<DefLevelResult<f64>> {
-    encode_f64_def_levels_with_tier(
-        Tier::detect(),
-        writer,
-        slice,
-        column_top,
-        compute_stats,
-        bloom_hashes,
-    )
-}
-
-pub(crate) fn encode_f64_def_levels_with_tier<W: Write>(
-    tier: Tier,
-    writer: &mut W,
-    slice: &[f64],
-    column_top: usize,
-    compute_stats: bool,
-    mut bloom_hashes: Option<&mut HashSet<u64>>,
-) -> std::io::Result<DefLevelResult<f64>> {
-    if column_top == 0 {
-        if slice.is_empty() {
-            write_rle_all_ones(writer, 0)?;
-            return Ok(DefLevelResult { null_count: 0, max: None, min: None });
-        }
-        let scan = dispatch(tier, ScanF64Rle { slice, compute_stats });
-        match scan.kind {
-            RleKind::AllPresent => {
-                write_rle_all_ones(writer, slice.len())?;
-                if let Some(ref mut h) = bloom_hashes {
-                    for &val in slice {
-                        h.insert(hash_f64(val));
-                    }
-                }
-                return Ok(DefLevelResult { null_count: 0, max: scan.max, min: scan.min });
-            }
-            RleKind::AllNull => {
-                write_rle_all_zeros(writer, slice.len())?;
-                return Ok(DefLevelResult { null_count: slice.len(), max: None, min: None });
-            }
-            RleKind::Mixed => {}
-        }
-    }
-
-    encode_f64_def_levels_bitpacked(tier, writer, slice, column_top, compute_stats, bloom_hashes)
-}
-
 #[inline(always)]
 fn f64_is_nan(val: f64) -> bool {
     let bits = val.to_bits() as i64;
     (bits & F64_SIGN_MASK) > F64_INFINITY_BITS
+}
+
+#[inline(always)]
+fn f32_is_nan(val: f32) -> bool {
+    let bits = val.to_bits() as i32;
+    (bits & F32_SIGN_MASK) > F32_INFINITY_BITS
 }
 
 /// Hashes `f64` for a bloom filter, canonicalizing `-0.0` to `+0.0`.
@@ -862,299 +250,6 @@ fn hash_f64(val: f64) -> u64 {
     hash_native(normalized)
 }
 
-struct ScanF64Rle<'a> {
-    slice: &'a [f64],
-    compute_stats: bool,
-}
-
-impl SimdTask for ScanF64Rle<'_> {
-    type Output = RleScan<f64>;
-
-    #[inline(always)]
-    fn run<S: Isa>(self, _simd: S) -> RleScan<f64> {
-        let Self { slice, compute_stats } = self;
-        let sign_mask_vec = Simd::<i64, 8>::splat(F64_SIGN_MASK);
-        let infinity_vec = Simd::<i64, 8>::splat(F64_INFINITY_BITS);
-
-        let probe_len = slice.len().min(PROBE_SIZE_64);
-        let (probe_chunks, probe_rem) = slice[..probe_len].as_chunks::<8>();
-        let mut all_not_null = true;
-        let mut all_null = true;
-
-        for chunk in probe_chunks {
-            let values = Simd::<f64, 8>::from_array(*chunk);
-            let bits: Simd<i64, 8> = values.to_bits().cast();
-            let mask = (bits & sign_mask_vec).simd_le(infinity_vec).to_bitmask();
-            if mask != 0xFF {
-                all_not_null = false;
-            }
-            if mask != 0x00 {
-                all_null = false;
-            }
-            if !all_not_null && !all_null {
-                return RleScan { kind: RleKind::Mixed, min: None, max: None };
-            }
-        }
-        for &val in probe_rem {
-            if f64_is_nan(val) {
-                all_not_null = false;
-            } else {
-                all_null = false;
-            }
-            if !all_not_null && !all_null {
-                return RleScan { kind: RleKind::Mixed, min: None, max: None };
-            }
-        }
-
-        let (rest_chunks, rest_rem) = slice[probe_len..].as_chunks::<8>();
-        if all_not_null {
-            let mut min_vec = Simd::<f64, 8>::splat(f64::INFINITY);
-            let mut max_vec = Simd::<f64, 8>::splat(f64::NEG_INFINITY);
-            let mut min_rem = f64::INFINITY;
-            let mut max_rem = f64::NEG_INFINITY;
-            if compute_stats {
-                for chunk in probe_chunks {
-                    let values = Simd::<f64, 8>::from_array(*chunk);
-                    min_vec = min_f64x8(min_vec, values);
-                    max_vec = max_f64x8(max_vec, values);
-                }
-                for &val in probe_rem {
-                    min_rem = min_rem.min(val);
-                    max_rem = max_rem.max(val);
-                }
-                for chunk in rest_chunks {
-                    let values = Simd::<f64, 8>::from_array(*chunk);
-                    let bits: Simd<i64, 8> = values.to_bits().cast();
-                    if (bits & sign_mask_vec).simd_le(infinity_vec).to_bitmask() != 0xFF {
-                        return RleScan { kind: RleKind::Mixed, min: None, max: None };
-                    }
-                    min_vec = min_f64x8(min_vec, values);
-                    max_vec = max_f64x8(max_vec, values);
-                }
-                for &val in rest_rem {
-                    if f64_is_nan(val) {
-                        return RleScan { kind: RleKind::Mixed, min: None, max: None };
-                    }
-                    min_rem = min_rem.min(val);
-                    max_rem = max_rem.max(val);
-                }
-                return RleScan {
-                    kind: RleKind::AllPresent,
-                    min: Some(min_vec.reduce_min().min(min_rem)),
-                    max: Some(max_vec.reduce_max().max(max_rem)),
-                };
-            }
-            for chunk in rest_chunks {
-                let values = Simd::<f64, 8>::from_array(*chunk);
-                let bits: Simd<i64, 8> = values.to_bits().cast();
-                if (bits & sign_mask_vec).simd_le(infinity_vec).to_bitmask() != 0xFF {
-                    return RleScan { kind: RleKind::Mixed, min: None, max: None };
-                }
-            }
-            for &val in rest_rem {
-                if f64_is_nan(val) {
-                    return RleScan { kind: RleKind::Mixed, min: None, max: None };
-                }
-            }
-            RleScan { kind: RleKind::AllPresent, min: None, max: None }
-        } else {
-            for chunk in rest_chunks {
-                let values = Simd::<f64, 8>::from_array(*chunk);
-                let bits: Simd<i64, 8> = values.to_bits().cast();
-                if (bits & sign_mask_vec).simd_le(infinity_vec).to_bitmask() != 0x00 {
-                    return RleScan { kind: RleKind::Mixed, min: None, max: None };
-                }
-            }
-            for &val in rest_rem {
-                if !f64_is_nan(val) {
-                    return RleScan { kind: RleKind::Mixed, min: None, max: None };
-                }
-            }
-            RleScan { kind: RleKind::AllNull, min: None, max: None }
-        }
-    }
-}
-
-struct BitpackF64Block<'a> {
-    chunks: &'a [[f64; 8]],
-    out: &'a mut [u8],
-    compute_stats: bool,
-}
-
-impl SimdTask for BitpackF64Block<'_> {
-    type Output = (usize, f64, f64);
-
-    #[inline(always)]
-    fn run<S: Isa>(self, _simd: S) -> (usize, f64, f64) {
-        let Self { chunks, out, compute_stats } = self;
-        let sign_mask_vec = Simd::<i64, 8>::splat(F64_SIGN_MASK);
-        let infinity_vec = Simd::<i64, 8>::splat(F64_INFINITY_BITS);
-        let pos_inf = Simd::<f64, 8>::splat(f64::INFINITY);
-        let neg_inf = Simd::<f64, 8>::splat(f64::NEG_INFINITY);
-        let mut min_vec = pos_inf;
-        let mut max_vec = neg_inf;
-        let mut null_count = 0usize;
-
-        if compute_stats {
-            for (chunk, dst) in chunks.iter().zip(out.iter_mut()) {
-                let values = Simd::<f64, 8>::from_array(*chunk);
-                let bits: Simd<i64, 8> = values.to_bits().cast();
-                let is_not_nan = (bits & sign_mask_vec).simd_le(infinity_vec);
-                let byte = is_not_nan.to_bitmask() as u8;
-                *dst = byte;
-                null_count += 8 - byte.count_ones() as usize;
-                min_vec = min_f64x8(min_vec, is_not_nan.select(values, pos_inf));
-                max_vec = max_f64x8(max_vec, is_not_nan.select(values, neg_inf));
-            }
-        } else {
-            for (chunk, dst) in chunks.iter().zip(out.iter_mut()) {
-                let values = Simd::<f64, 8>::from_array(*chunk);
-                let bits: Simd<i64, 8> = values.to_bits().cast();
-                let byte = (bits & sign_mask_vec).simd_le(infinity_vec).to_bitmask() as u8;
-                *dst = byte;
-                null_count += 8 - byte.count_ones() as usize;
-            }
-        }
-        (null_count, min_vec.reduce_min(), max_vec.reduce_max())
-    }
-}
-
-fn encode_f64_def_levels_bitpacked<W: Write>(
-    tier: Tier,
-    writer: &mut W,
-    slice: &[f64],
-    column_top: usize,
-    compute_stats: bool,
-    mut bloom_hashes: Option<&mut HashSet<u64>>,
-) -> std::io::Result<DefLevelResult<f64>> {
-    let mut data_null_count = 0usize;
-    let mut min_f = f64::INFINITY;
-    let mut max_f = f64::NEG_INFINITY;
-
-    let num_rows = column_top + slice.len();
-    write_bitpacked_header(writer, num_rows)?;
-    write_zero_bytes(writer, column_top / 8)?;
-
-    let mut bit_writer = BitWriter::new(writer, column_top % 8);
-    let (chunks, remainder) = slice.as_chunks::<8>();
-    let mut out_buf = [0u8; BITPACK_OUT_BYTES];
-
-    for block in chunks.chunks(BITPACK_CHUNKS_64) {
-        let out_slice = &mut out_buf[..block.len()];
-        let (block_nulls, bmin, bmax) = dispatch(
-            tier,
-            BitpackF64Block { chunks: block, out: out_slice, compute_stats },
-        );
-        data_null_count += block_nulls;
-        if compute_stats {
-            min_f = min_f.min(bmin);
-            max_f = max_f.max(bmax);
-        }
-        bit_writer.write_bytes(out_slice)?;
-        if let Some(ref mut h) = bloom_hashes {
-            if block_nulls < block.len() * 8 {
-                for chunk in block {
-                    for &val in chunk {
-                        if !val.is_nan() {
-                            h.insert(hash_f64(val));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if !remainder.is_empty() {
-        let mut rem_byte: u8 = 0;
-        for (i, &val) in remainder.iter().enumerate() {
-            if !val.is_nan() {
-                rem_byte |= 1 << i;
-                min_f = min_f.min(val);
-                max_f = max_f.max(val);
-                if let Some(ref mut h) = bloom_hashes {
-                    h.insert(hash_f64(val));
-                }
-            } else {
-                data_null_count += 1;
-            }
-        }
-        bit_writer.write_bits(rem_byte, remainder.len())?;
-    }
-
-    bit_writer.flush()?;
-
-    let has_stats = compute_stats && data_null_count < slice.len();
-    Ok(DefLevelResult {
-        null_count: data_null_count,
-        max: has_stats.then_some(max_f),
-        min: has_stats.then_some(min_f),
-    })
-}
-
-// ============================================================================
-// f32 definition levels + SIMD stats
-// ============================================================================
-
-/// Encodes definition levels for `f32` slices using tiered SIMD (`NEON`/`AVX2`/`AVX-512`).
-/// NaN values are considered null.
-pub fn encode_f32_def_levels<W: Write>(
-    writer: &mut W,
-    slice: &[f32],
-    column_top: usize,
-    compute_stats: bool,
-    bloom_hashes: Option<&mut HashSet<u64>>,
-) -> std::io::Result<DefLevelResult<f32>> {
-    encode_f32_def_levels_with_tier(
-        Tier::detect(),
-        writer,
-        slice,
-        column_top,
-        compute_stats,
-        bloom_hashes,
-    )
-}
-
-pub(crate) fn encode_f32_def_levels_with_tier<W: Write>(
-    tier: Tier,
-    writer: &mut W,
-    slice: &[f32],
-    column_top: usize,
-    compute_stats: bool,
-    mut bloom_hashes: Option<&mut HashSet<u64>>,
-) -> std::io::Result<DefLevelResult<f32>> {
-    if column_top == 0 {
-        if slice.is_empty() {
-            write_rle_all_ones(writer, 0)?;
-            return Ok(DefLevelResult { null_count: 0, max: None, min: None });
-        }
-        let scan = dispatch(tier, ScanF32Rle { slice, compute_stats });
-        match scan.kind {
-            RleKind::AllPresent => {
-                write_rle_all_ones(writer, slice.len())?;
-                if let Some(ref mut h) = bloom_hashes {
-                    for &val in slice {
-                        h.insert(hash_f32(val));
-                    }
-                }
-                return Ok(DefLevelResult { null_count: 0, max: scan.max, min: scan.min });
-            }
-            RleKind::AllNull => {
-                write_rle_all_zeros(writer, slice.len())?;
-                return Ok(DefLevelResult { null_count: slice.len(), max: None, min: None });
-            }
-            RleKind::Mixed => {}
-        }
-    }
-
-    encode_f32_def_levels_bitpacked(tier, writer, slice, column_top, compute_stats, bloom_hashes)
-}
-
-#[inline(always)]
-fn f32_is_nan(val: f32) -> bool {
-    let bits = val.to_bits() as i32;
-    (bits & F32_SIGN_MASK) > F32_INFINITY_BITS
-}
-
 /// Hashes `f32` for a bloom filter, canonicalizing `-0.0` to `+0.0`.
 #[inline(always)]
 fn hash_f32(val: f32) -> u64 {
@@ -1162,635 +257,623 @@ fn hash_f32(val: f32) -> u64 {
     hash_native(normalized)
 }
 
-struct ScanF32Rle<'a> {
-    slice: &'a [f32],
-    compute_stats: bool,
-}
+// ============================================================================
+// Definition levels + SIMD stats (`i64`, `i32`, `f64`, `f32`)
+// ============================================================================
 
-impl SimdTask for ScanF32Rle<'_> {
-    type Output = RleScan<f32>;
-
-    #[inline(always)]
-    fn run<S: Isa>(self, _simd: S) -> RleScan<f32> {
-        let Self { slice, compute_stats } = self;
-        let sign_mask_vec = Simd::<i32, 16>::splat(F32_SIGN_MASK);
-        let infinity_vec = Simd::<i32, 16>::splat(F32_INFINITY_BITS);
-
-        let probe_len = slice.len().min(PROBE_SIZE_32);
-        let (probe_chunks, probe_rem) = slice[..probe_len].as_chunks::<16>();
-        let mut all_not_null = true;
-        let mut all_null = true;
-
-        for chunk in probe_chunks {
-            let values = Simd::<f32, 16>::from_array(*chunk);
-            let bits: Simd<i32, 16> = values.to_bits().cast();
-            let mask = (bits & sign_mask_vec).simd_le(infinity_vec).to_bitmask();
-            if mask != 0xFFFF {
-                all_not_null = false;
-            }
-            if mask != 0x0000 {
-                all_null = false;
-            }
-            if !all_not_null && !all_null {
-                return RleScan { kind: RleKind::Mixed, min: None, max: None };
-            }
+macro_rules! impl_def_levels_simd {
+    (
+        ty: $ty:ty,
+        lanes: $lanes:literal,
+        bytes_per_chunk: $bpc:literal,
+        mask_ty: $mask_ty:ty,
+        full_mask: $full_mask:literal,
+        probe_size: $probe_size:ident,
+        bitpack_chunks: $bitpack_chunks:ident,
+        encode_fn: $encode_fn:ident,
+        encode_tier_fn: $encode_tier_fn:ident,
+        bitpack_fn: $bitpack_fn:ident,
+        scan_task: $scan_task:ident,
+        bitpack_task: $bitpack_task:ident,
+        min_init: $min_init:expr,
+        max_init: $max_init:expr,
+        max_rle_init: $max_rle_init:expr,
+        is_present_scalar: |$pv:ident| $is_present_scalar:expr,
+        bloom_hash: $bloom_hash:ident,
+        simd_min: |$min_a:ident, $min_b:ident| $simd_min:expr,
+        simd_max: |$max_a:ident, $max_b:ident| $simd_max:expr,
+        simd_not_null_setup: { $($setup:stmt;)* },
+        simd_not_null: |$vals:ident| $not_null_expr:expr
+    ) => {
+        /// Encodes definition levels using tiered SIMD (`NEON`/`AVX2`/`AVX-512`).
+        pub fn $encode_fn<W: Write>(
+            writer: &mut W,
+            slice: &[$ty],
+            column_top: usize,
+            compute_stats: bool,
+            bloom_hashes: Option<&mut HashSet<u64>>,
+        ) -> std::io::Result<DefLevelResult<$ty>> {
+            $encode_tier_fn(
+                Tier::detect(),
+                writer,
+                slice,
+                column_top,
+                compute_stats,
+                bloom_hashes,
+            )
         }
-        for &val in probe_rem {
-            if f32_is_nan(val) {
-                all_not_null = false;
-            } else {
-                all_null = false;
+
+        pub(crate) fn $encode_tier_fn<W: Write>(
+            tier: Tier,
+            writer: &mut W,
+            slice: &[$ty],
+            column_top: usize,
+            compute_stats: bool,
+            mut bloom_hashes: Option<&mut HashSet<u64>>,
+        ) -> std::io::Result<DefLevelResult<$ty>> {
+            if column_top == 0 {
+                if slice.is_empty() {
+                    write_rle_all_ones(writer, 0)?;
+                    return Ok(DefLevelResult { null_count: 0, max: None, min: None });
+                }
+                let scan = dispatch(tier, $scan_task { slice, compute_stats });
+                match scan.kind {
+                    RleKind::AllPresent => {
+                        write_rle_all_ones(writer, slice.len())?;
+                        if let Some(ref mut h) = bloom_hashes {
+                            for &val in slice {
+                                h.insert($bloom_hash(val));
+                            }
+                        }
+                        return Ok(DefLevelResult { null_count: 0, max: scan.max, min: scan.min });
+                    }
+                    RleKind::AllNull => {
+                        write_rle_all_zeros(writer, slice.len())?;
+                        return Ok(DefLevelResult {
+                            null_count: slice.len(),
+                            max: None,
+                            min: None,
+                        });
+                    }
+                    RleKind::Mixed => {}
+                }
             }
-            if !all_not_null && !all_null {
-                return RleScan { kind: RleKind::Mixed, min: None, max: None };
-            }
+
+            $bitpack_fn(tier, writer, slice, column_top, compute_stats, bloom_hashes)
         }
 
-        let (rest_chunks, rest_rem) = slice[probe_len..].as_chunks::<16>();
-        if all_not_null {
-            let mut min_vec = Simd::<f32, 16>::splat(f32::INFINITY);
-            let mut max_vec = Simd::<f32, 16>::splat(f32::NEG_INFINITY);
-            let mut min_rem = f32::INFINITY;
-            let mut max_rem = f32::NEG_INFINITY;
-            if compute_stats {
+        struct $scan_task<'a> {
+            slice: &'a [$ty],
+            compute_stats: bool,
+        }
+
+        impl SimdTask for $scan_task<'_> {
+            type Output = RleScan<$ty>;
+
+            #[inline(always)]
+            fn run<S: Isa>(self, _simd: S) -> RleScan<$ty> {
+                let Self { slice, compute_stats } = self;
+                $($setup)*
+                let probe_len = slice.len().min($probe_size);
+                let (probe_chunks, probe_rem) = slice[..probe_len].as_chunks::<$lanes>();
+                let mut all_not_null = true;
+                let mut all_null = true;
+
                 for chunk in probe_chunks {
-                    let values = Simd::<f32, 16>::from_array(*chunk);
-                    min_vec = min_f32x16(min_vec, values);
-                    max_vec = max_f32x16(max_vec, values);
-                }
-                for &val in probe_rem {
-                    min_rem = min_rem.min(val);
-                    max_rem = max_rem.max(val);
-                }
-                for chunk in rest_chunks {
-                    let values = Simd::<f32, 16>::from_array(*chunk);
-                    let bits: Simd<i32, 16> = values.to_bits().cast();
-                    if (bits & sign_mask_vec).simd_le(infinity_vec).to_bitmask() != 0xFFFF {
+                    let $vals = Simd::<$ty, $lanes>::from_array(*chunk);
+                    let mask = ($not_null_expr).to_bitmask();
+                    if mask != $full_mask {
+                        all_not_null = false;
+                    }
+                    if mask != 0 {
+                        all_null = false;
+                    }
+                    if !all_not_null && !all_null {
                         return RleScan { kind: RleKind::Mixed, min: None, max: None };
                     }
-                    min_vec = min_f32x16(min_vec, values);
-                    max_vec = max_f32x16(max_vec, values);
                 }
-                for &val in rest_rem {
-                    if f32_is_nan(val) {
+                for &$pv in probe_rem {
+                    if !($is_present_scalar) {
+                        all_not_null = false;
+                    } else {
+                        all_null = false;
+                    }
+                    if !all_not_null && !all_null {
                         return RleScan { kind: RleKind::Mixed, min: None, max: None };
                     }
-                    min_rem = min_rem.min(val);
-                    max_rem = max_rem.max(val);
                 }
-                return RleScan {
-                    kind: RleKind::AllPresent,
-                    min: Some(min_vec.reduce_min().min(min_rem)),
-                    max: Some(max_vec.reduce_max().max(max_rem)),
-                };
-            }
-            for chunk in rest_chunks {
-                let values = Simd::<f32, 16>::from_array(*chunk);
-                let bits: Simd<i32, 16> = values.to_bits().cast();
-                if (bits & sign_mask_vec).simd_le(infinity_vec).to_bitmask() != 0xFFFF {
-                    return RleScan { kind: RleKind::Mixed, min: None, max: None };
-                }
-            }
-            for &val in rest_rem {
-                if f32_is_nan(val) {
-                    return RleScan { kind: RleKind::Mixed, min: None, max: None };
-                }
-            }
-            RleScan { kind: RleKind::AllPresent, min: None, max: None }
-        } else {
-            for chunk in rest_chunks {
-                let values = Simd::<f32, 16>::from_array(*chunk);
-                let bits: Simd<i32, 16> = values.to_bits().cast();
-                if (bits & sign_mask_vec).simd_le(infinity_vec).to_bitmask() != 0x0000 {
-                    return RleScan { kind: RleKind::Mixed, min: None, max: None };
-                }
-            }
-            for &val in rest_rem {
-                if !f32_is_nan(val) {
-                    return RleScan { kind: RleKind::Mixed, min: None, max: None };
-                }
-            }
-            RleScan { kind: RleKind::AllNull, min: None, max: None }
-        }
-    }
-}
 
-struct BitpackF32Block<'a> {
-    chunks: &'a [[f32; 16]],
-    out: &'a mut [[u8; 2]],
-    compute_stats: bool,
-}
-
-impl SimdTask for BitpackF32Block<'_> {
-    type Output = (usize, f32, f32);
-
-    #[inline(always)]
-    fn run<S: Isa>(self, _simd: S) -> (usize, f32, f32) {
-        let Self { chunks, out, compute_stats } = self;
-        let sign_mask_vec = Simd::<i32, 16>::splat(F32_SIGN_MASK);
-        let infinity_vec = Simd::<i32, 16>::splat(F32_INFINITY_BITS);
-        let pos_inf = Simd::<f32, 16>::splat(f32::INFINITY);
-        let neg_inf = Simd::<f32, 16>::splat(f32::NEG_INFINITY);
-        let mut min_vec = pos_inf;
-        let mut max_vec = neg_inf;
-        let mut null_count = 0usize;
-
-        if compute_stats {
-            for (chunk, dst) in chunks.iter().zip(out.iter_mut()) {
-                let values = Simd::<f32, 16>::from_array(*chunk);
-                let bits: Simd<i32, 16> = values.to_bits().cast();
-                let is_not_nan = (bits & sign_mask_vec).simd_le(infinity_vec);
-                let mask16 = is_not_nan.to_bitmask() as u16;
-                *dst = mask16.to_le_bytes();
-                null_count += 16 - mask16.count_ones() as usize;
-                min_vec = min_f32x16(min_vec, is_not_nan.select(values, pos_inf));
-                max_vec = max_f32x16(max_vec, is_not_nan.select(values, neg_inf));
-            }
-        } else {
-            for (chunk, dst) in chunks.iter().zip(out.iter_mut()) {
-                let values = Simd::<f32, 16>::from_array(*chunk);
-                let bits: Simd<i32, 16> = values.to_bits().cast();
-                let mask16 = (bits & sign_mask_vec).simd_le(infinity_vec).to_bitmask() as u16;
-                *dst = mask16.to_le_bytes();
-                null_count += 16 - mask16.count_ones() as usize;
+                let (rest_chunks, rest_rem) = slice[probe_len..].as_chunks::<$lanes>();
+                if all_not_null {
+                    let mut min_vec = Simd::<$ty, $lanes>::splat($min_init);
+                    let mut max_vec = Simd::<$ty, $lanes>::splat($max_rle_init);
+                    let mut min_rem = $min_init;
+                    let mut max_rem = $max_rle_init;
+                    if compute_stats {
+                        for chunk in probe_chunks {
+                            let $vals = Simd::<$ty, $lanes>::from_array(*chunk);
+                            let ($min_a, $min_b) = (min_vec, $vals);
+                            min_vec = $simd_min;
+                            let ($max_a, $max_b) = (max_vec, $vals);
+                            max_vec = $simd_max;
+                        }
+                        for &val in probe_rem {
+                            min_rem = min_rem.min(val);
+                            max_rem = max_rem.max(val);
+                        }
+                        for chunk in rest_chunks {
+                            let $vals = Simd::<$ty, $lanes>::from_array(*chunk);
+                            if ($not_null_expr).to_bitmask() != $full_mask {
+                                return RleScan { kind: RleKind::Mixed, min: None, max: None };
+                            }
+                            let ($min_a, $min_b) = (min_vec, $vals);
+                            min_vec = $simd_min;
+                            let ($max_a, $max_b) = (max_vec, $vals);
+                            max_vec = $simd_max;
+                        }
+                        for &$pv in rest_rem {
+                            if !($is_present_scalar) {
+                                return RleScan { kind: RleKind::Mixed, min: None, max: None };
+                            }
+                            min_rem = min_rem.min($pv);
+                            max_rem = max_rem.max($pv);
+                        }
+                        return RleScan {
+                            kind: RleKind::AllPresent,
+                            min: Some(min_vec.reduce_min().min(min_rem)),
+                            max: Some(max_vec.reduce_max().max(max_rem)),
+                        };
+                    }
+                    for chunk in rest_chunks {
+                        let $vals = Simd::<$ty, $lanes>::from_array(*chunk);
+                        if ($not_null_expr).to_bitmask() != $full_mask {
+                            return RleScan { kind: RleKind::Mixed, min: None, max: None };
+                        }
+                    }
+                    for &$pv in rest_rem {
+                        if !($is_present_scalar) {
+                            return RleScan { kind: RleKind::Mixed, min: None, max: None };
+                        }
+                    }
+                    RleScan { kind: RleKind::AllPresent, min: None, max: None }
+                } else {
+                    for chunk in rest_chunks {
+                        let $vals = Simd::<$ty, $lanes>::from_array(*chunk);
+                        if ($not_null_expr).to_bitmask() != 0 {
+                            return RleScan { kind: RleKind::Mixed, min: None, max: None };
+                        }
+                    }
+                    for &$pv in rest_rem {
+                        if $is_present_scalar {
+                            return RleScan { kind: RleKind::Mixed, min: None, max: None };
+                        }
+                    }
+                    RleScan { kind: RleKind::AllNull, min: None, max: None }
+                }
             }
         }
-        (null_count, min_vec.reduce_min(), max_vec.reduce_max())
-    }
-}
 
-fn encode_f32_def_levels_bitpacked<W: Write>(
-    tier: Tier,
-    writer: &mut W,
-    slice: &[f32],
-    column_top: usize,
-    compute_stats: bool,
-    mut bloom_hashes: Option<&mut HashSet<u64>>,
-) -> std::io::Result<DefLevelResult<f32>> {
-    let mut data_null_count = 0usize;
-    let mut min_f = f32::INFINITY;
-    let mut max_f = f32::NEG_INFINITY;
-
-    let num_rows = column_top + slice.len();
-    write_bitpacked_header(writer, num_rows)?;
-    write_zero_bytes(writer, column_top / 8)?;
-
-    let mut bit_writer = BitWriter::new(writer, column_top % 8);
-    let (chunks, remainder) = slice.as_chunks::<16>();
-    let mut out_buf = [[0u8; 2]; BITPACK_CHUNKS_32];
-
-    for block in chunks.chunks(BITPACK_CHUNKS_32) {
-        let out_slice = &mut out_buf[..block.len()];
-        let (block_nulls, bmin, bmax) = dispatch(
-            tier,
-            BitpackF32Block { chunks: block, out: out_slice, compute_stats },
-        );
-        data_null_count += block_nulls;
-        if compute_stats {
-            min_f = min_f.min(bmin);
-            max_f = max_f.max(bmax);
+        struct $bitpack_task<'a> {
+            chunks: &'a [[$ty; $lanes]],
+            out: &'a mut [[u8; $bpc]],
+            compute_stats: bool,
         }
-        bit_writer.write_bytes(out_slice.as_flattened())?;
-        if let Some(ref mut h) = bloom_hashes {
-            if block_nulls < block.len() * 16 {
-                for chunk in block {
-                    for &val in chunk {
-                        if !val.is_nan() {
-                            h.insert(hash_f32(val));
+
+        impl SimdTask for $bitpack_task<'_> {
+            type Output = (usize, $ty, $ty);
+
+            #[inline(always)]
+            fn run<S: Isa>(self, _simd: S) -> (usize, $ty, $ty) {
+                let Self { chunks, out, compute_stats } = self;
+                $($setup)*
+                let min_sentinel = Simd::<$ty, $lanes>::splat($min_init);
+                let max_sentinel = Simd::<$ty, $lanes>::splat($max_init);
+                let mut min_vec = min_sentinel;
+                let mut max_vec = max_sentinel;
+                let mut null_count = 0usize;
+
+                if compute_stats {
+                    for (chunk, dst) in chunks.iter().zip(out.iter_mut()) {
+                        let $vals = Simd::<$ty, $lanes>::from_array(*chunk);
+                        let not_null = $not_null_expr;
+                        let mask = not_null.to_bitmask() as $mask_ty;
+                        *dst = mask.to_le_bytes();
+                        null_count += $lanes - mask.count_ones() as usize;
+                        let ($min_a, $min_b) = (min_vec, not_null.select($vals, min_sentinel));
+                        min_vec = $simd_min;
+                        let ($max_a, $max_b) = (max_vec, not_null.select($vals, max_sentinel));
+                        max_vec = $simd_max;
+                    }
+                } else {
+                    for (chunk, dst) in chunks.iter().zip(out.iter_mut()) {
+                        let $vals = Simd::<$ty, $lanes>::from_array(*chunk);
+                        let mask = ($not_null_expr).to_bitmask() as $mask_ty;
+                        *dst = mask.to_le_bytes();
+                        null_count += $lanes - mask.count_ones() as usize;
+                    }
+                }
+                (null_count, min_vec.reduce_min(), max_vec.reduce_max())
+            }
+        }
+
+        fn $bitpack_fn<W: Write>(
+            tier: Tier,
+            writer: &mut W,
+            slice: &[$ty],
+            column_top: usize,
+            compute_stats: bool,
+            mut bloom_hashes: Option<&mut HashSet<u64>>,
+        ) -> std::io::Result<DefLevelResult<$ty>> {
+            let mut data_null_count = 0usize;
+            let mut min_val = $min_init;
+            let mut max_val = $max_init;
+
+            let num_rows = column_top + slice.len();
+            write_bitpacked_header(writer, num_rows)?;
+            write_zero_bytes(writer, column_top / 8)?;
+
+            let mut bit_writer = BitWriter::new(writer, column_top % 8);
+            let (chunks, remainder) = slice.as_chunks::<$lanes>();
+            let mut out_buf = [[0u8; $bpc]; $bitpack_chunks];
+
+            for block in chunks.chunks($bitpack_chunks) {
+                let out_slice = &mut out_buf[..block.len()];
+                let (block_nulls, bmin, bmax) = dispatch(
+                    tier,
+                    $bitpack_task { chunks: block, out: out_slice, compute_stats },
+                );
+                data_null_count += block_nulls;
+                if compute_stats {
+                    min_val = min_val.min(bmin);
+                    max_val = max_val.max(bmax);
+                }
+                bit_writer.write_bytes(out_slice.as_flattened())?;
+                if let Some(ref mut h) = bloom_hashes {
+                    if block_nulls < block.len() * $lanes {
+                        for chunk in block {
+                            for &$pv in chunk {
+                                if $is_present_scalar {
+                                    h.insert($bloom_hash($pv));
+                                }
+                            }
                         }
                     }
                 }
             }
-        }
-    }
 
-    if !remainder.is_empty() {
-        for rem_chunk in remainder.chunks(8) {
-            let mut rem_byte: u8 = 0;
-            for (i, &val) in rem_chunk.iter().enumerate() {
-                if !val.is_nan() {
-                    rem_byte |= 1 << i;
-                    min_f = min_f.min(val);
-                    max_f = max_f.max(val);
-                    if let Some(ref mut h) = bloom_hashes {
-                        h.insert(hash_f32(val));
+            if !remainder.is_empty() {
+                for rem_chunk in remainder.chunks(8) {
+                    let mut rem_byte: u8 = 0;
+                    for (i, &$pv) in rem_chunk.iter().enumerate() {
+                        if $is_present_scalar {
+                            rem_byte |= 1 << i;
+                            if compute_stats {
+                                min_val = min_val.min($pv);
+                                max_val = max_val.max($pv);
+                            }
+                            if let Some(ref mut h) = bloom_hashes {
+                                h.insert($bloom_hash($pv));
+                            }
+                        } else {
+                            data_null_count += 1;
+                        }
                     }
-                } else {
-                    data_null_count += 1;
+                    bit_writer.write_bits(rem_byte, rem_chunk.len())?;
                 }
             }
-            bit_writer.write_bits(rem_byte, rem_chunk.len())?;
+
+            bit_writer.flush()?;
+
+            let has_stats = compute_stats && data_null_count < slice.len();
+            Ok(DefLevelResult {
+                null_count: data_null_count,
+                max: has_stats.then_some(max_val),
+                min: has_stats.then_some(min_val),
+            })
         }
+    };
+}
+
+impl_def_levels_simd! {
+    ty: i64,
+    lanes: 8,
+    bytes_per_chunk: 1,
+    mask_ty: u8,
+    full_mask: 0xFF,
+    probe_size: PROBE_SIZE_64,
+    bitpack_chunks: BITPACK_CHUNKS_64,
+    encode_fn: encode_i64_def_levels,
+    encode_tier_fn: encode_i64_def_levels_with_tier,
+    bitpack_fn: encode_i64_def_levels_bitpacked,
+    scan_task: ScanI64Rle,
+    bitpack_task: BitpackI64Block,
+    min_init: i64::MAX,
+    max_init: i64::MIN,
+    max_rle_init: i64::MIN + 1,
+    is_present_scalar: |v| v != i64::MIN,
+    bloom_hash: hash_native,
+    simd_min: |a, b| a.simd_min(b),
+    simd_max: |a, b| a.simd_max(b),
+    simd_not_null_setup: { let null_val = Simd::<i64, 8>::splat(i64::MIN); },
+    simd_not_null: |values| values.simd_ne(null_val)
+}
+
+impl_def_levels_simd! {
+    ty: i32,
+    lanes: 16,
+    bytes_per_chunk: 2,
+    mask_ty: u16,
+    full_mask: 0xFFFF,
+    probe_size: PROBE_SIZE_32,
+    bitpack_chunks: BITPACK_CHUNKS_32,
+    encode_fn: encode_i32_def_levels,
+    encode_tier_fn: encode_i32_def_levels_with_tier,
+    bitpack_fn: encode_i32_def_levels_bitpacked,
+    scan_task: ScanI32Rle,
+    bitpack_task: BitpackI32Block,
+    min_init: i32::MAX,
+    max_init: i32::MIN,
+    max_rle_init: i32::MIN + 1,
+    is_present_scalar: |v| v != i32::MIN,
+    bloom_hash: hash_native,
+    simd_min: |a, b| a.simd_min(b),
+    simd_max: |a, b| a.simd_max(b),
+    simd_not_null_setup: { let null_val = Simd::<i32, 16>::splat(i32::MIN); },
+    simd_not_null: |values| values.simd_ne(null_val)
+}
+
+impl_def_levels_simd! {
+    ty: f64,
+    lanes: 8,
+    bytes_per_chunk: 1,
+    mask_ty: u8,
+    full_mask: 0xFF,
+    probe_size: PROBE_SIZE_64,
+    bitpack_chunks: BITPACK_CHUNKS_64,
+    encode_fn: encode_f64_def_levels,
+    encode_tier_fn: encode_f64_def_levels_with_tier,
+    bitpack_fn: encode_f64_def_levels_bitpacked,
+    scan_task: ScanF64Rle,
+    bitpack_task: BitpackF64Block,
+    min_init: f64::INFINITY,
+    max_init: f64::NEG_INFINITY,
+    max_rle_init: f64::NEG_INFINITY,
+    is_present_scalar: |v| !f64_is_nan(v),
+    bloom_hash: hash_f64,
+    simd_min: |a, b| min_f64x8(a, b),
+    simd_max: |a, b| max_f64x8(a, b),
+    simd_not_null_setup: {
+        let sign_mask_vec = Simd::<i64, 8>::splat(F64_SIGN_MASK);
+        let infinity_vec = Simd::<i64, 8>::splat(F64_INFINITY_BITS);
+    },
+    simd_not_null: |values| {
+        let bits: Simd<i64, 8> = values.to_bits().cast();
+        (bits & sign_mask_vec).simd_le(infinity_vec)
     }
+}
 
-    bit_writer.flush()?;
-
-    let has_stats = compute_stats && data_null_count < slice.len();
-    Ok(DefLevelResult {
-        null_count: data_null_count,
-        max: has_stats.then_some(max_f),
-        min: has_stats.then_some(min_f),
-    })
+impl_def_levels_simd! {
+    ty: f32,
+    lanes: 16,
+    bytes_per_chunk: 2,
+    mask_ty: u16,
+    full_mask: 0xFFFF,
+    probe_size: PROBE_SIZE_32,
+    bitpack_chunks: BITPACK_CHUNKS_32,
+    encode_fn: encode_f32_def_levels,
+    encode_tier_fn: encode_f32_def_levels_with_tier,
+    bitpack_fn: encode_f32_def_levels_bitpacked,
+    scan_task: ScanF32Rle,
+    bitpack_task: BitpackF32Block,
+    min_init: f32::INFINITY,
+    max_init: f32::NEG_INFINITY,
+    max_rle_init: f32::NEG_INFINITY,
+    is_present_scalar: |v| !f32_is_nan(v),
+    bloom_hash: hash_f32,
+    simd_min: |a, b| min_f32x16(a, b),
+    simd_max: |a, b| max_f32x16(a, b),
+    simd_not_null_setup: {
+        let sign_mask_vec = Simd::<i32, 16>::splat(F32_SIGN_MASK);
+        let infinity_vec = Simd::<i32, 16>::splat(F32_INFINITY_BITS);
+    },
+    simd_not_null: |values| {
+        let bits: Simd<i32, 16> = values.to_bits().cast();
+        (bits & sign_mask_vec).simd_le(infinity_vec)
+    }
 }
 
 // ============================================================================
 // SIMD nullable PLAIN compaction (`compress_u64_64` / `compress_u32_64`)
 // ============================================================================
 
-/// Compacts non-null (`!= i64::MIN`) values from `slice` as little-endian bytes into `out`.
-pub(crate) fn pack_non_null_i64(slice: &[i64], expected_non_null: usize, out: &mut Vec<u8>) {
-    pack_non_null_i64_with_tier(Tier::detect(), slice, expected_non_null, out);
-}
-
-pub(crate) fn pack_non_null_i64_with_tier(
-    tier: Tier,
-    slice: &[i64],
-    expected_non_null: usize,
-    out: &mut Vec<u8>,
-) {
-    let start = out.len();
-    out.reserve(expected_non_null.saturating_mul(8));
-    let cap_elems = (out.capacity() - start) / 8;
-    // SAFETY: `start <= out.capacity()`, and `PackNonNullI64` writes at most `cap_elems` 8-byte
-    // elements starting at `out.as_mut_ptr().add(start)`.
-    let dst = unsafe { out.as_mut_ptr().add(start) };
-    let (written, resumed_at) = dispatch(tier, PackNonNullI64 { slice, dst, cap_elems });
-    // SAFETY: `PackNonNullI64` initialized `written * 8` bytes starting at `start`.
-    unsafe { out.set_len(start + written * 8) };
-    if let Some(from) = resumed_at {
-        for &val in &slice[from..] {
-            if val != i64::MIN {
-                out.extend_from_slice(&val.to_le_bytes());
-            }
+macro_rules! impl_pack_non_null_simd {
+    (
+        ty: $ty:ty,
+        raw_ty: $raw_ty:ty,
+        width: $width:literal,
+        compress_fn: $compress_fn:ident,
+        pack_fn: $pack_fn:ident,
+        pack_tier_fn: $pack_tier_fn:ident,
+        task: $task:ident,
+        is_present_scalar: |$pv:ident| $is_present_scalar:expr,
+        write_tail: |$tail_dst:ident, $tail_val:ident| $write_tail:expr,
+        setup: { $($setup:stmt;)* },
+        block_mask: |$simd:ident, $block:ident| $block_mask:expr
+    ) => {
+        pub(crate) fn $pack_fn(slice: &[$ty], expected_non_null: usize, out: &mut Vec<u8>) {
+            $pack_tier_fn(Tier::detect(), slice, expected_non_null, out);
         }
-    }
-}
 
-struct PackNonNullI64<'a> {
-    slice: &'a [i64],
-    dst: *mut u8,
-    cap_elems: usize,
-}
-
-impl SimdTask for PackNonNullI64<'_> {
-    type Output = (usize, Option<usize>);
-
-    #[inline(always)]
-    fn run<S: Isa>(self, simd: S) -> (usize, Option<usize>) {
-        let Self { slice, dst, cap_elems } = self;
-        let (blocks, tail) = slice.as_chunks::<64>();
-        let mut written = 0usize;
-        let mut scratch = [0u64; 64];
-        for (bi, block) in blocks.iter().enumerate() {
-            let mask = simd.non_null_mask_i64_64(block);
-            if mask == 0 {
-                continue;
-            }
-            let count = mask.count_ones() as usize;
-            if written + 64 <= cap_elems {
-                // SAFETY: `block` holds 64 readable `i64`s and `dst` has >= 64 writable 8-byte slots.
-                let n = unsafe {
-                    simd.compress_u64_64(
-                        block.as_ptr() as *const u64,
-                        mask,
-                        dst.add(written * 8) as *mut u64,
-                    )
-                };
-                written += n;
-            } else if written + count <= cap_elems {
-                // SAFETY: `scratch` holds 64 writable `u64`s; only `n == count` elements are copied.
-                unsafe {
-                    let n = simd.compress_u64_64(
-                        block.as_ptr() as *const u64,
-                        mask,
-                        scratch.as_mut_ptr(),
-                    );
-                    ptr::copy_nonoverlapping(
-                        scratch.as_ptr() as *const u8,
-                        dst.add(written * 8),
-                        n * 8,
-                    );
+        pub(crate) fn $pack_tier_fn(
+            tier: Tier,
+            slice: &[$ty],
+            expected_non_null: usize,
+            out: &mut Vec<u8>,
+        ) {
+            let start = out.len();
+            out.reserve(expected_non_null.saturating_mul($width));
+            let cap_elems = (out.capacity() - start) / $width;
+            // SAFETY: `start <= out.capacity()`, and the task writes at most `cap_elems` elements.
+            let dst = unsafe { out.as_mut_ptr().add(start) };
+            let (written, resumed_at) = dispatch(tier, $task { slice, dst, cap_elems });
+            // SAFETY: the task initialized `written * $width` bytes starting at `start`.
+            unsafe { out.set_len(start + written * $width) };
+            if let Some(from) = resumed_at {
+                for &$pv in &slice[from..] {
+                    if $is_present_scalar {
+                        out.extend_from_slice(&$pv.to_le_bytes());
+                    }
                 }
-                written += count;
-            } else {
-                return (written, Some(bi * 64));
             }
         }
-        let tail_start = blocks.len() * 64;
-        for (ti, &val) in tail.iter().enumerate() {
-            if val != i64::MIN {
-                if written >= cap_elems {
-                    return (written, Some(tail_start + ti));
+
+        struct $task<'a> {
+            slice: &'a [$ty],
+            dst: *mut u8,
+            cap_elems: usize,
+        }
+
+        impl SimdTask for $task<'_> {
+            type Output = (usize, Option<usize>);
+
+            #[inline(always)]
+            fn run<S: Isa>(self, $simd: S) -> (usize, Option<usize>) {
+                let Self { slice, dst, cap_elems } = self;
+                $($setup)*
+                let (blocks, tail) = slice.as_chunks::<64>();
+                let mut written = 0usize;
+                let mut scratch = [0 as $raw_ty; 64];
+                for (bi, $block) in blocks.iter().enumerate() {
+                    let mask = $block_mask;
+                    if mask == 0 {
+                        continue;
+                    }
+                    let count = mask.count_ones() as usize;
+                    if written + 64 <= cap_elems {
+                        // SAFETY: `block` holds 64 readable elements and `dst` has >= 64 writable slots.
+                        let n = unsafe {
+                            $simd.$compress_fn(
+                                $block.as_ptr() as *const $raw_ty,
+                                mask,
+                                dst.add(written * $width) as *mut $raw_ty,
+                            )
+                        };
+                        written += n;
+                    } else if written + count <= cap_elems {
+                        // SAFETY: `scratch` holds 64 writable elements; only `n == count` are copied.
+                        unsafe {
+                            let n = $simd.$compress_fn(
+                                $block.as_ptr() as *const $raw_ty,
+                                mask,
+                                scratch.as_mut_ptr(),
+                            );
+                            ptr::copy_nonoverlapping(
+                                scratch.as_ptr() as *const u8,
+                                dst.add(written * $width),
+                                n * $width,
+                            );
+                        }
+                        written += count;
+                    } else {
+                        return (written, Some(bi * 64));
+                    }
                 }
-                // SAFETY: `written < cap_elems`, so `dst.add(written * 8)` has 8 writable bytes.
-                unsafe {
-                    (dst.add(written * 8) as *mut i64).write_unaligned(val);
+                let tail_start = blocks.len() * 64;
+                for (ti, &$pv) in tail.iter().enumerate() {
+                    if $is_present_scalar {
+                        if written >= cap_elems {
+                            return (written, Some(tail_start + ti));
+                        }
+                        // SAFETY: `written < cap_elems`, so `dst.add(written * $width)` has `$width` writable bytes.
+                        unsafe {
+                            let $tail_dst = dst.add(written * $width);
+                            let $tail_val = $pv;
+                            $write_tail;
+                        }
+                        written += 1;
+                    }
                 }
-                written += 1;
+                (written, None)
             }
         }
-        (written, None)
-    }
+    };
 }
 
-/// Compacts non-null (`!= i32::MIN`) values from `slice` as little-endian bytes into `out`.
-pub(crate) fn pack_non_null_i32(slice: &[i32], expected_non_null: usize, out: &mut Vec<u8>) {
-    pack_non_null_i32_with_tier(Tier::detect(), slice, expected_non_null, out);
+impl_pack_non_null_simd! {
+    ty: i64,
+    raw_ty: u64,
+    width: 8,
+    compress_fn: compress_u64_64,
+    pack_fn: pack_non_null_i64,
+    pack_tier_fn: pack_non_null_i64_with_tier,
+    task: PackNonNullI64,
+    is_present_scalar: |v| v != i64::MIN,
+    write_tail: |dst, val| (dst as *mut i64).write_unaligned(val),
+    setup: {},
+    block_mask: |simd, block| simd.non_null_mask_i64_64(block)
 }
 
-pub(crate) fn pack_non_null_i32_with_tier(
-    tier: Tier,
-    slice: &[i32],
-    expected_non_null: usize,
-    out: &mut Vec<u8>,
-) {
-    let start = out.len();
-    out.reserve(expected_non_null.saturating_mul(4));
-    let cap_elems = (out.capacity() - start) / 4;
-    // SAFETY: `start <= out.capacity()`, and `PackNonNullI32` writes at most `cap_elems` 4-byte elements.
-    let dst = unsafe { out.as_mut_ptr().add(start) };
-    let (written, resumed_at) = dispatch(tier, PackNonNullI32 { slice, dst, cap_elems });
-    // SAFETY: `PackNonNullI32` initialized `written * 4` bytes starting at `start`.
-    unsafe { out.set_len(start + written * 4) };
-    if let Some(from) = resumed_at {
-        for &val in &slice[from..] {
-            if val != i32::MIN {
-                out.extend_from_slice(&val.to_le_bytes());
-            }
-        }
-    }
+impl_pack_non_null_simd! {
+    ty: i32,
+    raw_ty: u32,
+    width: 4,
+    compress_fn: compress_u32_64,
+    pack_fn: pack_non_null_i32,
+    pack_tier_fn: pack_non_null_i32_with_tier,
+    task: PackNonNullI32,
+    is_present_scalar: |v| v != i32::MIN,
+    write_tail: |dst, val| (dst as *mut i32).write_unaligned(val),
+    setup: {},
+    block_mask: |simd, block| simd.non_null_mask_i32_64(block)
 }
 
-struct PackNonNullI32<'a> {
-    slice: &'a [i32],
-    dst: *mut u8,
-    cap_elems: usize,
-}
-
-impl SimdTask for PackNonNullI32<'_> {
-    type Output = (usize, Option<usize>);
-
-    #[inline(always)]
-    fn run<S: Isa>(self, simd: S) -> (usize, Option<usize>) {
-        let Self { slice, dst, cap_elems } = self;
-        let (blocks, tail) = slice.as_chunks::<64>();
-        let mut written = 0usize;
-        let mut scratch = [0u32; 64];
-        for (bi, block) in blocks.iter().enumerate() {
-            let mask = simd.non_null_mask_i32_64(block);
-            if mask == 0 {
-                continue;
-            }
-            let count = mask.count_ones() as usize;
-            if written + 64 <= cap_elems {
-                // SAFETY: `block` holds 64 readable `i32`s and `dst` has >= 64 writable 4-byte slots.
-                let n = unsafe {
-                    simd.compress_u32_64(
-                        block.as_ptr() as *const u32,
-                        mask,
-                        dst.add(written * 4) as *mut u32,
-                    )
-                };
-                written += n;
-            } else if written + count <= cap_elems {
-                // SAFETY: `scratch` holds 64 writable `u32`s; only `n == count` elements are copied.
-                unsafe {
-                    let n = simd.compress_u32_64(
-                        block.as_ptr() as *const u32,
-                        mask,
-                        scratch.as_mut_ptr(),
-                    );
-                    ptr::copy_nonoverlapping(
-                        scratch.as_ptr() as *const u8,
-                        dst.add(written * 4),
-                        n * 4,
-                    );
-                }
-                written += count;
-            } else {
-                return (written, Some(bi * 64));
-            }
-        }
-        let tail_start = blocks.len() * 64;
-        for (ti, &val) in tail.iter().enumerate() {
-            if val != i32::MIN {
-                if written >= cap_elems {
-                    return (written, Some(tail_start + ti));
-                }
-                // SAFETY: `written < cap_elems`, so `dst.add(written * 4)` has 4 writable bytes.
-                unsafe {
-                    (dst.add(written * 4) as *mut i32).write_unaligned(val);
-                }
-                written += 1;
-            }
-        }
-        (written, None)
-    }
-}
-
-/// Compacts non-NaN `f64` values (preserving `+/-Infinity` and signed zeros) into `out`.
-pub(crate) fn pack_non_null_f64(slice: &[f64], expected_non_null: usize, out: &mut Vec<u8>) {
-    pack_non_null_f64_with_tier(Tier::detect(), slice, expected_non_null, out);
-}
-
-pub(crate) fn pack_non_null_f64_with_tier(
-    tier: Tier,
-    slice: &[f64],
-    expected_non_null: usize,
-    out: &mut Vec<u8>,
-) {
-    let start = out.len();
-    out.reserve(expected_non_null.saturating_mul(8));
-    let cap_elems = (out.capacity() - start) / 8;
-    // SAFETY: `start <= out.capacity()`, and `PackNonNullF64` writes at most `cap_elems` 8-byte elements.
-    let dst = unsafe { out.as_mut_ptr().add(start) };
-    let (written, resumed_at) = dispatch(tier, PackNonNullF64 { slice, dst, cap_elems });
-    // SAFETY: `PackNonNullF64` initialized `written * 8` bytes starting at `start`.
-    unsafe { out.set_len(start + written * 8) };
-    if let Some(from) = resumed_at {
-        for &val in &slice[from..] {
-            if !val.is_nan() {
-                out.extend_from_slice(&val.to_le_bytes());
-            }
-        }
-    }
-}
-
-struct PackNonNullF64<'a> {
-    slice: &'a [f64],
-    dst: *mut u8,
-    cap_elems: usize,
-}
-
-impl SimdTask for PackNonNullF64<'_> {
-    type Output = (usize, Option<usize>);
-
-    #[inline(always)]
-    fn run<S: Isa>(self, simd: S) -> (usize, Option<usize>) {
-        let Self { slice, dst, cap_elems } = self;
+impl_pack_non_null_simd! {
+    ty: f64,
+    raw_ty: u64,
+    width: 8,
+    compress_fn: compress_u64_64,
+    pack_fn: pack_non_null_f64,
+    pack_tier_fn: pack_non_null_f64_with_tier,
+    task: PackNonNullF64,
+    is_present_scalar: |v| !f64_is_nan(v),
+    write_tail: |dst, val| (dst as *mut u64).write_unaligned(val.to_bits()),
+    setup: {
         let sign_mask = Simd::<i64, 8>::splat(F64_SIGN_MASK);
         let inf_bits = Simd::<i64, 8>::splat(F64_INFINITY_BITS);
-        let (blocks, tail) = slice.as_chunks::<64>();
-        let mut written = 0usize;
-        let mut scratch = [0u64; 64];
-        for (bi, block) in blocks.iter().enumerate() {
-            let mut mask = 0u64;
-            for (i, chunk) in block.as_chunks::<8>().0.iter().enumerate() {
-                let values = Simd::<f64, 8>::from_array(*chunk);
-                let bits: Simd<i64, 8> = values.to_bits().cast();
-                let m = (bits & sign_mask).simd_le(inf_bits).to_bitmask();
-                mask |= m << (i * 8);
-            }
-            if mask == 0 {
-                continue;
-            }
-            let count = mask.count_ones() as usize;
-            if written + 64 <= cap_elems {
-                // SAFETY: `block` holds 64 readable `f64`s and `dst` has >= 64 writable 8-byte slots.
-                let n = unsafe {
-                    simd.compress_u64_64(
-                        block.as_ptr() as *const u64,
-                        mask,
-                        dst.add(written * 8) as *mut u64,
-                    )
-                };
-                written += n;
-            } else if written + count <= cap_elems {
-                // SAFETY: `scratch` holds 64 writable `u64`s; only `n == count` elements are copied.
-                unsafe {
-                    let n = simd.compress_u64_64(
-                        block.as_ptr() as *const u64,
-                        mask,
-                        scratch.as_mut_ptr(),
-                    );
-                    ptr::copy_nonoverlapping(
-                        scratch.as_ptr() as *const u8,
-                        dst.add(written * 8),
-                        n * 8,
-                    );
-                }
-                written += count;
-            } else {
-                return (written, Some(bi * 64));
-            }
+    },
+    block_mask: |simd, block| {
+        let mut mask = 0u64;
+        for (i, chunk) in block.as_chunks::<8>().0.iter().enumerate() {
+            let values = Simd::<f64, 8>::from_array(*chunk);
+            let bits: Simd<i64, 8> = values.to_bits().cast();
+            mask |= (bits & sign_mask).simd_le(inf_bits).to_bitmask() << (i * 8);
         }
-        let tail_start = blocks.len() * 64;
-        for (ti, &val) in tail.iter().enumerate() {
-            if !f64_is_nan(val) {
-                if written >= cap_elems {
-                    return (written, Some(tail_start + ti));
-                }
-                // SAFETY: `written < cap_elems`, so `dst.add(written * 8)` has 8 writable bytes.
-                unsafe {
-                    (dst.add(written * 8) as *mut u64).write_unaligned(val.to_bits());
-                }
-                written += 1;
-            }
-        }
-        (written, None)
+        mask
     }
 }
 
-/// Compacts non-NaN `f32` values (preserving `+/-Infinity` and signed zeros) into `out`.
-pub(crate) fn pack_non_null_f32(slice: &[f32], expected_non_null: usize, out: &mut Vec<u8>) {
-    pack_non_null_f32_with_tier(Tier::detect(), slice, expected_non_null, out);
-}
-
-pub(crate) fn pack_non_null_f32_with_tier(
-    tier: Tier,
-    slice: &[f32],
-    expected_non_null: usize,
-    out: &mut Vec<u8>,
-) {
-    let start = out.len();
-    out.reserve(expected_non_null.saturating_mul(4));
-    let cap_elems = (out.capacity() - start) / 4;
-    // SAFETY: `start <= out.capacity()`, and `PackNonNullF32` writes at most `cap_elems` 4-byte elements.
-    let dst = unsafe { out.as_mut_ptr().add(start) };
-    let (written, resumed_at) = dispatch(tier, PackNonNullF32 { slice, dst, cap_elems });
-    // SAFETY: `PackNonNullF32` initialized `written * 4` bytes starting at `start`.
-    unsafe { out.set_len(start + written * 4) };
-    if let Some(from) = resumed_at {
-        for &val in &slice[from..] {
-            if !val.is_nan() {
-                out.extend_from_slice(&val.to_le_bytes());
-            }
-        }
-    }
-}
-
-struct PackNonNullF32<'a> {
-    slice: &'a [f32],
-    dst: *mut u8,
-    cap_elems: usize,
-}
-
-impl SimdTask for PackNonNullF32<'_> {
-    type Output = (usize, Option<usize>);
-
-    #[inline(always)]
-    fn run<S: Isa>(self, simd: S) -> (usize, Option<usize>) {
-        let Self { slice, dst, cap_elems } = self;
+impl_pack_non_null_simd! {
+    ty: f32,
+    raw_ty: u32,
+    width: 4,
+    compress_fn: compress_u32_64,
+    pack_fn: pack_non_null_f32,
+    pack_tier_fn: pack_non_null_f32_with_tier,
+    task: PackNonNullF32,
+    is_present_scalar: |v| !f32_is_nan(v),
+    write_tail: |dst, val| (dst as *mut u32).write_unaligned(val.to_bits()),
+    setup: {
         let sign_mask = Simd::<i32, 16>::splat(F32_SIGN_MASK);
         let inf_bits = Simd::<i32, 16>::splat(F32_INFINITY_BITS);
-        let (blocks, tail) = slice.as_chunks::<64>();
-        let mut written = 0usize;
-        let mut scratch = [0u32; 64];
-        for (bi, block) in blocks.iter().enumerate() {
-            let mut mask = 0u64;
-            for (i, chunk) in block.as_chunks::<16>().0.iter().enumerate() {
-                let values = Simd::<f32, 16>::from_array(*chunk);
-                let bits: Simd<i32, 16> = values.to_bits().cast();
-                let m = (bits & sign_mask).simd_le(inf_bits).to_bitmask();
-                mask |= m << (i * 16);
-            }
-            if mask == 0 {
-                continue;
-            }
-            let count = mask.count_ones() as usize;
-            if written + 64 <= cap_elems {
-                // SAFETY: `block` holds 64 readable `f32`s and `dst` has >= 64 writable 4-byte slots.
-                let n = unsafe {
-                    simd.compress_u32_64(
-                        block.as_ptr() as *const u32,
-                        mask,
-                        dst.add(written * 4) as *mut u32,
-                    )
-                };
-                written += n;
-            } else if written + count <= cap_elems {
-                // SAFETY: `scratch` holds 64 writable `u32`s; only `n == count` elements are copied.
-                unsafe {
-                    let n = simd.compress_u32_64(
-                        block.as_ptr() as *const u32,
-                        mask,
-                        scratch.as_mut_ptr(),
-                    );
-                    ptr::copy_nonoverlapping(
-                        scratch.as_ptr() as *const u8,
-                        dst.add(written * 4),
-                        n * 4,
-                    );
-                }
-                written += count;
-            } else {
-                return (written, Some(bi * 64));
-            }
+    },
+    block_mask: |simd, block| {
+        let mut mask = 0u64;
+        for (i, chunk) in block.as_chunks::<16>().0.iter().enumerate() {
+            let values = Simd::<f32, 16>::from_array(*chunk);
+            let bits: Simd<i32, 16> = values.to_bits().cast();
+            mask |= (bits & sign_mask).simd_le(inf_bits).to_bitmask() << (i * 16);
         }
-        let tail_start = blocks.len() * 64;
-        for (ti, &val) in tail.iter().enumerate() {
-            if !f32_is_nan(val) {
-                if written >= cap_elems {
-                    return (written, Some(tail_start + ti));
-                }
-                // SAFETY: `written < cap_elems`, so `dst.add(written * 4)` has 4 writable bytes.
-                unsafe {
-                    (dst.add(written * 4) as *mut u32).write_unaligned(val.to_bits());
-                }
-                written += 1;
-            }
-        }
-        (written, None)
+        mask
     }
 }
 

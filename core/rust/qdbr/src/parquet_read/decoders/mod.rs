@@ -42,7 +42,7 @@ pub use self::dictionary::{
 pub use byte_stream_split::ByteStreamSplitDecoder;
 pub use converters::*;
 pub use delta_binary_packed::DeltaBinaryPackedDecoder;
-pub(crate) use delta_binary_packed::{DeltaPacks, MiniblockIterator};
+pub(crate) use delta_binary_packed::{decode_i32_chunk, DeltaPacks, MiniblockIterator, PACK};
 pub(crate) use delta_length_array::DeltaLengthValues;
 pub use delta_length_array::{DeltaLAAuxOnlyDecoder, DeltaLAVarcharSliceDecoder};
 pub use plain::{PlainBooleanDecoder, PlainPrimitiveDecoder};

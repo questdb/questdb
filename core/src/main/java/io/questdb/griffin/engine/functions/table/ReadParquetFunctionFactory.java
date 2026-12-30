@@ -30,8 +30,6 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.GenericRecordMetadata;
-import io.questdb.cairo.TableUtils;
-import io.questdb.cairo.read.IoParquetFile;
 import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.FunctionFactory;
@@ -46,7 +44,6 @@ import io.questdb.std.Chars;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
-import io.questdb.std.MemoryTag;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.str.Path;
@@ -93,45 +90,35 @@ public class ReadParquetFunctionFactory implements FunctionFactory {
             checkPathIsSafeToRead(path, filePath, argPos.getQuick(0), configuration);
             final FilesFacade ff = configuration.getFilesFacade();
             final ScanReadMode readMode = configuration.resolveBatchReadMode();
-            if (readMode.isExplicit()) {
-                try (ParquetFileDecoder decoder = new ParquetFileDecoder()) {
-                    IoParquetFile.readFooterOnly(ff, path.$(), readMode.isDirectIo(), decoder);
-                    return buildCursorFunction(path, filePath, argPos, context, decoder, isBinaryAsString);
-                }
-            }
             final CairoEngine engine = context.getCairoEngine();
             final ParquetFooterCache footerCache = engine != null ? engine.getParquetFooterCache() : null;
-            if (footerCache != null) {
-                final CachedParquetFile cached = footerCache.acquire(ff, path.$(), LOG);
-                Throwable primary = null;
-                try (ParquetFileDecoder decoder = new ParquetFileDecoder()) {
-                    decoder.of(cached.getDecoder());
-                    return buildCursorFunction(path, filePath, argPos, context, decoder, isBinaryAsString);
-                } catch (Throwable th) {
-                    primary = th;
-                    throw th;
-                } finally {
-                    final Throwable cleanup = cached.release(primary);
-                    if (primary == null) {
-                        CairoException.rethrowCleanupFailure(cleanup);
-                    }
-                }
-            }
-            final long fd = TableUtils.openRO(ff, path.$(), LOG);
-            long addr = 0;
-            long fileSize = 0;
+            final CachedParquetFile cached = ParquetFooterCache.openFooter(
+                    footerCache,
+                    ff,
+                    path.$(),
+                    readMode.isDirectIo(),
+                    LOG
+            );
+            Throwable primary = null;
             try (ParquetFileDecoder decoder = new ParquetFileDecoder()) {
-                fileSize = ff.length(fd);
-                addr = TableUtils.mapRO(ff, fd, fileSize, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
-                if (fileSize > 0) {
-                    ff.madvise(addr, fileSize, Files.POSIX_MADV_RANDOM);
-                }
-                decoder.of(addr, fileSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
-                return buildCursorFunction(path, filePath, argPos, context, decoder, isBinaryAsString);
+                decoder.of(cached.getDecoder());
+                return buildCursorFunction(
+                        configuration,
+                        path,
+                        filePath,
+                        argPos,
+                        context,
+                        decoder,
+                        cached.getFileSize(),
+                        isBinaryAsString
+                );
+            } catch (Throwable th) {
+                primary = th;
+                throw th;
             } finally {
-                ff.close(fd);
-                if (addr != 0) {
-                    ff.munmap(addr, fileSize, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
+                final Throwable cleanup = cached.release(primary);
+                if (primary == null) {
+                    CairoException.rethrowCleanupFailure(cleanup);
                 }
             }
         } catch (CairoException e) {
@@ -144,11 +131,13 @@ public class ReadParquetFunctionFactory implements FunctionFactory {
     }
 
     private static Function buildCursorFunction(
+            CairoConfiguration configuration,
             Path path,
             CharSequence filePath,
             IntList argPos,
             SqlExecutionContext context,
             ParquetFileDecoder decoder,
+            long fileSize,
             boolean isBinaryAsString
     ) throws SqlException {
         final GenericRecordMetadata metadata = new GenericRecordMetadata();
@@ -164,10 +153,10 @@ public class ReadParquetFunctionFactory implements FunctionFactory {
         }
 
         context.storeTelemetry(TelemetryEvent.READ_PARQUET, TelemetryOrigin.NO_MATTERS);
-        if (context.isParallelReadParquetEnabled()) {
-            return new CursorFunction(new ReadParquetPageFrameRecordCursorFactory(path, metadata, isBinaryAsString));
+        if (context.isParallelReadParquetEnabled() && fileSize <= ParquetFooterCache.getMaxSnapshotFileBytes()) {
+            return new CursorFunction(new ReadParquetPageFrameRecordCursorFactory(configuration, path, metadata, isBinaryAsString));
         } else {
-            return new CursorFunction(new ReadParquetRecordCursorFactory(path, metadata, isBinaryAsString));
+            return new CursorFunction(new ReadParquetRecordCursorFactory(configuration, path, metadata, isBinaryAsString));
         }
     }
 

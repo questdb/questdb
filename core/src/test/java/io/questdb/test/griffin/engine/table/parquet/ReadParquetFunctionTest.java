@@ -97,22 +97,25 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testBatchFileSchemaChangeRetriesFailedUnmap() throws Exception {
-        final AtomicBoolean isArmed = new AtomicBoolean();
-        final AtomicLong failedAddress = new AtomicLong();
-        final AtomicInteger attempts = new AtomicInteger();
+    public void testBatchFileSchemaChangeReloadsWithoutMmap() throws Exception {
+        // External read_parquet() files are read strictly via pread (never mmap/munmap) to prevent
+        // SIGBUS on concurrent truncation/overwrite (P0-16b); verify schema replacement still throws
+        // TableReferenceOutOfDateException cleanly with zero mmap/munmap calls and zero leaks.
+        final AtomicInteger mmapCalls = new AtomicInteger();
+        final AtomicInteger munmapCalls = new AtomicInteger();
         final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+                if (memoryTag == MemoryTag.MMAP_PARQUET_PARTITION_DECODER) {
+                    mmapCalls.incrementAndGet();
+                }
+                return super.mmap(fd, len, offset, flags, memoryTag);
+            }
+
             @Override
             public void munmap(long address, long size, int memoryTag) {
                 if (memoryTag == MemoryTag.MMAP_PARQUET_PARTITION_DECODER) {
-                    if (isArmed.compareAndSet(true, false)) {
-                        failedAddress.set(address);
-                        attempts.incrementAndGet();
-                        throw CairoException.critical(0).put("munmap failed [injected]");
-                    }
-                    if (address == failedAddress.get()) {
-                        attempts.incrementAndGet();
-                    }
+                    munmapCalls.incrementAndGet();
                 }
                 super.munmap(address, size, memoryTag);
             }
@@ -131,7 +134,6 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
                     path.of(root).concat("change.parquet").$();
                     ff.remove(path.$());
                     encodeParquet("y", "change.parquet", 1);
-                    isArmed.set(true);
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         cursor.hasNext();
                         Assert.fail("expected a schema change");
@@ -139,7 +141,8 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
                         TestUtils.assertContains(e.getFlyweightMessage(), path.asAsciiCharSequence());
                     }
                 }
-                Assert.assertEquals(2, attempts.get());
+                Assert.assertEquals(0, mmapCalls.get());
+                Assert.assertEquals(0, munmapCalls.get());
                 assertQuery("SELECT * FROM read_parquet('change.parquet')")
                         .expectSize()
                         .noRandomAccess()

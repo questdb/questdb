@@ -140,10 +140,11 @@ fn encode_string_inner(
         for &offset in aux_slice {
             match string_get_utf16_at_offset(data, offset)? {
                 Some(utf16) => {
-                    let (key, utf8_len) = if let Some((prev_u16, prev_key, prev_utf8_len)) = prev {
-                        if utf16 == prev_u16 {
+                    let (key, utf8_len) = match prev {
+                        Some((prev_u16, prev_key, prev_utf8_len)) if utf16 == prev_u16 => {
                             (prev_key, prev_utf8_len)
-                        } else {
+                        }
+                        _ => {
                             let Some((k, len)) = lookup_or_insert_utf16(
                                 utf16,
                                 &mut dict_map,
@@ -158,20 +159,6 @@ fn encode_string_inner(
                             prev = Some((utf16, k, len));
                             (k, len)
                         }
-                    } else {
-                        let Some((k, len)) = lookup_or_insert_utf16(
-                            utf16,
-                            &mut dict_map,
-                            &mut dict_buffer,
-                            &mut value_ranges,
-                            max_entries,
-                            max_dict_bytes,
-                        )?
-                        else {
-                            return Ok(None);
-                        };
-                        prev = Some((utf16, k, len));
-                        (k, len)
                     };
                     row_keys.push(key);
                     raw_payload_bytes += utf8_len;
@@ -532,10 +519,9 @@ where
         let mut on_row = |slice_opt: Option<&'a [u8]>| -> ParquetResult<bool> {
             match slice_opt {
                 Some(s) => {
-                    let key = if let Some(pk) = prev_key {
-                        if s == dict_entries[pk as usize] {
-                            pk
-                        } else {
+                    let key = match prev_key {
+                        Some(pk) if s == dict_entries[pk as usize] => pk,
+                        _ => {
                             let k = if let Some(&id) = dict_map.get(&s) {
                                 id
                             } else {
@@ -561,31 +547,6 @@ where
                             prev_key = Some(k);
                             k
                         }
-                    } else {
-                        let k = if let Some(&id) = dict_map.get(&s) {
-                            id
-                        } else {
-                            let next_len = dict_entries.len();
-                            let entry_bytes = 4 + s.len();
-                            if next_len >= max_entries
-                                || total_dict_bytes.saturating_add(entry_bytes) > max_dict_bytes
-                            {
-                                return Ok(false);
-                            }
-                            if next_len >= NULL_KEY as usize {
-                                return Err(fmt_err!(
-                                    Layout,
-                                    "dictionary exceeds u32::MAX entries"
-                                ));
-                            }
-                            let id = next_len as u32;
-                            dict_map.insert(s, id);
-                            dict_entries.push(s);
-                            total_dict_bytes += entry_bytes;
-                            id
-                        };
-                        prev_key = Some(k);
-                        k
                     };
                     row_keys.push(key);
                     raw_payload_bytes += s.len();

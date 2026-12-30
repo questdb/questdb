@@ -26,7 +26,7 @@ mod page_sizing;
 mod utf8;
 mod validity;
 
-pub use bloom::lock_bloom_set;
+pub use bloom::{hash_native_bloom, lock_bloom_set};
 pub use chunking::{
     collect_varlen_segments, column_chunk_row_count, page_chunk_views, page_row_windows,
     partition_chunk_slice, partition_slice_range, ChunkSlice, PageRowWindow, PartitionChunkView,

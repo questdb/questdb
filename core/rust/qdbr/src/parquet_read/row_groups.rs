@@ -408,6 +408,7 @@ pub(crate) fn decompress_varchar_slice_data_with_copy<'a>(
                 header: &page.header,
                 descriptor: &page.descriptor,
                 position: None,
+                delta_resume: None,
             });
         }
         if copy_uncompressed {
@@ -423,6 +424,7 @@ pub(crate) fn decompress_varchar_slice_data_with_copy<'a>(
                 header: &page.header,
                 descriptor: &page.descriptor,
                 position: None,
+                delta_resume: None,
             });
         }
     }
@@ -2751,14 +2753,33 @@ impl ParquetDecoder {
             ));
         }
 
+        let rg_row_count = self.row_group_sizes[row_group_index as usize] as usize;
+        if row_group_lo > row_group_hi || (row_group_hi as usize) > rg_row_count {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "row group range [{},{}) exceeds row group {} size {}",
+                row_group_lo,
+                row_group_hi,
+                row_group_index,
+                rg_row_count
+            ));
+        }
+
         let accumulated_size = self.row_group_sizes_acc[row_group_index as usize];
         row_group_bufs.ensure_n_columns(columns.len())?;
         row_group_bufs.reset_trailing_slots(columns.len());
         row_group_bufs.mmap_referenced = false;
 
+        if row_group_lo == row_group_hi {
+            for dest_col_idx in 0..columns.len() {
+                let (column_chunk_bufs, _) = row_group_bufs.decode_slot(dest_col_idx, None)?;
+                column_chunk_bufs.reset();
+            }
+            return Ok(0);
+        }
+
         #[cfg(target_os = "linux")]
         {
-            let rg_row_count = self.row_group_sizes[row_group_index as usize] as usize;
             let is_descending = progress.as_deref().is_some_and(|p| p.is_descending());
             let is_rg_start = if is_descending {
                 row_group_hi as usize >= rg_row_count
@@ -2771,49 +2792,26 @@ impl ParquetDecoder {
                         >= rg_row_count);
             if is_rg_start && is_scan_decode && !columns.is_empty() {
                 if let Ok(FileSource::File(file_data)) = file_source_of(ctx) {
-                    if file_data.len() >= PREFETCH_MIN_FILE_BYTES {
-                        let cols_hash = hash_prefetch_columns(columns);
-                        let file_ptr = file_data.as_ptr() as usize;
-                        let file_len = file_data.len();
-                        if ctx.should_prefetch(
-                            file_ptr,
-                            file_len as u64,
-                            row_group_index,
-                            cols_hash,
-                        ) {
-                            plan_mmap_prefetch_ranges(
-                                file_len,
-                                prefetch_page_size(),
-                                row_group_index as usize,
-                                self.row_group_count as usize,
-                                ctx.prefetch_lookahead_rgs,
-                                is_descending,
-                                columns,
-                                |rg, col| {
-                                    self.metadata.row_groups[rg]
-                                        .columns()
-                                        .get(col)
-                                        .map(|m| m.byte_range())
-                                },
-                                &mut ctx.prefetch_ranges_scratch,
-                            );
-                            subtract_sorted_ranges(
-                                &ctx.prefetch_ranges_scratch,
-                                &ctx.prefetch_prev_ranges,
-                                &mut ctx.prefetch_delta_scratch,
-                            );
-                            issue_madvise_willneed(file_data, &ctx.prefetch_delta_scratch);
-                            std::mem::swap(
-                                &mut ctx.prefetch_prev_ranges,
-                                &mut ctx.prefetch_ranges_scratch,
-                            );
-                        }
-                    }
+                    maybe_prefetch_row_groups(
+                        ctx,
+                        file_data,
+                        row_group_index as usize,
+                        self.row_group_count as usize,
+                        ctx.prefetch_lookahead_rgs,
+                        is_descending,
+                        columns,
+                        |rg, col| {
+                            self.metadata.row_groups[rg]
+                                .columns()
+                                .get(col)
+                                .map(|m| m.byte_range())
+                        },
+                    );
                 }
             }
         }
 
-        let mut decoded = 0usize;
+        let mut decoded: Option<usize> = None;
         for (dest_col_idx, &(column, to_column_type)) in columns.iter().enumerate() {
             let column_idx = column as usize;
             let (column_chunk_bufs, mut pages) =
@@ -2824,6 +2822,18 @@ impl ParquetDecoder {
                 column_chunk_bufs.reset();
                 continue;
             };
+            let column_meta =
+                &self.metadata.row_groups[row_group_index as usize].columns()[column_idx];
+            if column_meta.num_values() < rg_row_count as i64 {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "column chunk for column index {} in row group {} declares {} values, fewer than row group size {}",
+                    column_idx,
+                    row_group_index,
+                    column_meta.num_values(),
+                    rg_row_count,
+                ));
+            }
             let (column_type, column_top) = (col_info.column_type, col_info.column_top);
             let records_top_rows = self.records_top_rows(
                 column_idx,
@@ -2877,13 +2887,27 @@ impl ParquetDecoder {
             }
             match chunk_decoded {
                 Ok(column_chunk_decoded) => {
-                    if decoded > 0 && decoded != column_chunk_decoded {
+                    if column_chunk_decoded < rg_row_count
+                        || column_chunk_decoded < row_group_hi as usize
+                    {
                         return Err(fmt_err!(
                             InvalidLayout,
-                            "column chunk size {column_chunk_decoded} does not match previous size {decoded}",
+                            "column chunk for column index {} in row group {} decoded {} rows, expected at least {}",
+                            column_idx,
+                            row_group_index,
+                            column_chunk_decoded,
+                            rg_row_count.max(row_group_hi as usize),
                         ));
                     }
-                    decoded = column_chunk_decoded;
+                    if let Some(prev) = decoded {
+                        if prev != column_chunk_decoded {
+                            return Err(fmt_err!(
+                                InvalidLayout,
+                                "column chunk size {column_chunk_decoded} does not match previous size {prev}",
+                            ));
+                        }
+                    }
+                    decoded = Some(column_chunk_decoded);
                 }
                 Err(err) => {
                     return Err(err);
@@ -2931,7 +2955,7 @@ impl ParquetDecoder {
             row_group_bufs.mmap_referenced |= column_chunk_bufs.refers_to_file();
         }
 
-        Ok(decoded)
+        Ok(decoded.unwrap_or(if columns.is_empty() { 0 } else { rg_row_count }))
     }
 
     // Prefetch helpers moved to crate-visible free functions below so `parquet_meta_decode` shares
@@ -2974,6 +2998,18 @@ impl ParquetDecoder {
             ));
         }
 
+        let rg_row_count = self.row_group_sizes[row_group_index as usize] as usize;
+        if row_group_lo > row_group_hi || (row_group_hi as usize) > rg_row_count {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "row group range [{},{}) exceeds row group {} size {}",
+                row_group_lo,
+                row_group_hi,
+                row_group_index,
+                rg_row_count
+            ));
+        }
+
         let output_count = if FILL_NULLS {
             row_group_hi.saturating_sub(row_group_lo) as usize
         } else {
@@ -3004,52 +3040,28 @@ impl ParquetDecoder {
 
         #[cfg(target_os = "linux")]
         {
-            let rg_row_count = self.row_group_sizes[row_group_index as usize] as usize;
             if row_group_lo == 0
                 && (row_group_hi as usize).saturating_mul(2) >= rg_row_count
                 && rows_filter.len().saturating_mul(16) >= rg_row_count
                 && !columns.is_empty()
             {
                 if let Ok(FileSource::File(file_data)) = file_source_of(ctx) {
-                    if file_data.len() >= PREFETCH_MIN_FILE_BYTES {
-                        let cols_hash = hash_prefetch_columns(columns);
-                        let file_ptr = file_data.as_ptr() as usize;
-                        let file_len = file_data.len();
-                        if ctx.should_prefetch(
-                            file_ptr,
-                            file_len as u64,
-                            row_group_index,
-                            cols_hash,
-                        ) {
-                            // Filtered/sparse decodes never look ahead into subsequent row groups.
-                            plan_mmap_prefetch_ranges(
-                                file_len,
-                                prefetch_page_size(),
-                                row_group_index as usize,
-                                self.row_group_count as usize,
-                                0,
-                                false,
-                                columns,
-                                |rg, col| {
-                                    self.metadata.row_groups[rg]
-                                        .columns()
-                                        .get(col)
-                                        .map(|m| m.byte_range())
-                                },
-                                &mut ctx.prefetch_ranges_scratch,
-                            );
-                            subtract_sorted_ranges(
-                                &ctx.prefetch_ranges_scratch,
-                                &ctx.prefetch_prev_ranges,
-                                &mut ctx.prefetch_delta_scratch,
-                            );
-                            issue_madvise_willneed(file_data, &ctx.prefetch_delta_scratch);
-                            std::mem::swap(
-                                &mut ctx.prefetch_prev_ranges,
-                                &mut ctx.prefetch_ranges_scratch,
-                            );
-                        }
-                    }
+                    // Filtered/sparse decodes never look ahead into subsequent row groups.
+                    maybe_prefetch_row_groups(
+                        ctx,
+                        file_data,
+                        row_group_index as usize,
+                        self.row_group_count as usize,
+                        0,
+                        false,
+                        columns,
+                        |rg, col| {
+                            self.metadata.row_groups[rg]
+                                .columns()
+                                .get(col)
+                                .map(|m| m.byte_range())
+                        },
+                    );
                 }
             }
         }
@@ -3161,56 +3173,67 @@ impl ParquetDecoder {
                 1 | 2 => {
                     let column_metadata =
                         &self.metadata.row_groups[row_group_index as usize].columns()[column_idx];
-                    file_source_of(ctx).and_then(|source| {
-                        let (chunk_start, chunk_len) = column_metadata.byte_range();
-                        let page_index = self.get_or_init_page_index();
-                        let offset_index = self.resolve_offset_index(
-                            source,
-                            page_index,
-                            row_group_index as usize,
+                    if column_metadata.num_values() < rg_row_count as i64 {
+                        Err(fmt_err!(
+                            InvalidLayout,
+                            "column chunk for column index {} in row group {} declares {} values, fewer than row group size {}",
                             column_idx,
-                            chunk_start,
-                            chunk_len,
-                        );
-                        let chunk = self.column_chunk(source, column_metadata)?;
-                        let allow_borrowed_varchar = ctx.allow_borrowed_data
-                            || will_copy_varchar_slices
-                            || matches!(source, FileSource::Extents(_));
-                        decode_column_chunk_filtered_with_options::<FILL_NULLS>(
-                            ctx,
-                            column_chunk_bufs,
-                            chunk,
-                            col_info,
-                            rows_filter,
-                            DecodeColumnOptions {
-                                row_lo: row_group_lo as usize,
-                                row_hi: row_group_hi as usize,
-                                column_name: &self.metadata.schema_descr.columns()[column_idx]
-                                    .descriptor
-                                    .primitive_type
-                                    .field_info
-                                    .name,
-                                row_group_index: row_group_index as usize,
-                                reset_bufs: true,
-                                records_top_rows,
-                                window: progress.as_deref_mut().zip(pages.as_deref_mut()).map(
-                                    |(p, pages)| {
-                                        let (chunk_progress, pool) = p.chunk_and_pool(column);
-                                        WindowDecode { progress: chunk_progress, pages, pool }
-                                    },
-                                ),
-                                offset_index: offset_index.as_deref(),
-                                page_index: page_index.map(|pi| pi.as_ref()),
-                                col_index: column_idx,
-                                allow_borrowed_data: false,
-                                allow_borrowed_varchar,
-                                want_dict_codes,
-                                want_aux_only,
-                                defer_varchar_slice_fixup: false,
-                                is_returning_chunk_rows: false,
-                            },
-                        )
-                    })
+                            row_group_index,
+                            column_metadata.num_values(),
+                            rg_row_count,
+                        ))
+                    } else {
+                        file_source_of(ctx).and_then(|source| {
+                            let (chunk_start, chunk_len) = column_metadata.byte_range();
+                            let page_index = self.get_or_init_page_index();
+                            let offset_index = self.resolve_offset_index(
+                                source,
+                                page_index,
+                                row_group_index as usize,
+                                column_idx,
+                                chunk_start,
+                                chunk_len,
+                            );
+                            let chunk = self.column_chunk(source, column_metadata)?;
+                            let allow_borrowed_varchar = ctx.allow_borrowed_data
+                                || will_copy_varchar_slices
+                                || matches!(source, FileSource::Extents(_));
+                            decode_column_chunk_filtered_with_options::<FILL_NULLS>(
+                                ctx,
+                                column_chunk_bufs,
+                                chunk,
+                                col_info,
+                                rows_filter,
+                                DecodeColumnOptions {
+                                    row_lo: row_group_lo as usize,
+                                    row_hi: row_group_hi as usize,
+                                    column_name: &self.metadata.schema_descr.columns()[column_idx]
+                                        .descriptor
+                                        .primitive_type
+                                        .field_info
+                                        .name,
+                                    row_group_index: row_group_index as usize,
+                                    reset_bufs: true,
+                                    records_top_rows,
+                                    window: progress.as_deref_mut().zip(pages.as_deref_mut()).map(
+                                        |(p, pages)| {
+                                            let (chunk_progress, pool) = p.chunk_and_pool(column);
+                                            WindowDecode { progress: chunk_progress, pages, pool }
+                                        },
+                                    ),
+                                    offset_index: offset_index.as_deref(),
+                                    page_index: page_index.map(|pi| pi.as_ref()),
+                                    col_index: column_idx,
+                                    allow_borrowed_data: false,
+                                    allow_borrowed_varchar,
+                                    want_dict_codes,
+                                    want_aux_only,
+                                    defer_varchar_slice_fixup: false,
+                                    is_returning_chunk_rows: false,
+                                },
+                            )
+                        })
+                    }
                 }
                 ver => Err(fmt_err!(Unsupported, "unsupported parquet version: {ver}")),
             };
@@ -3223,6 +3246,16 @@ impl ParquetDecoder {
             }
             match filter_result {
                 Ok(column_chunk_decoded) => {
+                    if column_chunk_decoded != output_count {
+                        return Err(fmt_err!(
+                            InvalidLayout,
+                            "column chunk for column index {} in row group {} decoded {} rows, expected {}",
+                            column_idx,
+                            row_group_index,
+                            column_chunk_decoded,
+                            output_count,
+                        ));
+                    }
                     if decoded > 0 && decoded != column_chunk_decoded {
                         return Err(fmt_err!(
                             InvalidLayout,
@@ -6099,6 +6132,51 @@ pub(crate) fn collect_coalesced_prefetch_ranges(
     }
     out.truncate(keep);
     added
+}
+
+/// Plans and issues Linux `MADV_WILLNEED` prefetching for the given row group if the file
+/// size and `DecodeContext` deduplication checks pass.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn maybe_prefetch_row_groups(
+    ctx: &mut DecodeContext,
+    file_data: &[u8],
+    row_group_index: usize,
+    row_group_count: usize,
+    lookahead_rgs: u8,
+    is_descending: bool,
+    columns: &[(ParquetColumnIndex, ColumnType)],
+    get_rg_chunk: impl Fn(usize, usize) -> Option<(u64, u64)>,
+) {
+    let file_len = file_data.len();
+    if file_len < PREFETCH_MIN_FILE_BYTES || columns.is_empty() {
+        return;
+    }
+    let cols_hash = hash_prefetch_columns(columns);
+    let file_ptr = file_data.as_ptr() as usize;
+    if ctx.should_prefetch(file_ptr, file_len as u64, row_group_index as u32, cols_hash) {
+        plan_mmap_prefetch_ranges(
+            file_len,
+            prefetch_page_size(),
+            row_group_index,
+            row_group_count,
+            lookahead_rgs,
+            is_descending,
+            columns,
+            get_rg_chunk,
+            &mut ctx.prefetch_ranges_scratch,
+        );
+        subtract_sorted_ranges(
+            &ctx.prefetch_ranges_scratch,
+            &ctx.prefetch_prev_ranges,
+            &mut ctx.prefetch_delta_scratch,
+        );
+        issue_madvise_willneed(file_data, &ctx.prefetch_delta_scratch);
+        std::mem::swap(
+            &mut ctx.prefetch_prev_ranges,
+            &mut ctx.prefetch_ranges_scratch,
+        );
+    }
 }
 
 /// Plans bounded `MADV_WILLNEED` byte ranges for `row_group_index` plus up to `lookahead_rgs`

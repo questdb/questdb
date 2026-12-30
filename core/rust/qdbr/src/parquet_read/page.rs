@@ -4,7 +4,36 @@ use parquet2::error::{Error, Result};
 use parquet2::page::DataPageHeaderExt;
 use parquet2::read::SlicedDataPage;
 use parquet2::{encoding::Encoding, metadata::Descriptor, page::DataPageHeader};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+
+/// Saved mid-page state for `DELTA_BYTE_ARRAY` so subsequent decode windows resume in O(1)
+/// instead of re-decoding the prefix/suffix length streams and every earlier string from index 0.
+#[derive(Clone, Debug, Default)]
+pub struct DeltaBytesResume {
+    /// Number of values already decoded (0 = uninitialized / start of page).
+    pub values: usize,
+    /// Byte offset in `values_buffer` where the suffix `DELTA_BINARY_PACKED` stream starts.
+    pub suffix_stream_offset: usize,
+    /// Byte offset in `values_buffer` of the next value's suffix bytes.
+    pub data_offset: usize,
+    /// Pack-aligned resume position for the prefix `DeltaPacks` stream.
+    pub prefix_pos: ValuePosition,
+    /// Pack-aligned resume position for the suffix `DeltaPacks` stream.
+    pub suffix_pos: ValuePosition,
+    /// Remaining lengths in the current 32-value prefix/suffix packs (`pack_index..pack_valid`).
+    pub prefix_pack: [u32; 32],
+    pub suffix_pack: [u32; 32],
+    pub pack_index: usize,
+    pub pack_valid: usize,
+    /// Reconstructed bytes of value `values - 1` (the prefix source for value `values`).
+    pub last_value: Vec<u8>,
+    /// True when `last_value` holds the actual bytes of value `values - 1` (false for aux-only saves).
+    pub has_last_value: bool,
+    /// Length of value `values - 1` (used by aux-only decoders that don't store `last_value`).
+    pub last_len: usize,
+    /// Whether `last_value` is known to be pure ASCII.
+    pub last_is_ascii: bool,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct DataPage<'a> {
@@ -14,6 +43,8 @@ pub struct DataPage<'a> {
     /// Where the last decode of the page stopped, for a page that windows decode one after the
     /// other.
     pub position: Option<&'a Cell<PagePosition>>,
+    /// Lazily populated resume state for `DELTA_BYTE_ARRAY` pages decoded across windows.
+    pub delta_resume: Option<&'a RefCell<Option<Box<DeltaBytesResume>>>>,
 }
 
 /// Where a decode can enter the runs of a page that wants no row before `row`: at the page's first
@@ -108,6 +139,7 @@ impl<'a> From<&'a SlicedDataPage<'_>> for StoredPage<'a> {
                 descriptor: &page.descriptor,
                 buffer: page.buffer,
                 position: None,
+                delta_resume: None,
             },
             compression: page.compression,
             uncompressed_size: page.uncompressed_size,

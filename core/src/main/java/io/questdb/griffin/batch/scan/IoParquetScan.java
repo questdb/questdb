@@ -34,6 +34,8 @@ import io.questdb.cairo.read.FileTask;
 import io.questdb.cairo.read.FileWindow;
 import io.questdb.cairo.read.IoParquetFile;
 import io.questdb.cairo.sql.ColumnMapping;
+import io.questdb.cairo.sql.PageFrameCursor;
+import io.questdb.cairo.sql.ParquetColumnResolver;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
@@ -48,6 +50,8 @@ import io.questdb.griffin.batch.BatchTestHooks;
 import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.batch.RetainedRows;
 import io.questdb.griffin.batch.RowRetention;
+import io.questdb.griffin.engine.functions.table.ParquetFooterCache;
+import io.questdb.griffin.engine.functions.table.ReadParquetPageFrameCursor;
 import io.questdb.griffin.engine.functions.table.ReadParquetRecordCursor;
 import io.questdb.griffin.engine.table.ParquetFilterState;
 import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
@@ -81,6 +85,9 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
     private static final int EXECUTION_GEN_MASK = 0x7FFF;
     private static final int HELD_BYTES_BITS = 48;
     private static final long HELD_BYTES_MASK = (1L << HELD_BYTES_BITS) - 1L;
+    // Skip explicit-IO page-index tail reads for tiny row groups (< 128 KiB projected)
+    // unless intra-RG slicing is active or the file's tail buffer is already cached in memory.
+    private static final long MIN_IO_PAGE_INDEX_RG_BYTES = 128L << 10;
     private static final int PREFETCH_ALL = 2;
     private static final int PREFETCH_NONE = 0;
     private static final int PREFETCH_SUBSET = 1;
@@ -98,6 +105,8 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
     private final AtomicLong heldRowGroupState = new AtomicLong();
     private final boolean isBinaryAsString;
     private final boolean isDirectIo;
+    private final boolean isExplicitIo;
+    private final boolean isFrameScanAllowed;
     private final boolean isLateRead;
     private final AtomicInteger openReaderCount = new AtomicInteger();
     private final ExplicitReadWait openWait = new ExplicitReadWait();
@@ -123,6 +132,7 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
     private int dynamicStaticEntryCount;
     private long filterBufEnd;
     private long footerReadBytes;
+    private @Nullable TableScan frameScan;
     private int frameSplitDrivers;
     private @Nullable IoParquetFile.PageIndexTask indexTask;
     private @Nullable IoParquetFile ioFile;
@@ -147,6 +157,7 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
     private long pendingSliceRgStart;
     private @Nullable DirectIntList projectedParquetCols;
     private volatile @Nullable FileReadQueue queue;
+    private @Nullable IoRetainedRows.ParquetFileRetainedRows retainer;
     private @Nullable DirectIntList rfBloomCols;
     private @Nullable DirectLongList rfPageFilterStubs;
     private @Nullable DirectLongList rfPageFilters;
@@ -158,6 +169,8 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
     private int rowGroupCount;
     private int rowGroupCursor;
     private long skippedRowGroups;
+    private @Nullable DirectLongList syncBufMeta;
+    private @Nullable DirectLongList syncPlannedRanges;
     private @Nullable DirectLongList tmpBloomRanges;
     private @Nullable DirectLongList tmpCachedBloomMeta;
     private @Nullable DirectLongList tmpPruneRanges;
@@ -170,6 +183,28 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
     private volatile @Nullable MemoryTracker tracker;
 
     public IoParquetScan(
+            CairoConfiguration configuration,
+            RecordCursorFactory factory,
+            Path path,
+            RecordMetadata metadata,
+            @Nullable ObjList<PushdownFilterCondition> conditions,
+            boolean isBinaryAsString
+    ) {
+        this(
+                configuration,
+                factory,
+                path,
+                metadata,
+                conditions,
+                isBinaryAsString,
+                false,
+                false,
+                configuration.isBatchReadLateMaterializationEnabled(),
+                configuration.isSqlParallelReadParquetEnabled()
+        );
+    }
+
+    public IoParquetScan(
             ReadPathPolicy.ReadPath readPath,
             CairoConfiguration configuration,
             RecordCursorFactory factory,
@@ -178,15 +213,43 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
             @Nullable ObjList<PushdownFilterCondition> conditions,
             boolean isBinaryAsString
     ) {
-        super(metadata, null, false, false);
+        this(
+                configuration,
+                factory,
+                path,
+                metadata,
+                conditions,
+                isBinaryAsString,
+                true,
+                readPath.isDirectIo(),
+                readPath.isLateRead(),
+                false
+        );
         readPath.onBuild(ReadPathPolicy.Path.EXPLICIT);
+    }
+
+    private IoParquetScan(
+            CairoConfiguration configuration,
+            RecordCursorFactory factory,
+            Path path,
+            RecordMetadata metadata,
+            @Nullable ObjList<PushdownFilterCondition> conditions,
+            boolean isBinaryAsString,
+            boolean isExplicitIo,
+            boolean isDirectIo,
+            boolean isLateRead,
+            boolean isFrameScanAllowed
+    ) {
+        super(metadata, null, false, false);
         this.configuration = configuration;
         this.factory = factory;
         this.path = path;
         this.conditions = conditions;
         this.isBinaryAsString = isBinaryAsString;
-        this.isDirectIo = readPath.isDirectIo();
-        this.isLateRead = readPath.isLateRead();
+        this.isExplicitIo = isExplicitIo;
+        this.isDirectIo = isDirectIo;
+        this.isFrameScanAllowed = isFrameScanAllowed;
+        this.isLateRead = isLateRead;
         this.gapBytes = configuration.getBatchReadLateGapBytes();
         this.chunkStorages = new MorselStoragePool<>(this::newChunkStorage);
         if (conditions != null && conditions.size() > 0) {
@@ -260,6 +323,8 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
     @Override
     public void close() {
         Throwable failure = release(null);
+        failure = Misc.freeBestEffort(failure, retainer);
+        retainer = null;
         if (ioFile != null) {
             try {
                 ioFile.closePath();
@@ -288,6 +353,10 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
         rfPageFilterStubs = null;
         failure = Misc.freeBestEffort(failure, rfPageStatsBuf);
         rfPageStatsBuf = null;
+        failure = Misc.freeBestEffort(failure, syncBufMeta);
+        syncBufMeta = null;
+        failure = Misc.freeBestEffort(failure, syncPlannedRanges);
+        syncPlannedRanges = null;
         failure = Misc.freeBestEffort(failure, tmpBloomRanges);
         tmpBloomRanges = null;
         failure = Misc.freeBestEffort(failure, tmpCachedBloomMeta);
@@ -300,14 +369,21 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
         topKBoundScratch = null;
         failure = Misc.freeBestEffort(failure, topKFilterList);
         topKFilterList = null;
+        failure = Misc.freeBestEffort(failure, frameScan);
+        frameScan = null;
         failure = Misc.freeObjListBestEffort(failure, conditions);
         failure = Misc.freeBestEffort(failure, factory);
         CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override
+    public @Nullable IntHashSet decidedEarlyColumns() {
+        return retainer != null ? retainer.getDecidedReadColumns() : earlyColumns();
+    }
+
+    @Override
     public @Nullable IntHashSet earlyColumns() {
-        return null;
+        return retainer != null && !retainer.isReadingEveryColumn() ? retainer.getReadColumns() : null;
     }
 
     @Override
@@ -346,7 +422,13 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
 
     @Override
     public @Nullable TableScan getFrameScan() {
-        return null;
+        if (!isFrameScanAllowed) {
+            return null;
+        }
+        if (frameScan == null) {
+            frameScan = new TableScan(metadata, new BorrowedReadParquetFrames(path, metadata, conditions, isBinaryAsString));
+        }
+        return frameScan;
     }
 
     @Override
@@ -479,15 +561,16 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
                 circuitBreaker = breaker;
                 tracker = executionContext.getMemoryTracker();
                 final FileReadPool pool = executionContext.getCairoEngine().getFileReadPool();
+                final ParquetFooterCache footerCache = executionContext.getCairoEngine().getParquetFooterCache();
                 isNonBlockingReadAllowed = isNonBlockingReadCandidate(executionContext, pool);
                 queue = acquireConfiguredQueue(pool);
-                if (ioFile == null || !ioFile.open(path, isDirectIo, queue)) {
+                if (ioFile == null || !ioFile.open(path, isDirectIo, queue, footerCache)) {
                     if (ioFile != null) {
                         ioFile.closePath();
                     }
                     ioFile = new IoParquetFile(configuration.getFilesFacade(), openWait::wake);
-                    final boolean opened = ioFile.open(path, isDirectIo, queue);
-                    assert opened;
+                    final boolean isOpened = ioFile.open(path, isDirectIo, queue, footerCache);
+                    assert isOpened;
                 }
                 isOpening = true;
             }
@@ -555,7 +638,22 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
 
     @Override
     public RetainedRows retainRows(@Nullable IntList columns, @Nullable IntHashSet earlyColumns, Publishing publishing) {
-        throw new UnsupportedOperationException("external Parquet explicit scan does not retain rows by locator");
+        return retainRows(columns, earlyColumns, null, publishing, null);
+    }
+
+    @Override
+    public RetainedRows retainRows(
+            @Nullable IntList columns,
+            @Nullable IntHashSet earlyColumns,
+            @Nullable IntHashSet decidedEarlyColumns,
+            Publishing publishing,
+            @Nullable IntHashSet toldColumns
+    ) {
+        if (retainer != null) {
+            throw new IllegalStateException("parquet scan rows are retained already");
+        }
+        retainer = IoRetainedRows.forParquetScan(this, configuration, columns, earlyColumns, decidedEarlyColumns, publishing, toldColumns);
+        return retainer;
     }
 
     @Override
@@ -579,12 +677,17 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
 
     @Override
     public TableScan.RowIds rowIds() {
-        return TableScan.RowIds.NONE;
+        return retainer != null && retainer.hasLocatedColumns() ? TableScan.RowIds.TABLE : TableScan.RowIds.NONE;
     }
 
     @Override
-    public @Nullable RowRetention rowRetention() {
-        return null;
+    public RowRetention rowRetention() {
+        return this;
+    }
+
+    @Override
+    public boolean supportsComputedColumns() {
+        return true;
     }
 
     @Override
@@ -618,7 +721,7 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
 
     @Override
     public boolean waitsAtOpen() {
-        return true;
+        return isExplicitIo;
     }
 
     @Override
@@ -638,8 +741,27 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
         }
     }
 
+    ChunkStorage openRetainedRowGroup(FileWindow.Listener listener, int rowGroup, ParquetColumnResolver resolver) {
+        assert ioFile != null;
+        final ChunkStorage storage = takeChunkStorage();
+        try {
+            storage.openRowGroup(listener, ioFile, rowGroup, resolver, null, -1);
+            return storage;
+        } catch (Throwable th) {
+            CairoException.rethrowCleanupFailure(storage.letGo(th));
+            throw th;
+        }
+    }
+
     boolean isLateRead() {
         return isLateRead;
+    }
+
+    void verifyFileUnchanged() {
+        final IoParquetFile file = ioFile;
+        if (file != null) {
+            file.verifyUnchanged();
+        }
     }
 
     synchronized boolean nextMorsel(IoParquetMorselReader target, int maxRows) {
@@ -649,6 +771,9 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
         if (!isOpen || ioFile == null || isEmptyByRuntimeFilter || rowsLeft <= 0) {
             cancelRowGroupMemoryWait(target);
             releaseAhead(target);
+            if (isOpen && ioFile != null && !isEmptyByRuntimeFilter) {
+                ioFile.verifyUnchanged();
+            }
             return false;
         }
         final ParquetFileDecoder decoder = ioFile.getDecoder();
@@ -662,6 +787,7 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
             if (rowGroupCursor >= rowGroupCount) {
                 cancelRowGroupMemoryWait(target);
                 releaseAhead(target);
+                ioFile.verifyUnchanged();
                 return false;
             }
             final int rg = rowGroupCursor;
@@ -726,11 +852,13 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
                     : (isFilterListPrepared ? filterList : null);
             final long activeBufEnd = isDynamicFilterListPrepared ? dynamicFilterBufEnd : filterBufEnd;
             final boolean hasFilters = (activeFilters != null && activeFilters.size() > 0) || hasRfPageFilters();
-            final boolean needsSlice = isSlicingActive && rgSize >= 2L * parquetPageIndexMinSliceRows;
-            final boolean wantsPageIndex = hasFilters || isLateRead || needsSlice
+            final boolean isSliceNeeded = isSlicingActive && rgSize >= 2L * parquetPageIndexMinSliceRows;
+            final boolean isPageIndexWanted = hasFilters || isLateRead || isSliceNeeded
                     || scanPrefilter != null
                     || skipLeft > 0 || rowsLeft < rgSize;
-            if (!isPageIndexOom && decoder.hasPageIndex() && wantsPageIndex) {
+            final boolean isPageIndexNeeded = isSliceNeeded || (isPageIndexWanted
+                    && (ioFile.hasCachedTail() || projectedRowGroupBytes(decoder, rg) >= MIN_IO_PAGE_INDEX_RG_BYTES));
+            if (!isPageIndexOom && decoder.hasPageIndex() && isPageIndexNeeded) {
                 if (!isLoadingPageIndex && ahead != null && aheadRowGroup != rg) {
                     releaseAhead(target);
                 }
@@ -859,6 +987,54 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
         if (!isLoadingPageIndex) {
             pendingSlices.clear();
             pendingSliceCursor = 0;
+            // Synchronous warm fast path: when all required OffsetIndex/ColumnIndex bytes are
+            // already resident in memory (cached tail buffer or already loaded), avoid submitting
+            // an async PageIndexTask and suspending the driver.
+            if (!queue.hasReleaseObservers()) {
+                try {
+                    if (syncPlannedRanges == null) {
+                        syncPlannedRanges = new DirectLongList(16, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
+                    }
+                    if (syncBufMeta == null) {
+                        syncBufMeta = new DirectLongList(16, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
+                    }
+                    syncPlannedRanges.setMemoryTracker(tracker);
+                    syncBufMeta.setMemoryTracker(tracker);
+                    syncPlannedRanges.reopen();
+                    syncBufMeta.reopen();
+                    final int syncBufs = ioFile.tryLoadRgIndexBuffersSync(
+                            rg,
+                            submitStubs,
+                            projectedParquetCols,
+                            gapBytes,
+                            hasFilters,
+                            syncPlannedRanges,
+                            syncBufMeta
+                    );
+                    if (syncBufs >= 0) {
+                        final int syncPruneCount;
+                        try {
+                            syncPruneCount = hasFilters && syncBufs > 0
+                                    ? pruneRowGroupPagesFromBuffers(decoder, rg, syncBufMeta, syncBufs, activeFilters, activeBufEnd, hasRf)
+                                    : -1;
+                        } finally {
+                            syncBufMeta.clear();
+                        }
+                        return buildRowGroupSlices(decoder, rg, rgSize, syncPruneCount, hasFilters);
+                    }
+                } catch (CairoException e) {
+                    if (syncBufMeta != null) {
+                        syncBufMeta.clear();
+                    }
+                    if (e.isOutOfMemory()) {
+                        isPageIndexOom = true;
+                        pendingSlices.add(0);
+                        pendingSlices.add(rgSize);
+                        return true;
+                    }
+                    throw e;
+                }
+            }
             if (indexTask == null) {
                 indexTask = new IoParquetFile.PageIndexTask(this::wakeReaders);
             }
@@ -905,40 +1081,70 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
                 isPageIndexOom = true;
             }
             if (hasFilters && indexTask.getValidBufs() > 0) {
-                if (tmpPruneRanges == null) {
-                    tmpPruneRanges = new DirectLongList(16, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
-                }
-                if (hasRf) {
-                    final DirectLongList staticList = isFilterListPrepared ? filterList : null;
-                    final long staticEnd = isFilterListPrepared ? filterBufEnd : 0;
-                    pruneCount = decoder.pruneRowGroupPagesWithRf(
-                            rg,
-                            ioFile.getFileSize(),
-                            0,
-                            indexTask.getBufMeta(),
-                            indexTask.getValidBufs(),
-                            staticList,
-                            staticEnd,
-                            rfPageFilters,
-                            rfPageStatsBuf,
-                            tmpPruneRanges
-                    );
-                    reportDynamicPageStats();
-                } else {
-                    pruneCount = decoder.pruneRowGroupPagesFromBuffers(
-                            rg,
-                            ioFile.getFileSize(),
-                            indexTask.getBufMeta(),
-                            indexTask.getValidBufs(),
-                            activeFilters,
-                            activeBufEnd,
-                            tmpPruneRanges
-                    );
-                }
+                pruneCount = pruneRowGroupPagesFromBuffers(
+                        decoder,
+                        rg,
+                        indexTask.getBufMeta(),
+                        indexTask.getValidBufs(),
+                        activeFilters,
+                        activeBufEnd,
+                        hasRf
+                );
             }
         } finally {
             indexTask.finish();
         }
+        return buildRowGroupSlices(decoder, rg, rgSize, pruneCount, hasFilters);
+    }
+
+    private int pruneRowGroupPagesFromBuffers(
+            ParquetFileDecoder decoder,
+            int rg,
+            DirectLongList bufMeta,
+            int validBufs,
+            @Nullable DirectLongList activeFilters,
+            long activeBufEnd,
+            boolean hasRf
+    ) {
+        if (tmpPruneRanges == null) {
+            tmpPruneRanges = new DirectLongList(16, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
+        }
+        if (hasRf) {
+            final DirectLongList staticList = isFilterListPrepared ? filterList : null;
+            final long staticEnd = isFilterListPrepared ? filterBufEnd : 0;
+            final int pruneCount = decoder.pruneRowGroupPagesWithRf(
+                    rg,
+                    ioFile.getFileSize(),
+                    0,
+                    bufMeta,
+                    validBufs,
+                    staticList,
+                    staticEnd,
+                    rfPageFilters,
+                    rfPageStatsBuf,
+                    tmpPruneRanges
+            );
+            reportDynamicPageStats();
+            return pruneCount;
+        }
+        return decoder.pruneRowGroupPagesFromBuffers(
+                rg,
+                ioFile.getFileSize(),
+                bufMeta,
+                validBufs,
+                activeFilters,
+                activeBufEnd,
+                tmpPruneRanges
+        );
+    }
+
+    private boolean buildRowGroupSlices(
+            ParquetFileDecoder decoder,
+            int rg,
+            int rgSize,
+            int pruneCount,
+            boolean hasFilters
+    ) {
         if (pruneCount == 0) {
             return false;
         }
@@ -964,6 +1170,20 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
             }
         }
         return pendingSlices.size() > 0;
+    }
+
+    private long projectedRowGroupBytes(ParquetFileDecoder decoder, int rg) {
+        if (projectedParquetCols == null) {
+            return 0;
+        }
+        long total = 0;
+        for (long i = 0, n = projectedParquetCols.size(); i < n; i++) {
+            final int col = projectedParquetCols.get(i);
+            if (col >= 0) {
+                total += decoder.getChunkSize(rg, col);
+            }
+        }
+        return total;
     }
 
     private void appendSliceInterval(
@@ -1337,6 +1557,9 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
         clearRfPageBuffers();
         filterBufEnd = 0;
         dynamicFilterBufEnd = 0;
+        if (retainer != null) {
+            retainer.bind(ioFile, columnMapping);
+        }
         if (projectedParquetCols == null) {
             projectedParquetCols = new DirectIntList(
                     Math.max(16, columnMapping.getColumnCount()),
@@ -1346,7 +1569,11 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
         } else {
             projectedParquetCols.clear();
         }
+        final IntHashSet early = earlyColumns();
         for (int i = 0, n = columnMapping.getColumnCount(); i < n; i++) {
+            if (early != null && !early.contains(i)) {
+                continue;
+            }
             final int pqCol = columnMapping.getColumnIndex(i);
             if (pqCol >= 0) {
                 projectedParquetCols.add(pqCol);
@@ -1446,7 +1673,7 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
                 || isSlicingActive || pendingSliceCursor < pendingSlices.size()
                 || isFilterListPrepared || isDynamicFilterListPrepared || hasRfPageFilters()
                 || target.isBriefConsumer() || rowHi != Long.MAX_VALUE || skipLeft > 0
-                || isMemoryLimited() || isEmptyByRuntimeFilter || isSinkAdmitting) {
+                || retainer != null || isMemoryLimited() || isEmptyByRuntimeFilter || isSinkAdmitting) {
             return;
         }
         final int prefetchMode = copyPrefetchColumns(aheadColumns);
@@ -1713,12 +1940,28 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
         for (int i = 0, n = readers.size(); i < n; i++) {
             readers.get(i).setWaitingRowGroupMemory(false);
         }
+        if (retainer != null) {
+            // Release retained fetches before releasing chunkStorages, ioFile, and queue so in-flight
+            // fetch windows return storages cleanly to the pool.
+            failure = retainer.release(failure);
+        }
         if (activeAnalysis != null) {
             long bytesRead = footerReadBytes + aheadReadBytes + pageIndexReadBytes;
             for (int i = 0, n = readers.size(); i < n; i++) {
                 bytesRead += readers.get(i).getReadBytes();
             }
+            if (retainer != null) {
+                bytesRead += retainer.getReadBytes();
+            }
             recordFrameAnalysis(activeAnalysis, isDirectIo ? "direct_io" : "io", bytesRead, skippedRgs);
+        }
+        if (syncBufMeta != null) {
+            syncBufMeta.close();
+            syncBufMeta.setMemoryTracker(null);
+        }
+        if (syncPlannedRanges != null) {
+            syncPlannedRanges.close();
+            syncPlannedRanges.setMemoryTracker(null);
         }
         failure = chunkStorages.release(failure);
         resetHeldRowGroupState();
@@ -1818,6 +2061,64 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
     private void wakeReaders() {
         for (int i = 0, n = readers.size(); i < n; i++) {
             readers.get(i).wake();
+        }
+    }
+
+    /**
+     * Lazy page-frame adapter for {@link #getFrameScan()} consumers (such as {@code touch()}) over
+     * small external Parquet files; borrows {@code path} and {@code conditions} owned by the parent
+     * {@link IoParquetScan} and opens {@link ReadParquetPageFrameCursor} only if frames are requested.
+     */
+    private static final class BorrowedReadParquetFrames implements TableScan.PageFrames {
+        private final @Nullable ObjList<PushdownFilterCondition> conditions;
+        private final boolean isBinaryAsString;
+        private final RecordMetadata metadata;
+        private final Path path;
+        private @Nullable ReadParquetPageFrameCursor cursor;
+
+        BorrowedReadParquetFrames(
+                Path path,
+                RecordMetadata metadata,
+                @Nullable ObjList<PushdownFilterCondition> conditions,
+                boolean isBinaryAsString
+        ) {
+            this.path = path;
+            this.metadata = metadata;
+            this.conditions = conditions;
+            this.isBinaryAsString = isBinaryAsString;
+        }
+
+        @Override
+        public void close() {
+            final ReadParquetPageFrameCursor c = cursor;
+            cursor = null;
+            Misc.free(c);
+        }
+
+        @Override
+        public PageFrameCursor open(SqlExecutionContext executionContext) throws SqlException {
+            if (cursor == null) {
+                cursor = new ReadParquetPageFrameCursor(
+                        executionContext.getCairoEngine().getConfiguration().getFilesFacade(),
+                        metadata,
+                        conditions,
+                        isBinaryAsString
+                );
+            }
+            try {
+                cursor.of(path.$(), executionContext, false);
+            } catch (Throwable th) {
+                Misc.free(cursor, th);
+                throw th;
+            }
+            return cursor;
+        }
+
+        @Override
+        public void release() {
+            if (cursor != null) {
+                cursor.close();
+            }
         }
     }
 }

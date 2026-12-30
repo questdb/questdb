@@ -317,6 +317,8 @@ impl<'a> SlicePageReader<'a> {
                     )
                 })?;
                 let _: usize = header.num_values.try_into()?;
+                let _: usize = header.num_rows.try_into()?;
+                let _: usize = header.num_nulls.try_into()?;
                 let _: Encoding = header.encoding.try_into()?;
 
                 Ok(SlicedPage::Data(SlicedDataPage {

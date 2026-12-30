@@ -127,6 +127,9 @@ pub struct ParquetWriter<W: Write> {
     /// Apply-time `seqTxn` embedded in the `questdb` parquet footer KV's
     /// QdbMeta blob (-1 = not set). There is no separate `questdb.seqtxn` KV.
     seq_txn: SeqTxn,
+    /// Enable whole-row-group adaptive encoding selection (RLE_DICTIONARY / DELTA_BINARY_PACKED /
+    /// BYTE_STREAM_SPLIT) for DEFAULT-encoded columns. Enabled by default.
+    adaptive_encoding: bool,
 }
 
 impl<W: Write> ParquetWriter<W> {
@@ -150,6 +153,7 @@ impl<W: Write> ParquetWriter<W> {
             min_compression_ratio: 0.0,
             squash_tracker: -1,
             seq_txn: SeqTxn::UNSET,
+            adaptive_encoding: true,
         }
     }
 
@@ -235,6 +239,12 @@ impl<W: Write> ParquetWriter<W> {
         self
     }
 
+    /// Enable or disable adaptive encoding selection for DEFAULT-encoded columns (default: `true`).
+    pub fn with_adaptive_encoding(mut self, adaptive_encoding: bool) -> Self {
+        self.adaptive_encoding = adaptive_encoding;
+        self
+    }
+
     fn write_options(&self) -> WriteOptions {
         WriteOptions {
             write_statistics: self.statistics,
@@ -287,6 +297,7 @@ impl<W: Write> ParquetWriter<W> {
             per_column_compressions,
             bloom_filter_columns: self.bloom_filter_columns,
             parallel,
+            adaptive_encoding: self.adaptive_encoding,
             chunk_ascii: None,
         })
     }
@@ -315,6 +326,7 @@ pub struct ChunkedWriter<W: Write> {
     per_column_compressions: Vec<Option<CompressionOptions>>,
     bloom_filter_columns: HashSet<usize>,
     parallel: bool,
+    adaptive_encoding: bool,
     // By row group written, then by column: whether every value of the column chunk is ASCII.
     // None unless track_chunk_ascii() asked for it.
     chunk_ascii: Option<Vec<Vec<bool>>>,
@@ -367,18 +379,20 @@ impl<W: Write> ChunkedWriter<W> {
                     return Err(fmt_err!(Unsupported, "parquet write cancelled"));
                 }
             }
-            let (row_group, bloom_hashes, is_chunk_ascii) = create_row_group(
-                partition,
-                offset,
-                length,
-                schema.fields(),
-                &self.encodings,
-                self.options,
-                &self.per_column_compressions,
-                &self.bloom_filter_columns,
-                self.parallel,
-                self.chunk_ascii.is_some(),
-            )?;
+            let (row_group, bloom_hashes, is_chunk_ascii) =
+                create_row_group_from_partitions_with_adaptive(
+                    &[partition],
+                    offset,
+                    offset + length,
+                    schema.fields(),
+                    &self.encodings,
+                    self.options,
+                    &self.per_column_compressions,
+                    &self.bloom_filter_columns,
+                    self.parallel,
+                    self.chunk_ascii.is_some(),
+                    self.adaptive_encoding,
+                )?;
             self.writer.write(row_group, &bloom_hashes)?;
             if let Some(chunk_ascii) = self.chunk_ascii.as_mut() {
                 chunk_ascii.push(is_chunk_ascii);
@@ -394,18 +408,20 @@ impl<W: Write> ChunkedWriter<W> {
         last_partition_end: usize,
     ) -> ParquetResult<()> {
         let schema = &self.parquet_schema;
-        let (row_group, bloom_hashes, is_chunk_ascii) = create_row_group_from_partitions(
-            partitions,
-            first_partition_start,
-            last_partition_end,
-            schema.fields(),
-            &self.encodings,
-            self.options,
-            &self.per_column_compressions,
-            &self.bloom_filter_columns,
-            self.parallel,
-            self.chunk_ascii.is_some(),
-        )?;
+        let (row_group, bloom_hashes, is_chunk_ascii) =
+            create_row_group_from_partitions_with_adaptive(
+                partitions,
+                first_partition_start,
+                last_partition_end,
+                schema.fields(),
+                &self.encodings,
+                self.options,
+                &self.per_column_compressions,
+                &self.bloom_filter_columns,
+                self.parallel,
+                self.chunk_ascii.is_some(),
+                self.adaptive_encoding,
+            )?;
         self.writer.write(row_group, &bloom_hashes)?;
         if let Some(chunk_ascii) = self.chunk_ascii.as_mut() {
             chunk_ascii.push(is_chunk_ascii);
@@ -510,6 +526,35 @@ pub fn create_row_group_from_partitions(
     parallel: bool,
     check_ascii: bool,
 ) -> ParquetResult<(RowGroupIter<'static, ParquetError>, BloomHashes, Vec<bool>)> {
+    create_row_group_from_partitions_with_adaptive(
+        partitions,
+        first_partition_start,
+        last_partition_end,
+        column_types,
+        encoding,
+        options,
+        per_column_compressions,
+        bloom_filter_columns,
+        parallel,
+        check_ascii,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_row_group_from_partitions_with_adaptive(
+    partitions: &[&Partition],
+    first_partition_start: usize,
+    last_partition_end: usize,
+    column_types: &[ParquetType],
+    encoding: &[Encoding],
+    options: WriteOptions,
+    per_column_compressions: &[Option<CompressionOptions>],
+    bloom_filter_columns: &HashSet<usize>,
+    parallel: bool,
+    check_ascii: bool,
+    adaptive_encoding: bool,
+) -> ParquetResult<(RowGroupIter<'static, ParquetError>, BloomHashes, Vec<bool>)> {
     if partitions.is_empty() {
         return Err(fmt_err!(
             InvalidLayout,
@@ -579,10 +624,11 @@ pub fn create_row_group_from_partitions(
         // Whole-row-group adaptive RleDictionary applies only when the column uses
         // DEFAULT encoding (no explicit user override), is not a designated timestamp,
         // and uses its type's default baseline encoding.
-        let is_adaptive = first_partition_column
-            .parquet_encoding_config
-            .encoding()
-            .is_none()
+        let is_adaptive = adaptive_encoding
+            && first_partition_column
+                .parquet_encoding_config
+                .encoding()
+                .is_none()
             && !first_partition_column.designated_timestamp
             && col_encoding == encoding_map(first_partition_column.data_type)
             && rle_dictionary::is_adaptive_dict_type(first_partition_column.data_type.tag());

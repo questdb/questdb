@@ -35,7 +35,7 @@
 //! as the headers that are there, and [`ChunkState::list_missing`] tells what the next round has
 //! to read for the rows that a decode wants.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -53,8 +53,8 @@ use crate::parquet_read::decode::{
     decompress_stored_aux_only, decompress_stored_into, page_row_count,
     sliced_data_requires_decompression, sliced_page_row_count,
 };
-use crate::parquet_read::decode_column::page_value_bytes;
-use crate::parquet_read::page::{DataPage, DictPage, PagePosition, StoredPage};
+use crate::parquet_read::decode_column::{page_value_bytes, scaled_page_bytes};
+use crate::parquet_read::page::{DataPage, DeltaBytesResume, DictPage, PagePosition, StoredPage};
 use crate::parquet_read::page_index::ValidatedOffsetIndex;
 use crate::parquet_read::row_groups::{varchar_slices_point_into, ParquetColumnIndex};
 use qdb_core::col_type::{ColumnType, ColumnTypeTag};
@@ -327,6 +327,7 @@ impl ChunkProgress {
                             shared: None,
                             is_partial: false,
                             position: Cell::default(),
+                            delta_resume: RefCell::new(None),
                         })?;
                     }
                     dicts.first = oi.dict_range.clone().map(|range| Dictionary {
@@ -546,7 +547,7 @@ impl ChunkState {
     }
 
     /// Whether the directory has all pages of the chunk.
-    fn is_complete(&self, chunk: &ColumnChunk) -> bool {
+    pub(super) fn is_complete(&self, chunk: &ColumnChunk) -> bool {
         self.next.seen_values >= chunk.num_values
     }
 
@@ -1057,13 +1058,15 @@ impl ChunkState {
         }
     }
 
-    /// The bytes that the values of the pages with rows `wanted` take in `data_vec`, see
-    /// `PageEntry::value_bytes`.
+    /// The bytes that the values of the pages with rows `wanted` take in `data_vec`, scaled
+    /// proportionally to the rows kept from each page so sparse filters do not reserve full pages.
     pub(crate) fn value_bytes(&self, wanted: &WantedRows, tag: ColumnTypeTag) -> usize {
         let mut bytes = 0usize;
         if tag.fixed_size().is_none() {
             self.visit_wanted_pages(wanted, |page| {
-                bytes = bytes.saturating_add(page.value_bytes(tag));
+                let kept = wanted.count_in(page.rows());
+                bytes =
+                    bytes.saturating_add(scaled_page_bytes(page.value_bytes(tag), kept, page.rows));
             });
         }
         bytes
@@ -1193,6 +1196,7 @@ impl ChunkState {
                         shared: None,
                         is_partial: false,
                         position: Cell::default(),
+                        delta_resume: RefCell::new(None),
                     };
                     let is_varchar_slice = column_type.tag() == ColumnTypeTag::VarcharSlice;
                     entry.keep_header(page, body.start, is_varchar_slice);
@@ -1341,6 +1345,32 @@ impl WantedRows<'_> {
                     let taken = u64::MAX >> (64 - (end - row).min(64));
                     word_at(words, row - first) & taken != 0
                 })
+            }
+        }
+    }
+
+    /// How many rows in `rows` are wanted.
+    pub(crate) fn count_in(&self, rows: Range<usize>) -> usize {
+        match self {
+            WantedRows::Range(wanted) => wanted
+                .end
+                .min(rows.end)
+                .saturating_sub(wanted.start.max(rows.start)),
+            WantedRows::List { first, offsets } => {
+                let lo =
+                    offsets.partition_point(|&row| first.saturating_add(row as usize) < rows.start);
+                offsets[lo..].partition_point(|&row| first.saturating_add(row as usize) < rows.end)
+            }
+            WantedRows::Bits { first, words } => {
+                let end = rows
+                    .end
+                    .min(first.saturating_add(64usize.saturating_mul(words.len())));
+                let mut count = 0usize;
+                for row in (rows.start.max(*first)..end).step_by(64) {
+                    let taken = u64::MAX >> (64 - (end - row).min(64));
+                    count += (word_at(words, row - first) & taken).count_ones() as usize;
+                }
+                count
             }
         }
     }
@@ -1554,6 +1584,8 @@ pub(crate) struct PageEntry {
     pub(crate) is_partial: bool,
     /// Where the last window that decoded rows of the page stopped in it.
     position: Cell<PagePosition>,
+    /// Lazily populated resume state for `DELTA_BYTE_ARRAY` pages decoded across windows.
+    delta_resume: RefCell<Option<Box<DeltaBytesResume>>>,
 }
 
 impl PageEntry {
@@ -1621,6 +1653,7 @@ impl PageEntry {
                 descriptor: &chunk.descriptor,
                 buffer: chunk.bytes.slice(header.body..self.range.end)?,
                 position: Some(&self.position),
+                delta_resume: Some(&self.delta_resume),
             },
             compression: chunk.compression,
             uncompressed_size: header.uncompressed_size,
@@ -1638,6 +1671,7 @@ impl PageEntry {
             descriptor: &chunk.descriptor,
             buffer,
             position: Some(&self.position),
+            delta_resume: Some(&self.delta_resume),
         })
     }
 
@@ -1755,9 +1789,9 @@ pub(crate) struct SharedPagePool {
 }
 
 impl SharedPagePool {
-    /// Default upper bound on pooled warm page capacity per driver (matches the 16 MiB decode
-    /// window slot budget).
-    const DEFAULT_BUDGET_BYTES: usize = 16 * 1024 * 1024;
+    /// Default upper bound on pooled warm page capacity per driver (32 MiB accommodates multi-column
+    /// large >1 MiB text pages without OS page-fault and zero-fill churn).
+    const DEFAULT_BUDGET_BYTES: usize = 32 * 1024 * 1024;
 
     #[inline]
     fn budget(allocator: &QdbAllocator) -> usize {
@@ -1823,8 +1857,8 @@ impl SharedPagePool {
         else {
             unreachable!();
         };
-        let mut buf = buf;
-        buf.clear();
+        // Keep `buf.len()` intact so warm initialized bytes avoid re-zeroing on Snappy/GZIP/Brotli
+        // reuse; `fill_reusing` overwrites or clears only when growing.
         if self.allocator.is_none() {
             self.allocator = Some(shared.allocator.clone());
         }
@@ -1923,7 +1957,6 @@ impl SharedPage {
             .as_deref_mut()
             .and_then(|p| p.take(allocator, size))
             .unwrap_or_default();
-        bytes.clear();
         let mut charged = bytes.capacity();
         if size > charged {
             let extra = size - charged;
@@ -1943,7 +1976,9 @@ impl SharedPage {
             charged += extra;
         }
         let reserve_res = if bytes.capacity() < size {
-            bytes.try_reserve_exact(size - bytes.len()).map_err(|_| {
+            // Clear before reallocating so `realloc` never copies stale bytes from an earlier page.
+            bytes.clear();
+            bytes.try_reserve_exact(size).map_err(|_| {
                 fmt_err!(
                     OutOfMemory(None),
                     "cannot allocate {} bytes for a decompressed page",
@@ -5323,6 +5358,50 @@ mod tests {
         });
         assert!(err.is_err());
         assert_eq!(tas1.tracker_used(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_page_pool_preserves_initialized_bytes_for_large_snappy_reuse() -> ParquetResult<()> {
+        use super::{decompress_page, SharedPagePool};
+        use parquet2::compression::{compress, Compression as P2Compression, CompressionOptions};
+
+        let tas = TestAllocatorState::new().with_memory_tracker();
+        let alloc = tas.allocator();
+        let mut pool = SharedPagePool::default();
+
+        // 2 MiB Snappy page (> 1 MiB threshold in scan.md M1).
+        let raw1: Vec<u8> = (0usize..(2 * 1024 * 1024))
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 5)) & 0x7F) as u8)
+            .collect();
+        let raw2: Vec<u8> = (0usize..(2 * 1024 * 1024))
+            .map(|i| ((i.wrapping_mul(17).wrapping_add(7)) & 0x7F) as u8)
+            .collect();
+        let mut comp1 = Vec::new();
+        let mut comp2 = Vec::new();
+        compress(CompressionOptions::Snappy, &raw1, &mut comp1)?;
+        compress(CompressionOptions::Snappy, &raw2, &mut comp2)?;
+
+        let p1 = SharedPage::fill_reusing(raw1.len(), &alloc, Some(&mut pool), |b| {
+            decompress_page(P2Compression::Snappy, &[], &comp1, raw1.len(), b, &mut None)
+        })?;
+        assert_eq!(p1.bytes(), raw1.as_slice());
+        let ptr1 = p1.bytes().as_ptr() as usize;
+        pool.park_page(p1, &alloc);
+        assert_eq!(pool.len(), 1);
+
+        // Reuse the warm buffer: `b.len()` must still be initialized (no clear / zero-fill).
+        let mut observed_len_before_fill = 0usize;
+        let p2 = SharedPage::fill_reusing(raw2.len(), &alloc, Some(&mut pool), |b| {
+            observed_len_before_fill = b.len();
+            decompress_page(P2Compression::Snappy, &[], &comp2, raw2.len(), b, &mut None)
+        })?;
+        assert_eq!(observed_len_before_fill, raw1.len());
+        assert_eq!(p2.bytes().as_ptr() as usize, ptr1);
+        assert_eq!(p2.bytes(), raw2.as_slice());
+        drop(p2);
+        pool.release();
+        assert_eq!(tas.tracker_used(), 0);
         Ok(())
     }
 }

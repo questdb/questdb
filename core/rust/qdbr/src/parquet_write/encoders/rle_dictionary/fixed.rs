@@ -201,10 +201,9 @@ fn encode_fixed_len_bytes_inner<const N: usize>(
                 row_keys.push(NULL_KEY);
                 total_null_count += 1;
             } else {
-                let key = if let Some((prev_raw, prev_key)) = prev {
-                    if value == prev_raw {
-                        prev_key
-                    } else {
+                let key = match prev {
+                    Some((prev_raw, prev_key)) if value == prev_raw => prev_key,
+                    _ => {
                         let stored = if reverse {
                             let mut r = value;
                             r.reverse();
@@ -235,33 +234,6 @@ fn encode_fixed_len_bytes_inner<const N: usize>(
                         prev = Some((value, k));
                         k
                     }
-                } else {
-                    let stored = if reverse {
-                        let mut r = value;
-                        r.reverse();
-                        r
-                    } else {
-                        value
-                    };
-                    let k = if let Some(&id) = dict_map.get(&stored) {
-                        id
-                    } else {
-                        let next_len = dict_entries.len();
-                        if next_len >= max_entries
-                            || (next_len + 1).saturating_mul(N) > max_dict_bytes
-                        {
-                            return Ok(None);
-                        }
-                        if next_len >= NULL_KEY as usize {
-                            return Err(fmt_err!(Layout, "dictionary exceeds u32::MAX entries"));
-                        }
-                        let id = next_len as u32;
-                        dict_map.insert(stored, id);
-                        dict_entries.push(stored);
-                        id
-                    };
-                    prev = Some((value, k));
-                    k
                 };
                 row_keys.push(key);
                 if adaptive.is_some() {
@@ -406,10 +378,9 @@ where
                 total_null_count += 1;
             } else {
                 let bytes = value.to_bytes();
-                let key = if let Some((prev_bytes, prev_key)) = prev {
-                    if bytes == prev_bytes {
-                        prev_key
-                    } else {
+                let key = match prev {
+                    Some((prev_bytes, prev_key)) if bytes == prev_bytes => prev_key,
+                    _ => {
                         let Some(k) = upsert_bounded_bytes::<T>(
                             &mut dict_map,
                             &mut dict_entries,
@@ -425,21 +396,6 @@ where
                         prev = Some((bytes, k));
                         k
                     }
-                } else {
-                    let Some(k) = upsert_bounded_bytes::<T>(
-                        &mut dict_map,
-                        &mut dict_entries,
-                        value,
-                        bytes,
-                        max_entries,
-                        max_dict_bytes,
-                        value_width,
-                    )?
-                    else {
-                        return Ok(None);
-                    };
-                    prev = Some((bytes, k));
-                    k
                 };
                 row_keys.push(key);
                 if adaptive.is_some() {

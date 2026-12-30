@@ -31,6 +31,7 @@ import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.VarcharTypeDriver;
 import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.arr.BorrowedArray;
+import io.questdb.cairo.read.IoParquetFile;
 import io.questdb.cairo.sql.ColumnMapping;
 import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
 import io.questdb.cairo.sql.Record;
@@ -55,7 +56,6 @@ import io.questdb.std.Decimal256;
 import io.questdb.std.DirectBinarySequence;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.DirectLongList;
-import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.Long256;
 import io.questdb.std.Long256Impl;
@@ -69,6 +69,7 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.DirectString;
 import io.questdb.std.str.LPSZ;
+import io.questdb.std.str.Path;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8SplitString;
 import org.jetbrains.annotations.NotNull;
@@ -85,27 +86,31 @@ import org.jetbrains.annotations.Nullable;
  * all-null chunk instead of dereferencing the pointers directly.
  */
 public class ReadParquetRecordCursor implements NoRandomAccessRecordCursor {
+    private static final long DEFAULT_GAP_BYTES = 64L << 10;
     private static final Log LOG = LogFactory.getLog(ReadParquetRecordCursor.class);
+    private static final Runnable NOOP_LISTENER = () -> {
+    };
     private final LongList auxPtrs = new LongList();
     private final DirectIntList columns;
     private final LongList dataPtrs = new LongList();
     private final ParquetFileDecoder decoder;
+    private final ParquetFileDecoder extentsDecoder;
     private final FilesFacade ff;
     private final DirectLongList filterList;
     private final MemoryCARWImpl filterValues;
+    private final Path ioPath = new Path();
     private final boolean isBinaryAsString;
     // doesn't include unsupported columns
     private final RecordMetadata metadata;
     private final @Nullable ObjList<PushdownFilterCondition> pushdownFilterConditions;
     private final ParquetRecord record;
     private final RowGroupBuffers rowGroupBuffers;
-    private long addr = 0;
     private @Nullable CachedParquetFile cachedFile;
     private SqlExecutionCircuitBreaker circuitBreaker;
     private int currentRowInRowGroup;
-    private long fd = -1;
-    private long fileSize = 0;
     private long filterBufEnd;
+    private long gapBytes = DEFAULT_GAP_BYTES;
+    private @Nullable IoParquetFile ioFile;
     private boolean isFilterListPrepared;
     // true while inside skipRows(): defeats the post-skip clamp so the skip
     // loop's switchToNextRowGroup decodes full row groups -- the skip can land
@@ -113,6 +118,7 @@ public class ReadParquetRecordCursor implements NoRandomAccessRecordCursor {
     // rows at and after the landing position.
     private boolean isInSkipRows;
     private long maxRowsAfterSkip = RecordCursor.UNBOUNDED_ROW_COUNT;
+    private @Nullable IoParquetFile.SyncRowGroupExtents rowGroupExtents;
     private int rowGroupIndex;
     private long rowGroupRowCount;
     private long rowsProducedSinceSkip;
@@ -132,6 +138,7 @@ public class ReadParquetRecordCursor implements NoRandomAccessRecordCursor {
             this.ff = ff;
             this.metadata = metadata;
             this.decoder = new ParquetFileDecoder();
+            this.extentsDecoder = new ParquetFileDecoder();
             // keepClosed: defer the native allocation to the first reopen() in
             // of() so it lands under the per-query tracker bound there.
             this.rowGroupBuffers = new RowGroupBuffers(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
@@ -256,26 +263,15 @@ public class ReadParquetRecordCursor implements NoRandomAccessRecordCursor {
 
     @Override
     public void close() {
-        Misc.free(decoder);
-        Misc.free(rowGroupBuffers);
-        Misc.free(columns);
-        Misc.free(record);
-        Misc.free(filterList);
-        Misc.free(filterValues);
-        Throwable failure = null;
-        if (cachedFile != null) {
-            final CachedParquetFile file = cachedFile;
-            cachedFile = null;
-            failure = file.release(failure);
-        }
-        if (fd != -1) {
-            ff.close(fd);
-            fd = -1;
-        }
-        if (addr != 0) {
-            ff.munmap(addr, fileSize, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
-            addr = 0;
-        }
+        Throwable failure = closeOpenFile(null);
+        failure = Misc.freeBestEffort(failure, rowGroupBuffers);
+        failure = Misc.freeBestEffort(failure, rowGroupExtents);
+        rowGroupExtents = null;
+        failure = Misc.freeBestEffort(failure, columns);
+        failure = Misc.freeBestEffort(failure, record);
+        failure = Misc.freeBestEffort(failure, filterList);
+        failure = Misc.freeBestEffort(failure, filterValues);
+        failure = Misc.freeBestEffort(failure, ioPath);
         CairoException.rethrowCleanupFailure(failure);
     }
 
@@ -328,45 +324,47 @@ public class ReadParquetRecordCursor implements NoRandomAccessRecordCursor {
     public void of(LPSZ path, SqlExecutionContext executionContext) throws SqlException {
         this.circuitBreaker = executionContext.getCircuitBreaker();
         // Release any previous handle before reopening
-        Misc.free(decoder);
-        if (cachedFile != null) {
-            final CachedParquetFile prev = cachedFile;
-            cachedFile = null;
-            CairoException.rethrowCleanupFailure(prev.release(null));
-        }
-        if (fd != -1) {
-            ff.close(fd);
-            fd = -1;
-        }
-        if (addr != 0) {
-            ff.munmap(addr, fileSize, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
-            addr = 0;
-        }
+        CairoException.rethrowCleanupFailure(closeOpenFile(null));
         final CairoEngine engine = executionContext.getCairoEngine();
         final ParquetFooterCache footerCache = engine != null ? engine.getParquetFooterCache() : null;
-        if (footerCache != null) {
-            cachedFile = footerCache.acquire(ff, path, LOG);
-            decoder.of(cachedFile.getDecoder());
-        } else {
-            this.fd = TableUtils.openRO(ff, path, LOG);
-            this.fileSize = ff.length(fd);
-            this.addr = TableUtils.mapRO(ff, fd, fileSize, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
-            if (fileSize > 0) {
-                ff.madvise(addr, fileSize, Files.POSIX_MADV_RANDOM);
+        try {
+            final CachedParquetFile snapshot = ParquetFooterCache.openSmallSnapshot(footerCache, ff, path, LOG);
+            if (snapshot != null) {
+                cachedFile = snapshot;
+                decoder.of(cachedFile.getDecoder());
+            } else {
+                // File exceeds the bounded snapshot cap: stream one row group at a time via pread extents.
+                ioPath.of(path);
+                final IoParquetFile file = new IoParquetFile(ff, NOOP_LISTENER);
+                final boolean isOpened = file.open(ioPath, false, null, footerCache);
+                assert isOpened;
+                ioFile = file;
+                file.checkOpen();
+                decoder.of(file.getDecoder());
+                if (rowGroupExtents == null) {
+                    rowGroupExtents = new IoParquetFile.SyncRowGroupExtents();
+                }
+                rowGroupExtents.setMemoryTracker(executionContext.getMemoryTracker());
+                gapBytes = engine != null ? engine.getConfiguration().getBatchReadLateGapBytes() : DEFAULT_GAP_BYTES;
             }
-            decoder.of(addr, fileSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
-        }
-        rowGroupBuffers.setMemoryTracker(executionContext.getMemoryTracker());
-        rowGroupBuffers.reopen();
-        columns.reopen();
-        columns.clear();
-        int n = metadata.getColumnCount();
-        if (n > 0) {
-            columns.setCapacity(2L * n);
-            if (!canProjectMetadata(metadata, decoder, columns, null, isBinaryAsString)) {
-                // We need to recompile the factory as the Parquet metadata has changed.
-                throw TableReferenceOutOfDateException.of(path);
+            rowGroupBuffers.setMemoryTracker(executionContext.getMemoryTracker());
+            rowGroupBuffers.reopen();
+            columns.reopen();
+            columns.clear();
+            int n = metadata.getColumnCount();
+            if (n > 0) {
+                columns.setCapacity(2L * n);
+                if (!canProjectMetadata(metadata, decoder, columns, null, isBinaryAsString)) {
+                    // We need to recompile the factory as the Parquet metadata has changed.
+                    throw TableReferenceOutOfDateException.of(path);
+                }
             }
+        } catch (Throwable th) {
+            final Throwable cleanup = closeOpenFile(th);
+            if (cleanup == th) {
+                throw th;
+            }
+            CairoException.rethrowCleanupFailure(cleanup);
         }
         isFilterListPrepared = false;
         if (pushdownFilterConditions != null) {
@@ -418,7 +416,7 @@ public class ReadParquetRecordCursor implements NoRandomAccessRecordCursor {
                         // A tripped circuit breaker must keep its classification and message instead of
                         // being relabeled as a corrupt-file error. Key on isInterruption(), set by every
                         // breaker exception; isCancellation() alone would miss a timeout (see hasNext).
-                        if (ex.isInterruption()) {
+                        if (ex.isInterruption() || ex.isOutOfMemory()) {
                             throw ex;
                         }
                         // Preserve the underlying decode error instead of discarding it (see hasNext).
@@ -452,6 +450,38 @@ public class ReadParquetRecordCursor implements NoRandomAccessRecordCursor {
         currentRowInRowGroup = -1;
         maxRowsAfterSkip = RecordCursor.UNBOUNDED_ROW_COUNT;
         rowsProducedSinceSkip = 0;
+    }
+
+    private @Nullable Throwable closeOpenFile(@Nullable Throwable failure) {
+        failure = Misc.freeBestEffort(failure, extentsDecoder);
+        failure = Misc.freeBestEffort(failure, decoder);
+        if (rowGroupExtents != null) {
+            try {
+                rowGroupExtents.releaseMemory();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailure(failure, th);
+            }
+        }
+        if (cachedFile != null) {
+            final CachedParquetFile file = cachedFile;
+            cachedFile = null;
+            failure = file.release(failure);
+        }
+        if (ioFile != null) {
+            final IoParquetFile file = ioFile;
+            ioFile = null;
+            try {
+                file.release();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailure(failure, th);
+            }
+            try {
+                file.closePath();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailure(failure, th);
+            }
+        }
+        return failure;
     }
 
     private long getStrAddr(int col) {
@@ -491,7 +521,19 @@ public class ReadParquetRecordCursor implements NoRandomAccessRecordCursor {
                 }
                 decodeHi = (int) Math.min(rowGroupSize, remaining);
             }
-            rowGroupRowCount = decoder.decodeRowGroup(rowGroupBuffers, columns, rowGroupIndex, 0, decodeHi);
+            if (ioFile != null) {
+                if (columns.size() > 0) {
+                    assert rowGroupExtents != null;
+                    final long extentsAddr = rowGroupExtents.readRowGroup(ioFile, rowGroupIndex, columns, gapBytes);
+                    extentsDecoder.ofExtents(ioFile.getDecoder(), extentsAddr, ioFile.getOpenId());
+                    rowGroupRowCount = extentsDecoder.decodeRowGroup(rowGroupBuffers, columns, rowGroupIndex, 0, decodeHi);
+                } else {
+                    ioFile.verifyUnchanged();
+                    rowGroupRowCount = decodeHi;
+                }
+            } else {
+                rowGroupRowCount = decoder.decodeRowGroup(rowGroupBuffers, columns, rowGroupIndex, 0, decodeHi);
+            }
 
             for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
                 dataPtrs.add(rowGroupBuffers.getChunkDataPtr(i));

@@ -43,145 +43,88 @@ struct VarcharSliceGather {
 
 impl VarcharSliceGather {
     #[inline(always)]
-    fn gather_u8_unchecked(&mut self, indices: &[u8]) {
+    fn gather_unchecked<I: Copy + Into<u32>>(&mut self, indices: &[I]) {
         let dict_ptr = self.dict_aux_ptr;
         // SAFETY: `aux_dst` has reserved room for `self.written + indices.len()` entries.
         let mut dst = unsafe { self.aux_dst.add(self.written * AUX_ENTRY_SIZE) };
-        let len = indices.len();
-        let ptr = indices.as_ptr();
-        let mut i = 0usize;
-        while i + 4 <= len {
+        let (chunks, rem) = indices.as_chunks::<4>();
+        for chunk in chunks {
             // SAFETY: caller verified every index `< dict_len`; `dict_aux` holds `dict_len`
             // 16-byte entries; `aux_dst` and `dict_aux` do not overlap.
             unsafe {
-                let i0 = *ptr.add(i) as usize;
-                let i1 = *ptr.add(i + 1) as usize;
-                let i2 = *ptr.add(i + 2) as usize;
-                let i3 = *ptr.add(i + 3) as usize;
-                ptr::copy_nonoverlapping(dict_ptr.add(i0 * AUX_ENTRY_SIZE), dst, AUX_ENTRY_SIZE);
                 ptr::copy_nonoverlapping(
-                    dict_ptr.add(i1 * AUX_ENTRY_SIZE),
+                    dict_ptr.add(chunk[0].into() as usize * AUX_ENTRY_SIZE),
+                    dst,
+                    AUX_ENTRY_SIZE,
+                );
+                ptr::copy_nonoverlapping(
+                    dict_ptr.add(chunk[1].into() as usize * AUX_ENTRY_SIZE),
                     dst.add(AUX_ENTRY_SIZE),
                     AUX_ENTRY_SIZE,
                 );
                 ptr::copy_nonoverlapping(
-                    dict_ptr.add(i2 * AUX_ENTRY_SIZE),
+                    dict_ptr.add(chunk[2].into() as usize * AUX_ENTRY_SIZE),
                     dst.add(2 * AUX_ENTRY_SIZE),
                     AUX_ENTRY_SIZE,
                 );
                 ptr::copy_nonoverlapping(
-                    dict_ptr.add(i3 * AUX_ENTRY_SIZE),
+                    dict_ptr.add(chunk[3].into() as usize * AUX_ENTRY_SIZE),
                     dst.add(3 * AUX_ENTRY_SIZE),
                     AUX_ENTRY_SIZE,
                 );
                 dst = dst.add(4 * AUX_ENTRY_SIZE);
             }
-            i += 4;
         }
-        while i < len {
+        for &idx in rem {
             // SAFETY: as above.
             unsafe {
-                let idx = *ptr.add(i) as usize;
-                ptr::copy_nonoverlapping(dict_ptr.add(idx * AUX_ENTRY_SIZE), dst, AUX_ENTRY_SIZE);
+                ptr::copy_nonoverlapping(
+                    dict_ptr.add(idx.into() as usize * AUX_ENTRY_SIZE),
+                    dst,
+                    AUX_ENTRY_SIZE,
+                );
                 dst = dst.add(AUX_ENTRY_SIZE);
             }
-            i += 1;
         }
-        self.written += len;
+        self.written += indices.len();
     }
 
     #[inline(always)]
-    fn gather_u16_unchecked(&mut self, indices: &[u16]) {
+    fn gather_full_unchecked<I: Copy + Into<u32>, const N: usize>(&mut self, indices: &[I; N]) {
+        const {
+            assert!(N.is_multiple_of(4));
+        }
         let dict_ptr = self.dict_aux_ptr;
-        // SAFETY: `aux_dst` has reserved room for `self.written + indices.len()` entries.
+        // SAFETY: `aux_dst` has reserved room for `N` entries.
         let mut dst = unsafe { self.aux_dst.add(self.written * AUX_ENTRY_SIZE) };
-        let len = indices.len();
-        let ptr = indices.as_ptr();
-        let mut i = 0usize;
-        while i + 4 <= len {
-            // SAFETY: caller verified every index `< dict_len`; `dict_aux` and `aux_dst` are disjoint.
+        let (chunks, _) = indices.as_chunks::<4>();
+        for chunk in chunks {
+            // SAFETY: every index `< dict_len`; `dict_aux` and `aux_dst` do not overlap.
             unsafe {
-                let i0 = *ptr.add(i) as usize;
-                let i1 = *ptr.add(i + 1) as usize;
-                let i2 = *ptr.add(i + 2) as usize;
-                let i3 = *ptr.add(i + 3) as usize;
-                ptr::copy_nonoverlapping(dict_ptr.add(i0 * AUX_ENTRY_SIZE), dst, AUX_ENTRY_SIZE);
                 ptr::copy_nonoverlapping(
-                    dict_ptr.add(i1 * AUX_ENTRY_SIZE),
+                    dict_ptr.add(chunk[0].into() as usize * AUX_ENTRY_SIZE),
+                    dst,
+                    AUX_ENTRY_SIZE,
+                );
+                ptr::copy_nonoverlapping(
+                    dict_ptr.add(chunk[1].into() as usize * AUX_ENTRY_SIZE),
                     dst.add(AUX_ENTRY_SIZE),
                     AUX_ENTRY_SIZE,
                 );
                 ptr::copy_nonoverlapping(
-                    dict_ptr.add(i2 * AUX_ENTRY_SIZE),
+                    dict_ptr.add(chunk[2].into() as usize * AUX_ENTRY_SIZE),
                     dst.add(2 * AUX_ENTRY_SIZE),
                     AUX_ENTRY_SIZE,
                 );
                 ptr::copy_nonoverlapping(
-                    dict_ptr.add(i3 * AUX_ENTRY_SIZE),
+                    dict_ptr.add(chunk[3].into() as usize * AUX_ENTRY_SIZE),
                     dst.add(3 * AUX_ENTRY_SIZE),
                     AUX_ENTRY_SIZE,
                 );
                 dst = dst.add(4 * AUX_ENTRY_SIZE);
             }
-            i += 4;
         }
-        while i < len {
-            // SAFETY: as above.
-            unsafe {
-                let idx = *ptr.add(i) as usize;
-                ptr::copy_nonoverlapping(dict_ptr.add(idx * AUX_ENTRY_SIZE), dst, AUX_ENTRY_SIZE);
-                dst = dst.add(AUX_ENTRY_SIZE);
-            }
-            i += 1;
-        }
-        self.written += len;
-    }
-
-    #[inline(always)]
-    fn gather_u32_unchecked(&mut self, indices: &[u32]) {
-        let dict_ptr = self.dict_aux_ptr;
-        // SAFETY: `aux_dst` has reserved room for `self.written + indices.len()` entries.
-        let mut dst = unsafe { self.aux_dst.add(self.written * AUX_ENTRY_SIZE) };
-        let len = indices.len();
-        let ptr = indices.as_ptr();
-        let mut i = 0usize;
-        while i + 4 <= len {
-            // SAFETY: caller verified every index `< dict_len`; `dict_aux` and `aux_dst` are disjoint.
-            unsafe {
-                let i0 = *ptr.add(i) as usize;
-                let i1 = *ptr.add(i + 1) as usize;
-                let i2 = *ptr.add(i + 2) as usize;
-                let i3 = *ptr.add(i + 3) as usize;
-                ptr::copy_nonoverlapping(dict_ptr.add(i0 * AUX_ENTRY_SIZE), dst, AUX_ENTRY_SIZE);
-                ptr::copy_nonoverlapping(
-                    dict_ptr.add(i1 * AUX_ENTRY_SIZE),
-                    dst.add(AUX_ENTRY_SIZE),
-                    AUX_ENTRY_SIZE,
-                );
-                ptr::copy_nonoverlapping(
-                    dict_ptr.add(i2 * AUX_ENTRY_SIZE),
-                    dst.add(2 * AUX_ENTRY_SIZE),
-                    AUX_ENTRY_SIZE,
-                );
-                ptr::copy_nonoverlapping(
-                    dict_ptr.add(i3 * AUX_ENTRY_SIZE),
-                    dst.add(3 * AUX_ENTRY_SIZE),
-                    AUX_ENTRY_SIZE,
-                );
-                dst = dst.add(4 * AUX_ENTRY_SIZE);
-            }
-            i += 4;
-        }
-        while i < len {
-            // SAFETY: as above.
-            unsafe {
-                let idx = *ptr.add(i) as usize;
-                ptr::copy_nonoverlapping(dict_ptr.add(idx * AUX_ENTRY_SIZE), dst, AUX_ENTRY_SIZE);
-                dst = dst.add(AUX_ENTRY_SIZE);
-            }
-            i += 1;
-        }
-        self.written += len;
+        self.written += N;
     }
 }
 
@@ -195,37 +138,7 @@ impl PackConsumer for VarcharSliceGather {
         if CHECK_BOUNDS && max_idx >= self.dict_len {
             return Err(report_oob_u8(indices, self.dict_len));
         }
-        let dict_ptr = self.dict_aux_ptr;
-        // SAFETY: `aux_dst` has reserved room for `NARROW_STEP` entries.
-        let mut dst = unsafe { self.aux_dst.add(self.written * AUX_ENTRY_SIZE) };
-        let (chunks, _) = indices.as_chunks::<4>();
-        for chunk in chunks {
-            // SAFETY: every index `< dict_len`; `dict_aux` and `aux_dst` do not overlap.
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    dict_ptr.add(chunk[0] as usize * AUX_ENTRY_SIZE),
-                    dst,
-                    AUX_ENTRY_SIZE,
-                );
-                ptr::copy_nonoverlapping(
-                    dict_ptr.add(chunk[1] as usize * AUX_ENTRY_SIZE),
-                    dst.add(AUX_ENTRY_SIZE),
-                    AUX_ENTRY_SIZE,
-                );
-                ptr::copy_nonoverlapping(
-                    dict_ptr.add(chunk[2] as usize * AUX_ENTRY_SIZE),
-                    dst.add(2 * AUX_ENTRY_SIZE),
-                    AUX_ENTRY_SIZE,
-                );
-                ptr::copy_nonoverlapping(
-                    dict_ptr.add(chunk[3] as usize * AUX_ENTRY_SIZE),
-                    dst.add(3 * AUX_ENTRY_SIZE),
-                    AUX_ENTRY_SIZE,
-                );
-                dst = dst.add(4 * AUX_ENTRY_SIZE);
-            }
-        }
-        self.written += NARROW_STEP;
+        self.gather_full_unchecked(indices);
         Ok(())
     }
 
@@ -239,13 +152,13 @@ impl PackConsumer for VarcharSliceGather {
         if CHECK_BOUNDS && max_idx >= self.dict_len {
             return Err(report_oob_u8(&indices[..len], self.dict_len));
         }
-        self.gather_u8_unchecked(&indices[..len]);
+        self.gather_unchecked(&indices[..len]);
         Ok(())
     }
 
     #[inline(always)]
     fn consume_bytes_unchecked(&mut self, bytes: &[u8]) {
-        self.gather_u8_unchecked(bytes);
+        self.gather_unchecked(bytes);
     }
 
     #[inline(always)]
@@ -257,37 +170,7 @@ impl PackConsumer for VarcharSliceGather {
         if CHECK_BOUNDS && max_idx >= self.dict_len {
             return Err(report_oob_u16(indices, self.dict_len));
         }
-        let dict_ptr = self.dict_aux_ptr;
-        // SAFETY: `aux_dst` has reserved room for `WIDE_STEP` entries.
-        let mut dst = unsafe { self.aux_dst.add(self.written * AUX_ENTRY_SIZE) };
-        let (chunks, _) = indices.as_chunks::<4>();
-        for chunk in chunks {
-            // SAFETY: every index `< dict_len`; `dict_aux` and `aux_dst` do not overlap.
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    dict_ptr.add(chunk[0] as usize * AUX_ENTRY_SIZE),
-                    dst,
-                    AUX_ENTRY_SIZE,
-                );
-                ptr::copy_nonoverlapping(
-                    dict_ptr.add(chunk[1] as usize * AUX_ENTRY_SIZE),
-                    dst.add(AUX_ENTRY_SIZE),
-                    AUX_ENTRY_SIZE,
-                );
-                ptr::copy_nonoverlapping(
-                    dict_ptr.add(chunk[2] as usize * AUX_ENTRY_SIZE),
-                    dst.add(2 * AUX_ENTRY_SIZE),
-                    AUX_ENTRY_SIZE,
-                );
-                ptr::copy_nonoverlapping(
-                    dict_ptr.add(chunk[3] as usize * AUX_ENTRY_SIZE),
-                    dst.add(3 * AUX_ENTRY_SIZE),
-                    AUX_ENTRY_SIZE,
-                );
-                dst = dst.add(4 * AUX_ENTRY_SIZE);
-            }
-        }
-        self.written += WIDE_STEP;
+        self.gather_full_unchecked(indices);
         Ok(())
     }
 
@@ -301,7 +184,7 @@ impl PackConsumer for VarcharSliceGather {
         if CHECK_BOUNDS && max_idx >= self.dict_len {
             return Err(report_oob_u16(&indices[..len], self.dict_len));
         }
-        self.gather_u16_unchecked(&indices[..len]);
+        self.gather_unchecked(&indices[..len]);
         Ok(())
     }
 
@@ -314,37 +197,7 @@ impl PackConsumer for VarcharSliceGather {
         if CHECK_BOUNDS && max_idx >= self.dict_len {
             return Err(report_oob_u32(indices, self.dict_len));
         }
-        let dict_ptr = self.dict_aux_ptr;
-        // SAFETY: `aux_dst` has reserved room for `WIDE_STEP` entries.
-        let mut dst = unsafe { self.aux_dst.add(self.written * AUX_ENTRY_SIZE) };
-        let (chunks, _) = indices.as_chunks::<4>();
-        for chunk in chunks {
-            // SAFETY: every index `< dict_len`; `dict_aux` and `aux_dst` do not overlap.
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    dict_ptr.add(chunk[0] as usize * AUX_ENTRY_SIZE),
-                    dst,
-                    AUX_ENTRY_SIZE,
-                );
-                ptr::copy_nonoverlapping(
-                    dict_ptr.add(chunk[1] as usize * AUX_ENTRY_SIZE),
-                    dst.add(AUX_ENTRY_SIZE),
-                    AUX_ENTRY_SIZE,
-                );
-                ptr::copy_nonoverlapping(
-                    dict_ptr.add(chunk[2] as usize * AUX_ENTRY_SIZE),
-                    dst.add(2 * AUX_ENTRY_SIZE),
-                    AUX_ENTRY_SIZE,
-                );
-                ptr::copy_nonoverlapping(
-                    dict_ptr.add(chunk[3] as usize * AUX_ENTRY_SIZE),
-                    dst.add(3 * AUX_ENTRY_SIZE),
-                    AUX_ENTRY_SIZE,
-                );
-                dst = dst.add(4 * AUX_ENTRY_SIZE);
-            }
-        }
-        self.written += WIDE_STEP;
+        self.gather_full_unchecked(indices);
         Ok(())
     }
 
@@ -358,7 +211,7 @@ impl PackConsumer for VarcharSliceGather {
         if CHECK_BOUNDS && max_idx >= self.dict_len {
             return Err(report_oob_u32(&indices[..len], self.dict_len));
         }
-        self.gather_u32_unchecked(&indices[..len]);
+        self.gather_unchecked(&indices[..len]);
         Ok(())
     }
 }
@@ -426,7 +279,7 @@ impl RleBatchConsumer for VarcharSliceGather {
                 }
             }
         }
-        self.gather_u8_unchecked(indices);
+        self.gather_unchecked(indices);
         Ok(())
     }
 
@@ -439,7 +292,7 @@ impl RleBatchConsumer for VarcharSliceGather {
                 }
             }
         }
-        self.gather_u32_unchecked(indices);
+        self.gather_unchecked(indices);
         Ok(())
     }
 }

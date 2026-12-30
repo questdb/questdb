@@ -15,7 +15,8 @@ use parquet2::types::NativeType;
 
 use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet_write::encoders::helpers::{
-    page_chunk_views, rows_per_primitive_page, FlatValidity, PageRowWindow, PartitionChunkView,
+    hash_native_bloom, page_chunk_views, rows_per_primitive_page, FlatValidity, PageRowWindow,
+    PartitionChunkView,
 };
 use crate::parquet_write::encoders::numeric::{build_statistics, SimdEncodable, StatsUpdater};
 use crate::parquet_write::file::WriteOptions;
@@ -556,7 +557,7 @@ fn simd_multi_view_page<'a, T: SimdEncodable>(
                     statistics.update(value);
                 }
                 if let Some(ref mut h) = bloom_hashes {
-                    h.insert(hash_native(value));
+                    h.insert(hash_native_bloom(value));
                 }
                 buffer.extend_from_slice(value.to_bytes().as_ref());
             }
@@ -823,7 +824,7 @@ where
                     statistics.update(value);
                 }
                 if let Some(ref mut h) = bloom_hashes {
-                    h.insert(hash_native(value));
+                    h.insert(hash_native_bloom(value));
                 }
                 buffer.extend_from_slice(value.to_bytes().as_ref());
             }

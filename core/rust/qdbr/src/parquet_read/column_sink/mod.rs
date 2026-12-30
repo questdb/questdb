@@ -57,6 +57,18 @@ pub trait Pushable {
     const SPREADS: bool = false;
 
     fn reserve(&mut self, count: usize) -> ParquetResult<()>;
+
+    /// Makes room for `output_rows` output rows of which at most `value_rows` carry non-null
+    /// values drawn from `page_rows` remaining rows of the page. Defaults to [`Self::reserve`].
+    fn reserve_partial(
+        &mut self,
+        output_rows: usize,
+        value_rows: usize,
+        page_rows: usize,
+    ) -> ParquetResult<()> {
+        let _ = (value_rows, page_rows);
+        self.reserve(output_rows)
+    }
     fn push(&mut self) -> ParquetResult<()>;
     fn push_slice(&mut self, count: usize) -> ParquetResult<()>;
     fn push_null(&mut self) -> ParquetResult<()>;

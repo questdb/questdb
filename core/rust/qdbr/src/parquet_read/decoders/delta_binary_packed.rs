@@ -18,7 +18,7 @@ use crate::parquet_read::column_sink::{Pushable, SparseRows, Values};
 use crate::parquet_read::decode::make_room;
 use crate::parquet_read::decoders::simd_unpack::{LaneShuffle, NarrowPlan, WidePlan};
 use crate::parquet_read::decoders::spread::{can_spread, spread};
-use crate::parquet_read::decoders::unpack::{unpack32, unpack64};
+use crate::parquet_read::decoders::unpack::unpack64;
 use crate::parquet_read::decoders::{Converter, PrimitiveConverter};
 use crate::parquet_read::page::ValuePosition;
 use crate::parquet_read::ColumnChunkBuffers;
@@ -196,6 +196,14 @@ where
     }
 
     pub(crate) fn get_end_pointer(&self) -> ParquetResult<*const u8> {
+        self.get_end_pointer_inner(false)
+    }
+
+    pub(crate) fn get_end_pointer_validated(&self) -> ParquetResult<*const u8> {
+        self.get_end_pointer_inner(true)
+    }
+
+    fn get_end_pointer_inner(&self, validate_bitwidth: bool) -> ParquetResult<*const u8> {
         // No block was initialized (e.g. value_count <= 1 in DELTA_BINARY_PACKED header).
         if self.blocks_remaining == 0 && self.miniblock_index == 0 && self.miniblock_offset == 0 {
             return Ok(self.page_data.as_ptr());
@@ -248,6 +256,11 @@ where
         } else {
             miniblocks_per_block
         };
+        let max_bits = if TypeId::of::<U>() == TypeId::of::<i32>() {
+            33
+        } else {
+            size_of::<U>() * 8
+        };
         while miniblock_index < current_block_miniblocks {
             let bitwidth_idx = block_bitwidths_offset
                 .checked_add(miniblock_index)
@@ -255,6 +268,14 @@ where
             let num_bits = *page_data
                 .get(bitwidth_idx)
                 .ok_or_else(|| fmt_err!(Layout, "delta binary packed bit width out of bounds"))?;
+            if validate_bitwidth && num_bits as usize > max_bits {
+                return Err(fmt_err!(
+                    Layout,
+                    "delta binary packed bit width {} exceeds {}-bit target width",
+                    num_bits,
+                    max_bits
+                ));
+            }
             let miniblock_bytes =
                 miniblock_size
                     .checked_mul(num_bits as usize)
@@ -289,6 +310,14 @@ where
                 let num_bits = *page_data.get(i).ok_or_else(|| {
                     fmt_err!(Layout, "delta binary packed bit width out of bounds")
                 })?;
+                if validate_bitwidth && num_bits as usize > max_bits {
+                    return Err(fmt_err!(
+                        Layout,
+                        "delta binary packed bit width {} exceeds {}-bit target width",
+                        num_bits,
+                        max_bits
+                    ));
+                }
                 let miniblock_bytes =
                     miniblock_size
                         .checked_mul(num_bits as usize)
@@ -462,6 +491,13 @@ where
         Ok(end as usize - self.miniblocks.data.as_ptr() as usize)
     }
 
+    /// Where the encoded values of the page end, also validating every populated miniblock's
+    /// bit-width against `U`'s target width.
+    pub(crate) fn end_offset_validated(&self) -> ParquetResult<usize> {
+        let end = self.miniblocks.get_end_pointer_validated()?;
+        Ok(end as usize - self.miniblocks.data.as_ptr() as usize)
+    }
+
     /// Where the block of the last pack starts in the encoded values.
     pub(crate) fn block_offset(&self) -> usize {
         self.miniblocks.block_offset()
@@ -514,61 +550,6 @@ where
             packs -= passed;
         }
         Ok(())
-    }
-
-    /// Unpacks the next pack to `deltas`, each less the smallest delta of its block, which it
-    /// returns. Fails behind the last pack of the page.
-    #[inline]
-    pub fn next(&mut self, deltas: &mut [U; PACK]) -> ParquetResult<U> {
-        if self.pack_index == self.miniblocks.miniblock_size / PACK {
-            self.miniblock = self
-                .miniblocks
-                .next_miniblock()?
-                .ok_or_else(|| fmt_err!(Layout, "not enough values to iterate"))?;
-            self.pack_index = 0;
-        }
-        let num_bits = self.miniblock.num_bits as usize;
-        // Signed 32-bit physical deltas can require up to 33 bits (`max_delta - min_delta <= 2^33 - 2`)
-        // when values alternate near `i32::MIN`/`i32::MAX` (e.g. DuckDB PARQUET_VERSION v2); wrapping
-        // at 32 bits recovers the exact `i32` sequence. Unsigned `u32` (DELTA_LENGTH_BYTE_ARRAY) keeps
-        // a strict 32-bit cap.
-        let max_bits = if TypeId::of::<U>() == TypeId::of::<i32>() {
-            33
-        } else {
-            size_of::<U>() * 8
-        };
-        if num_bits > max_bits {
-            return Err(fmt_err!(
-                Layout,
-                "delta binary packed bit width {} exceeds {}-bit target width",
-                num_bits,
-                max_bits
-            ));
-        }
-        // no more bits than the target allows, and no more packs than the miniblock: no overflow
-        let pack_bytes = PACK / 8 * num_bits;
-        let start = self.pack_index * pack_bytes;
-        let data = self
-            .miniblock
-            .data
-            .get(start..start + pack_bytes)
-            .ok_or_else(|| fmt_err!(Layout, "delta binary packed pack exceeds miniblock size"))?;
-        self.pack_index += 1;
-        match size_of::<U>() {
-            4 if num_bits > 32 => {
-                let mut wide = [0u64; PACK];
-                unpack64(data, wide.as_mut_ptr(), num_bits);
-                let dst = deltas.as_mut_ptr().cast::<u32>();
-                for (i, &w) in wide.iter().enumerate() {
-                    // SAFETY: `size_of::<U>() == 4` and `i < PACK`.
-                    unsafe { dst.add(i).write(w as u32) };
-                }
-            }
-            4 => unpack32(data, deltas.as_mut_ptr().cast(), num_bits),
-            8 => unpack64(data, deltas.as_mut_ptr().cast(), num_bits),
-            _ => unreachable!("unsupported size"),
-        }
-        Ok(self.miniblocks.min_delta)
     }
 
     /// Borrows up to `max_packs` consecutive raw packs from the current (or next)
@@ -3230,6 +3211,10 @@ where
         converter: C,
         tier: Tier,
     ) -> ParquetResult<Self> {
+        assert!(
+            TypeId::of::<U>() == TypeId::of::<i32>() || TypeId::of::<U>() == TypeId::of::<i64>(),
+            "DeltaBinaryPackedDecoder supports only i32 and i64 physical types"
+        );
         let (miniblocks, first_value) = MiniblockIterator::try_new(data)?;
         let mut values = [U::default(); PACK];
         values[PACK - 1] = first_value;
@@ -3295,14 +3280,7 @@ where
             self.value_index = 0;
             return Ok(());
         }
-        let mut value = self.values[PACK - 1];
-        let min_delta = self.packs.next(&mut self.values)?;
-        for delta in &mut self.values {
-            value = value.wrapping_add(&min_delta.wrapping_add(delta));
-            *delta = value;
-        }
-        self.value_index = 0;
-        Ok(())
+        unreachable!("DeltaBinaryPackedDecoder supports only i32 and i64 physical types")
     }
 
     /// Reads `n_packs` full packs straight to the output, for which the output has room.
@@ -3441,13 +3419,7 @@ where
                 packs_left -= take_packs;
             }
         } else {
-            for _ in 0..packs_left {
-                let value = self.values[PACK - 1];
-                let min_delta = self.packs.next(&mut self.values)?;
-                self.values[PACK - 1] = self.values.iter().fold(value, |sum, delta| {
-                    sum.wrapping_add(&min_delta.wrapping_add(delta))
-                });
-            }
+            unreachable!("DeltaBinaryPackedDecoder supports only i32 and i64 physical types")
         }
         let rest = count % PACK;
         if rest > 0 {

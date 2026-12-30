@@ -711,3 +711,117 @@ fn a_range_of_row_groups_grows_once() -> ParquetResult<()> {
     }
     Ok(())
 }
+
+/// M3: A sparse filter over a multi-page STRING column must reserve data bytes proportionally
+/// to the kept rows rather than 2x the sum of all touched pages.
+#[test]
+fn filtered_string_reserves_proportionally_to_kept_rows() -> ParquetResult<()> {
+    let file = File::new(WriterVersion::PARQUET_1_0, Compression::LZ4_RAW);
+    let index = &file.offset_indexes[TEXT_PLAIN];
+    // Pick 1 row from every page (far fewer than ROWS total).
+    let filter: Vec<i64> = index
+        .pages
+        .iter()
+        .map(|p| (p.first_row_index + p.row_count / 2) as i64)
+        .collect();
+    let expected: Vec<_> = filter
+        .iter()
+        .map(|&r| value(TEXT_PLAIN, r as usize))
+        .collect();
+
+    let total_uncompressed_bytes: usize = index.pages.iter().map(|p| p.compressed_size).sum();
+    // Tight tracker limit: far below 2x the full chunk's UTF-8 bytes, yet plenty for the kept rows.
+    let tight_limit = (total_uncompressed_bytes / 2).max(16_384);
+
+    // 1. Direct-seek OffsetIndex filtered decode (FILL_NULLS = false).
+    {
+        let tas = TestAllocatorState::new().with_memory_tracker();
+        tas.set_tracker_limit(tight_limit);
+        let mut bufs = ColumnChunkBuffers::new(tas.allocator());
+        let mut ctx = DecodeContext::new(file.bytes.as_ptr(), file.bytes.len() as u64);
+        let decoded =
+            crate::parquet_read::decode_column::decode_column_chunk_filtered_with_options::<false>(
+                &mut ctx,
+                &mut bufs,
+                file.chunk(TEXT_PLAIN),
+                col_info(ColumnTypeTag::String),
+                &filter,
+                DecodeColumnOptions {
+                    row_lo: 0,
+                    row_hi: ROWS,
+                    column_name: "s",
+                    row_group_index: 0,
+                    reset_bufs: true,
+                    records_top_rows: false,
+                    window: None,
+                    offset_index: Some(index),
+                    page_index: None,
+                    col_index: TEXT_PLAIN,
+                    allow_borrowed_data: false,
+                    allow_borrowed_varchar: false,
+                    want_dict_codes: false,
+                    want_aux_only: false,
+                    defer_varchar_slice_fixup: false,
+                    is_returning_chunk_rows: false,
+                },
+            )?;
+        assert_eq!(decoded, filter.len());
+        assert_eq!(values(&bufs, ColumnTypeTag::String), expected);
+        assert!(
+            bufs.data_vec.capacity() < total_uncompressed_bytes,
+            "data_vec capacity {} should be proportional to kept rows, not full pages ({})",
+            bufs.data_vec.capacity(),
+            total_uncompressed_bytes
+        );
+    }
+
+    // 2. Windowed DecodeProgress filtered decode.
+    {
+        let tas = TestAllocatorState::new().with_memory_tracker();
+        tas.set_tracker_limit(tight_limit);
+        let mut bufs = ColumnChunkBuffers::new(tas.allocator());
+        let mut ctx = DecodeContext::new(file.bytes.as_ptr(), file.bytes.len() as u64);
+        let mut progress = DecodeProgress::default();
+        progress.begin(false);
+        let mut window_pages = WindowPages::default();
+        let decoded =
+            crate::parquet_read::decode_column::decode_column_chunk_filtered_with_options::<false>(
+                &mut ctx,
+                &mut bufs,
+                file.chunk(TEXT_PLAIN),
+                col_info(ColumnTypeTag::String),
+                &filter,
+                DecodeColumnOptions {
+                    row_lo: 0,
+                    row_hi: ROWS,
+                    column_name: "s",
+                    row_group_index: 0,
+                    reset_bufs: true,
+                    records_top_rows: false,
+                    window: Some(WindowDecode::of(
+                        &mut progress,
+                        TEXT_PLAIN as i32,
+                        &mut window_pages,
+                    )),
+                    offset_index: Some(index),
+                    page_index: None,
+                    col_index: TEXT_PLAIN,
+                    allow_borrowed_data: false,
+                    allow_borrowed_varchar: false,
+                    want_dict_codes: false,
+                    want_aux_only: false,
+                    defer_varchar_slice_fixup: false,
+                    is_returning_chunk_rows: false,
+                },
+            )?;
+        assert_eq!(decoded, filter.len());
+        assert_eq!(values(&bufs, ColumnTypeTag::String), expected);
+        assert!(
+            bufs.data_vec.capacity() < total_uncompressed_bytes,
+            "windowed data_vec capacity {} should be proportional to kept rows ({})",
+            bufs.data_vec.capacity(),
+            total_uncompressed_bytes
+        );
+    }
+    Ok(())
+}

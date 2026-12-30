@@ -430,6 +430,7 @@ mod tests {
                 header: &self.header,
                 descriptor: &self.descriptor,
                 position: None,
+                delta_resume: None,
             }
         }
     }

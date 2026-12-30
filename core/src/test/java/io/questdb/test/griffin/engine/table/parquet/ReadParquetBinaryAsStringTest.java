@@ -260,21 +260,23 @@ public class ReadParquetBinaryAsStringTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testReadParquetAdvisesRandomOnMmap() throws Exception {
-        final AtomicInteger randomAdviceCalls = new AtomicInteger();
+    public void testReadParquetAvoidsMmapForTruncationSafety() throws Exception {
+        // P0-16b: external read_parquet() reads strictly via pread (never mmap/madvise) so
+        // concurrent in-place truncation or overwrite of external files cannot raise SIGBUS.
+        final AtomicInteger mmapCalls = new AtomicInteger();
         final FilesFacade ff = new TestFilesFacadeImpl() {
             @Override
-            public void madvise(long address, long len, int advise) {
-                if (address != 0 && len > 0 && advise == Files.POSIX_MADV_RANDOM) {
-                    randomAdviceCalls.incrementAndGet();
+            public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+                if (memoryTag == io.questdb.std.MemoryTag.MMAP_PARQUET_PARTITION_DECODER) {
+                    mmapCalls.incrementAndGet();
                 }
-                super.madvise(address, len, advise);
+                return super.mmap(fd, len, offset, flags, memoryTag);
             }
         };
         assertMemoryLeak(ff, () -> {
             writeBinarySampleTable("madv_src");
             encodeParquet("madv_src", "madv_sample.parquet", 4);
-            randomAdviceCalls.set(0);
+            mmapCalls.set(0);
 
             final QueryEngine prev = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(queryEngine);
@@ -287,9 +289,10 @@ public class ReadParquetBinaryAsStringTest extends AbstractCairoTest {
                                 count
                                 8
                                 """);
-                Assert.assertTrue(
-                        "expected read_parquet mmap to advise POSIX_MADV_RANDOM",
-                        randomAdviceCalls.get() >= 1
+                Assert.assertEquals(
+                        "external read_parquet must not call mmap",
+                        0,
+                        mmapCalls.get()
                 );
             } finally {
                 sqlExecutionContext.setQueryEngine(prev);

@@ -1434,6 +1434,114 @@ pub struct ColumnPagePruneContext {
     pub column_index: ColumnIndex,
 }
 
+fn column_index_matches_offset(ctx: &ColumnPagePruneContext, rg_row_count: usize) -> bool {
+    let pages = &ctx.offset_index.pages;
+    let ci = &ctx.column_index;
+    pages.len() == ci.null_pages.len()
+        && pages.len() == ci.min_values.len()
+        && pages.len() == ci.max_values.len()
+        && ci
+            .null_counts
+            .as_ref()
+            .is_none_or(|nc| nc.len() == pages.len())
+        && ctx.offset_index.rg_row_count == rg_row_count
+}
+
+/// Evaluates `can_skip` against each page's stats in `ctx`, appending surviving coalesced
+/// `[first_row, row_end)` ranges to `col_ranges` and returning `(pruned_pages, total_pages)`.
+fn collect_surviving_column_pages(
+    ctx: &ColumnPagePruneContext,
+    qdb_column_type: i32,
+    col_ranges: &mut Vec<Range<usize>>,
+    mut can_skip: impl FnMut(&StatsInput<'_>) -> ParquetResult<bool>,
+) -> ParquetResult<(i64, i64)> {
+    col_ranges.clear();
+    let pages = &ctx.offset_index.pages;
+    let ci = &ctx.column_index;
+    let mut pruned_pages = 0i64;
+    for (p, page) in pages.iter().enumerate() {
+        let is_all_null_page = ci.null_pages[p];
+        let null_count = ci
+            .null_counts
+            .as_ref()
+            .and_then(|nc| nc.get(p).copied())
+            .filter(|&c| c >= 0);
+        let num_values = ctx.is_flat.then_some(page.row_count as i64);
+        let (min_bytes, max_bytes) = if is_all_null_page {
+            (None, None)
+        } else {
+            (
+                Some(ci.min_values[p].as_slice()),
+                Some(ci.max_values[p].as_slice()),
+            )
+        };
+        let stats = StatsInput {
+            physical_type: &ctx.physical_type,
+            qdb_column_type,
+            is_written_by_questdb: ctx.is_written_by_questdb,
+            is_unsigned_parquet_int: ctx.is_unsigned_parquet_int,
+            null_count,
+            num_values,
+            is_all_null_page,
+            min_bytes,
+            max_bytes,
+            bloom_bitset: &[],
+        };
+        if can_skip(&stats)? {
+            pruned_pages += 1;
+            continue;
+        }
+        let lo = page.first_row_index;
+        let hi = page.row_end();
+        if let Some(last) = col_ranges.last_mut() {
+            if last.end == lo {
+                last.end = hi;
+                continue;
+            }
+        }
+        col_ranges.push(lo..hi);
+    }
+    Ok((pruned_pages, pages.len() as i64))
+}
+
+/// Intersects `col_ranges` into `surviving`; returns `false` if the intersection is empty.
+fn intersect_surviving(
+    surviving: &mut Option<Vec<Range<usize>>>,
+    col_ranges: &[Range<usize>],
+    scratch: &mut Vec<Range<usize>>,
+    rg_row_count: usize,
+) -> bool {
+    if col_ranges.is_empty() {
+        return false;
+    }
+    if col_ranges.len() == 1 && col_ranges[0] == (0..rg_row_count) {
+        return true;
+    }
+    match surviving {
+        None => {
+            *surviving = Some(col_ranges.to_vec());
+            true
+        }
+        Some(current) => {
+            intersect_sorted_ranges(current, col_ranges, scratch);
+            if scratch.is_empty() {
+                return false;
+            }
+            std::mem::swap(current, scratch);
+            true
+        }
+    }
+}
+
+fn finalize_surviving(surviving: Option<Vec<Range<usize>>>, rg_row_count: usize) -> RowRangeResult {
+    match surviving {
+        None => RowRangeResult::All,
+        Some(ranges) if ranges.is_empty() => RowRangeResult::Empty,
+        Some(ranges) if ranges.len() == 1 && ranges[0] == (0..rg_row_count) => RowRangeResult::All,
+        Some(ranges) => RowRangeResult::Ranges(ranges),
+    }
+}
+
 /// Evaluates all conjunctive `filters` against page-level `ColumnIndex` + `OffsetIndex`
 /// metadata and intersects surviving `[first_row[p], first_row[p+1])` intervals in O(P_total).
 pub fn prune_row_group_pages(
@@ -1454,105 +1562,31 @@ pub fn prune_row_group_pages(
     let mut scratch: Vec<Range<usize>> = Vec::new();
 
     for packed_filter in filters {
-        let count = packed_filter.count();
-        if count > 0 && packed_filter.ptr == 0 {
+        if packed_filter.count() > 0 && packed_filter.ptr == 0 {
             return Err(fmt_err!(
                 InvalidLayout,
                 "invalid filter payload: null pointer with non-zero count, column index: {}",
                 packed_filter.column_index()
             ));
         }
-
-        let col_idx = packed_filter.column_index() as usize;
-        let Some(ctx) = lookup(col_idx) else {
+        let Some(ctx) = lookup(packed_filter.column_index() as usize) else {
             continue;
         };
-        let pages = &ctx.offset_index.pages;
-        let ci = &ctx.column_index;
-        if pages.len() != ci.null_pages.len()
-            || pages.len() != ci.min_values.len()
-            || pages.len() != ci.max_values.len()
-            || ci
-                .null_counts
-                .as_ref()
-                .is_some_and(|nc| nc.len() != pages.len())
-            || ctx.offset_index.rg_row_count != rg_row_count
-        {
+        if !column_index_matches_offset(&ctx, rg_row_count) {
             continue;
         }
-
-        col_ranges.clear();
-        let qdb_column_type = packed_filter.qdb_column_type();
-        for (p, page) in pages.iter().enumerate() {
-            let is_all_null_page = ci.null_pages[p];
-            let null_count = ci
-                .null_counts
-                .as_ref()
-                .and_then(|nc| nc.get(p).copied())
-                .filter(|&c| c >= 0);
-            let num_values = ctx.is_flat.then_some(page.row_count as i64);
-            let (min_bytes, max_bytes) = if is_all_null_page {
-                (None, None)
-            } else {
-                (
-                    Some(ci.min_values[p].as_slice()),
-                    Some(ci.max_values[p].as_slice()),
-                )
-            };
-            let stats = StatsInput {
-                physical_type: &ctx.physical_type,
-                qdb_column_type,
-                is_written_by_questdb: ctx.is_written_by_questdb,
-                is_unsigned_parquet_int: ctx.is_unsigned_parquet_int,
-                null_count,
-                num_values,
-                is_all_null_page,
-                min_bytes,
-                max_bytes,
-                bloom_bitset: &[],
-            };
-            if !can_skip_by_stats(packed_filter, filter_buf_end, &stats)? {
-                let lo = page.first_row_index;
-                let hi = page.row_end();
-                if let Some(last) = col_ranges.last_mut() {
-                    if last.end == lo {
-                        last.end = hi;
-                        continue;
-                    }
-                }
-                col_ranges.push(lo..hi);
-            }
-        }
-
-        if col_ranges.is_empty() {
+        collect_surviving_column_pages(
+            &ctx,
+            packed_filter.qdb_column_type(),
+            &mut col_ranges,
+            |stats| can_skip_by_stats(packed_filter, filter_buf_end, stats),
+        )?;
+        if !intersect_surviving(&mut surviving, &col_ranges, &mut scratch, rg_row_count) {
             return Ok(RowRangeResult::Empty);
         }
-        if col_ranges.len() == 1 && col_ranges[0] == (0..rg_row_count) {
-            continue;
-        }
-
-        match surviving {
-            None => {
-                surviving = Some(col_ranges.clone());
-            }
-            Some(ref mut current) => {
-                intersect_sorted_ranges(current, &col_ranges, &mut scratch);
-                if scratch.is_empty() {
-                    return Ok(RowRangeResult::Empty);
-                }
-                std::mem::swap(current, &mut scratch);
-            }
-        }
     }
 
-    match surviving {
-        None => Ok(RowRangeResult::All),
-        Some(ranges) if ranges.is_empty() => Ok(RowRangeResult::Empty),
-        Some(ranges) if ranges.len() == 1 && ranges[0] == (0..rg_row_count) => {
-            Ok(RowRangeResult::All)
-        }
-        Some(ranges) => Ok(RowRangeResult::Ranges(ranges)),
-    }
+    Ok(finalize_surviving(surviving, rg_row_count))
 }
 
 /// Evaluates static `filters` together with dynamic single-key `rf_filters` against page-level
@@ -1601,104 +1635,26 @@ pub fn prune_row_group_pages_with_rf(
         {
             continue;
         }
-        let col_idx = rf_desc.parquet_col_idx as usize;
-        let Some(ctx) = lookup(col_idx) else {
+        let Some(ctx) = lookup(rf_desc.parquet_col_idx as usize) else {
             continue;
         };
-        let pages = &ctx.offset_index.pages;
-        let ci = &ctx.column_index;
-        if pages.len() != ci.null_pages.len()
-            || pages.len() != ci.min_values.len()
-            || pages.len() != ci.max_values.len()
-            || ci
-                .null_counts
-                .as_ref()
-                .is_some_and(|nc| nc.len() != pages.len())
-            || ctx.offset_index.rg_row_count != rg_row_count
-        {
+        if !column_index_matches_offset(&ctx, rg_row_count) {
             continue;
         }
-
-        col_ranges.clear();
-        let total_pages = pages.len() as i64;
-        let mut pruned_pages = 0i64;
-        for (p, page) in pages.iter().enumerate() {
-            let is_all_null_page = ci.null_pages[p];
-            let null_count = ci
-                .null_counts
-                .as_ref()
-                .and_then(|nc| nc.get(p).copied())
-                .filter(|&c| c >= 0);
-            let num_values = ctx.is_flat.then_some(page.row_count as i64);
-            let (min_bytes, max_bytes) = if is_all_null_page {
-                (None, None)
-            } else {
-                (
-                    Some(ci.min_values[p].as_slice()),
-                    Some(ci.max_values[p].as_slice()),
-                )
-            };
-            let stats = StatsInput {
-                physical_type: &ctx.physical_type,
-                qdb_column_type: rf_desc.qdb_col_type,
-                is_written_by_questdb: ctx.is_written_by_questdb,
-                is_unsigned_parquet_int: ctx.is_unsigned_parquet_int,
-                null_count,
-                num_values,
-                is_all_null_page,
-                min_bytes,
-                max_bytes,
-                bloom_bitset: &[],
-            };
-            if can_skip_stats_by_rf(rf, &stats) {
-                pruned_pages += 1;
-                continue;
-            }
-            let lo = page.first_row_index;
-            let hi = page.row_end();
-            if let Some(last) = col_ranges.last_mut() {
-                if last.end == lo {
-                    last.end = hi;
-                    continue;
-                }
-            }
-            col_ranges.push(lo..hi);
-        }
-
+        let (pruned_pages, total_pages) =
+            collect_surviving_column_pages(&ctx, rf_desc.qdb_col_type, &mut col_ranges, |stats| {
+                Ok(can_skip_stats_by_rf(rf, stats))
+            })?;
         if let Some(slot) = out_rf_page_stats.get_mut(2 * rf_idx..2 * rf_idx + 2) {
             slot[0] = pruned_pages;
             slot[1] = total_pages;
         }
-
-        if col_ranges.is_empty() {
+        if !intersect_surviving(&mut surviving, &col_ranges, &mut scratch, rg_row_count) {
             return Ok(RowRangeResult::Empty);
         }
-        if col_ranges.len() == 1 && col_ranges[0] == (0..rg_row_count) {
-            continue;
-        }
-
-        match surviving {
-            None => {
-                surviving = Some(col_ranges.clone());
-            }
-            Some(ref mut current) => {
-                intersect_sorted_ranges(current, &col_ranges, &mut scratch);
-                if scratch.is_empty() {
-                    return Ok(RowRangeResult::Empty);
-                }
-                std::mem::swap(current, &mut scratch);
-            }
-        }
     }
 
-    match surviving {
-        None => Ok(RowRangeResult::All),
-        Some(ranges) if ranges.is_empty() => Ok(RowRangeResult::Empty),
-        Some(ranges) if ranges.len() == 1 && ranges[0] == (0..rg_row_count) => {
-            Ok(RowRangeResult::All)
-        }
-        Some(ranges) => Ok(RowRangeResult::Ranges(ranges)),
-    }
+    Ok(finalize_surviving(surviving, rg_row_count))
 }
 
 #[inline]

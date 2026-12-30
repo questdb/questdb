@@ -25,7 +25,11 @@
 package io.questdb.cairo.read;
 
 import io.questdb.cairo.CairoException;
+import io.questdb.griffin.engine.functions.table.ParquetFooterCache;
+import io.questdb.griffin.engine.functions.table.ParquetFooterCache.CachedParquetFile;
 import io.questdb.griffin.engine.table.parquet.ParquetFileDecoder;
+import io.questdb.log.Log;
+import io.questdb.log.LogFactory;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.Files;
@@ -33,8 +37,10 @@ import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
+import io.questdb.std.Os;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
+import io.questdb.std.Vect;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import org.jetbrains.annotations.Nullable;
@@ -50,9 +56,10 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class IoParquetFile implements ChunkSource {
     // 64 KiB covers almost all Parquet footers in a single aligned pread.
     private static final long INITIAL_TAIL_READ_BYTES = 64L << 10;
+    private static final Log LOG = LogFactory.getLog(IoParquetFile.class);
     // Upper bound on Parquet Thrift footer size to reject hostile/corrupt lengths before malloc.
     private static final long MAX_THRIFT_FOOTER_BYTES = 128L << 20;
-    private static final long MIN_PARQUET_FILE_SIZE = 12;
+    public static final long MIN_PARQUET_FILE_SIZE = 12;
     private static final int PARQUET_MAGIC_LE = 'P' | ('A' << 8) | ('R' << 16) | ('1' << 24);
     private static final int PARQUET_TRAILER_LEN = 8;
     private static final AtomicLong NEXT_OPEN_ID = new AtomicLong();
@@ -60,8 +67,12 @@ public final class IoParquetFile implements ChunkSource {
     private final ParquetFileDecoder decoder = new ParquetFileDecoder();
     private final FilesFacade ff;
     private final Runnable listener;
+    private final long[] openIdentity = new long[ParquetFooterCache.FILE_IDENTITY_LONGS];
     private final Open openTask = new Open();
     private final Path path = new Path();
+    private final Object statLock = new Object();
+    private final long[] verifyIdentity = new long[ParquetFooterCache.FILE_IDENTITY_LONGS];
+    private @Nullable CachedParquetFile cachedFooter;
     private long cachedTailAddr;
     private long cachedTailLen;
     private long cachedTailOffset;
@@ -70,8 +81,10 @@ public final class IoParquetFile implements ChunkSource {
     private @Nullable Throwable failure;
     private long fd = -1;
     private long fileSize;
+    private @Nullable ParquetFooterCache footerCache;
     private long footerNeededBytes;
     private long footerReadBytes;
+    private boolean hasOpenIdentity;
     private boolean isClosing;
     private boolean isDirect;
     private boolean isHandedOff;
@@ -79,6 +92,7 @@ public final class IoParquetFile implements ChunkSource {
     private @Nullable FileReadQueue openQueue;
     private int readReferences;
     private int references;
+    private long statBuf;
 
     public IoParquetFile(FilesFacade ff, Runnable listener) {
         this.ff = ff;
@@ -113,6 +127,54 @@ public final class IoParquetFile implements ChunkSource {
                 } else {
                     throw closeErr;
                 }
+            }
+        }
+    }
+
+    /**
+     * Checks that {@code fd} still has the same size and modification time as when the scan opened it,
+     * failing cleanly if the external file was truncated or overwritten in-place while being read.
+     */
+    public void verifyUnchanged() {
+        final long currentFd = fd;
+        if (currentFd < 0) {
+            return;
+        }
+        if (hasOpenIdentity && !Os.isWindows()) {
+            synchronized (statLock) {
+                if (fd < 0) {
+                    return;
+                }
+                if (statBuf == 0) {
+                    statBuf = Unsafe.malloc(ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_TABLE_READER);
+                }
+                if (ParquetFooterCache.fstatFileIdentity(Files.toOsFd(currentFd), statBuf) != 0) {
+                    throw CairoException.nonCritical()
+                            .put("parquet file changed while it was read [path=").put(path).put(']');
+                }
+                for (int i = 0; i < ParquetFooterCache.FILE_IDENTITY_LONGS; i++) {
+                    verifyIdentity[i] = Unsafe.getLong(statBuf + (long) i * Long.BYTES);
+                }
+                if (!ParquetFooterCache.sameFileContent(openIdentity, verifyIdentity)) {
+                    if (verifyIdentity[2] != fileSize) {
+                        throw CairoException.nonCritical()
+                                .put("parquet file changed while it was read [path=").put(path)
+                                .put(", expectedSize=").put(fileSize)
+                                .put(", actualSize=").put(verifyIdentity[2])
+                                .put(']');
+                    }
+                    throw CairoException.nonCritical()
+                            .put("parquet file changed while it was read [path=").put(path).put(']');
+                }
+            }
+        } else {
+            final long currentSize = ff.length(currentFd);
+            if (currentSize != fileSize) {
+                throw CairoException.nonCritical()
+                        .put("parquet file changed while it was read [path=").put(path)
+                        .put(", expectedSize=").put(fileSize)
+                        .put(", actualSize=").put(currentSize)
+                        .put(']');
             }
         }
     }
@@ -217,15 +279,32 @@ public final class IoParquetFile implements ChunkSource {
      * instance.
      */
     public synchronized boolean open(Path filePath, boolean isDirect, @Nullable FileReadQueue queue) {
+        return open(filePath, isDirect, queue, null);
+    }
+
+    /**
+     * Starts opening {@code filePath} and reading (or reusing via {@code footerCache}) its footer on
+     * {@code queue} (or inline when {@code queue} is null), taking the initial reference. Returns
+     * {@code false} if a prior release handed an in-flight open off to the pool, in which case the
+     * caller allocates a fresh instance.
+     */
+    public synchronized boolean open(
+            Path filePath,
+            boolean isDirect,
+            @Nullable FileReadQueue queue,
+            @Nullable ParquetFooterCache footerCache
+    ) {
         if (isHandedOff || openQueue != null || references > 0) {
             return false;
         }
         this.path.of(filePath);
         this.isDirect = isDirect;
+        this.footerCache = footerCache;
         this.failure = null;
         this.fileSize = 0;
         this.footerReadBytes = 0;
         this.footerNeededBytes = 0;
+        this.hasOpenIdentity = false;
         this.references = 1;
         if (queue == null) {
             openTask.execute();
@@ -302,7 +381,7 @@ public final class IoParquetFile implements ChunkSource {
         return (value + alignment - 1) & -alignment;
     }
 
-    private static long checkFileSize(FilesFacade ff, long fd, LPSZ filePath) {
+    public static long checkFileSize(FilesFacade ff, long fd, LPSZ filePath) {
         final long size = ff.length(fd);
         if (size < 0) {
             throw CairoException.critical(ff.errno())
@@ -315,16 +394,26 @@ public final class IoParquetFile implements ChunkSource {
         return size;
     }
 
-    private static long openFd(FilesFacade ff, LPSZ filePath, boolean isDirect) {
+    public static long openFd(FilesFacade ff, LPSZ filePath, boolean isDirect) {
         final long fd = isDirect ? ff.openRODirect(filePath) : ff.openRONoCache(filePath);
         if (fd < 0) {
-            throw CairoException.critical(ff.errno())
-                    .put("could not open parquet file [path=").put(filePath).put(']');
+            final int errno = ff.errno();
+            if (Files.isErrnoFileCannotRead(errno)) {
+                throw CairoException.critical(errno).put("could not open, file does not exist: ").put(filePath).put(']');
+            }
+            throw CairoException.critical(errno).put("could not open read-only [file=").put(filePath).put(']');
         }
         return fd;
     }
 
-    private static void readFooterFromFd(
+    /**
+     * Reads only the Parquet Thrift footer from an open descriptor via aligned {@code pread} calls
+     * (never calling {@code mmap}) and parses it into {@code target}. When {@code outTailMeta} (length 5:
+     * {@code [raw, rawSize, addr, offset, len]}) is non-null and the file carries a Page Index or Bloom
+     * Filters, retains ownership of the aligned tail buffer in {@code outTailMeta} so callers avoid
+     * redundant tail reads.
+     */
+    public static void readFooterFromFd(
             FilesFacade ff,
             long fd,
             long fileSize,
@@ -332,8 +421,15 @@ public final class IoParquetFile implements ChunkSource {
             LPSZ filePath,
             ParquetFileDecoder target,
             @Nullable long[] outStats,
-            @Nullable IoParquetFile cacheHost
+            @Nullable long[] outTailMeta
     ) {
+        if (outTailMeta != null) {
+            outTailMeta[0] = 0;
+            outTailMeta[1] = 0;
+            outTailMeta[2] = 0;
+            outTailMeta[3] = 0;
+            outTailMeta[4] = 0;
+        }
         final long alignment = isDirect ? Files.DIRECT_IO_ALIGNMENT : Long.BYTES;
         final long slack = alignment > 1 ? alignment : 0;
         final long wantLo = Math.max(0L, fileSize - INITIAL_TAIL_READ_BYTES);
@@ -387,13 +483,12 @@ public final class IoParquetFile implements ChunkSource {
                 );
                 // Retain the already-read aligned tail buffer when the file carries a Page Index or
                 // Bloom Filters and bytes preceding the footer are already present, avoiding extra preads.
-                if (cacheHost != null && alignedLo < footerOffset && (target.hasPageIndex() || target.hasBloomFilters())) {
-                    cacheHost.freeCachedTail();
-                    cacheHost.cachedTailRaw = raw;
-                    cacheHost.cachedTailRawSize = rawSize;
-                    cacheHost.cachedTailAddr = bufAddr;
-                    cacheHost.cachedTailOffset = alignedLo;
-                    cacheHost.cachedTailLen = Math.min(bytesRead, fileSize - alignedLo);
+                if (outTailMeta != null && alignedLo < footerOffset && (target.hasPageIndex() || target.hasBloomFilters())) {
+                    outTailMeta[0] = raw;
+                    outTailMeta[1] = rawSize;
+                    outTailMeta[2] = bufAddr;
+                    outTailMeta[3] = alignedLo;
+                    outTailMeta[4] = Math.min(bytesRead, fileSize - alignedLo);
                     raw = 0;
                     rawSize = 0;
                 }
@@ -446,11 +541,19 @@ public final class IoParquetFile implements ChunkSource {
     private @Nullable Throwable closeResources() {
         freeCachedTail();
         Throwable err = Misc.freeBestEffort(null, decoder);
+        final CachedParquetFile releasedFooter = cachedFooter;
+        cachedFooter = null;
+        if (releasedFooter != null) {
+            err = releasedFooter.release(err);
+        }
         final long closed = fd;
         fd = -1;
         fileSize = 0;
         openId = 0;
+        footerCache = null;
+        hasOpenIdentity = false;
         failure = null;
+        freeStatBuf();
         if (closed != -1 && !ff.close(closed)) {
             err = Misc.foldCleanupFailure(
                     err,
@@ -464,6 +567,32 @@ public final class IoParquetFile implements ChunkSource {
         return err;
     }
 
+    private boolean fstatIdentity(long targetFd, long[] out) {
+        if (Os.isWindows()) {
+            return false;
+        }
+        synchronized (statLock) {
+            if (statBuf == 0) {
+                statBuf = Unsafe.malloc(ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_TABLE_READER);
+            }
+            if (ParquetFooterCache.fstatFileIdentity(Files.toOsFd(targetFd), statBuf) != 0) {
+                return false;
+            }
+            for (int i = 0; i < ParquetFooterCache.FILE_IDENTITY_LONGS; i++) {
+                out[i] = Unsafe.getLong(statBuf + (long) i * Long.BYTES);
+            }
+            return true;
+        }
+    }
+
+    private void freeStatBuf() {
+        synchronized (statLock) {
+            if (statBuf != 0) {
+                statBuf = Unsafe.free(statBuf, ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_TABLE_READER);
+            }
+        }
+    }
+
     private void freeCachedTail() {
         if (cachedTailRaw != 0) {
             cachedTailRaw = Unsafe.free(cachedTailRaw, cachedTailRawSize, MemoryTag.NATIVE_TABLE_READER);
@@ -474,10 +603,19 @@ public final class IoParquetFile implements ChunkSource {
         }
     }
 
+    public boolean hasCachedTail() {
+        return cachedTailAddr != 0 || (cachedFooter != null && cachedFooter.getCachedTailAddr() != 0);
+    }
+
     public boolean tryCachedTailCoverage(DirectLongList ranges, int rangeCount, DirectLongList outBufMeta) {
-        final long tailAddr = cachedTailAddr;
-        final long tailOff = cachedTailOffset;
-        final long tailLen = cachedTailLen;
+        long tailAddr = cachedTailAddr;
+        long tailOff = cachedTailOffset;
+        long tailLen = cachedTailLen;
+        if (tailAddr == 0 && cachedFooter != null) {
+            tailAddr = cachedFooter.getCachedTailAddr();
+            tailOff = cachedFooter.getCachedTailOffset();
+            tailLen = cachedFooter.getCachedTailLen();
+        }
         if (tailAddr == 0 || tailLen <= 0 || rangeCount <= 0) {
             return false;
         }
@@ -494,6 +632,51 @@ public final class IoParquetFile implements ChunkSource {
         outBufMeta.add(tailAddr);
         outBufMeta.add(tailLen);
         return true;
+    }
+
+    /**
+     * Synchronous fast path for {@code IoParquetScan}: when all planned page-index ranges are already
+     * loaded or covered by the cached tail buffer, loads offset indexes and populates {@code outBufMeta}
+     * in memory without submitting an async {@link PageIndexTask}. Returns {@code -1} when disk I/O is
+     * required, {@code 0} when satisfied with no prune buffers retained, or {@code 1} when
+     * {@code outBufMeta} holds the tail buffer for immediate in-memory page pruning.
+     */
+    public int tryLoadRgIndexBuffersSync(
+            int rowGroup,
+            @Nullable DirectLongList filterStubs,
+            @Nullable DirectIntList offsetCols,
+            long gapBytes,
+            boolean isKeepingBuffersForPrune,
+            DirectLongList tmpPlannedRanges,
+            DirectLongList outBufMeta
+    ) {
+        outBufMeta.clear();
+        if (fd < 0 || !decoder.hasPageIndex()) {
+            return -1;
+        }
+        final DirectLongList activeFilters = filterStubs != null && filterStubs.size() > 0 ? filterStubs : null;
+        final int plannedCount = decoder.planRgIndexRanges(
+                rowGroup,
+                activeFilters,
+                offsetCols,
+                fileSize,
+                gapBytes,
+                tmpPlannedRanges
+        );
+        if (plannedCount == 0) {
+            return 0;
+        }
+        if (!tryCachedTailCoverage(tmpPlannedRanges, plannedCount, outBufMeta)) {
+            return -1;
+        }
+        if (offsetCols != null && offsetCols.size() > 0) {
+            decoder.loadRgOffsetIndexes(rowGroup, fileSize, outBufMeta, 1, offsetCols);
+        }
+        if (isKeepingBuffersForPrune && activeFilters != null) {
+            return 1;
+        }
+        outBufMeta.clear();
+        return 0;
     }
 
     int loadRgBloomBuffers(
@@ -541,13 +724,26 @@ public final class IoParquetFile implements ChunkSource {
         if (plannedCount == 0) {
             return 0;
         }
-        synchronized (task.memLock) {
-            if (task.isUntracked) {
+        final boolean isCoveredByTail;
+        try {
+            synchronized (task.memLock) {
+                if (task.isUntracked) {
+                    return 0;
+                }
+                isCoveredByTail = tryCachedTailCoverage(tmpPlannedRanges, plannedCount, outBufMeta);
+            }
+        } catch (CairoException e) {
+            if (e.isOutOfMemory()) {
+                task.markOom();
+                synchronized (task.memLock) {
+                    outBufMeta.clear();
+                }
                 return 0;
             }
-            if (tryCachedTailCoverage(tmpPlannedRanges, plannedCount, outBufMeta)) {
-                return 1;
-            }
+            throw e;
+        }
+        if (isCoveredByTail) {
+            return 1;
         }
         final long alignment = getReadAlignment();
         tmpPlannedRangesView.of(tmpPlannedRanges, plannedCount);
@@ -672,51 +868,35 @@ public final class IoParquetFile implements ChunkSource {
         }
         // Fast path: serve all planned index ranges directly from the cached tail buffer with
         // zero additional syscalls and zero allocations.
-        final long tailAddr = cachedTailAddr;
-        final long tailOff = cachedTailOffset;
-        final long tailLen = cachedTailLen;
-        if (tailAddr != 0 && tailLen > 0) {
-            final long tailHi = tailOff + tailLen;
-            boolean allCovered = true;
-            for (int i = 0; i < plannedCount; i++) {
-                final long lo = tmpPlannedRanges.get(2L * i);
-                final long hi = tmpPlannedRanges.get(2L * i + 1);
-                if (lo < tailOff || hi > tailHi) {
-                    allCovered = false;
-                    break;
+        final boolean isCoveredByTail;
+        try {
+            synchronized (task.memLock) {
+                if (task.isUntracked) {
+                    return 0;
                 }
+                isCoveredByTail = tryCachedTailCoverage(tmpPlannedRanges, plannedCount, outBufMeta);
             }
-            if (allCovered) {
-                try {
-                    synchronized (task.memLock) {
-                        if (task.isUntracked) {
-                            return 0;
-                        }
-                        outBufMeta.add(tailOff);
-                        outBufMeta.add(tailAddr);
-                        outBufMeta.add(tailLen);
-                    }
-                } catch (CairoException e) {
-                    if (e.isOutOfMemory()) {
-                        task.markOom();
-                        synchronized (task.memLock) {
-                            outBufMeta.clear();
-                        }
-                        return 0;
-                    }
-                    throw e;
-                }
-                if (offsetCols != null && offsetCols.size() > 0) {
-                    decoder.loadRgOffsetIndexes(rowGroup, fileSize, outBufMeta, 1, offsetCols);
-                }
-                if (keepBuffersForPrune && activeFilters != null) {
-                    return 1;
-                }
+        } catch (CairoException e) {
+            if (e.isOutOfMemory()) {
+                task.markOom();
                 synchronized (task.memLock) {
                     outBufMeta.clear();
                 }
                 return 0;
             }
+            throw e;
+        }
+        if (isCoveredByTail) {
+            if (offsetCols != null && offsetCols.size() > 0) {
+                decoder.loadRgOffsetIndexes(rowGroup, fileSize, outBufMeta, 1, offsetCols);
+            }
+            if (keepBuffersForPrune && activeFilters != null) {
+                return 1;
+            }
+            synchronized (task.memLock) {
+                outBufMeta.clear();
+            }
+            return 0;
         }
 
         final long alignment = getReadAlignment();
@@ -803,6 +983,7 @@ public final class IoParquetFile implements ChunkSource {
 
     private final class Open extends FileTask {
         private final long[] stats = new long[2];
+        private final long[] tailMeta = new long[5];
 
         @Override
         protected void complete() {
@@ -837,12 +1018,59 @@ public final class IoParquetFile implements ChunkSource {
                 return;
             }
             long openedFd = -1;
+            CachedParquetFile acquiredFooter = null;
             try {
                 openedFd = openFd(ff, path.$(), isDirect);
-                final long size = checkFileSize(ff, openedFd, path.$());
+                boolean hasId = fstatIdentity(openedFd, openIdentity);
+                final long size;
+                if (hasId && ff.isCachingSafe()) {
+                    size = openIdentity[2];
+                    if (size < MIN_PARQUET_FILE_SIZE) {
+                        throw CairoException.critical(0)
+                                .put("parquet file is too small [path=").put(path.$()).put(", size=").put(size).put(']');
+                    }
+                } else {
+                    size = checkFileSize(ff, openedFd, path.$());
+                    // Custom test facades can synthesize virtual file sizes via length(fd);
+                    // only bind OS fstat identity when it agrees with ff.length(fd).
+                    if (hasId && openIdentity[2] != size) {
+                        hasId = false;
+                    }
+                }
                 stats[0] = 0;
                 stats[1] = 0;
-                readFooterFromFd(ff, openedFd, size, isDirect, path.$(), decoder, stats, IoParquetFile.this);
+                final ParquetFooterCache cache = footerCache;
+                if (cache != null) {
+                    acquiredFooter = cache.acquireFooterForFd(
+                            ff,
+                            openedFd,
+                            size,
+                            path.$(),
+                            isDirect,
+                            hasId ? openIdentity : null,
+                            stats,
+                            LOG
+                    );
+                    decoder.of(acquiredFooter.getDecoder());
+                    cachedFooter = acquiredFooter;
+                    acquiredFooter = null;
+                } else {
+                    readFooterFromFd(ff, openedFd, size, isDirect, path.$(), decoder, stats, tailMeta);
+                    if (hasId && (!fstatIdentity(openedFd, verifyIdentity)
+                            || !ParquetFooterCache.sameFileContent(openIdentity, verifyIdentity))) {
+                        throw CairoException.nonCritical()
+                                .put("parquet file changed while it was read [path=").put(path).put(']');
+                    }
+                    if (tailMeta[0] != 0) {
+                        freeCachedTail();
+                        cachedTailRaw = tailMeta[0];
+                        cachedTailRawSize = tailMeta[1];
+                        cachedTailAddr = tailMeta[2];
+                        cachedTailOffset = tailMeta[3];
+                        cachedTailLen = tailMeta[4];
+                    }
+                }
+                hasOpenIdentity = hasId;
                 fd = openedFd;
                 openedFd = -1;
                 fileSize = size;
@@ -851,7 +1079,16 @@ public final class IoParquetFile implements ChunkSource {
                 openId = NEXT_OPEN_ID.incrementAndGet();
             } catch (Throwable th) {
                 freeCachedTail();
+                freeStatBuf();
                 Misc.freeBestEffort(th, decoder);
+                if (cachedFooter != null) {
+                    final CachedParquetFile cf = cachedFooter;
+                    cachedFooter = null;
+                    cf.release(th);
+                }
+                if (acquiredFooter != null) {
+                    acquiredFooter.release(th);
+                }
                 if (openedFd != -1 && !ff.close(openedFd)) {
                     Misc.foldCleanupFailure(
                             th,
@@ -1193,6 +1430,153 @@ public final class IoParquetFile implements ChunkSource {
                     plannedRanges.setMemoryTracker(null);
                     tracker = null;
                 }
+            }
+        }
+    }
+
+    /**
+     * Reusable synchronous row-group extent reader for streaming external Parquet files
+     * ({@code ReadParquetRecordCursor}) without allocating full-file native buffers.
+     */
+    public static final class SyncRowGroupExtents implements QuietCloseable {
+        private static final int HEADER_LONGS = 8;
+        private static final long MAX_READ_BYTES = 4L << 20;
+        private final DirectLongList chunkRanges = new DirectLongList(32, MemoryTag.NATIVE_TABLE_READER, true);
+        private final DirectLongList extents = new DirectLongList(32, MemoryTag.NATIVE_TABLE_READER, true);
+        private final DirectLongList header = new DirectLongList(HEADER_LONGS, MemoryTag.NATIVE_TABLE_READER, true);
+        private final ReadMemory memory = new ReadMemory(null);
+        private final ExtentPlan plan = new ExtentPlan();
+        private final PlannedRanges plannedRangesView = new PlannedRanges();
+        private final DirectLongList readRanges = new DirectLongList(32, MemoryTag.NATIVE_TABLE_READER, true);
+        private @Nullable MemoryTracker tracker;
+
+        @Override
+        public void close() {
+            memory.free();
+            Throwable failure = Misc.freeBestEffort(null, header);
+            failure = Misc.freeBestEffort(failure, extents);
+            failure = Misc.freeBestEffort(failure, readRanges);
+            failure = Misc.freeBestEffort(failure, chunkRanges);
+            CairoException.rethrowCleanupFailure(failure);
+        }
+
+        public long readRowGroup(IoParquetFile file, int rowGroup, DirectIntList columns, long gapBytes) {
+            final long fd = file.fd;
+            final long fileSize = file.fileSize;
+            if (fd < 0) {
+                throw CairoException.critical(0)
+                        .put("parquet file is not open [path=").put(file.path).put(']');
+            }
+            header.reopen();
+            header.setPos(HEADER_LONGS);
+            header.zero();
+            extents.reopen();
+            extents.clear();
+            readRanges.reopen();
+            readRanges.clear();
+            chunkRanges.reopen();
+            chunkRanges.clear();
+
+            final long colPairs = columns.size() / 2;
+            int rangeCount = 0;
+            for (long i = 0; i < colPairs; i++) {
+                final int colIdx = columns.get(2L * i);
+                final long lo = file.getChunkOffset(rowGroup, colIdx);
+                final long size = file.getChunkSize(rowGroup, colIdx);
+                if (lo < 0 || size < 0 || lo > fileSize - size) {
+                    throw CairoException.critical(0)
+                            .put("invalid column chunk in parquet file [path=").put(file.path)
+                            .put(", rowGroup=").put(rowGroup)
+                            .put(", column=").put(colIdx)
+                            .put(", offset=").put(lo)
+                            .put(", size=").put(size)
+                            .put(']');
+                }
+                if (size > 0) {
+                    chunkRanges.add(lo);
+                    chunkRanges.add(lo + size);
+                    rangeCount++;
+                }
+            }
+            if (rangeCount == 0) {
+                memory.free();
+                file.verifyUnchanged();
+                return header.getAddress();
+            }
+
+            Vect.sortLongIndexAscInPlace(chunkRanges.getAddress(), rangeCount);
+            plannedRangesView.of(chunkRanges, rangeCount);
+            final long alignment = file.getReadAlignment();
+            plan.of(plannedRangesView, alignment, gapBytes);
+            memory.allocate(plan.getReadBytes(), alignment);
+
+            long extentAddr = memory.getAddress();
+            for (int i = 0, n = plan.getExtentCount(); i < n; i++) {
+                final long alignedLo = plan.getAlignedLo(i);
+                final long alignedHi = plan.getAlignedHi(i);
+                final long targetHi = Math.min(alignedHi, fileSize);
+                long pos = alignedLo;
+                long dst = extentAddr;
+                while (pos < targetHi) {
+                    final long toRead = Math.min(MAX_READ_BYTES, alignedHi - pos);
+                    final long bytesRead = file.ff.read(fd, dst, toRead, pos);
+                    if (bytesRead < 0) {
+                        throw CairoException.critical(file.ff.errno())
+                                .put("could not read parquet file [path=").put(file.path)
+                                .put(", rowGroup=").put(rowGroup)
+                                .put(", offset=").put(pos)
+                                .put(", size=").put(toRead)
+                                .put(']');
+                    }
+                    if (bytesRead == 0) {
+                        throw CairoException.nonCritical()
+                                .put("parquet file changed while it was read [path=").put(file.path)
+                                .put(", rowGroup=").put(rowGroup)
+                                .put(", offset=").put(pos)
+                                .put(", expectedHi=").put(targetHi)
+                                .put(']');
+                    }
+                    pos += bytesRead;
+                    dst += bytesRead;
+                }
+                extents.add(alignedLo);
+                extents.add(alignedHi);
+                extents.add(extentAddr);
+                final long prevLast = readRanges.size() - 1;
+                if (prevLast > 0 && readRanges.get(prevLast) >= alignedLo) {
+                    readRanges.set(prevLast, Math.max(readRanges.get(prevLast), targetHi));
+                } else {
+                    readRanges.add(alignedLo);
+                    readRanges.add(targetHi);
+                }
+                extentAddr += alignedHi - alignedLo;
+            }
+            file.verifyUnchanged();
+
+            header.set(0, extents.getAddress());
+            header.set(1, extents.size() / 3);
+            header.set(2, readRanges.getAddress());
+            header.set(3, readRanges.size() / 2);
+            header.set(4, gapBytes);
+            header.set(5, 0);
+            header.set(6, 0);
+            header.set(7, 0);
+            return header.getAddress();
+        }
+
+        public void releaseMemory() {
+            memory.free();
+        }
+
+        public void setMemoryTracker(@Nullable MemoryTracker tracker) {
+            if (this.tracker != tracker) {
+                close();
+                this.tracker = tracker;
+                memory.setMemoryTracker(tracker);
+                header.setMemoryTracker(tracker);
+                extents.setMemoryTracker(tracker);
+                readRanges.setMemoryTracker(tracker);
+                chunkRanges.setMemoryTracker(tracker);
             }
         }
     }

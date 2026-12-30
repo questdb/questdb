@@ -11,7 +11,6 @@
 
 use crate::parquet::error::{fmt_err, ParquetResult};
 use std::ffi::{c_char, c_int};
-use std::io::Cursor;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 extern "C" {
@@ -120,9 +119,8 @@ fn reserve_buffer(buffer: &mut Vec<u8>, size: usize) -> ParquetResult<()> {
 }
 
 /// Decompresses a ZSTD page into `buffer` (which already has capacity for at least `size` bytes),
-/// placing `levels` ahead of the `size - levels.len()` decompressed bytes, using the reusable
-/// context in `zstd_dctx` (created lazily on first use). Fails unless the page decompresses to
-/// exactly `size - levels.len()` bytes, clearing `buffer` on error.
+/// delegating to `parquet2::compression::decompress_page_with_zstd_dctx` with the reusable
+/// context in `zstd_dctx` (created lazily on first use).
 pub(crate) fn zstd_decompress_page(
     levels: &[u8],
     input: &[u8],
@@ -132,49 +130,40 @@ pub(crate) fn zstd_decompress_page(
 ) -> ParquetResult<()> {
     debug_assert!(levels.len() <= size);
     debug_assert!(size <= buffer.capacity());
-    let expected = size - levels.len();
     let context = ensure_zstd_dctx(zstd_dctx)?;
-    buffer.clear();
-    buffer.extend_from_slice(levels);
-    // The cursor makes zstd write into spare capacity after `levels` and extend `buffer.len()`.
-    let mut cursor = Cursor::new(&mut *buffer);
-    cursor.set_position(levels.len() as u64);
-    let error = match context.decompress(&mut cursor, input) {
-        Ok(n) if n == expected => return Ok(()),
-        Ok(n) => fmt_err!(
-            Layout,
-            "zstd: the page has {} bytes instead of {}",
-            n,
-            expected
-        ),
-        Err(code) => fmt_err!(
-            Layout,
-            "could not decompress ZSTD page: {}",
-            zstd::zstd_safe::get_error_name(code)
-        ),
-    };
-    buffer.clear();
-    Err(error)
+    parquet2::compression::decompress_page_with_zstd_dctx(
+        parquet2::compression::Compression::Zstd,
+        levels,
+        input,
+        size,
+        buffer,
+        Some(context),
+    )
+    .map_err(|e| fmt_err!(Layout, "{e}"))?;
+    Ok(())
 }
 
-/// Partially decompresses the first `target_values_len` bytes of an `LZ4_RAW` page payload into
-/// `buffer` after `levels`, using `LZ4_decompress_safe_partial`. Returns the total byte length
-/// written to `buffer` (`levels.len() + target_values_len`), or a `Layout` error when the block
-/// is malformed or shorter than the requested prefix.
-pub(crate) fn lz4_decompress_partial(
+/// Decompresses an `LZ4_RAW` page directly into spare capacity behind `levels`, either completely
+/// (`is_partial == false`) or stopping after `target_values_len` bytes (`is_partial == true`).
+fn lz4_decompress_into(
     levels: &[u8],
     values: &[u8],
     expected_size: usize,
     target_values_len: usize,
+    is_partial: bool,
     buffer: &mut Vec<u8>,
 ) -> ParquetResult<usize> {
     debug_assert!(levels.len() <= expected_size);
     let expected_values = expected_size - levels.len();
-    let target = target_values_len.min(expected_values);
+    let target = if is_partial {
+        target_values_len.min(expected_values)
+    } else {
+        expected_values
+    };
     let total_len = levels
         .len()
         .checked_add(target)
-        .ok_or_else(|| fmt_err!(Layout, "lz4 partial: target size overflow"))?;
+        .ok_or_else(|| fmt_err!(Layout, "lz4: target size overflow"))?;
     reserve_buffer(buffer, total_len)?;
     buffer.clear();
     buffer.extend_from_slice(levels);
@@ -191,27 +180,36 @@ pub(crate) fn lz4_decompress_partial(
         ));
     };
     let output = &mut buffer.spare_capacity_mut()[..target];
-    // SAFETY: bundled liblz4 1.10.0 clamps `dstCapacity = MIN(targetOutputSize, dstCapacity)`,
-    // reads strictly within `values[..values_size]`, and writes at most `target_i32` bytes into
-    // `output`.
+    // SAFETY: both liblz4 routines read strictly within `values[..values_size]` and write at most
+    // `target_i32` bytes into `output`, returning the byte count or `< 0` on error.
     let written = unsafe {
-        LZ4_decompress_safe_partial(
-            values.as_ptr().cast(),
-            output.as_mut_ptr().cast(),
-            values_size,
-            target_i32,
-            target_i32,
-        )
+        if is_partial {
+            LZ4_decompress_safe_partial(
+                values.as_ptr().cast(),
+                output.as_mut_ptr().cast(),
+                values_size,
+                target_i32,
+                target_i32,
+            )
+        } else {
+            lz4::liblz4::LZ4_decompress_safe(
+                values.as_ptr().cast(),
+                output.as_mut_ptr().cast(),
+                values_size,
+                target_i32,
+            )
+        }
     };
     if written < 0 {
         buffer.clear();
         return Err(fmt_err!(
             Layout,
-            "lz4: the block is malformed or truncated during partial decompression"
+            "lz4: the block is malformed or has more than {} bytes",
+            target_i32
         ));
     }
     let written = written as usize;
-    if written < target {
+    if (!is_partial && written != target) || (is_partial && written < target) {
         buffer.clear();
         return Err(fmt_err!(
             Layout,
@@ -224,6 +222,36 @@ pub(crate) fn lz4_decompress_partial(
     // SAFETY: `levels` plus `written` bytes (<= `target` <= spare capacity) were initialized.
     unsafe { buffer.set_len(new_len) };
     Ok(new_len)
+}
+
+/// Decompresses a full `LZ4_RAW` page directly into spare capacity behind `levels`.
+pub(crate) fn lz4_decompress_page(
+    levels: &[u8],
+    values: &[u8],
+    size: usize,
+    buffer: &mut Vec<u8>,
+) -> ParquetResult<()> {
+    lz4_decompress_into(levels, values, size, size - levels.len(), false, buffer)?;
+    Ok(())
+}
+
+/// Partially decompresses the first `target_values_len` bytes of an `LZ4_RAW` page payload into
+/// `buffer` after `levels`, using `LZ4_decompress_safe_partial`.
+pub(crate) fn lz4_decompress_partial(
+    levels: &[u8],
+    values: &[u8],
+    expected_size: usize,
+    target_values_len: usize,
+    buffer: &mut Vec<u8>,
+) -> ParquetResult<usize> {
+    lz4_decompress_into(
+        levels,
+        values,
+        expected_size,
+        target_values_len,
+        true,
+        buffer,
+    )
 }
 
 /// Partially decompresses the first `target_values_len` bytes of a `ZSTD` page payload into

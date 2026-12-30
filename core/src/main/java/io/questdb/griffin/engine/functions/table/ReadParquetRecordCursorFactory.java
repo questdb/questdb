@@ -49,17 +49,28 @@ import org.jetbrains.annotations.Nullable;
  * Factory for single-threaded read_parquet() SQL function.
  */
 public class ReadParquetRecordCursorFactory extends ProjectableRecordCursorFactory implements BatchScanProvider {
+    private final @Nullable CairoConfiguration configuration;
     private final boolean isBinaryAsString;
     private ReadParquetRecordCursor cursor;
     private Path path;
     private @Nullable ObjList<PushdownFilterCondition> pushdownFilterConditions;
 
     public ReadParquetRecordCursorFactory(@Transient Path path, RecordMetadata metadata) {
-        this(path, metadata, false);
+        this(null, path, metadata, false);
     }
 
     public ReadParquetRecordCursorFactory(@Transient Path path, RecordMetadata metadata, boolean isBinaryAsString) {
+        this(null, path, metadata, isBinaryAsString);
+    }
+
+    public ReadParquetRecordCursorFactory(
+            @Nullable CairoConfiguration configuration,
+            @Transient Path path,
+            RecordMetadata metadata,
+            boolean isBinaryAsString
+    ) {
         super(metadata);
+        this.configuration = configuration;
         this.path = new Path().of(path);
         this.isBinaryAsString = isBinaryAsString;
     }
@@ -122,7 +133,10 @@ public class ReadParquetRecordCursorFactory extends ProjectableRecordCursorFacto
     }
 
     @Override
-    public TableScan newScan(RecordMetadata metadata, @Nullable ObjList<PushdownFilterCondition> conditions) {
+    public MorselScan newScan(RecordMetadata metadata, @Nullable ObjList<PushdownFilterCondition> conditions) {
+        if (configuration != null) {
+            return new IoParquetScan(configuration, this, path, metadata, conditions, isBinaryAsString);
+        }
         return new TableScan(metadata, new ReadParquetFrames(this, path, metadata, conditions, isBinaryAsString));
     }
 

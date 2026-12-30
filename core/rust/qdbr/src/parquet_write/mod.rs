@@ -5887,7 +5887,7 @@ mod tests {
             .collect();
         // 3: BYTE with 12 distinct (<= 16) -> RleDictionary
         let byte_low: Vec<i8> = (0..n).map(|i| (i % 12) as i8).collect();
-        // 4: BYTE with 20 distinct (> 16) -> PLAIN
+        // 4: BYTE with 20 distinct (<= 256 cap for 4-byte INT32 Parquet storage) -> RleDictionary
         let byte_high: Vec<i8> = (0..n).map(|i| (i % 20) as i8).collect();
         // 5: low-card VARCHAR (SearchPhrase-like: 87% "", 13% 500 phrases) -> RleDictionary
         let phrase_pool: Vec<String> = (0..500).map(|i| format!("search term #{i:04}")).collect();
@@ -5901,12 +5901,20 @@ mod tests {
             })
             .collect();
         let (sp_data, sp_aux) = build_varchar_buffers(&search_phrases);
-        // 6: CB 2 dict_bytes > 1 MiB (1_200 distinct 1_024B strings over 10K rows: entries << 65_536, bytes > 1 MiB!) -> DELTA_LENGTH_BYTE_ARRAY
-        let big_pool: Vec<String> = (0..1_200)
+        // 6: CB 2 dict_bytes > dynamic cap (~2.5 MiB = est_raw / 4 for 10K x 1 KiB rows):
+        //    3_000 distinct 1_024B strings (< max_entries = 5_000) with a constant first window
+        //    so Stage 1 passes and Stage 2 CB 2 fires cleanly -> DELTA_LENGTH_BYTE_ARRAY.
+        let big_pool: Vec<String> = (0..3_000)
             .map(|i| format!("{i:08}-{}", "A".repeat(1_016)))
             .collect();
         let big_vals: Vec<Option<&str>> = (0..n)
-            .map(|i| Some(big_pool[i % big_pool.len()].as_str()))
+            .map(|i| {
+                if i < 200 {
+                    Some(big_pool[0].as_str())
+                } else {
+                    Some(big_pool[i % big_pool.len()].as_str())
+                }
+            })
             .collect();
         let (big_data, big_aux) = build_varchar_buffers(&big_vals);
         // 7: explicit PARQUET(PLAIN) on low-card INT -> MUST stay PLAIN
@@ -6084,7 +6092,7 @@ mod tests {
             (1, "uniq_long", false),
             (2, "skewed_int", false),
             (3, "byte_low", true),
-            (4, "byte_high", false),
+            (4, "byte_high", true),
             (5, "search_phrase", true),
             (6, "big_dict_vc", false),
             (7, "explicit_plain", false),

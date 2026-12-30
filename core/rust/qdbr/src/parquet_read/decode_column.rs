@@ -558,6 +558,19 @@ pub(crate) fn page_value_bytes(
     }
 }
 
+/// Scales `page_bytes` proportionally to `kept_rows / page_rows` so filtered or partial page
+/// decodes do not over-reserve `data_vec` (especially `2x` for `STRING`).
+#[inline]
+pub(crate) fn scaled_page_bytes(page_bytes: usize, kept_rows: usize, page_rows: usize) -> usize {
+    if kept_rows == 0 || page_bytes == 0 {
+        return 0;
+    }
+    if page_rows == 0 || kept_rows >= page_rows {
+        return page_bytes;
+    }
+    ((page_bytes as u128 * kept_rows as u128).div_ceil(page_rows as u128)) as usize
+}
+
 /// Makes room in `data_vec` for the values of `rows` rows of several pages, `page_bytes` in all, see
 /// `page_value_bytes`. It is no error when there is no memory for them: the pages then grow the
 /// buffer one after the other, as far as their values need.
@@ -632,8 +645,14 @@ fn make_room_for_pages<'a>(
     let mut count = |page: &SlicedDataPage| match sliced_page_row_count(page, col_info.column_type)
     {
         Some(rows) => {
-            value_bytes = value_bytes.saturating_add(sliced_value_bytes(tag, page));
+            let page_start = end;
             end = checked_row_end(end, rows)?;
+            let kept = rows_inside(page_start..end, row_lo, row_hi);
+            value_bytes = value_bytes.saturating_add(scaled_page_bytes(
+                sliced_value_bytes(tag, page),
+                kept,
+                rows,
+            ));
             ParquetResult::Ok(end)
         }
         // the page itself has to tell its rows: the pages from it on make room for their own
@@ -659,17 +678,22 @@ fn make_room_for_pages<'a>(
     Ok(())
 }
 
-/// Makes room for the `rows` rows that a decode takes from `pages`, which are more than one.
+/// Makes room for the `rows` rows that a decode takes from `pages`, scaling each page's value
+/// bytes by its kept share (`kept_rows / page_rows`).
 fn make_room_for_sliced<'p, 'a: 'p>(
     bufs: &mut ColumnChunkBuffers,
     col_info: QdbMetaCol,
     rows: usize,
-    pages: impl Iterator<Item = &'p SlicedDataPage<'a>>,
+    pages: impl Iterator<Item = (&'p SlicedDataPage<'a>, usize, usize)>,
     use_dict_codes: bool,
 ) -> ParquetResult<()> {
     let tag = col_info.column_type.tag();
-    let value_bytes = pages.fold(0usize, |bytes, page| {
-        bytes.saturating_add(sliced_value_bytes(tag, page))
+    let value_bytes = pages.fold(0usize, |bytes, (page, kept_rows, page_rows)| {
+        bytes.saturating_add(scaled_page_bytes(
+            sliced_value_bytes(tag, page),
+            kept_rows,
+            page_rows,
+        ))
     });
     pre_reserve_output_buffers(bufs, col_info, rows, use_dict_codes)?;
     reserve_page_values(bufs, tag, rows, value_bytes);
@@ -1431,7 +1455,10 @@ fn try_direct_seek_range<'a>(
                 )
             })?;
         } else {
-            let pages = parsed_pages.iter().map(|(page, _)| page);
+            let pages = parsed_pages.iter().map(|(page, loc)| {
+                let kept = rows_inside(loc.first_row_index..loc.row_end(), row_lo, row_hi);
+                (page, kept, loc.row_count)
+            });
             make_room_for_sliced(bufs, col_info, rows, pages, use_dict_codes).with_context(
                 |_| {
                     format!(
@@ -1756,7 +1783,9 @@ fn try_direct_seek_filtered<'a, const FILL_NULLS: bool>(
                 )
             })?;
         } else {
-            let pages = parsed_pages.iter().map(|(page, ..)| page);
+            let pages = parsed_pages
+                .iter()
+                .map(|(page, loc, pf_range)| (page, pf_range.len(), loc.row_count));
             make_room_for_sliced(bufs, col_info, rows, pages, use_dict_codes).with_context(
                 |_| {
                     format!(
@@ -2002,6 +2031,18 @@ fn decode_window(
         WindowRows::Filter(filter) => WantedRows::List { first: row_lo, offsets: filter },
     };
     state.require_rows(chunk, end_row)?;
+    if matches!(rows, WindowRows::Range) {
+        decoded = state.rows(chunk);
+    } else if state.is_complete(chunk) && state.rows(chunk) < end_row {
+        return Err(fmt_err!(
+            InvalidLayout,
+            "column chunk for column {:?} in row group {} has {} rows, fewer than requested {}",
+            column_name,
+            row_group_index,
+            state.rows(chunk),
+            end_row,
+        ));
+    }
     let mut from = state.pages.partition_point(|p| p.rows().end <= first_row);
     let mut to = state.pages.partition_point(|p| p.row < end_row).max(from);
     if state.has_offset_index {
@@ -2037,6 +2078,15 @@ fn decode_window(
             state.require_rows(chunk, end_row)?;
             if matches!(rows, WindowRows::Range) {
                 decoded = state.rows(chunk);
+            } else if state.is_complete(chunk) && state.rows(chunk) < end_row {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "column chunk for column {:?} in row group {} has {} rows, fewer than requested {}",
+                    column_name,
+                    row_group_index,
+                    state.rows(chunk),
+                    end_row,
+                ));
             }
             from = state.pages.partition_point(|p| p.rows().end <= first_row);
             to = state.pages.partition_point(|p| p.row < end_row).max(from);

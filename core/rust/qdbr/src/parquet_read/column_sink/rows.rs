@@ -15,7 +15,7 @@ use std::simd::{u16x16, u8x16};
 /// Marks a VarcharSlice entry that holds the place of its value in the data of the column, and not
 /// yet the address, see `fixup_varchar_slice_spill_pointers`: the high bit of the second 4 bytes,
 /// which are zeros otherwise.
-pub(super) const SPILL_MARKER: u64 = 1 << 63;
+pub(crate) const SPILL_MARKER: u64 = 1 << 63;
 
 /// How a column stores values of variable length.
 pub trait VarLayout: Copy {

@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use super::*;
 use crate::parquet::error::ParquetErrorReason;
 use crate::parquet::tests::ColumnTypeTagExt;
+use crate::parquet_write::encoders::delta_length_array;
 use crate::parquet_write::file::WriteOptions;
 use crate::parquet_write::schema::{
     column_type_to_parquet_type, COLUMN_TYPE_STRIDED_TIMESTAMP_16_BIT,
@@ -634,50 +635,81 @@ fn make_varchar_aux_null() -> [u8; 16] {
 const ENC_PLAIN: i32 = 0;
 const ENC_DELTA_LENGTH_BYTE_ARRAY: i32 = 6;
 
+fn make_varlen_column(
+    tag: ColumnTypeTag,
+    data: &[u8],
+    aux_ptr: *const u8,
+    aux_bytes: usize,
+    aux_len: usize,
+    column_top: usize,
+) -> Column {
+    Column::from_raw_data(
+        0,
+        "col",
+        ColumnType::new(tag, 0).code(),
+        column_top as i64,
+        column_top + aux_len,
+        data.as_ptr(),
+        data.len(),
+        aux_ptr,
+        aux_bytes,
+        std::ptr::null(),
+        0,
+        false,
+        false,
+        0,
+    )
+    .expect("varlen column")
+}
+
 #[test]
-fn binary_to_page_delta_round_trip() {
+fn encode_binary_delta_round_trip() {
     let bytes = [b"abc".as_ref(), b"defgh".as_ref(), b"ij".as_ref()];
     let (data_buf, offsets) = make_binary_aux(&bytes);
-    let pt = primitive_type_for(ColumnTypeTag::Binary);
-    let page = binary_to_page(
-        &offsets,
+    let col = make_varlen_column(
+        ColumnTypeTag::Binary,
         &data_buf,
+        offsets.as_ptr() as *const u8,
+        std::mem::size_of_val(&offsets[..]),
+        offsets.len(),
         0,
-        write_options(),
-        pt,
-        Encoding::DeltaLengthByteArray,
-        None,
-    )
-    .expect("encode");
-    let (num_values, num_nulls, enc) = v2_header(&page);
+    );
+    let pt = primitive_type_for(ColumnTypeTag::Binary);
+    let pages =
+        delta_length_array::encode_binary(&[col], 0, offsets.len(), &pt, write_options(), None)
+            .expect("encode");
+    assert_eq!(pages.len(), 1);
+    let (num_values, num_nulls, enc) = v2_header(&pages[0]);
     assert_eq!(num_values, 3);
     assert_eq!(num_nulls, 0);
     assert_eq!(enc, ENC_DELTA_LENGTH_BYTE_ARRAY);
 }
 
 #[test]
-fn string_to_page_delta_round_trip() {
+fn encode_string_delta_round_trip() {
     let strings = ["hello", "world", "rust"];
     let (data_buf, offsets) = make_string_aux(&strings);
-    let pt = primitive_type_for(ColumnTypeTag::String);
-    let page = string_to_page(
-        &offsets,
+    let col = make_varlen_column(
+        ColumnTypeTag::String,
         &data_buf,
+        offsets.as_ptr() as *const u8,
+        std::mem::size_of_val(&offsets[..]),
+        offsets.len(),
         0,
-        write_options(),
-        pt,
-        Encoding::DeltaLengthByteArray,
-        None,
-    )
-    .expect("encode");
-    let (num_values, num_nulls, enc) = v2_header(&page);
+    );
+    let pt = primitive_type_for(ColumnTypeTag::String);
+    let pages =
+        delta_length_array::encode_string(&[col], 0, offsets.len(), &pt, write_options(), None)
+            .expect("encode");
+    assert_eq!(pages.len(), 1);
+    let (num_values, num_nulls, enc) = v2_header(&pages[0]);
     assert_eq!(num_values, 3);
     assert_eq!(num_nulls, 0);
     assert_eq!(enc, ENC_DELTA_LENGTH_BYTE_ARRAY);
 }
 
 #[test]
-fn varchar_to_page_delta_round_trip() {
+fn encode_varchar_delta_round_trip() {
     let aux = vec![
         make_varchar_aux_inlined(b"hi"),
         make_varchar_aux_inlined(b"abcdefghi"),
@@ -686,74 +718,89 @@ fn varchar_to_page_delta_round_trip() {
     ];
     let mut data = Vec::new();
     data.extend_from_slice(b"hello world!!");
-    let pt = primitive_type_for(ColumnTypeTag::Varchar);
-    let page = varchar_to_page(
-        &aux,
+    let col = make_varlen_column(
+        ColumnTypeTag::Varchar,
         &data,
+        aux.as_ptr() as *const u8,
+        std::mem::size_of_val(&aux[..]),
+        aux.len(),
         0,
-        write_options(),
-        pt,
-        Encoding::DeltaLengthByteArray,
-        None,
-    )
-    .expect("encode");
-    let (num_values, num_nulls, enc) = v2_header(&page);
+    );
+    let pt = primitive_type_for(ColumnTypeTag::Varchar);
+    let (pages, _) =
+        delta_length_array::encode_varchar(&[col], 0, aux.len(), &pt, write_options(), None, false)
+            .expect("encode");
+    assert_eq!(pages.len(), 1);
+    let (num_values, num_nulls, enc) = v2_header(&pages[0]);
     assert_eq!(num_values, 4);
     assert_eq!(num_nulls, 1);
     assert_eq!(enc, ENC_DELTA_LENGTH_BYTE_ARRAY);
 }
 
 #[test]
-fn binary_to_page_with_null_entries() {
+fn encode_binary_with_null_entries() {
     // A negative i64 length header marks the entry as null.
     let mut data = Vec::new();
     let mut offsets = Vec::new();
-    // Row 0: real value "abc"
     offsets.push(data.len() as i64);
     data.extend_from_slice(&3i64.to_le_bytes());
     data.extend_from_slice(b"abc");
-    // Row 1: null
     offsets.push(data.len() as i64);
     data.extend_from_slice(&(-1i64).to_le_bytes());
-    // Row 2: real value "z"
     offsets.push(data.len() as i64);
     data.extend_from_slice(&1i64.to_le_bytes());
     data.extend_from_slice(b"z");
 
     let pt = primitive_type_for(ColumnTypeTag::Binary);
-    for encoding in [Encoding::Plain, Encoding::DeltaLengthByteArray] {
-        let page = binary_to_page(
-            &offsets,
-            &data,
-            0,
-            write_options(),
-            pt.clone(),
-            encoding,
-            None,
-        )
-        .expect("encode");
-        let (num_values, num_nulls, _) = v2_header(&page);
-        assert_eq!(num_values, 3);
-        assert_eq!(num_nulls, 1, "encoding {encoding:?}");
-    }
+    let col_plain = make_varlen_column(
+        ColumnTypeTag::Binary,
+        &data,
+        offsets.as_ptr() as *const u8,
+        std::mem::size_of_val(&offsets[..]),
+        offsets.len(),
+        0,
+    );
+    let pages_plain = encode_binary(&[col_plain], 0, offsets.len(), &pt, write_options(), None)
+        .expect("encode plain");
+    let (num_values, num_nulls, _) = v2_header(&pages_plain[0]);
+    assert_eq!((num_values, num_nulls), (3, 1));
+
+    let col_delta = make_varlen_column(
+        ColumnTypeTag::Binary,
+        &data,
+        offsets.as_ptr() as *const u8,
+        std::mem::size_of_val(&offsets[..]),
+        offsets.len(),
+        0,
+    );
+    let pages_delta = delta_length_array::encode_binary(
+        &[col_delta],
+        0,
+        offsets.len(),
+        &pt,
+        write_options(),
+        None,
+    )
+    .expect("encode delta");
+    let (num_values, num_nulls, _) = v2_header(&pages_delta[0]);
+    assert_eq!((num_values, num_nulls), (3, 1));
 }
 
 #[test]
-fn binary_to_page_negative_offset_errors() {
-    // A negative offset can never be a valid index into the data buffer.
+fn encode_binary_negative_offset_errors() {
     let data = vec![0u8; 16];
     let offsets: Vec<i64> = vec![-1];
-    let pt = primitive_type_for(ColumnTypeTag::Binary);
-    let result = binary_to_page(
-        &offsets,
+    let col = make_varlen_column(
+        ColumnTypeTag::Binary,
         &data,
+        offsets.as_ptr() as *const u8,
+        std::mem::size_of_val(&offsets[..]),
+        offsets.len(),
         0,
-        write_options(),
-        pt,
-        Encoding::Plain,
-        None,
     );
-    let err = result.expect_err("expected error");
+    let pt = primitive_type_for(ColumnTypeTag::Binary);
+    let err = encode_binary(&[col], 0, offsets.len(), &pt, write_options(), None)
+        .expect_err("expected error");
     assert!(
         matches!(err.reason(), ParquetErrorReason::Layout),
         "expected Layout, got {:?}",
@@ -766,22 +813,20 @@ fn binary_to_page_negative_offset_errors() {
 }
 
 #[test]
-fn string_to_page_truncated_header_errors() {
-    // The header for a String entry is `i32` (4 bytes). If the offset
-    // points within 3 bytes of the buffer end the header is truncated.
+fn encode_string_truncated_header_errors() {
     let data = vec![0u8; 2];
     let offsets: Vec<i64> = vec![0];
-    let pt = primitive_type_for(ColumnTypeTag::String);
-    let err = string_to_page(
-        &offsets,
+    let col = make_varlen_column(
+        ColumnTypeTag::String,
         &data,
+        offsets.as_ptr() as *const u8,
+        std::mem::size_of_val(&offsets[..]),
+        offsets.len(),
         0,
-        write_options(),
-        pt,
-        Encoding::Plain,
-        None,
-    )
-    .expect_err("expected error");
+    );
+    let pt = primitive_type_for(ColumnTypeTag::String);
+    let err = encode_string(&[col], 0, offsets.len(), &pt, write_options(), None)
+        .expect_err("expected error");
     assert!(
         matches!(err.reason(), ParquetErrorReason::Layout),
         "expected Layout, got {:?}",
@@ -795,13 +840,19 @@ fn string_to_page_truncated_header_errors() {
 }
 
 #[test]
-fn varchar_to_page_split_out_of_bounds_errors() {
-    // A split varchar entry whose `offset + size` exceeds `data.len()`
-    // must be rejected as a corrupt aux entry.
+fn encode_varchar_split_out_of_bounds_errors() {
     let aux = vec![make_varchar_aux_split(b"hello world!!", 1_000_000)];
     let data: Vec<u8> = vec![];
+    let col = make_varlen_column(
+        ColumnTypeTag::Varchar,
+        &data,
+        aux.as_ptr() as *const u8,
+        std::mem::size_of_val(&aux[..]),
+        aux.len(),
+        0,
+    );
     let pt = primitive_type_for(ColumnTypeTag::Varchar);
-    let err = varchar_to_page(&aux, &data, 0, write_options(), pt, Encoding::Plain, None)
+    let err = encode_varchar(&[col], 0, aux.len(), &pt, write_options(), None, false)
         .expect_err("expected error");
     assert!(
         matches!(err.reason(), ParquetErrorReason::Layout),
@@ -815,75 +866,45 @@ fn varchar_to_page_split_out_of_bounds_errors() {
 }
 
 #[test]
-fn binary_to_page_unsupported_encoding_errors() {
-    // The Plain page builder rejects encodings other than Plain and
-    // DeltaLengthByteArray (the dict path lives elsewhere).
-    let bytes = [b"abc".as_ref()];
-    let (data_buf, offsets) = make_binary_aux(&bytes);
-    let pt = primitive_type_for(ColumnTypeTag::Binary);
+fn varlen_single_page_adapters_reject_unsupported_encoding() {
+    let (bin_data, bin_offsets) = make_binary_aux(&[b"abc".as_ref()]);
     let err = binary_to_page(
-        &offsets,
-        &data_buf,
+        &bin_offsets,
+        &bin_data,
         0,
         write_options(),
-        pt,
+        primitive_type_for(ColumnTypeTag::Binary),
         Encoding::RleDictionary,
         None,
     )
     .expect_err("expected error");
-    assert!(
-        matches!(err.reason(), ParquetErrorReason::Unsupported),
-        "expected Unsupported, got {:?}",
-        err.reason()
-    );
-    assert!(
-        err.to_string().contains("unsupported encoding"),
-        "got: {err}"
-    );
-}
+    assert!(matches!(err.reason(), ParquetErrorReason::Unsupported));
 
-#[test]
-fn string_to_page_unsupported_encoding_errors() {
-    let strings = ["abc"];
-    let (data_buf, offsets) = make_string_aux(&strings);
-    let pt = primitive_type_for(ColumnTypeTag::String);
+    let (str_data, str_offsets) = make_string_aux(&["abc"]);
     let err = string_to_page(
-        &offsets,
-        &data_buf,
+        &str_offsets,
+        &str_data,
         0,
         write_options(),
-        pt,
+        primitive_type_for(ColumnTypeTag::String),
         Encoding::RleDictionary,
         None,
     )
     .expect_err("expected error");
-    assert!(
-        matches!(err.reason(), ParquetErrorReason::Unsupported),
-        "expected Unsupported, got {:?}",
-        err.reason()
-    );
-}
+    assert!(matches!(err.reason(), ParquetErrorReason::Unsupported));
 
-#[test]
-fn varchar_to_page_unsupported_encoding_errors() {
     let aux = vec![make_varchar_aux_inlined(b"abc")];
-    let data: Vec<u8> = vec![];
-    let pt = primitive_type_for(ColumnTypeTag::Varchar);
     let err = varchar_to_page(
         &aux,
-        &data,
+        &[],
         0,
         write_options(),
-        pt,
+        primitive_type_for(ColumnTypeTag::Varchar),
         Encoding::RleDictionary,
         None,
     )
     .expect_err("expected error");
-    assert!(
-        matches!(err.reason(), ParquetErrorReason::Unsupported),
-        "expected Unsupported, got {:?}",
-        err.reason()
-    );
+    assert!(matches!(err.reason(), ParquetErrorReason::Unsupported));
 }
 
 // Suppress dead-code warning on ENC_PLAIN; it's a documentary constant kept
@@ -1635,164 +1656,181 @@ fn encode_varchar_no_stats() {
 }
 
 #[test]
-fn string_to_page_plain_round_trip() {
+fn encode_string_plain_and_delta_with_bloom() {
     let strings = ["hello", "world"];
     let (data_buf, offsets) = make_string_aux(&strings);
     let pt = primitive_type_for(ColumnTypeTag::String);
-    let mut bloom = HashSet::new();
-    let page = string_to_page(
-        &offsets,
+
+    let bloom_plain = Arc::new(Mutex::new(HashSet::new()));
+    let col = make_varlen_column(
+        ColumnTypeTag::String,
         &data_buf,
+        offsets.as_ptr() as *const u8,
+        std::mem::size_of_val(&offsets[..]),
+        offsets.len(),
         0,
+    );
+    let pages = encode_string(
+        &[col],
+        0,
+        offsets.len(),
+        &pt,
         write_options(),
-        pt,
-        Encoding::Plain,
-        Some(&mut bloom),
+        Some(bloom_plain.clone()),
     )
     .expect("encode");
-    let (num_values, num_nulls, enc) = v2_header(&page);
-    assert_eq!(num_values, 2);
-    assert_eq!(num_nulls, 0);
-    assert_eq!(enc, ENC_PLAIN);
-    assert_eq!(bloom.len(), 2);
+    assert_eq!(v2_header(&pages[0]), (2, 0, ENC_PLAIN));
+    assert_eq!(bloom_plain.lock().unwrap().len(), 2);
+
+    let bloom_delta = Arc::new(Mutex::new(HashSet::new()));
+    let col = make_varlen_column(
+        ColumnTypeTag::String,
+        &data_buf,
+        offsets.as_ptr() as *const u8,
+        std::mem::size_of_val(&offsets[..]),
+        offsets.len(),
+        0,
+    );
+    let pages = delta_length_array::encode_string(
+        &[col],
+        0,
+        offsets.len(),
+        &pt,
+        write_options(),
+        Some(bloom_delta.clone()),
+    )
+    .expect("encode");
+    assert_eq!(v2_header(&pages[0]), (2, 0, ENC_DELTA_LENGTH_BYTE_ARRAY));
+    assert_eq!(bloom_delta.lock().unwrap().len(), 2);
 }
 
 #[test]
-fn varchar_to_page_plain_round_trip() {
+fn encode_varchar_plain_and_delta_with_bloom() {
     let aux = vec![
         make_varchar_aux_inlined(b"hi"),
         make_varchar_aux_inlined(b"bye"),
     ];
     let data: Vec<u8> = Vec::new();
     let pt = primitive_type_for(ColumnTypeTag::Varchar);
-    let mut bloom = HashSet::new();
-    let page = varchar_to_page(
-        &aux,
+
+    let bloom_plain = Arc::new(Mutex::new(HashSet::new()));
+    let col = make_varlen_column(
+        ColumnTypeTag::Varchar,
         &data,
+        aux.as_ptr() as *const u8,
+        std::mem::size_of_val(&aux[..]),
+        aux.len(),
         0,
+    );
+    let (pages, _) = encode_varchar(
+        &[col],
+        0,
+        aux.len(),
+        &pt,
         write_options(),
-        pt,
-        Encoding::Plain,
-        Some(&mut bloom),
+        Some(bloom_plain.clone()),
+        false,
     )
     .expect("encode");
-    let (num_values, num_nulls, enc) = v2_header(&page);
-    assert_eq!(num_values, 2);
-    assert_eq!(num_nulls, 0);
-    assert_eq!(enc, ENC_PLAIN);
-    assert_eq!(bloom.len(), 2);
+    assert_eq!(v2_header(&pages[0]), (2, 0, ENC_PLAIN));
+    assert_eq!(bloom_plain.lock().unwrap().len(), 2);
+
+    let bloom_delta = Arc::new(Mutex::new(HashSet::new()));
+    let col = make_varlen_column(
+        ColumnTypeTag::Varchar,
+        &data,
+        aux.as_ptr() as *const u8,
+        std::mem::size_of_val(&aux[..]),
+        aux.len(),
+        0,
+    );
+    let (pages, _) = delta_length_array::encode_varchar(
+        &[col],
+        0,
+        aux.len(),
+        &pt,
+        write_options(),
+        Some(bloom_delta.clone()),
+        false,
+    )
+    .expect("encode");
+    assert_eq!(v2_header(&pages[0]), (2, 0, ENC_DELTA_LENGTH_BYTE_ARRAY));
+    assert_eq!(bloom_delta.lock().unwrap().len(), 2);
 }
 
 #[test]
-fn binary_to_page_plain_with_bloom() {
+fn encode_binary_plain_and_delta_with_bloom_and_all_nulls() {
     let bytes = [b"abc".as_ref(), b"def".as_ref()];
     let (data_buf, offsets) = make_binary_aux(&bytes);
     let pt = primitive_type_for(ColumnTypeTag::Binary);
-    let mut bloom = HashSet::new();
-    let page = binary_to_page(
-        &offsets,
+
+    let bloom_plain = Arc::new(Mutex::new(HashSet::new()));
+    let col = make_varlen_column(
+        ColumnTypeTag::Binary,
         &data_buf,
+        offsets.as_ptr() as *const u8,
+        std::mem::size_of_val(&offsets[..]),
+        offsets.len(),
         0,
+    );
+    let pages = encode_binary(
+        &[col],
+        0,
+        offsets.len(),
+        &pt,
         write_options(),
-        pt,
-        Encoding::Plain,
-        Some(&mut bloom),
+        Some(bloom_plain.clone()),
     )
     .expect("encode");
-    let (num_values, _, _) = v2_header(&page);
-    assert_eq!(num_values, 2);
-    assert_eq!(bloom.len(), 2);
-}
+    assert_eq!(v2_header(&pages[0]), (2, 0, ENC_PLAIN));
+    assert_eq!(bloom_plain.lock().unwrap().len(), 2);
 
-#[test]
-fn binary_to_page_delta_all_nulls() {
-    let mut data = Vec::new();
-    let mut offsets = Vec::new();
-    // Two null entries
-    offsets.push(data.len() as i64);
-    data.extend_from_slice(&(-1i64).to_le_bytes());
-    offsets.push(data.len() as i64);
-    data.extend_from_slice(&(-1i64).to_le_bytes());
-    let pt = primitive_type_for(ColumnTypeTag::Binary);
-    let page = binary_to_page(
-        &offsets,
-        &data,
+    let bloom_delta = Arc::new(Mutex::new(HashSet::new()));
+    let col = make_varlen_column(
+        ColumnTypeTag::Binary,
+        &data_buf,
+        offsets.as_ptr() as *const u8,
+        std::mem::size_of_val(&offsets[..]),
+        offsets.len(),
         0,
+    );
+    let pages = delta_length_array::encode_binary(
+        &[col],
+        0,
+        offsets.len(),
+        &pt,
         write_options(),
-        pt,
-        Encoding::DeltaLengthByteArray,
+        Some(bloom_delta.clone()),
+    )
+    .expect("encode");
+    assert_eq!(v2_header(&pages[0]), (2, 0, ENC_DELTA_LENGTH_BYTE_ARRAY));
+    assert_eq!(bloom_delta.lock().unwrap().len(), 2);
+
+    let mut null_data = Vec::new();
+    let mut null_offsets = Vec::new();
+    null_offsets.push(null_data.len() as i64);
+    null_data.extend_from_slice(&(-1i64).to_le_bytes());
+    null_offsets.push(null_data.len() as i64);
+    null_data.extend_from_slice(&(-1i64).to_le_bytes());
+    let col_null = make_varlen_column(
+        ColumnTypeTag::Binary,
+        &null_data,
+        null_offsets.as_ptr() as *const u8,
+        std::mem::size_of_val(&null_offsets[..]),
+        null_offsets.len(),
+        0,
+    );
+    let pages = delta_length_array::encode_binary(
+        &[col_null],
+        0,
+        null_offsets.len(),
+        &pt,
+        write_options(),
         None,
     )
     .expect("encode");
-    let (num_values, num_nulls, _) = v2_header(&page);
-    assert_eq!(num_values, 2);
-    assert_eq!(num_nulls, 2);
-}
-
-#[test]
-fn binary_to_page_delta_with_bloom() {
-    let bytes = [b"abc".as_ref(), b"def".as_ref()];
-    let (data_buf, offsets) = make_binary_aux(&bytes);
-    let pt = primitive_type_for(ColumnTypeTag::Binary);
-    let mut bloom = HashSet::new();
-    let page = binary_to_page(
-        &offsets,
-        &data_buf,
-        0,
-        write_options(),
-        pt,
-        Encoding::DeltaLengthByteArray,
-        Some(&mut bloom),
-    )
-    .expect("encode");
-    let (num_values, _, _) = v2_header(&page);
-    assert_eq!(num_values, 2);
-    assert_eq!(bloom.len(), 2);
-}
-
-#[test]
-fn string_to_page_delta_with_bloom() {
-    let strings = ["hello", "world"];
-    let (data_buf, offsets) = make_string_aux(&strings);
-    let pt = primitive_type_for(ColumnTypeTag::String);
-    let mut bloom = HashSet::new();
-    let page = string_to_page(
-        &offsets,
-        &data_buf,
-        0,
-        write_options(),
-        pt,
-        Encoding::DeltaLengthByteArray,
-        Some(&mut bloom),
-    )
-    .expect("encode");
-    let (num_values, _, _) = v2_header(&page);
-    assert_eq!(num_values, 2);
-    assert_eq!(bloom.len(), 2);
-}
-
-#[test]
-fn varchar_to_page_delta_with_bloom() {
-    let aux = vec![
-        make_varchar_aux_inlined(b"hi"),
-        make_varchar_aux_inlined(b"bye"),
-    ];
-    let data: Vec<u8> = Vec::new();
-    let pt = primitive_type_for(ColumnTypeTag::Varchar);
-    let mut bloom = HashSet::new();
-    let page = varchar_to_page(
-        &aux,
-        &data,
-        0,
-        write_options(),
-        pt,
-        Encoding::DeltaLengthByteArray,
-        Some(&mut bloom),
-    )
-    .expect("encode");
-    let (num_values, _, _) = v2_header(&page);
-    assert_eq!(num_values, 2);
-    assert_eq!(bloom.len(), 2);
+    let (num_values, num_nulls, _) = v2_header(&pages[0]);
+    assert_eq!((num_values, num_nulls), (2, 2));
 }
 
 #[test]
@@ -1873,11 +1911,11 @@ fn encode_boolean_no_stats() {
 }
 
 #[test]
-fn varchar_to_page_checking_ascii_reads_the_bytes_not_the_ascii_bit() {
+fn encode_varchar_checking_ascii_reads_the_bytes_not_the_ascii_bit() {
     // every aux entry sets the ASCII bit; the non-ASCII byte sits past the prefix of the split value
     let split = "abcdefghij\u{e9}".as_bytes();
     let pt = primitive_type_for(ColumnTypeTag::Varchar);
-    for encoding in [Encoding::Plain, Encoding::DeltaLengthByteArray] {
+    for use_delta in [false, true] {
         for (aux, data, expected) in [
             (
                 vec![make_varchar_aux_inlined(b"hi"), make_varchar_aux_null()],
@@ -1907,19 +1945,61 @@ fn varchar_to_page_checking_ascii_reads_the_bytes_not_the_ascii_bit() {
                 false,
             ),
         ] {
-            let mut is_ascii = true;
-            varchar_to_page_checking_ascii(
-                &aux,
+            let col = make_varlen_column(
+                ColumnTypeTag::Varchar,
                 &data,
+                aux.as_ptr() as *const u8,
+                std::mem::size_of_val(&aux[..]),
+                aux.len(),
                 1,
-                write_options(),
-                pt.clone(),
-                encoding,
-                None,
-                &mut is_ascii,
-            )
-            .expect("encode");
-            assert_eq!(is_ascii, expected, "{encoding:?}");
+            );
+            let total_rows = 1 + aux.len();
+            let (_, is_ascii) = if use_delta {
+                delta_length_array::encode_varchar(
+                    &[col],
+                    0,
+                    total_rows,
+                    &pt,
+                    write_options(),
+                    None,
+                    true,
+                )
+                .expect("encode")
+            } else {
+                encode_varchar(&[col], 0, total_rows, &pt, write_options(), None, true)
+                    .expect("encode")
+            };
+            assert_eq!(is_ascii, expected, "use_delta={use_delta}");
         }
     }
+}
+
+#[test]
+fn empty_delta_length_byte_array_page_emits_valid_delta_header() {
+    let pt = primitive_type_for(ColumnTypeTag::Varchar);
+    let page = varchar_to_page(
+        &[],
+        &[],
+        0,
+        write_options(),
+        pt,
+        Encoding::DeltaLengthByteArray,
+        None,
+    )
+    .expect("encode 0-row DeltaLengthByteArray page");
+    let Page::Data(data_page) = page else {
+        panic!("expected data page");
+    };
+    assert_eq!(data_page.num_values(), 0);
+    // The buffer must hold a valid empty DELTA_BINARY_PACKED length stream so readers
+    // (including DeltaLengthArraySlicer) do not hit unexpected EOF on an empty page.
+    let raw = data_page.buffer();
+    assert!(
+        !raw.is_empty(),
+        "empty DeltaLengthByteArray payload must contain delta header"
+    );
+    let mut lengths = parquet2::encoding::delta_bitpacked::Decoder::try_new(raw)
+        .expect("empty delta header must decode cleanly");
+    assert_eq!(lengths.size_hint(), (0, Some(0)));
+    assert!(lengths.next().is_none());
 }

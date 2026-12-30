@@ -114,7 +114,7 @@ public final class NativeOrderBy {
      */
     public static boolean barBound(long orderBy, long outBound) {
         try {
-            return (long) BAR_BOUND.invokeExact(orderBy, outBound) != 0;
+            return (long) BAR_BOUND.invokeExact(orderBy, outBound) == 1;
         } catch (Throwable th) {
             throw NativeCalls.rethrow(th);
         }

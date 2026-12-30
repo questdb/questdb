@@ -13,13 +13,10 @@ use crate::parquet_read::decode_column::{
 use crate::parquet_read::decode_progress::{ChunkState, WantedRows, WindowDecode};
 use crate::parquet_read::dictionary_filter::FilterChunk;
 use crate::parquet_read::page_index::ValidatedOffsetIndex;
+#[cfg(target_os = "linux")]
+use crate::parquet_read::row_groups::maybe_prefetch_row_groups;
 use crate::parquet_read::row_groups::{
     decode_records_top_rows, has_no_null_sentinel, plan_decode_conversion, post_convert, DecodeAs,
-};
-#[cfg(target_os = "linux")]
-use crate::parquet_read::row_groups::{
-    hash_prefetch_columns, issue_madvise_willneed, plan_mmap_prefetch_ranges, prefetch_page_size,
-    subtract_sorted_ranges, PREFETCH_MIN_FILE_BYTES,
 };
 use crate::parquet_read::{DecodeContext, RowGroupBuffers, VarcharSliceBufGuard};
 use parquet2::compression::Compression;
@@ -442,6 +439,17 @@ pub fn decode_row_group(
     let mut progress = unsafe { ctx.progress.as_mut() };
     let rg_block = row_group_block(parquet_meta_reader, row_group_index)?;
     let rg_row_count = rg_block.num_rows() as usize;
+    if row_group_lo > row_group_hi || row_group_hi > rg_row_count {
+        return Err(fmt_err!(
+            InvalidLayout,
+            "row group range [{},{}) exceeds row group {} size {}",
+            row_group_lo,
+            row_group_hi,
+            row_group_index,
+            rg_row_count
+        ));
+    }
+    let expected_rows = row_group_hi - row_group_lo;
     source.validate(col_pairs.len())?;
     let col_count = parquet_meta_reader.column_count();
 
@@ -460,41 +468,21 @@ pub fn decode_row_group(
         let is_scan_decode = progress.is_some()
             || (row_group_hi > row_group_lo + 1
                 && row_group_hi.saturating_sub(row_group_lo).saturating_mul(2) >= rg_row_count);
-        if is_rg_start
-            && is_scan_decode
-            && !col_pairs.is_empty()
-            && file_data.len() >= PREFETCH_MIN_FILE_BYTES
-        {
-            let cols_hash = hash_prefetch_columns(col_pairs);
-            let file_ptr = file_data.as_ptr() as usize;
-            let file_len = file_data.len();
-            if ctx.should_prefetch(file_ptr, file_len as u64, row_group_index as u32, cols_hash) {
-                plan_mmap_prefetch_ranges(
-                    file_len,
-                    prefetch_page_size(),
-                    row_group_index,
-                    parquet_meta_reader.row_group_count() as usize,
-                    ctx.prefetch_lookahead_rgs,
-                    is_descending,
-                    col_pairs,
-                    |rg, col| {
-                        let block = parquet_meta_reader.row_group(rg).ok()?;
-                        let meta = block.column_chunk(col).ok()?;
-                        Some((meta.byte_range_start, meta.total_compressed))
-                    },
-                    &mut ctx.prefetch_ranges_scratch,
-                );
-                subtract_sorted_ranges(
-                    &ctx.prefetch_ranges_scratch,
-                    &ctx.prefetch_prev_ranges,
-                    &mut ctx.prefetch_delta_scratch,
-                );
-                issue_madvise_willneed(file_data, &ctx.prefetch_delta_scratch);
-                std::mem::swap(
-                    &mut ctx.prefetch_prev_ranges,
-                    &mut ctx.prefetch_ranges_scratch,
-                );
-            }
+        if is_rg_start && is_scan_decode && !col_pairs.is_empty() {
+            maybe_prefetch_row_groups(
+                ctx,
+                file_data,
+                row_group_index,
+                parquet_meta_reader.row_group_count() as usize,
+                ctx.prefetch_lookahead_rgs,
+                is_descending,
+                col_pairs,
+                |rg, col| {
+                    let block = parquet_meta_reader.row_group(rg).ok()?;
+                    let meta = block.column_chunk(col).ok()?;
+                    Some((meta.byte_range_start, meta.total_compressed))
+                },
+            );
         }
     }
 
@@ -605,7 +593,18 @@ pub fn decode_row_group(
                 progress.release_spare_pages();
             }
         }
-        decoded = chunk_decoded?;
+        let column_chunk_decoded = chunk_decoded?;
+        if column_chunk_decoded != expected_rows {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "column chunk for column index {} in row group {} decoded {} rows, expected {}",
+                column_idx,
+                row_group_index,
+                column_chunk_decoded,
+                expected_rows,
+            ));
+        }
+        decoded = column_chunk_decoded;
 
         if will_copy_varchar_slices
             && column_chunk_bufs.dict_id == 0
@@ -1307,6 +1306,21 @@ pub fn decode_row_group_filtered<const FILL_NULLS: bool>(
     };
     let rg_block = parquet_meta_reader.row_group(row_group_index)?;
     let rg_row_count = rg_block.num_rows() as usize;
+    if row_group_lo > row_group_hi || row_group_hi > rg_row_count {
+        return Err(fmt_err!(
+            InvalidLayout,
+            "row group range [{},{}) exceeds row group {} size {}",
+            row_group_lo,
+            row_group_hi,
+            row_group_index,
+            rg_row_count
+        ));
+    }
+    let expected_rows = if FILL_NULLS {
+        row_group_hi - row_group_lo
+    } else {
+        filtered_rows.len()
+    };
     let col_count = parquet_meta_reader.column_count();
 
     row_group_bufs.ensure_n_columns(column_offset + col_pairs.len())?;
@@ -1418,7 +1432,18 @@ pub fn decode_row_group_filtered<const FILL_NULLS: bool>(
                 progress.release_spare_pages();
             }
         }
-        decoded = chunk_decoded?;
+        let column_chunk_decoded = chunk_decoded?;
+        if column_chunk_decoded != expected_rows {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "column chunk for column index {} in row group {} decoded {} rows, expected {}",
+                column_idx,
+                row_group_index,
+                column_chunk_decoded,
+                expected_rows,
+            ));
+        }
+        decoded = column_chunk_decoded;
 
         if will_copy_varchar_slices
             && column_chunk_bufs.dict_id == 0

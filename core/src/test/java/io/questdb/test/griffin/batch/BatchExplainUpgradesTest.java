@@ -1007,13 +1007,14 @@ public class BatchExplainUpgradesTest extends AbstractCairoTest {
 
                 final String extText = explainText(compiler, context,
                         "EXPLAIN ANALYZE SELECT sum(v) FROM read_parquet('rg_prune.parquet') WHERE id > 4_500");
-                TestUtils.assertContains(extText, "read mode: mmap (parquet)\n");
+                // P0-16b: external read_parquet() always uses explicit pread I/O (never mmap) to stay safe against truncation.
+                TestUtils.assertContains(extText, "read mode: io (parquet)\n");
                 TestUtils.assertContains(extText, "skipped: 4 row groups\n");
                 final String extJson = explainJson(compiler, context,
                         "EXPLAIN (ANALYZE, FORMAT JSON) SELECT sum(v) FROM read_parquet('rg_prune.parquet') WHERE id > 4_500");
                 final Map<String, Object> extScan = findScanNode(planOf(parseTopJsonObject(extJson)));
                 Assert.assertNotNull(extScan);
-                Assert.assertEquals("mmap", extScan.get("readMode"));
+                Assert.assertEquals("io", extScan.get("readMode"));
                 Assert.assertEquals("parquet", extScan.get("storageFormat"));
                 Assert.assertTrue("read_parquet must report bytesRead > 0", getLong(extScan, "bytesRead") > 0);
                 Assert.assertEquals(4L, getLong(extScan, "skippedRowGroups"));

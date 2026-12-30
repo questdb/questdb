@@ -4,7 +4,7 @@ use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet::qdb_metadata::{QdbMetaCol, QdbMetaColFormat};
 use crate::parquet_read::array_levels::LevelRuns;
 use crate::parquet_read::column_sink::rows::{
-    Binary, RawArray, SpilledVarcharSlice, Utf16, Varchar, VarcharSlice, VarcharSliceAuxOnly,
+    Binary, RawArray, Utf16, Varchar, VarcharSlice, VarcharSliceAuxOnly,
 };
 use crate::parquet_read::column_sink::var::VarColumnSink;
 use crate::parquet_read::column_sink::{Pushable, SparseRows, Values};
@@ -25,7 +25,7 @@ use crate::parquet_read::decoders::{
     F32_MAX_SAFE_FOR_I32, F32_MAX_SAFE_FOR_I64, F64_MAX_SAFE_FOR_I64,
 };
 use crate::parquet_read::decompress::{
-    lz4_decompress_partial, record_partial_decompress, zstd_decompress_page,
+    lz4_decompress_page, lz4_decompress_partial, record_partial_decompress, zstd_decompress_page,
     zstd_decompress_partial,
 };
 use crate::parquet_read::page::{
@@ -33,7 +33,8 @@ use crate::parquet_read::page::{
 };
 use crate::parquet_read::slicer::rle::RleDictionarySlicer;
 use crate::parquet_read::slicer::{
-    DataPageFixedSlicer, DeltaBytesArraySlicer, DeltaLengthArraySlicer, PlainVarSlicer,
+    DataPageFixedSlicer, DeltaByteArrayAuxOnlyDecoder, DeltaByteArrayVarcharSliceDecoder,
+    DeltaBytesArraySlicer, DeltaLengthArraySlicer, PlainVarSlicer,
 };
 use crate::parquet_read::{ColumnChunkBuffers, ExternalColumnView, PageBufferPool};
 use parquet2::compression::Compression;
@@ -755,7 +756,6 @@ fn decode_aux_only_page_mode<const FILTERED: bool, const FILL_NULLS: bool>(
             )
         })?;
     let is_ascii = col_info.ascii.unwrap_or(false);
-    let row_hi = mode.source_row_count();
     let row_count = mode.sliced_row_count();
     match (page.encoding(), dict) {
         (Encoding::DeltaLengthByteArray, _) => {
@@ -794,11 +794,15 @@ fn decode_aux_only_page_mode<const FILTERED: bool, const FILL_NULLS: bool>(
             Ok(())
         }
         (Encoding::DeltaByteArray, _) => {
-            let mut slicer = DeltaBytesArraySlicer::try_new(values_buffer, row_hi, row_count)?;
             decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                 page,
                 mode,
-                &mut VarColumnSink::new(&mut slicer, bufs, VarcharSliceAuxOnly { is_ascii }),
+                &mut DeltaByteArrayAuxOnlyDecoder::try_new(
+                    values_buffer,
+                    bufs,
+                    is_ascii,
+                    page.delta_resume,
+                )?,
             )?;
             Ok(())
         }
@@ -2316,8 +2320,11 @@ fn decode_byte_array_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
                     Ok(true)
                 }
                 (Encoding::DeltaByteArray, _, ColumnTypeTag::Varchar) => {
-                    let mut slicer =
-                        DeltaBytesArraySlicer::try_new(values_buffer, row_hi, row_count)?;
+                    let mut slicer = DeltaBytesArraySlicer::try_new_with_resume(
+                        values_buffer,
+                        row_count,
+                        page.delta_resume,
+                    )?;
                     decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                         page,
                         mode,
@@ -2360,13 +2367,15 @@ fn decode_byte_array_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
                     Ok(true)
                 }
                 (Encoding::DeltaByteArray, _, ColumnTypeTag::VarcharSlice) => {
-                    let mut slicer =
-                        DeltaBytesArraySlicer::try_new(values_buffer, row_hi, row_count)?;
-                    let layout = SpilledVarcharSlice(VarcharSlice { is_ascii });
                     decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                         page,
                         mode,
-                        &mut VarColumnSink::new(&mut slicer, bufs, layout),
+                        &mut DeltaByteArrayVarcharSliceDecoder::try_new(
+                            values_buffer,
+                            bufs,
+                            is_ascii,
+                            page.delta_resume,
+                        )?,
                     )?;
                     // the end of the chunk turns the places into addresses, see
                     // `fixup_varchar_slice_spill_pointers`
@@ -3291,7 +3300,12 @@ pub(super) fn decode_page0<T: Pushable>(
 ) -> ParquetResult<()> {
     let start = page.start(row_lo);
     sink.resume(start.values)?;
-    sink.reserve(row_hi - row_lo)?;
+    let out_rows = row_hi - row_lo;
+    sink.reserve_partial(
+        out_rows,
+        out_rows,
+        page.num_values().saturating_sub(start.levels.rows),
+    )?;
     // the values that the sink is behind
     let mut read = start.values.values;
     let Some(levels) = definition_levels(page)? else {
@@ -3769,7 +3783,7 @@ fn fill_page_rows<T: Pushable>(
     sink: &mut T,
 ) -> ParquetResult<()> {
     let output_count = row_hi - row_lo;
-    sink.reserve(output_count)?;
+    sink.reserve_partial(output_count, rows_filter.len(), page_row_count)?;
     if rows_filter.is_empty() {
         sink.push_nulls(output_count)?;
         return Ok(());
@@ -3954,7 +3968,11 @@ fn pack_page_rows<T: Pushable>(
     let row_hi = (last - first_row) as usize + 1;
     let start = page.start((first - first_row) as usize);
     sink.resume(start.values)?;
-    sink.reserve(rows.len())?;
+    sink.reserve_partial(
+        rows.len(),
+        rows.len(),
+        page_row_count.saturating_sub(start.levels.rows),
+    )?;
     // the values that the sink is behind
     let mut read = start.values.values;
     let Some(levels) = definition_levels(page)? else {
@@ -4292,65 +4310,19 @@ pub(super) fn decompress_page(
 ) -> ParquetResult<()> {
     make_page_room(buffer, size)?;
     if compression == Compression::Lz4Raw && size > levels.len() {
-        return decompress_lz4_page(levels, values, size, buffer);
+        return lz4_decompress_page(levels, values, size, buffer);
     }
     if compression == Compression::Zstd && size > levels.len() {
         return zstd_decompress_page(levels, values, size, buffer, zstd_dctx);
     }
-    parquet2::compression::decompress_page(compression, levels, values, size, buffer)?;
-    Ok(())
-}
-
-/// `decompress_page()` for the codec of the parquet files that QuestDB writes by default. The
-/// decoder gets the memory of the page as a pointer, so nobody has to zero it first.
-fn decompress_lz4_page(
-    levels: &[u8],
-    values: &[u8],
-    size: usize,
-    buffer: &mut Vec<u8>,
-) -> ParquetResult<()> {
-    buffer.clear();
-    buffer.extend_from_slice(levels);
-    let output = &mut buffer.spare_capacity_mut()[..size - levels.len()];
-    let (Ok(values_size), Ok(output_size)) =
-        (i32::try_from(values.len()), i32::try_from(output.len()))
-    else {
-        buffer.clear();
-        return Err(fmt_err!(
-            Layout,
-            "lz4: a page of {} bytes is too large",
-            size
-        ));
-    };
-    // SAFETY: the decoder reads the `values_size` bytes of `values` and writes to the `output_size`
-    // bytes of `output` only, whatever the page holds. It returns how many bytes it has written from
-    // the start of `output` on, or a negative number for a malformed page.
-    let written = unsafe {
-        lz4::liblz4::LZ4_decompress_safe(
-            values.as_ptr().cast(),
-            output.as_mut_ptr().cast(),
-            values_size,
-            output_size,
-        )
-    };
-    if written != output_size {
-        buffer.clear();
-        return Err(match written {
-            0.. => fmt_err!(
-                Layout,
-                "lz4: the page has {} bytes instead of {}",
-                written,
-                output_size
-            ),
-            _ => fmt_err!(
-                Layout,
-                "lz4: the block is malformed or has more than {} bytes",
-                output_size
-            ),
-        });
-    }
-    // SAFETY: the levels are written, and the decoder has just written all bytes of `output`.
-    unsafe { buffer.set_len(size) };
+    parquet2::compression::decompress_page_with_zstd_dctx(
+        compression,
+        levels,
+        values,
+        size,
+        buffer,
+        None,
+    )?;
     Ok(())
 }
 
@@ -5524,6 +5496,7 @@ mod tests {
                 descriptor: &self.descriptor,
                 buffer: &self.buffer,
                 position: None,
+                delta_resume: None,
             }
         }
     }

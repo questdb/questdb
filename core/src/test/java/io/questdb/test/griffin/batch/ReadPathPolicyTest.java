@@ -154,7 +154,7 @@ public class ReadPathPolicyTest extends AbstractCairoTest {
      */
     private static void assertReadPaths(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext context, String sql, String... expected)
             throws Exception {
-        assertReadPaths(engine, compiler, context, sql, false, expected);
+        assertReadPaths(engine, compiler, context, sql, false, false, expected);
     }
 
     /**
@@ -163,6 +163,11 @@ public class ReadPathPolicyTest extends AbstractCairoTest {
      */
     private static void assertReadPaths(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext context, String sql, boolean isIndexRead,
                                         String... expected) throws Exception {
+        assertReadPaths(engine, compiler, context, sql, isIndexRead, false, expected);
+    }
+
+    private static void assertReadPaths(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext context, String sql, boolean isIndexRead,
+                                        boolean isExternalParquetIo, String... expected) throws Exception {
         final List<String> built = Collections.synchronizedList(new ArrayList<>());
         final List<String> expectedBuilds = sorted(expected);
         int explicitCount = 0;
@@ -200,6 +205,11 @@ public class ReadPathPolicyTest extends AbstractCairoTest {
                 }
                 if (explicitCount > 0) {
                     Assert.assertTrue(sql + " reads the column files", evidence.getMetric(Metric.DECODE_WINDOWS) > 0);
+                } else if (isExternalParquetIo) {
+                    // P0-16b: external read_parquet() always reads via explicit pread I/O (never mmap)
+                    // so external file truncation cannot SIGBUS the server.
+                    Assert.assertTrue(sql + " reads external parquet via explicit I/O", evidence.getMetric(Metric.DECODE_WINDOWS) > 0);
+                    Assert.assertTrue(sql + " reads external parquet bytes via pread", evidence.getMetric(Metric.READ_BYTES) > 0);
                 } else {
                     Assert.assertEquals(sql + " reads no column file", 0, evidence.getMetric(Metric.READ_BYTES));
                 }
@@ -310,7 +320,7 @@ public class ReadPathPolicyTest extends AbstractCairoTest {
                     explicit, joinFrames);
             // and so do the drivers of a parallel HORIZON JOIN, which look up the frames of the slave themselves
             assertReadPaths(engine, compiler, context, "SELECT t.a, h.offset, u.b FROM t HORIZON JOIN u RANGE FROM -30s TO 0s STEP 30s AS h", explicit, joinFrames);
-            assertReadPaths(engine, compiler, context, "SELECT x FROM read_parquet('e.parquet')", explicit);
+            assertReadPaths(engine, compiler, context, "SELECT x FROM read_parquet('e.parquet')", false, true, explicit);
             assertReadPaths(engine, compiler, context, "SELECT touch(SELECT x FROM read_parquet('e.parquet'))",
                     isExplicitReadMode ? "MAPPED PAGE_FRAME_CONSUMER" : mapped);
 

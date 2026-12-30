@@ -1,65 +1,167 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
+use parquet2::bloom_filter::hash_byte;
+use parquet2::encoding::Encoding;
+use parquet2::page::Page;
+use parquet2::schema::types::PrimitiveType;
+use parquet2::types;
+use qdb_core::col_type::{ColumnType, ColumnTypeTag};
+
 use crate::parquet::error::{fmt_err, ParquetResult};
+use crate::parquet_write::encoders::delta_length_array;
 use crate::parquet_write::encoders::helpers::{
     collect_varlen_segments, lock_bloom_set, varlen_max_page_size, FlatValidity,
 };
 use crate::parquet_write::file::WriteOptions;
 use crate::parquet_write::schema::Column;
-use crate::parquet_write::util::{
-    build_plain_page, encode_primitive_def_levels, transmute_slice, BinaryMaxMinStats,
-    ExactSizedIter,
-};
-use crate::parquet_write::varchar::{are_bytes_ascii, are_slices_ascii};
-use parquet2::bloom_filter::hash_byte;
-use parquet2::encoding::{delta_bitpacked, Encoding};
-use parquet2::page::Page;
-use parquet2::schema::types::PrimitiveType;
-use parquet2::types;
+use crate::parquet_write::util::{build_plain_page, transmute_slice, BinaryMaxMinStats};
+use crate::parquet_write::varchar::are_slices_ascii;
 
-#[allow(clippy::too_many_arguments)]
-fn flush_plain_varlen_page(
-    validity: &mut FlatValidity,
-    payload: &mut Vec<u8>,
-    stats: &mut BinaryMaxMinStats,
-    page_rows: &mut usize,
-    page_bytes: &mut usize,
+struct PlainVarlenBuilder<'p, 'd> {
+    validity: FlatValidity,
+    payload: Vec<u8>,
+    stats: BinaryMaxMinStats,
+    page_rows: usize,
+    page_bytes: usize,
+    max_page_size: usize,
     options: WriteOptions,
-    primitive_type: &PrimitiveType,
-    pages: &mut Vec<Page>,
-) -> ParquetResult<()> {
-    let num_rows = *page_rows;
-    let mut buffer = Vec::with_capacity(payload.len() + num_rows.div_ceil(8) + 16);
-    let def_levels = validity.encode_def_levels(&mut buffer, options.version)?;
-    let definition_levels_byte_length = def_levels.definition_levels_byte_length;
-    let null_count = def_levels.null_count;
-    buffer.extend_from_slice(payload);
+    primitive_type: &'p PrimitiveType,
+    pages: Vec<Page>,
+    is_ascii: bool,
+    ascii_slices: Vec<&'d [u8]>,
+}
 
-    let finished_stats = std::mem::replace(stats, BinaryMaxMinStats::new(primitive_type));
-    let page = build_plain_page(
-        buffer,
-        num_rows,
-        null_count,
-        definition_levels_byte_length,
-        if options.write_statistics {
-            Some(finished_stats.into_parquet_stats(null_count))
-        } else {
-            None
-        },
-        primitive_type.clone(),
-        options,
-        Encoding::Plain,
-        false,
-    )
-    .map(Page::Data)?;
-    pages.push(page);
+impl<'p, 'd> PlainVarlenBuilder<'p, 'd> {
+    fn new(primitive_type: &'p PrimitiveType, options: WriteOptions, check_ascii: bool) -> Self {
+        let mut validity = FlatValidity::new();
+        validity.clear_streaming();
+        Self {
+            validity,
+            payload: Vec::new(),
+            stats: BinaryMaxMinStats::new(primitive_type),
+            page_rows: 0,
+            page_bytes: 0,
+            max_page_size: varlen_max_page_size(&options),
+            options,
+            primitive_type,
+            pages: Vec::new(),
+            is_ascii: check_ascii,
+            ascii_slices: Vec::new(),
+        }
+    }
 
-    validity.clear_streaming();
-    payload.clear();
-    *page_rows = 0;
-    *page_bytes = 0;
-    Ok(())
+    fn flush(&mut self) -> ParquetResult<()> {
+        if self.is_ascii {
+            self.is_ascii = are_slices_ascii(&self.ascii_slices);
+        }
+        self.ascii_slices.clear();
+
+        let num_rows = self.page_rows;
+        let mut buffer = Vec::with_capacity(self.payload.len() + num_rows.div_ceil(8) + 16);
+        let def_levels = self
+            .validity
+            .encode_def_levels(&mut buffer, self.options.version)?;
+        let definition_levels_byte_length = def_levels.definition_levels_byte_length;
+        let null_count = def_levels.null_count;
+        buffer.extend_from_slice(&self.payload);
+
+        let finished_stats =
+            std::mem::replace(&mut self.stats, BinaryMaxMinStats::new(self.primitive_type));
+        let page = build_plain_page(
+            buffer,
+            num_rows,
+            null_count,
+            definition_levels_byte_length,
+            if self.options.write_statistics {
+                Some(finished_stats.into_parquet_stats(null_count))
+            } else {
+                None
+            },
+            self.primitive_type.clone(),
+            self.options,
+            Encoding::Plain,
+            false,
+        )
+        .map(Page::Data)?;
+        self.pages.push(page);
+
+        self.validity.clear_streaming();
+        self.payload.clear();
+        self.page_rows = 0;
+        self.page_bytes = 0;
+        Ok(())
+    }
+
+    fn push_column_top(&mut self, mut rem_top: usize) -> ParquetResult<()> {
+        while rem_top > 0 {
+            if self.page_rows > 0 && self.page_bytes >= self.max_page_size {
+                self.flush()?;
+            }
+            let take = rem_top.min(self.max_page_size.saturating_sub(self.page_bytes).max(1));
+            self.validity.push_nulls_growing(take);
+            self.page_rows += take;
+            self.page_bytes += take;
+            rem_top -= take;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn push_present(
+        &mut self,
+        value: &[u8],
+        bloom: &mut Option<&mut HashSet<u64>>,
+    ) -> ParquetResult<()> {
+        let row_bytes = 4 + value.len();
+        if self.page_rows > 0 && self.page_bytes.saturating_add(row_bytes) > self.max_page_size {
+            self.flush()?;
+        }
+        self.validity.push_present_growing();
+        self.payload
+            .extend_from_slice(&(value.len() as u32).to_le_bytes());
+        self.payload.extend_from_slice(value);
+        if self.options.write_statistics {
+            self.stats.update(value);
+        }
+        if let Some(ref mut h) = bloom {
+            h.insert(hash_byte(value));
+        }
+        self.page_rows += 1;
+        self.page_bytes += row_bytes;
+        Ok(())
+    }
+
+    #[inline]
+    fn push_present_borrowed(
+        &mut self,
+        value: &'d [u8],
+        bloom: &mut Option<&mut HashSet<u64>>,
+    ) -> ParquetResult<()> {
+        self.push_present(value, bloom)?;
+        if self.is_ascii {
+            self.ascii_slices.push(value);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn push_null(&mut self) -> ParquetResult<()> {
+        if self.page_rows > 0 && self.page_bytes.saturating_add(1) > self.max_page_size {
+            self.flush()?;
+        }
+        self.validity.push_null_growing();
+        self.page_rows += 1;
+        self.page_bytes += 1;
+        Ok(())
+    }
+
+    fn finish(mut self) -> ParquetResult<(Vec<Page>, bool)> {
+        if self.page_rows > 0 {
+            self.flush()?;
+        }
+        Ok((self.pages, self.is_ascii))
+    }
 }
 
 /// Encode a String column (UTF-16 source) as byte-sized Plain data pages.
@@ -71,7 +173,6 @@ pub fn encode_string(
     options: WriteOptions,
     bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
 ) -> ParquetResult<Vec<Page>> {
-    let max_page_size = varlen_max_page_size(&options);
     let segments = collect_varlen_segments(
         columns,
         first_partition_start,
@@ -84,102 +185,24 @@ pub fn encode_string(
 
     let mut bloom_guard = lock_bloom_set(bloom_set.as_ref())?;
     let mut bloom = bloom_guard.as_deref_mut();
-    let write_stats = options.write_statistics;
-
-    let mut pages = Vec::new();
-    let mut validity = FlatValidity::new();
-    validity.clear_streaming();
-    let mut payload = Vec::new();
+    let mut builder = PlainVarlenBuilder::new(primitive_type, options, false);
     let mut tmp_utf8 = Vec::new();
-    let mut stats = BinaryMaxMinStats::new(primitive_type);
-    let mut page_rows = 0usize;
-    let mut page_bytes = 0usize;
 
     for segment in &segments {
-        let mut rem_top = segment.adjusted_column_top;
-        while rem_top > 0 {
-            if page_rows > 0 && page_bytes >= max_page_size {
-                flush_plain_varlen_page(
-                    &mut validity,
-                    &mut payload,
-                    &mut stats,
-                    &mut page_rows,
-                    &mut page_bytes,
-                    options,
-                    primitive_type,
-                    &mut pages,
-                )?;
-            }
-            let take = rem_top.min(max_page_size.saturating_sub(page_bytes).max(1));
-            validity.push_nulls_growing(take);
-            page_rows += take;
-            page_bytes += take;
-            rem_top -= take;
-        }
+        builder.push_column_top(segment.adjusted_column_top)?;
         for &offset in segment.index {
             match string_get_utf16_at_offset(segment.data, offset)? {
                 Some(utf16) => {
                     tmp_utf8.clear();
                     append_utf8_from_utf16(&mut tmp_utf8, utf16)?;
-                    let row_bytes = 4 + tmp_utf8.len();
-                    if page_rows > 0 && page_bytes.saturating_add(row_bytes) > max_page_size {
-                        flush_plain_varlen_page(
-                            &mut validity,
-                            &mut payload,
-                            &mut stats,
-                            &mut page_rows,
-                            &mut page_bytes,
-                            options,
-                            primitive_type,
-                            &mut pages,
-                        )?;
-                    }
-                    validity.push_present_growing();
-                    payload.extend_from_slice(&(tmp_utf8.len() as u32).to_le_bytes());
-                    payload.extend_from_slice(&tmp_utf8);
-                    if write_stats {
-                        stats.update(&tmp_utf8);
-                    }
-                    if let Some(ref mut h) = bloom {
-                        h.insert(hash_byte(&tmp_utf8));
-                    }
-                    page_rows += 1;
-                    page_bytes += row_bytes;
+                    builder.push_present(&tmp_utf8, &mut bloom)?;
                 }
-                None => {
-                    if page_rows > 0 && page_bytes.saturating_add(1) > max_page_size {
-                        flush_plain_varlen_page(
-                            &mut validity,
-                            &mut payload,
-                            &mut stats,
-                            &mut page_rows,
-                            &mut page_bytes,
-                            options,
-                            primitive_type,
-                            &mut pages,
-                        )?;
-                    }
-                    validity.push_null_growing();
-                    page_rows += 1;
-                    page_bytes += 1;
-                }
+                None => builder.push_null()?,
             }
         }
     }
 
-    if page_rows > 0 {
-        flush_plain_varlen_page(
-            &mut validity,
-            &mut payload,
-            &mut stats,
-            &mut page_rows,
-            &mut page_bytes,
-            options,
-            primitive_type,
-            &mut pages,
-        )?;
-    }
-    Ok(pages)
+    Ok(builder.finish()?.0)
 }
 
 /// Encode a Binary column as byte-sized Plain data pages.
@@ -191,7 +214,6 @@ pub fn encode_binary(
     options: WriteOptions,
     bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
 ) -> ParquetResult<Vec<Page>> {
-    let max_page_size = varlen_max_page_size(&options);
     let segments = collect_varlen_segments(
         columns,
         first_partition_start,
@@ -204,99 +226,19 @@ pub fn encode_binary(
 
     let mut bloom_guard = lock_bloom_set(bloom_set.as_ref())?;
     let mut bloom = bloom_guard.as_deref_mut();
-    let write_stats = options.write_statistics;
-
-    let mut pages = Vec::new();
-    let mut validity = FlatValidity::new();
-    validity.clear_streaming();
-    let mut payload = Vec::new();
-    let mut stats = BinaryMaxMinStats::new(primitive_type);
-    let mut page_rows = 0usize;
-    let mut page_bytes = 0usize;
+    let mut builder = PlainVarlenBuilder::new(primitive_type, options, false);
 
     for segment in &segments {
-        let mut rem_top = segment.adjusted_column_top;
-        while rem_top > 0 {
-            if page_rows > 0 && page_bytes >= max_page_size {
-                flush_plain_varlen_page(
-                    &mut validity,
-                    &mut payload,
-                    &mut stats,
-                    &mut page_rows,
-                    &mut page_bytes,
-                    options,
-                    primitive_type,
-                    &mut pages,
-                )?;
-            }
-            let take = rem_top.min(max_page_size.saturating_sub(page_bytes).max(1));
-            validity.push_nulls_growing(take);
-            page_rows += take;
-            page_bytes += take;
-            rem_top -= take;
-        }
+        builder.push_column_top(segment.adjusted_column_top)?;
         for &offset in segment.index {
             match binary_get_slice(segment.data, offset)? {
-                Some(value) => {
-                    let row_bytes = 4 + value.len();
-                    if page_rows > 0 && page_bytes.saturating_add(row_bytes) > max_page_size {
-                        flush_plain_varlen_page(
-                            &mut validity,
-                            &mut payload,
-                            &mut stats,
-                            &mut page_rows,
-                            &mut page_bytes,
-                            options,
-                            primitive_type,
-                            &mut pages,
-                        )?;
-                    }
-                    validity.push_present_growing();
-                    payload.extend_from_slice(&(value.len() as u32).to_le_bytes());
-                    payload.extend_from_slice(value);
-                    if write_stats {
-                        stats.update(value);
-                    }
-                    if let Some(ref mut h) = bloom {
-                        h.insert(hash_byte(value));
-                    }
-                    page_rows += 1;
-                    page_bytes += row_bytes;
-                }
-                None => {
-                    if page_rows > 0 && page_bytes.saturating_add(1) > max_page_size {
-                        flush_plain_varlen_page(
-                            &mut validity,
-                            &mut payload,
-                            &mut stats,
-                            &mut page_rows,
-                            &mut page_bytes,
-                            options,
-                            primitive_type,
-                            &mut pages,
-                        )?;
-                    }
-                    validity.push_null_growing();
-                    page_rows += 1;
-                    page_bytes += 1;
-                }
+                Some(value) => builder.push_present(value, &mut bloom)?,
+                None => builder.push_null()?,
             }
         }
     }
 
-    if page_rows > 0 {
-        flush_plain_varlen_page(
-            &mut validity,
-            &mut payload,
-            &mut stats,
-            &mut page_rows,
-            &mut page_bytes,
-            options,
-            primitive_type,
-            &mut pages,
-        )?;
-    }
-    Ok(pages)
+    Ok(builder.finish()?.0)
 }
 
 /// Encode a Varchar column as byte-sized Plain data pages. With `check_ascii`, also returns
@@ -310,7 +252,6 @@ pub fn encode_varchar(
     bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
     check_ascii: bool,
 ) -> ParquetResult<(Vec<Page>, bool)> {
-    let max_page_size = varlen_max_page_size(&options);
     let segments = collect_varlen_segments(
         columns,
         first_partition_start,
@@ -323,123 +264,119 @@ pub fn encode_varchar(
 
     let mut bloom_guard = lock_bloom_set(bloom_set.as_ref())?;
     let mut bloom = bloom_guard.as_deref_mut();
-    let write_stats = options.write_statistics;
-
-    let mut pages = Vec::new();
-    let mut validity = FlatValidity::new();
-    validity.clear_streaming();
-    let mut payload = Vec::new();
-    let mut ascii_slices: Vec<&[u8]> = Vec::new();
-    let mut stats = BinaryMaxMinStats::new(primitive_type);
-    let mut page_rows = 0usize;
-    let mut page_bytes = 0usize;
-    let mut is_ascii = check_ascii;
+    let mut builder = PlainVarlenBuilder::new(primitive_type, options, check_ascii);
 
     for segment in &segments {
-        let mut rem_top = segment.adjusted_column_top;
-        while rem_top > 0 {
-            if page_rows > 0 && page_bytes >= max_page_size {
-                if is_ascii {
-                    is_ascii = are_slices_ascii(&ascii_slices);
-                }
-                ascii_slices.clear();
-                flush_plain_varlen_page(
-                    &mut validity,
-                    &mut payload,
-                    &mut stats,
-                    &mut page_rows,
-                    &mut page_bytes,
-                    options,
-                    primitive_type,
-                    &mut pages,
-                )?;
-            }
-            let take = rem_top.min(max_page_size.saturating_sub(page_bytes).max(1));
-            validity.push_nulls_growing(take);
-            page_rows += take;
-            page_bytes += take;
-            rem_top -= take;
-        }
+        builder.push_column_top(segment.adjusted_column_top)?;
         for entry in segment.index {
             match varchar_get_slice(entry, segment.data)? {
-                Some(value) => {
-                    let row_bytes = 4 + value.len();
-                    if page_rows > 0 && page_bytes.saturating_add(row_bytes) > max_page_size {
-                        if is_ascii {
-                            is_ascii = are_slices_ascii(&ascii_slices);
-                        }
-                        ascii_slices.clear();
-                        flush_plain_varlen_page(
-                            &mut validity,
-                            &mut payload,
-                            &mut stats,
-                            &mut page_rows,
-                            &mut page_bytes,
-                            options,
-                            primitive_type,
-                            &mut pages,
-                        )?;
-                    }
-                    validity.push_present_growing();
-                    payload.extend_from_slice(&(value.len() as u32).to_le_bytes());
-                    payload.extend_from_slice(value);
-                    if is_ascii {
-                        ascii_slices.push(value);
-                    }
-                    if write_stats {
-                        stats.update(value);
-                    }
-                    if let Some(ref mut h) = bloom {
-                        h.insert(hash_byte(value));
-                    }
-                    page_rows += 1;
-                    page_bytes += row_bytes;
-                }
-                None => {
-                    if page_rows > 0 && page_bytes.saturating_add(1) > max_page_size {
-                        if is_ascii {
-                            is_ascii = are_slices_ascii(&ascii_slices);
-                        }
-                        ascii_slices.clear();
-                        flush_plain_varlen_page(
-                            &mut validity,
-                            &mut payload,
-                            &mut stats,
-                            &mut page_rows,
-                            &mut page_bytes,
-                            options,
-                            primitive_type,
-                            &mut pages,
-                        )?;
-                    }
-                    validity.push_null_growing();
-                    page_rows += 1;
-                    page_bytes += 1;
-                }
+                Some(value) => builder.push_present_borrowed(value, &mut bloom)?,
+                None => builder.push_null()?,
             }
         }
     }
 
-    if page_rows > 0 {
-        if is_ascii {
-            is_ascii = are_slices_ascii(&ascii_slices);
-        }
-        ascii_slices.clear();
-        flush_plain_varlen_page(
-            &mut validity,
-            &mut payload,
-            &mut stats,
-            &mut page_rows,
-            &mut page_bytes,
-            options,
-            primitive_type,
-            &mut pages,
-        )?;
-    }
-    Ok((pages, is_ascii))
+    builder.finish()
 }
 
-const BINARY_HEADER_SIZE: usize = std::mem::size_of::<i64>();
+type VarlenEncodeFn = fn(
+    &[Column],
+    usize,
+    usize,
+    &PrimitiveType,
+    WriteOptions,
+    Option<Arc<Mutex<HashSet<u64>>>>,
+) -> ParquetResult<Vec<Page>>;
+
+/// Thin single-page adapter for benchmarks delegating to the production multi-page encoders.
+#[allow(clippy::too_many_arguments)]
+fn encode_single_varlen_page(
+    tag: ColumnTypeTag,
+    data: &[u8],
+    aux_ptr: *const u8,
+    aux_bytes: usize,
+    aux_len: usize,
+    column_top: usize,
+    options: WriteOptions,
+    primitive_type: PrimitiveType,
+    encoding: Encoding,
+    bloom_hashes: Option<&mut HashSet<u64>>,
+    encode_plain: VarlenEncodeFn,
+    encode_delta: VarlenEncodeFn,
+) -> ParquetResult<Page> {
+    let total_rows = column_top + aux_len;
+    let col = Column::from_raw_data(
+        0,
+        "col",
+        ColumnType::new(tag, 0).code(),
+        column_top as i64,
+        total_rows,
+        data.as_ptr(),
+        data.len(),
+        aux_ptr,
+        aux_bytes,
+        std::ptr::null(),
+        0,
+        false,
+        false,
+        0,
+    )?;
+    let single_page_opts = WriteOptions { data_page_size: Some(usize::MAX), ..options };
+    let bloom_arc = bloom_hashes
+        .as_ref()
+        .map(|_| Arc::new(Mutex::new(HashSet::new())));
+    let pages = match encoding {
+        Encoding::Plain => encode_plain(
+            &[col],
+            0,
+            total_rows,
+            &primitive_type,
+            single_page_opts,
+            bloom_arc.clone(),
+        )?,
+        Encoding::DeltaLengthByteArray => encode_delta(
+            &[col],
+            0,
+            total_rows,
+            &primitive_type,
+            single_page_opts,
+            bloom_arc.clone(),
+        )?,
+        _ => {
+            return Err(fmt_err!(
+                Unsupported,
+                "unsupported encoding {encoding:?} while writing a {tag:?} column"
+            ));
+        }
+    };
+    if let (Some(dst), Some(src)) = (bloom_hashes, bloom_arc) {
+        dst.extend(src.lock().expect("bloom mutex").iter().copied());
+    }
+    if let Some(page) = pages.into_iter().next() {
+        return Ok(page);
+    }
+    let stats = if options.write_statistics {
+        Some(BinaryMaxMinStats::new(&primitive_type).into_parquet_stats(0))
+    } else {
+        None
+    };
+    let mut buf = Vec::new();
+    if encoding == Encoding::DeltaLengthByteArray {
+        parquet2::encoding::delta_bitpacked::encode(std::iter::empty(), &mut buf);
+    }
+    build_plain_page(
+        buf,
+        0,
+        0,
+        0,
+        stats,
+        primitive_type,
+        options,
+        encoding,
+        false,
+    )
+    .map(Page::Data)
+}
 
 /// Encode a Binary column as a single Plain or DeltaLengthByteArray data page.
 pub fn binary_to_page(
@@ -451,77 +388,81 @@ pub fn binary_to_page(
     encoding: Encoding,
     bloom_hashes: Option<&mut HashSet<u64>>,
 ) -> ParquetResult<Page> {
-    let mut byte_slices = Vec::with_capacity(column_top + offsets.len());
-    byte_slices.resize(column_top, None);
-    extend_binary_slices(&mut byte_slices, offsets, data)?;
-    binary_slices_to_page(
-        &byte_slices,
+    encode_single_varlen_page(
+        ColumnTypeTag::Binary,
+        data,
+        offsets.as_ptr() as *const u8,
+        std::mem::size_of_val(offsets),
+        offsets.len(),
+        column_top,
         options,
         primitive_type,
         encoding,
         bloom_hashes,
+        encode_binary,
+        delta_length_array::encode_binary,
     )
 }
 
-pub fn binary_slices_to_page(
-    byte_slices: &[Option<&[u8]>],
+/// Encode a String column (UTF-16 source) as a single Plain or DeltaLengthByteArray data page.
+pub fn string_to_page(
+    offsets: &[i64],
+    data: &[u8],
+    column_top: usize,
     options: WriteOptions,
     primitive_type: PrimitiveType,
     encoding: Encoding,
-    mut bloom_hashes: Option<&mut HashSet<u64>>,
+    bloom_hashes: Option<&mut HashSet<u64>>,
 ) -> ParquetResult<Page> {
-    let num_rows = byte_slices.len();
-    let null_count = byte_slices.iter().filter(|entry| entry.is_none()).count();
-    let mut buffer = vec![];
-
-    let deflevels_iter = byte_slices.iter().map(|entry| entry.is_some());
-    encode_primitive_def_levels(&mut buffer, deflevels_iter, num_rows, options.version)?;
-    let definition_levels_byte_length = buffer.len();
-
-    let mut stats = BinaryMaxMinStats::new(&primitive_type);
-    match encoding {
-        Encoding::Plain => {
-            encode_binary_plain(
-                byte_slices,
-                &mut buffer,
-                &mut stats,
-                bloom_hashes.as_deref_mut(),
-            );
-        }
-        Encoding::DeltaLengthByteArray => {
-            encode_binary_delta(
-                byte_slices,
-                null_count,
-                &mut buffer,
-                &mut stats,
-                bloom_hashes,
-            );
-        }
-        _ => {
-            return Err(fmt_err!(
-                Unsupported,
-                "unsupported encoding {encoding:?} while writing a binary column"
-            ));
-        }
-    };
-
-    build_plain_page(
-        buffer,
-        num_rows,
-        null_count,
-        definition_levels_byte_length,
-        if options.write_statistics {
-            Some(stats.into_parquet_stats(null_count))
-        } else {
-            None
-        },
-        primitive_type,
+    encode_single_varlen_page(
+        ColumnTypeTag::String,
+        data,
+        offsets.as_ptr() as *const u8,
+        std::mem::size_of_val(offsets),
+        offsets.len(),
+        column_top,
         options,
+        primitive_type,
         encoding,
-        false,
+        bloom_hashes,
+        encode_string,
+        delta_length_array::encode_string,
     )
-    .map(Page::Data)
 }
+
+/// Encode a Varchar column as a single Plain or DeltaLengthByteArray data page.
+pub fn varchar_to_page(
+    aux: &[[u8; 16]],
+    data: &[u8],
+    column_top: usize,
+    options: WriteOptions,
+    primitive_type: PrimitiveType,
+    encoding: Encoding,
+    bloom_hashes: Option<&mut HashSet<u64>>,
+) -> ParquetResult<Page> {
+    encode_single_varlen_page(
+        ColumnTypeTag::Varchar,
+        data,
+        aux.as_ptr() as *const u8,
+        std::mem::size_of_val(aux),
+        aux.len(),
+        column_top,
+        options,
+        primitive_type,
+        encoding,
+        bloom_hashes,
+        |cols, s, e, pt, opts, bloom| Ok(encode_varchar(cols, s, e, pt, opts, bloom, false)?.0),
+        |cols, s, e, pt, opts, bloom| {
+            Ok(delta_length_array::encode_varchar(cols, s, e, pt, opts, bloom, false)?.0)
+        },
+    )
+}
+
+const BINARY_HEADER_SIZE: usize = std::mem::size_of::<i64>();
+const STRING_HEADER_SIZE: usize = std::mem::size_of::<i32>();
+const VARCHAR_HEADER_FLAG_INLINED: u8 = 1 << 0;
+const VARCHAR_HEADER_FLAG_NULL: u8 = 1 << 2;
+const VARCHAR_HEADER_FLAGS_WIDTH: u32 = 4;
 
 pub(crate) fn binary_get_slice(values: &[u8], offset: i64) -> ParquetResult<Option<&[u8]>> {
     let offset = usize::try_from(offset).map_err(|_| {
@@ -552,233 +493,6 @@ pub(crate) fn binary_get_slice(values: &[u8], offset: i64) -> ParquetResult<Opti
     Ok(Some(&values[value_offset..value_offset + len as usize]))
 }
 
-fn visit_binary_entries<'a, F>(offsets: &[i64], values: &'a [u8], mut visit: F) -> ParquetResult<()>
-where
-    F: FnMut(Option<&'a [u8]>) -> ParquetResult<()>,
-{
-    for &offset in offsets {
-        visit(binary_get_slice(values, offset)?)?;
-    }
-    Ok(())
-}
-
-pub(crate) fn extend_binary_slices<'a>(
-    byte_slices: &mut Vec<Option<&'a [u8]>>,
-    offsets: &[i64],
-    values: &'a [u8],
-) -> ParquetResult<()> {
-    visit_binary_entries(offsets, values, |entry| {
-        byte_slices.push(entry);
-        Ok(())
-    })?;
-    Ok(())
-}
-
-fn encode_binary_plain(
-    byte_slices: &[Option<&[u8]>],
-    buffer: &mut Vec<u8>,
-    stats: &mut BinaryMaxMinStats,
-    mut bloom_hashes: Option<&mut HashSet<u64>>,
-) {
-    for value in byte_slices.iter().filter_map(|&entry| entry) {
-        let len = value.len();
-        let encoded_len = (len as u32).to_le_bytes();
-        buffer.extend_from_slice(&encoded_len);
-        buffer.extend_from_slice(value);
-        stats.update(value);
-        if let Some(ref mut h) = bloom_hashes {
-            h.insert(hash_byte(value));
-        }
-    }
-}
-
-fn encode_binary_delta(
-    byte_slices: &[Option<&[u8]>],
-    null_count: usize,
-    buffer: &mut Vec<u8>,
-    stats: &mut BinaryMaxMinStats,
-    mut bloom_hashes: Option<&mut HashSet<u64>>,
-) {
-    let row_count = byte_slices.len();
-    let non_null_count = row_count - null_count;
-
-    if non_null_count == 0 {
-        delta_bitpacked::encode(std::iter::empty(), buffer);
-        return;
-    }
-
-    {
-        let payload_bytes = byte_slices
-            .iter()
-            .flatten()
-            .map(|value| value.len())
-            .sum::<usize>();
-        let capacity =
-            payload_bytes + (non_null_count.saturating_sub(1) * std::mem::size_of::<i64>());
-        buffer.reserve(capacity);
-    }
-
-    let lengths = byte_slices
-        .iter()
-        .filter_map(|&entry| entry)
-        .map(|value| value.len() as i64);
-    let lengths = ExactSizedIter::new(lengths, non_null_count);
-
-    delta_bitpacked::encode(lengths, buffer);
-
-    for value in byte_slices.iter().filter_map(|&entry| entry) {
-        buffer.extend_from_slice(value);
-        stats.update(value);
-        if let Some(ref mut h) = bloom_hashes {
-            h.insert(hash_byte(value));
-        }
-    }
-}
-
-const STRING_HEADER_SIZE: usize = std::mem::size_of::<i32>();
-
-/// Encode a String column (UTF-16 source) as a single Plain or
-/// DeltaLengthByteArray data page.
-pub fn string_to_page(
-    offsets: &[i64],
-    data: &[u8],
-    column_top: usize,
-    options: WriteOptions,
-    primitive_type: PrimitiveType,
-    encoding: Encoding,
-    bloom_hashes: Option<&mut HashSet<u64>>,
-) -> ParquetResult<Page> {
-    let mut utf16_slices = Vec::with_capacity(column_top + offsets.len());
-    utf16_slices.resize(column_top, None);
-    extend_string_slices(&mut utf16_slices, offsets, data)?;
-    string_slices_to_page(
-        &utf16_slices,
-        options,
-        primitive_type,
-        encoding,
-        bloom_hashes,
-    )
-}
-
-pub fn string_slices_to_page(
-    utf16_slices: &[Option<&[u16]>],
-    options: WriteOptions,
-    primitive_type: PrimitiveType,
-    encoding: Encoding,
-    mut bloom_hashes: Option<&mut HashSet<u64>>,
-) -> ParquetResult<Page> {
-    let num_rows = utf16_slices.len();
-    let null_count = utf16_slices.iter().filter(|entry| entry.is_none()).count();
-    let mut buffer = vec![];
-
-    let deflevels_iter = utf16_slices.iter().map(|entry| entry.is_some());
-    encode_primitive_def_levels(&mut buffer, deflevels_iter, num_rows, options.version)?;
-
-    let definition_levels_byte_length = buffer.len();
-    let mut stats = BinaryMaxMinStats::new(&primitive_type);
-
-    match encoding {
-        Encoding::Plain => {
-            encode_string_plain(
-                utf16_slices,
-                &mut buffer,
-                &mut stats,
-                bloom_hashes.as_deref_mut(),
-            )?;
-        }
-        Encoding::DeltaLengthByteArray => {
-            encode_string_delta(
-                utf16_slices,
-                null_count,
-                &mut buffer,
-                &mut stats,
-                bloom_hashes,
-            )?;
-        }
-        _ => {
-            return Err(fmt_err!(
-                Unsupported,
-                "unsupported encoding {encoding:?} while writing a string column"
-            ));
-        }
-    };
-
-    build_plain_page(
-        buffer,
-        num_rows,
-        null_count,
-        definition_levels_byte_length,
-        if options.write_statistics {
-            Some(stats.into_parquet_stats(null_count))
-        } else {
-            None
-        },
-        primitive_type,
-        options,
-        encoding,
-        false,
-    )
-    .map(Page::Data)
-}
-
-pub(crate) fn extend_string_slices<'a>(
-    utf16_slices: &mut Vec<Option<&'a [u16]>>,
-    offsets: &[i64],
-    data: &'a [u8],
-) -> ParquetResult<()> {
-    visit_string_entries(offsets, data, |entry| {
-        utf16_slices.push(entry);
-        Ok(())
-    })?;
-    Ok(())
-}
-
-fn encode_string_plain(
-    utf16_slices: &[Option<&[u16]>],
-    buffer: &mut Vec<u8>,
-    stats: &mut BinaryMaxMinStats,
-    mut bloom_hashes: Option<&mut HashSet<u64>>,
-) -> ParquetResult<()> {
-    for utf16 in utf16_slices.iter().filter_map(|&option| option) {
-        let len_offset = buffer.len();
-        buffer.extend_from_slice(&[0; 4]);
-        let utf8_start = buffer.len();
-        let utf8_len = append_utf8_from_utf16(buffer, utf16)?;
-        buffer[len_offset..utf8_start].copy_from_slice(&(utf8_len as u32).to_le_bytes());
-        let value = &buffer[utf8_start..utf8_start + utf8_len];
-        stats.update(value);
-        if let Some(ref mut h) = bloom_hashes {
-            h.insert(hash_byte(value));
-        }
-    }
-    Ok(())
-}
-
-fn encode_string_delta(
-    utf16_slices: &[Option<&[u16]>],
-    null_count: usize,
-    buffer: &mut Vec<u8>,
-    stats: &mut BinaryMaxMinStats,
-    mut bloom_hashes: Option<&mut HashSet<u64>>,
-) -> ParquetResult<()> {
-    let lengths = utf16_slices
-        .iter()
-        .filter_map(|&option| option)
-        .map(|utf16| compute_utf8_length(utf16) as i64);
-    let lengths = ExactSizedIter::new(lengths, utf16_slices.len() - null_count);
-    delta_bitpacked::encode(lengths, buffer);
-    for utf16 in utf16_slices.iter().filter_map(|&option| option) {
-        let utf8_start = buffer.len();
-        let utf8_len = append_utf8_from_utf16(buffer, utf16)?;
-        let value = &buffer[utf8_start..utf8_start + utf8_len];
-        stats.update(value);
-        if let Some(ref mut h) = bloom_hashes {
-            h.insert(hash_byte(value));
-        }
-    }
-    Ok(())
-}
-
 pub(crate) fn append_utf8_from_utf16(buffer: &mut Vec<u8>, utf16: &[u16]) -> ParquetResult<usize> {
     let start = buffer.len();
     for c in char::decode_utf16(utf16.iter().copied()) {
@@ -805,21 +519,7 @@ pub(crate) fn string_get_utf16_at_offset(
             "offset value {offset} is out of bounds for string aux column data"
         )
     })?;
-    string_get_utf16(data)
-}
-
-fn visit_string_entries<'a, F>(offsets: &[i64], data: &'a [u8], mut visit: F) -> ParquetResult<()>
-where
-    F: FnMut(Option<&'a [u16]>) -> ParquetResult<()>,
-{
-    for &offset in offsets {
-        visit(string_get_utf16_at_offset(data, offset)?)?;
-    }
-    Ok(())
-}
-
-fn string_get_utf16(entry_tail: &[u8]) -> ParquetResult<Option<&[u16]>> {
-    let (header, value_tail) = entry_tail
+    let (header, value_tail) = data
         .split_at_checked(STRING_HEADER_SIZE)
         .ok_or_else(|| fmt_err!(Layout, "not enough bytes for string header"))?;
     let len_raw = types::decode::<i32>(header);
@@ -835,27 +535,6 @@ fn string_get_utf16(entry_tail: &[u8]) -> ParquetResult<Option<&[u16]>> {
         .ok_or_else(|| fmt_err!(Layout, "not enough bytes for string value"))?;
     Ok(Some(chars))
 }
-
-fn compute_utf8_length(utf16: &[u16]) -> usize {
-    utf16
-        .iter()
-        .filter(|&char| !(0xDC00..=0xDFFF).contains(char))
-        .fold(0, |len, &char| {
-            len + if char <= 0x7F {
-                1
-            } else if char <= 0x7FF {
-                2
-            } else if !(0xD800..=0xDBFF).contains(&char) {
-                3
-            } else {
-                4
-            }
-        })
-}
-
-const VARCHAR_HEADER_FLAG_INLINED: u8 = 1 << 0;
-const VARCHAR_HEADER_FLAG_NULL: u8 = 1 << 2;
-const VARCHAR_HEADER_FLAGS_WIDTH: u32 = 4;
 
 #[repr(C, packed)]
 struct VarcharAuxInlined {
@@ -880,132 +559,6 @@ fn varchar_is_null(header: u8) -> bool {
 #[inline(always)]
 fn varchar_is_inlined(header: u8) -> bool {
     (header & VARCHAR_HEADER_FLAG_INLINED) == VARCHAR_HEADER_FLAG_INLINED
-}
-
-/// Encode a Varchar column as a single Plain or DeltaLengthByteArray data page.
-pub fn varchar_to_page(
-    aux: &[[u8; 16]],
-    data: &[u8],
-    column_top: usize,
-    options: WriteOptions,
-    primitive_type: PrimitiveType,
-    encoding: Encoding,
-    bloom_hashes: Option<&mut HashSet<u64>>,
-) -> ParquetResult<Page> {
-    varchar_to_page_checking_ascii(
-        aux,
-        data,
-        column_top,
-        options,
-        primitive_type,
-        encoding,
-        bloom_hashes,
-        &mut false,
-    )
-}
-
-/// [`varchar_to_page`] that also clears `is_ascii` when the bytes of a value of the page are not
-/// ASCII; an `is_ascii` that is already `false` checks no value. The per-value ASCII bit of the
-/// aux plays no part: a SQL copy keeps the bit of the value it copies, which a scan of an earlier
-/// version could have set over non-ASCII bytes.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn varchar_to_page_checking_ascii(
-    aux: &[[u8; 16]],
-    data: &[u8],
-    column_top: usize,
-    options: WriteOptions,
-    primitive_type: PrimitiveType,
-    encoding: Encoding,
-    bloom_hashes: Option<&mut HashSet<u64>>,
-    is_ascii: &mut bool,
-) -> ParquetResult<Page> {
-    let mut utf8_slices = Vec::with_capacity(column_top + aux.len());
-    utf8_slices.resize(column_top, None);
-    extend_varchar_slices(&mut utf8_slices, aux, data)?;
-    varchar_slices_to_page(
-        &utf8_slices,
-        options,
-        primitive_type,
-        encoding,
-        bloom_hashes,
-        is_ascii,
-    )
-}
-
-fn varchar_slices_to_page(
-    utf8_slices: &[Option<&[u8]>],
-    options: WriteOptions,
-    primitive_type: PrimitiveType,
-    encoding: Encoding,
-    mut bloom_hashes: Option<&mut HashSet<u64>>,
-    is_ascii: &mut bool,
-) -> ParquetResult<Page> {
-    let num_rows = utf8_slices.len();
-    let null_count = utf8_slices.iter().filter(|entry| entry.is_none()).count();
-    let mut buffer = vec![];
-
-    let deflevels_iter = utf8_slices.iter().map(|entry| entry.is_some());
-    encode_primitive_def_levels(&mut buffer, deflevels_iter, num_rows, options.version)?;
-
-    let definition_levels_byte_length = buffer.len();
-    let mut stats = BinaryMaxMinStats::new(&primitive_type);
-
-    match encoding {
-        Encoding::Plain => {
-            encode_varchar_plain(
-                utf8_slices,
-                &mut buffer,
-                &mut stats,
-                bloom_hashes.as_deref_mut(),
-                is_ascii,
-            );
-        }
-        Encoding::DeltaLengthByteArray => {
-            encode_varchar_delta(
-                utf8_slices,
-                null_count,
-                &mut buffer,
-                &mut stats,
-                bloom_hashes,
-                is_ascii,
-            );
-        }
-        _ => {
-            return Err(fmt_err!(
-                Unsupported,
-                "unsupported encoding {encoding:?} while writing a varchar column"
-            ));
-        }
-    };
-
-    build_plain_page(
-        buffer,
-        num_rows,
-        null_count,
-        definition_levels_byte_length,
-        if options.write_statistics {
-            Some(stats.into_parquet_stats(null_count))
-        } else {
-            None
-        },
-        primitive_type,
-        options,
-        encoding,
-        false,
-    )
-    .map(Page::Data)
-}
-
-pub(crate) fn extend_varchar_slices<'a>(
-    utf8_slices: &mut Vec<Option<&'a [u8]>>,
-    aux: &'a [[u8; 16]],
-    data: &'a [u8],
-) -> ParquetResult<()> {
-    visit_varchar_entries(aux, data, |entry| {
-        utf8_slices.push(entry);
-        Ok(())
-    })?;
-    Ok(())
 }
 
 pub(crate) fn varchar_get_slice<'a>(
@@ -1042,63 +595,4 @@ pub(crate) fn varchar_get_slice<'a>(
         }
         Ok(Some(&data[offset..][..size]))
     }
-}
-
-fn visit_varchar_entries<'a, F>(
-    aux: &'a [[u8; 16]],
-    data: &'a [u8],
-    mut visit: F,
-) -> ParquetResult<()>
-where
-    F: FnMut(Option<&'a [u8]>) -> ParquetResult<()>,
-{
-    for entry in aux {
-        visit(varchar_get_slice(entry, data)?)?;
-    }
-    Ok(())
-}
-
-fn encode_varchar_plain(
-    utf8_slices: &[Option<&[u8]>],
-    buffer: &mut Vec<u8>,
-    stats: &mut BinaryMaxMinStats,
-    mut bloom_hashes: Option<&mut HashSet<u64>>,
-    is_ascii: &mut bool,
-) {
-    for utf8 in utf8_slices.iter().filter_map(|&option| option) {
-        let len = (utf8.len() as u32).to_le_bytes();
-        buffer.extend_from_slice(&len);
-        buffer.extend_from_slice(utf8);
-        *is_ascii = *is_ascii && utf8.is_ascii();
-        stats.update(utf8);
-        if let Some(ref mut h) = bloom_hashes {
-            h.insert(hash_byte(utf8));
-        }
-    }
-}
-
-fn encode_varchar_delta(
-    utf8_slices: &[Option<&[u8]>],
-    null_count: usize,
-    buffer: &mut Vec<u8>,
-    stats: &mut BinaryMaxMinStats,
-    mut bloom_hashes: Option<&mut HashSet<u64>>,
-    is_ascii: &mut bool,
-) {
-    let lengths = utf8_slices
-        .iter()
-        .filter_map(|&option| option)
-        .map(|utf8| utf8.len() as i64);
-    let lengths = ExactSizedIter::new(lengths, utf8_slices.len() - null_count);
-    delta_bitpacked::encode(lengths, buffer);
-    let values_start = buffer.len();
-    for utf8 in utf8_slices.iter().filter_map(|&option| option) {
-        buffer.extend_from_slice(utf8);
-        stats.update(utf8);
-        if let Some(ref mut h) = bloom_hashes {
-            h.insert(hash_byte(utf8));
-        }
-    }
-    // the page keeps the bytes of its values together after their lengths
-    *is_ascii = *is_ascii && are_bytes_ascii(&buffer[values_start..]);
 }

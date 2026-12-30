@@ -55,8 +55,15 @@ public final class ParquetFile {
     private static final AtomicLong NEXT_OPEN_ID = new AtomicLong();
     // Most partition metadata files fit in a single small pread, avoiding an extra header pread syscall.
     private static final long SMALL_METADATA_BYTES = 64L << 10;
+    // Small ring of 8-byte boundary words already read on buffered (!isDirect) index/footer reads
+    // so adjacent unaligned page-index or footer ranges never re-read a shared 8-byte block.
+    private static final int BOUNDARY_CACHE_SIZE = 16;
+    private final long[] boundaryOffsets = new long[BOUNDARY_CACHE_SIZE];
+    private final long[] boundaryWords = new long[BOUNDARY_CACHE_SIZE];
     private final FilesFacade ff;
     private final ParquetMetaFileReader metadata = new ParquetMetaFileReader();
+    private int boundaryCount;
+    private int boundaryNext;
     private @Nullable IoFdCache.CachedFd cachedFd;
     private @Nullable IoFdCache.CachedParquetMeta cachedMeta;
     private volatile long cachedTailAddr;
@@ -82,6 +89,10 @@ public final class ParquetFile {
         // the native reader of the metadata reads the memory
         metadata.clear();
         freeCachedTail();
+        synchronized (boundaryOffsets) {
+            boundaryCount = 0;
+            boundaryNext = 0;
+        }
         final IoFdCache.CachedParquetMeta releasedMeta = cachedMeta;
         cachedMeta = null;
         metaOwnerCache = null;
@@ -180,7 +191,7 @@ public final class ParquetFile {
                 && maxChunkEnd <= footerOffset
                 && (footerEnd - maxChunkEnd) <= MAX_SINGLE_TAIL_READ_BYTES;
         final long readStart = hasIndexTail ? maxChunkEnd : footerOffset;
-        final long alignment = isDirect ? Files.DIRECT_IO_ALIGNMENT : 1L;
+        final long alignment = isDirect ? Files.DIRECT_IO_ALIGNMENT : Long.BYTES;
         final long alignedLo = alignment > 1 ? (readStart & -alignment) : readStart;
         if (alignment > 1 && footerEnd > Long.MAX_VALUE - (alignment - 1)) {
             metadata.markPageIndexAttempted();
@@ -220,6 +231,11 @@ public final class ParquetFile {
             }
             if (outReadBytes != null) {
                 outReadBytes[0] += bytesRead;
+            }
+            if (!isDirect && bytesRead >= Long.BYTES) {
+                synchronized (boundaryOffsets) {
+                    recordBoundaryWords(alignedLo, bufAddr, bytesRead, fileSize);
+                }
             }
             final long ptr = metadata.createPageIndexFromFooter(allocator, bufAddr + (footerOffset - alignedLo), footerLen);
             if (ptr != 0) {
@@ -395,7 +411,7 @@ public final class ParquetFile {
             }
         }
 
-        final long alignment = isDirect ? Files.DIRECT_IO_ALIGNMENT : 1L;
+        final long alignment = isDirect ? Files.DIRECT_IO_ALIGNMENT : Long.BYTES;
         tmpPlannedRangesView.of(tmpPlannedRanges, plannedCount);
         tmpPlan.of(tmpPlannedRangesView, alignment, gapBytes);
         final int extentCount = tmpPlan.getExtentCount();
@@ -417,23 +433,38 @@ public final class ParquetFile {
                 final long alignedLo = tmpPlan.getAlignedLo(i);
                 final long alignedHi = tmpPlan.getAlignedHi(i);
                 final long readLen = alignedHi - alignedLo;
-                final long bytesRead = ff.read(fd, dstAddr, readLen, alignedLo);
                 final long neededHi = tmpPlan.getNeededHi(i);
-                final long expectedHi = Math.max(neededHi, Math.min(alignedLo + readLen, fileSize));
-                if (bytesRead < 0 || alignedLo + bytesRead < expectedHi) {
-                    throw CairoException.critical(bytesRead < 0 ? ff.errno() : 0)
-                            .put("could not read parquet file [table=").put(tableName)
-                            .put(", partitionIndex=").put(partitionIndex)
-                            .put(", rowGroup=").put(rowGroup)
-                            .put(", offset=").put(alignedLo)
-                            .put(", size=").put(expectedHi - alignedLo)
-                            .put(", read=").put(bytesRead)
-                            .put(']');
+                final long clampedLen;
+                if (!isDirect) {
+                    clampedLen = readBufferedAlignedIndexExtent(
+                            alignedLo,
+                            readLen,
+                            neededHi,
+                            dstAddr,
+                            fileSize,
+                            tableName,
+                            partitionIndex,
+                            rowGroup,
+                            outReadBytes
+                    );
+                } else {
+                    final long bytesRead = ff.read(fd, dstAddr, readLen, alignedLo);
+                    final long expectedHi = Math.max(neededHi, Math.min(alignedLo + readLen, fileSize));
+                    if (bytesRead < 0 || alignedLo + bytesRead < expectedHi) {
+                        throw CairoException.critical(bytesRead < 0 ? ff.errno() : 0)
+                                .put("could not read parquet file [table=").put(tableName)
+                                .put(", partitionIndex=").put(partitionIndex)
+                                .put(", rowGroup=").put(rowGroup)
+                                .put(", offset=").put(alignedLo)
+                                .put(", size=").put(expectedHi - alignedLo)
+                                .put(", read=").put(bytesRead)
+                                .put(']');
+                    }
+                    if (outReadBytes != null) {
+                        outReadBytes[0] += bytesRead;
+                    }
+                    clampedLen = Math.min(bytesRead, fileSize - alignedLo);
                 }
-                if (outReadBytes != null) {
-                    outReadBytes[0] += bytesRead;
-                }
-                final long clampedLen = Math.min(bytesRead, fileSize - alignedLo);
                 synchronized (task.memLock) {
                     if (task.isUntracked) {
                         return 0;
@@ -541,6 +572,106 @@ public final class ParquetFile {
         }
         outBufMeta.clear();
         return 0;
+    }
+
+    private int findBoundaryWord(long alignedOffset) {
+        for (int i = 0; i < boundaryCount; i++) {
+            if (boundaryOffsets[i] == alignedOffset) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private void putBoundaryWord(long alignedOffset, long word) {
+        final int existing = findBoundaryWord(alignedOffset);
+        if (existing >= 0) {
+            boundaryWords[existing] = word;
+            return;
+        }
+        final int slot;
+        if (boundaryCount < BOUNDARY_CACHE_SIZE) {
+            slot = boundaryCount++;
+        } else {
+            slot = boundaryNext;
+            boundaryNext = (boundaryNext + 1) % BOUNDARY_CACHE_SIZE;
+        }
+        boundaryOffsets[slot] = alignedOffset;
+        boundaryWords[slot] = word;
+    }
+
+    private long readBufferedAlignedIndexExtent(
+            long alignedLo,
+            long readLen,
+            long neededHi,
+            long dstAddr,
+            long fileSize,
+            String tableName,
+            int partitionIndex,
+            int rowGroup,
+            long[] outReadBytes
+    ) {
+        long diskLo = alignedLo;
+        long diskDst = dstAddr;
+        long diskLen = readLen;
+        boolean hasCachedTailWord = false;
+        synchronized (boundaryOffsets) {
+            if (diskLen >= Long.BYTES) {
+                final int headSlot = findBoundaryWord(diskLo);
+                if (headSlot >= 0) {
+                    Unsafe.getUnsafe().putLong(diskDst, boundaryWords[headSlot]);
+                    diskLo += Long.BYTES;
+                    diskDst += Long.BYTES;
+                    diskLen -= Long.BYTES;
+                }
+            }
+            if (diskLen >= Long.BYTES && diskLo + diskLen <= fileSize) {
+                final long tailOff = diskLo + diskLen - Long.BYTES;
+                final int tailSlot = findBoundaryWord(tailOff);
+                if (tailSlot >= 0) {
+                    Unsafe.getUnsafe().putLong(diskDst + diskLen - Long.BYTES, boundaryWords[tailSlot]);
+                    diskLen -= Long.BYTES;
+                    hasCachedTailWord = true;
+                }
+            }
+        }
+        if (diskLen > 0) {
+            final long bytesRead = ff.read(fd, diskDst, diskLen, diskLo);
+            final long expectedHi = hasCachedTailWord
+                    ? diskLo + diskLen
+                    : Math.max(neededHi, Math.min(diskLo + diskLen, fileSize));
+            if (bytesRead < 0 || diskLo + bytesRead < expectedHi) {
+                throw CairoException.critical(bytesRead < 0 ? ff.errno() : 0)
+                        .put("could not read parquet file [table=").put(tableName)
+                        .put(", partitionIndex=").put(partitionIndex)
+                        .put(", rowGroup=").put(rowGroup)
+                        .put(", offset=").put(diskLo)
+                        .put(", size=").put(expectedHi - diskLo)
+                        .put(", read=").put(bytesRead)
+                        .put(']');
+            }
+            if (outReadBytes != null) {
+                outReadBytes[0] += bytesRead;
+            }
+            synchronized (boundaryOffsets) {
+                recordBoundaryWords(diskLo, diskDst, bytesRead, fileSize);
+            }
+            if (!hasCachedTailWord) {
+                return Math.min((diskLo - alignedLo) + bytesRead, fileSize - alignedLo);
+            }
+        }
+        return Math.min(readLen, fileSize - alignedLo);
+    }
+
+    private void recordBoundaryWords(long alignedLo, long bufAddr, long bytesRead, long fileSize) {
+        final long validBytes = Math.min(bytesRead, fileSize - alignedLo);
+        if (validBytes >= Long.BYTES) {
+            putBoundaryWord(alignedLo, Unsafe.getUnsafe().getLong(bufAddr));
+            final long lastWordRel = (validBytes - Long.BYTES) & -Long.BYTES;
+            if (lastWordRel > 0 && lastWordRel + Long.BYTES <= validBytes) {
+                putBoundaryWord(alignedLo + lastWordRel, Unsafe.getUnsafe().getLong(bufAddr + lastWordRel));
+            }
+        }
     }
 
     private void freeCachedTail() {

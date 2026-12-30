@@ -24,7 +24,10 @@
 
 package io.questdb.griffin.batch.scan;
 
+import io.questdb.griffin.batch.BatchView;
+import io.questdb.griffin.batch.ColumnView;
 import io.questdb.griffin.batch.ExecutionMemory;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.batch.RetainedRows;
 import io.questdb.griffin.batch.RowRetention;
 import io.questdb.cairo.CairoConfiguration;
@@ -37,10 +40,12 @@ import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.read.FileReadQueue;
 import io.questdb.cairo.read.FileWindow;
+import io.questdb.cairo.read.IoParquetFile;
 import io.questdb.cairo.read.IoPartition;
 import io.questdb.cairo.read.IoTableReader;
 import io.questdb.cairo.read.ParquetFile;
 import io.questdb.cairo.sql.ColumnMapping;
+import io.questdb.cairo.sql.PageFrameMemory;
 import io.questdb.cairo.sql.ParquetColumnResolver;
 import io.questdb.cairo.sql.PartitionFrameSource;
 import io.questdb.cairo.sql.PartitionFrameState;
@@ -48,11 +53,20 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.table.TablePageFrameCursor;
+import io.questdb.griffin.engine.table.parquet.ParquetDecodeProgress;
+import io.questdb.griffin.engine.table.parquet.ParquetFileDecoder;
+import io.questdb.std.DirectIntList;
+import io.questdb.std.DirectLongList;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
+import io.questdb.std.IntObjHashMap;
 import io.questdb.std.LongList;
+import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
+import io.questdb.std.QuietCloseable;
 import io.questdb.std.str.Path;
 import org.jetbrains.annotations.Nullable;
 
@@ -606,6 +620,742 @@ final class IoRetainedRows implements RetainedRows {
     private void wakeFetches() {
         for (int i = 0, n = fetches.size(); i < n; i++) {
             fetches.get(i).wake();
+        }
+    }
+
+    /**
+     * Creates a {@link RetainedRows} implementation backed by an explicit-IO {@link IoParquetScan}
+     * ({@link io.questdb.cairo.read.ChunkSource}), allowing wide Top-K and sort consumers over
+     * {@code read_parquet()} with {@code read_mode(io)} or {@code read_mode(direct_io)} to scan only
+     * early key/filter columns and fetch non-early columns only for surviving rows.
+     */
+    static ParquetFileRetainedRows forParquetScan(
+            IoParquetScan scan,
+            CairoConfiguration configuration,
+            @Nullable IntList columns,
+            @Nullable IntHashSet earlyColumns,
+            @Nullable IntHashSet decidedEarlyColumns,
+            RowRetention.Publishing publishing,
+            @Nullable IntHashSet toldColumns
+    ) {
+        return new ParquetFileRetainedRows(scan, configuration, columns, earlyColumns, decidedEarlyColumns, publishing, toldColumns);
+    }
+
+    /**
+     * Retained rows for an explicit-IO {@link IoParquetScan}, reading located columns back by row
+     * locator ({@code Rows.toRowID(1, fileRow)}) directly from the scan's open {@link IoParquetFile}
+     * via pooled {@link ChunkStorage} windows and external-mode {@link ParquetMorselDecoder}s.
+     */
+    static final class ParquetFileRetainedRows implements RetainedRows {
+        private static final long MAX_ROW_GROUP_BYTES = 64L * 1024 * 1024;
+        private final IntList candidates = new IntList();
+        private final IntList columns = new IntList();
+        private final CairoConfiguration configuration;
+        private final @Nullable IntHashSet decidedEarlyColumns;
+        private final IntHashSet decidedReadColumns = new IntHashSet();
+        private final @Nullable IntHashSet earlyColumns;
+        private final CopyOnWriteArrayList<ParquetFileRowFetch> fetches = new CopyOnWriteArrayList<>();
+        private final IntList locatedColumns = new IntList();
+        private final ColumnMapping locatedMapping = new ColumnMapping();
+        private final IntList locatedScanColumns = new IntList();
+        private final IntList locatedTypes = new IntList();
+        private final RecordMetadata metadata;
+        private final RowRetention.Publishing publishing;
+        private final IntHashSet readColumns = new IntHashSet();
+        private final LongList rgRowOffsets = new LongList();
+        private final IoParquetScan scan;
+        private final IntHashSet skippedColumns = new IntHashSet();
+        private final @Nullable IntHashSet toldColumns;
+        private @Nullable SqlExecutionContext context;
+        private boolean isBound;
+        private long maxCachedBytes;
+
+        ParquetFileRetainedRows(
+                IoParquetScan scan,
+                CairoConfiguration configuration,
+                @Nullable IntList columns,
+                @Nullable IntHashSet earlyColumns,
+                @Nullable IntHashSet decidedEarlyColumns,
+                RowRetention.Publishing publishing,
+                @Nullable IntHashSet toldColumns
+        ) {
+            this.scan = scan;
+            this.configuration = configuration;
+            this.metadata = scan.getMetadata();
+            this.earlyColumns = earlyColumns;
+            this.decidedEarlyColumns = decidedEarlyColumns;
+            this.publishing = publishing;
+            this.toldColumns = toldColumns;
+            final int colCount = columns != null ? columns.size() : metadata.getColumnCount();
+            for (int i = 0; i < colCount; i++) {
+                final int scanCol = columns != null ? columns.getQuick(i) : i;
+                this.columns.add(scanCol);
+                final boolean isTold = toldColumns != null && toldColumns.contains(i);
+                final boolean isCandidate;
+                if (scanCol < 0 || isTold) {
+                    isCandidate = false;
+                } else if (publishing == RowRetention.Publishing.ANY_ORDER || publishing == RowRetention.Publishing.SCAN_ORDER) {
+                    // Top-K and scan-order consumers keep few rows or read each row group in order;
+                    // locating every pass-through non-told column skips decoding unprojected fixed and
+                    // var-size columns during the full scan.
+                    isCandidate = true;
+                } else {
+                    // Full SORTED order: locate columns not already read early, or wide variable-size columns.
+                    final boolean isSkippedEarly = earlyColumns != null && !earlyColumns.contains(scanCol);
+                    final int type = metadata.getColumnType(scanCol);
+                    isCandidate = isSkippedEarly || ColumnType.isVarSize(type) || ColumnType.sizeOf(type) >= LOCATED_MIN_WIDTH;
+                }
+                candidates.add(isCandidate ? 1 : 0);
+            }
+        }
+
+        @Override
+        public void close() {
+            Throwable failure = release(null);
+            for (int i = 0, n = fetches.size(); i < n; i++) {
+                failure = Misc.freeBestEffort(failure, fetches.get(i));
+            }
+            fetches.clear();
+            CairoException.rethrowCleanupFailure(failure);
+        }
+
+        @Override
+        public @Nullable IntHashSet getEarlyColumns() {
+            return earlyColumns;
+        }
+
+        @Override
+        public boolean isLocated(int column) {
+            return locatedColumns.size() > 0 ? locatedColumns.getQuick(column) >= 0 : candidates.getQuick(column) != 0;
+        }
+
+        @Override
+        public boolean isRepublishCheap() {
+            return false;
+        }
+
+        @Override
+        public RowFetch newFetch(boolean isAppending, @Nullable ExecutionMemory memory) {
+            final ParquetFileRowFetch fetch = new ParquetFileRowFetch(this, isAppending, memory);
+            fetches.add(fetch);
+            if (context != null) {
+                fetch.open(context);
+                shareCachedBytes();
+            }
+            return fetch;
+        }
+
+        @Override
+        public void open(SqlExecutionContext executionContext) {
+            context = executionContext;
+            maxCachedBytes = 0;
+            for (int i = 0, n = fetches.size(); i < n; i++) {
+                fetches.get(i).open(executionContext);
+            }
+        }
+
+        @Override
+        public @Nullable Throwable release(@Nullable Throwable failure) {
+            if (!isBound && context == null) {
+                return failure;
+            }
+            isBound = false;
+            context = null;
+            for (int i = 0, n = fetches.size(); i < n; i++) {
+                failure = fetches.get(i).release(failure);
+            }
+            return failure;
+        }
+
+        @Override
+        public void revisit(long maxCachedBytes) {
+            this.maxCachedBytes = maxCachedBytes;
+            shareCachedBytes();
+        }
+
+        void bind(IoParquetFile file, ColumnMapping scanMapping) {
+            final ParquetFileDecoder decoder = file.getDecoder();
+            final ParquetFileDecoder.Metadata meta = decoder.metadata();
+            final int rgCount = meta.getRowGroupCount();
+            rgRowOffsets.clear();
+            long offset = 0;
+            rgRowOffsets.add(0);
+            for (int rg = 0; rg < rgCount; rg++) {
+                offset += meta.getRowGroupSize(rg);
+                rgRowOffsets.add(offset);
+            }
+
+            locatedColumns.clear();
+            locatedScanColumns.clear();
+            locatedMapping.clear();
+            locatedTypes.clear();
+            skippedColumns.clear();
+
+            for (int i = 0, n = columns.size(); i < n; i++) {
+                final int scanCol = columns.getQuick(i);
+                if (scanCol < 0 || candidates.getQuick(i) == 0) {
+                    locatedColumns.add(-1);
+                    continue;
+                }
+                final boolean isEarly = earlyColumns == null || earlyColumns.contains(scanCol);
+                if (publishing == RowRetention.Publishing.SORTED && isEarly) {
+                    final int type = metadata.getColumnType(scanCol);
+                    if (ColumnType.isVarSize(type) && !isVarColWide(decoder, scanMapping.getColumnIndex(scanCol), rgCount, offset)) {
+                        locatedColumns.add(-1);
+                        continue;
+                    }
+                }
+                int locatedIdx = locatedScanColumns.indexOf(scanCol, 0, locatedScanColumns.size());
+                if (locatedIdx < 0) {
+                    locatedIdx = locatedScanColumns.size();
+                    locatedScanColumns.add(scanCol);
+                    final int pqCol = scanMapping.getColumnIndex(scanCol);
+                    locatedMapping.addColumn(pqCol, pqCol, pqCol);
+                    locatedTypes.add(metadata.getColumnType(scanCol));
+                    if (!isEarly) {
+                        skippedColumns.add(scanCol);
+                    }
+                }
+                locatedColumns.add(locatedIdx);
+            }
+
+            readColumns.clear();
+            for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+                if (!skippedColumns.contains(i)) {
+                    readColumns.add(i);
+                }
+            }
+            decidedReadColumns.clear();
+            if (decidedEarlyColumns != null) {
+                for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+                    if (readColumns.contains(i) && decidedEarlyColumns.contains(i)) {
+                        decidedReadColumns.add(i);
+                    }
+                }
+            }
+            isBound = true;
+        }
+
+        @Nullable IntHashSet getDecidedReadColumns() {
+            if (decidedEarlyColumns == null) {
+                return isReadingEveryColumn() ? null : readColumns;
+            }
+            return decidedReadColumns;
+        }
+
+        long getReadBytes() {
+            long bytes = 0;
+            for (int i = 0, n = fetches.size(); i < n; i++) {
+                bytes += fetches.get(i).getReadBytes();
+            }
+            return bytes;
+        }
+
+        IntHashSet getReadColumns() {
+            return readColumns;
+        }
+
+        boolean hasLocatedColumns() {
+            return isBound && locatedScanColumns.size() > 0;
+        }
+
+        boolean isReadingEveryColumn() {
+            return skippedColumns.size() == 0;
+        }
+
+        int findRowGroup(long fileRow) {
+            final int rgCount = rgRowOffsets.size() - 1;
+            int lo = 0;
+            int hi = rgCount - 1;
+            while (lo <= hi) {
+                final int mid = (lo + hi) >>> 1;
+                final long start = rgRowOffsets.getQuick(mid);
+                final long end = rgRowOffsets.getQuick(mid + 1);
+                if (fileRow < start) {
+                    hi = mid - 1;
+                } else if (fileRow >= end) {
+                    lo = mid + 1;
+                } else {
+                    return mid;
+                }
+            }
+            throw CairoException.critical(0).put("row locator out of bounds [row=").put(fileRow)
+                    .put(", rowCount=").put(rgCount > 0 ? rgRowOffsets.getQuick(rgCount) : 0).put(']');
+        }
+
+        private static boolean isVarColWide(ParquetFileDecoder decoder, int pqCol, int rgCount, long totalRows) {
+            if (pqCol < 0 || totalRows <= 0) {
+                return true;
+            }
+            long totalChunkBytes = 0;
+            for (int rg = 0; rg < rgCount; rg++) {
+                totalChunkBytes += decoder.getChunkSize(rg, pqCol);
+            }
+            return totalChunkBytes / totalRows >= LOCATED_MIN_WIDTH;
+        }
+
+        private void shareCachedBytes() {
+            final int n = fetches.size();
+            if (n == 0) {
+                return;
+            }
+            final long share = maxCachedBytes / n;
+            for (int i = 0; i < n; i++) {
+                fetches.get(i).keepRowGroups(share);
+            }
+        }
+
+        private final class ParquetFileRowFetch implements RowFetch, FileWindow.Listener, QuietCloseable {
+            private final ColumnView column = new ColumnView();
+            private final FetchedRows fetched;
+            private final ObjList<FetchedRowGroup> held = new ObjList<>();
+            private final IntObjHashMap<FetchedRowGroup> heldByRg = new IntObjHashMap<>();
+            private final ObjList<FetchedRowGroup> pending = new ObjList<>();
+            private final DirectIntList selectedOfWhole = new DirectIntList(0, MemoryTag.NATIVE_DEFAULT, true);
+            private final ObjList<FetchedRowGroup> spare = new ObjList<>();
+            private final ExplicitReadWait wait = new ExplicitReadWait();
+            private @Nullable SqlExecutionContext fetchContext;
+            private long endedUses;
+            private long heldBytes;
+            private long heldFetchBytes;
+            private boolean isPending;
+            private long maxBytes;
+            private @Nullable PlanAnalysis metrics;
+            private long readBytes;
+            private @Nullable MemoryTracker tracker;
+            private long uses;
+            private long wholeBytes;
+
+            ParquetFileRowFetch(ParquetFileRetainedRows owner, boolean isAppending, @Nullable ExecutionMemory memory) {
+                this.fetched = new FetchedRows(isAppending, memory);
+            }
+
+            @Override
+            public void add(ColumnView ids, long offset, int from, int count) {
+                fetched.add(ids, offset, from, count);
+            }
+
+            @Override
+            public void close() {
+                Throwable failure = releaseResources(null);
+                failure = Misc.freeBestEffort(failure, fetched);
+                failure = Misc.freeObjListBestEffort(failure, spare);
+                spare.clear();
+                CairoException.rethrowCleanupFailure(failure);
+            }
+
+            @Override
+            public void fetch(BatchView output) {
+                wait.endPending();
+                if (!isPending) {
+                    begin();
+                    isPending = true;
+                }
+                while (true) {
+                    wait.observe();
+                    if (advance()) {
+                        break;
+                    }
+                    wait.await(fetchContext);
+                }
+                scan.verifyFileUnchanged();
+                fetched.setOutput(output);
+                gather();
+                fetched.end(output);
+                if (metrics != null) {
+                    metrics.addMetric(PlanAnalysis.Metric.REFETCHED_ROWS, output.getRowCount());
+                }
+                heldFetchBytes = fetched.getCapacity();
+                CairoException.rethrowCleanupFailure(endFetch(null));
+            }
+
+            @Override
+            public long getHeldBytes() {
+                return heldFetchBytes;
+            }
+
+            @Override
+            public long getListBytes() {
+                return FetchedRows.LIST_BYTES;
+            }
+
+            @Override
+            public long getRowBytes() {
+                return 0;
+            }
+
+            @Override
+            public boolean isPending() {
+                return isPending;
+            }
+
+            @Override
+            public void onReadsComplete(FileWindow window) {
+                wait.wake();
+            }
+
+            @Override
+            public void publish(int c, ColumnView column) {
+                fetched.publish(c, column);
+            }
+
+            long getReadBytes() {
+                long read = readBytes;
+                for (int i = 0, n = held.size(); i < n; i++) {
+                    final ChunkStorage storage = held.getQuick(i).storage;
+                    if (storage != null) {
+                        read += storage.window.getReadBytes();
+                    }
+                }
+                return read;
+            }
+
+            void keepRowGroups(long bytes) {
+                maxBytes = Math.max(bytes, rowGroupBytes());
+            }
+
+            void open(SqlExecutionContext executionContext) {
+                fetchContext = executionContext;
+                metrics = PlanAnalysis.metricsOf(executionContext);
+                tracker = executionContext.getMemoryTracker();
+                selectedOfWhole.setMemoryTracker(tracker);
+                fetched.open(tracker, null, false);
+                for (int i = 0, n = columns.size(); i < n; i++) {
+                    final int located = locatedColumns.getQuick(i);
+                    if (located >= 0) {
+                        fetched.addColumn(i, located, metadata.getColumnType(columns.getQuick(i)), null);
+                    }
+                }
+                maxBytes = rowGroupBytes();
+                heldFetchBytes = 0;
+                readBytes = 0;
+            }
+
+            @Nullable Throwable release(@Nullable Throwable failure) {
+                failure = releaseResources(failure);
+                try {
+                    fetched.release();
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailure(failure, th);
+                }
+                return failure;
+            }
+
+            private boolean advance() {
+                boolean isReady = true;
+                for (int i = 0, n = pending.size(); i < n; i++) {
+                    final FetchedRowGroup rg = pending.getQuick(i);
+                    if (rg.isReady) {
+                        continue;
+                    }
+                    makeRoom(rg.isWhole ? rg.expectedBytes - rg.bytes : 0);
+                    if (rg.storage == null) {
+                        if (!isReady && heldBytes >= maxBytes) {
+                            return false;
+                        }
+                        rg.open(this);
+                    }
+                    isReady &= rg.advance();
+                }
+                return isReady;
+            }
+
+            private void begin() {
+                fetched.begin();
+                for (int i = 0, n = fetched.getFrameCount(); i < n; i++) {
+                    int place = fetched.getPlaceLo(i);
+                    final int placeHi = fetched.getPlaceHi(i);
+                    while (place < placeHi) {
+                        final int rg = findRowGroup(fetched.getRow(place));
+                        final long rgLo = rgRowOffsets.getQuick(rg);
+                        final int rgRows = (int) (rgRowOffsets.getQuick(rg + 1) - rgLo);
+                        final FetchedRowGroup entry = takeRowGroup(rg, rgLo, rgRows);
+                        place += entry.select(place, placeHi);
+                    }
+                }
+            }
+
+            private @Nullable Throwable endFetch(@Nullable Throwable failure) {
+                for (int i = 0, n = pending.size(); i < n; i++) {
+                    final FetchedRowGroup rg = pending.getQuick(i);
+                    if (rg.isReady) {
+                        rg.measure();
+                    } else {
+                        failure = letGo(rg, failure);
+                    }
+                }
+                pending.clear();
+                wholeBytes = 0;
+                endedUses = uses;
+                isPending = false;
+                try {
+                    makeRoom(0);
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailure(failure, th);
+                }
+                return failure;
+            }
+
+            private void gather() {
+                int place = 0;
+                for (int i = 0, n = pending.size(); i < n; i++) {
+                    place += pending.getQuick(i).read(place);
+                }
+            }
+
+            private @Nullable Throwable letGo(FetchedRowGroup released, @Nullable Throwable failure) {
+                final FetchedRowGroup last = held.getLast();
+                held.setQuick(released.position, last);
+                last.position = released.position;
+                held.setPos(held.size() - 1);
+                heldByRg.remove(released.rowGroup);
+                spare.add(released);
+                failure = released.closeStorage(failure);
+                failure = released.clear(failure);
+                heldBytes -= released.bytes;
+                released.bytes = 0;
+                return failure;
+            }
+
+            private void makeRoom(long bytes) {
+                while (heldBytes + bytes >= maxBytes && held.size() > 1) {
+                    FetchedRowGroup oldest = null;
+                    for (int i = 0, n = held.size(); i < n; i++) {
+                        final FetchedRowGroup rg = held.getQuick(i);
+                        if (rg.lastUse <= endedUses && (oldest == null || rg.lastUse < oldest.lastUse)) {
+                            oldest = rg;
+                        }
+                    }
+                    if (oldest == null) {
+                        return;
+                    }
+                    CairoException.rethrowCleanupFailure(letGo(oldest, null));
+                }
+            }
+
+            private @Nullable Throwable releaseResources(@Nullable Throwable failure) {
+                try {
+                    wait.closePending();
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailure(failure, th);
+                }
+                pending.clear();
+                wholeBytes = 0;
+                isPending = false;
+                for (int i = held.size() - 1; i >= 0; i--) {
+                    failure = letGo(held.getQuick(i), failure);
+                }
+                for (int i = 0, n = spare.size(); i < n; i++) {
+                    failure = spare.getQuick(i).release(failure);
+                }
+                failure = Misc.freeBestEffort(failure, selectedOfWhole);
+                fetchContext = null;
+                metrics = null;
+                tracker = null;
+                return failure;
+            }
+
+            private long rowGroupBytes() {
+                final long limit = tracker != null ? tracker.getEffectiveLimit() : 0;
+                return limit > 0 ? Math.min(MAX_ROW_GROUP_BYTES, limit / 4) : MAX_ROW_GROUP_BYTES;
+            }
+
+            private FetchedRowGroup takeRowGroup(int rowGroup, long rowLo, int rowCount) {
+                FetchedRowGroup taken = heldByRg.get(rowGroup);
+                if (taken == null) {
+                    final int spareCount = spare.size();
+                    if (spareCount == 0) {
+                        taken = new FetchedRowGroup();
+                    } else {
+                        taken = spare.getQuick(spareCount - 1);
+                        spare.setPos(spareCount - 1);
+                    }
+                    taken.of(rowGroup, rowLo, rowCount, tracker);
+                    taken.position = held.size();
+                    held.add(taken);
+                    heldByRg.put(rowGroup, taken);
+                } else {
+                    taken.returnTo();
+                }
+                taken.lastUse = ++uses;
+                pending.add(taken);
+                return taken;
+            }
+
+            private final class FetchedRowGroup implements QuietCloseable {
+                private final ConvertedColumns conversions = new ConvertedColumns();
+                private final ParquetMorselDecoder decoder = new ParquetMorselDecoder(
+                        configuration,
+                        locatedMapping,
+                        locatedTypes,
+                        null,
+                        true
+                );
+                private final MorselFrame frame = new MorselFrame(metadata);
+                private final ParquetDecodeProgress progress = new ParquetDecodeProgress();
+                private final ParquetColumnResolver resolver = new ParquetColumnResolver(configuration);
+                private final DirectLongList selected = new DirectLongList(0, MemoryTag.NATIVE_TABLE_READER, true);
+                private long bytes;
+                private long chunkBytes;
+                private long expectedBytes;
+                private boolean isReady;
+                private boolean isWhole;
+                private long lastUse;
+                private @Nullable PageFrameMemory memory;
+                private int position;
+                private int rowCount;
+                private int rowGroup;
+                private long rowLo;
+                private int selectedCount;
+                private int serial;
+                private @Nullable ChunkStorage storage;
+
+                @Override
+                public void close() {
+                    Throwable failure = release(null);
+                    failure = Misc.freeBestEffort(failure, decoder);
+                    failure = Misc.freeBestEffort(failure, progress);
+                    failure = Misc.freeBestEffort(failure, conversions);
+                    failure = Misc.freeBestEffort(failure, selected);
+                    CairoException.rethrowCleanupFailure(failure);
+                }
+
+                private boolean advance() {
+                    final boolean hasRows = !isWhole;
+                    isReady = storage.read(
+                            resolver,
+                            null,
+                            true,
+                            0,
+                            rowCount,
+                            hasRows ? selected.getAddress() : 0,
+                            hasRows ? selected.size() : 0,
+                            progress
+                    );
+                    if (isReady) {
+                        if (isWhole) {
+                            storage.window.resetReferenced();
+                            memory = decoder.decode(frame, null, 0, rowCount, progress);
+                        } else {
+                            memory = decoder.decodePacked(frame, null, true, selected.getAddress(), (int) selected.size(), true, progress);
+                        }
+                        progress.forget();
+                        if (metrics != null) {
+                            metrics.addMetric(PlanAnalysis.Metric.FETCH_DECODES, 1);
+                        }
+                    }
+                    measure();
+                    if (isReady && (isWhole ? !storage.window.isReferenced() : heldBytes > maxBytes)) {
+                        CairoException.rethrowCleanupFailure(closeStorage(null));
+                        measure();
+                    }
+                    return isReady;
+                }
+
+                private @Nullable Throwable clear(@Nullable Throwable failure) {
+                    memory = null;
+                    selected.close();
+                    conversions.close();
+                    return release(failure);
+                }
+
+                private @Nullable Throwable closeStorage(@Nullable Throwable failure) {
+                    final ChunkStorage released = storage;
+                    storage = null;
+                    progress.forget();
+                    if (released == null) {
+                        return failure;
+                    }
+                    released.window.dropQueuedReads();
+                    final long read = released.window.getReadBytes();
+                    readBytes += read;
+                    if (metrics != null) {
+                        metrics.addMetric(PlanAnalysis.Metric.REFETCH_BYTES, read);
+                        metrics.addMetric(PlanAnalysis.Metric.REFETCH_NEEDED_BYTES, released.window.getNeededBytes());
+                    }
+                    return released.letGo(failure);
+                }
+
+                private void measure() {
+                    final long measured = (storage != null ? storage.getCapacity() : 0)
+                            + decoder.getCapacity(true)
+                            + conversions.getCapacity()
+                            + selected.getCapacity() * Long.BYTES;
+                    heldBytes += measured - bytes;
+                    bytes = measured;
+                }
+
+                private void of(int rowGroup, long rowLo, int rowCount, @Nullable MemoryTracker tracker) {
+                    this.rowGroup = rowGroup;
+                    this.rowLo = rowLo;
+                    this.rowCount = rowCount;
+                    isReady = false;
+                    isWhole = false;
+                    selected.setMemoryTracker(tracker);
+                    conversions.of(locatedScanColumns.size(), tracker);
+                    decoder.setMemoryTracker(tracker);
+                    resolver.of(locatedMapping, locatedTypes, null, true);
+                }
+
+                private void open(FileWindow.Listener listener) {
+                    assert storage == null;
+                    storage = scan.openRetainedRowGroup(listener, rowGroup, resolver);
+                    progress.begin(false);
+                    frame.of(storage.getDecoder(), storage.window.getRowGroup(), rowCount, 0, ++serial);
+                    chunkBytes = storage.getCapacity();
+                    measure();
+                }
+
+                private int read(int place) {
+                    final int count = isWhole ? take(place, place + selectedCount) : selectedCount;
+                    for (int i = 0, n = fetched.getColumnCount(); i < n; i++) {
+                        final int located = fetched.getSourceColumn(i);
+                        if (!conversions.publish(memory, isWhole ? rowCount : count, located, fetched.getType(i), column)) {
+                            column.ofPage(memory, located, fetched.getType(i), true, null);
+                        }
+                        if (isWhole) {
+                            column.mapIndexed(selectedOfWhole.getAddress());
+                        } else {
+                            column.mapIdentity(0);
+                        }
+                        fetched.bind(i, column);
+                    }
+                    fetched.read(place, count, true);
+                    return count;
+                }
+
+                private @Nullable Throwable release(@Nullable Throwable failure) {
+                    failure = closeStorage(failure);
+                    try {
+                        decoder.releaseQueryResources();
+                    } catch (Throwable th) {
+                        failure = Misc.foldCleanupFailure(failure, th);
+                    }
+                    return Misc.freeBestEffort(failure, resolver);
+                }
+
+                private void returnTo() {
+                    if (!isWhole) {
+                        expectedBytes = chunkBytes + (selected.size() > 0 ? decoder.getRowBytes() * rowCount / selected.size() : 0);
+                        isWhole = wholeBytes == 0 || wholeBytes + expectedBytes <= maxBytes;
+                        isReady = false;
+                        selected.clear();
+                        progress.begin(false);
+                    }
+                    if (isWhole) {
+                        wholeBytes += isReady ? bytes : expectedBytes;
+                    }
+                }
+
+                private int select(int place, int placeHi) {
+                    selectedCount = isWhole ? take(place, placeHi) : fetched.take(place, placeHi, rowLo, rowLo + rowCount, selected);
+                    return selectedCount;
+                }
+
+                private int take(int place, int placeHi) {
+                    return fetched.take(place, placeHi, rowLo, rowLo + rowCount, selectedOfWhole);
+                }
+            }
         }
     }
 }

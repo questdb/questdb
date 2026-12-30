@@ -212,30 +212,68 @@ pub fn decompress_page(
     size: usize,
     page: &mut Vec<u8>,
 ) -> Result<()> {
+    #[cfg(feature = "zstd")]
+    {
+        decompress_page_with_zstd_dctx(compression, prefix, input_buf, size, page, None)
+    }
+    #[cfg(not(feature = "zstd"))]
+    {
+        decompress_page_inner(compression, prefix, input_buf, size, page)
+    }
+}
+
+/// Like [`decompress_page`], using a caller-owned reusable ZSTD decompression context when
+/// `compression == Compression::Zstd` and `zstd_dctx` is `Some`.
+#[cfg(feature = "zstd")]
+pub fn decompress_page_with_zstd_dctx(
+    compression: Compression,
+    prefix: &[u8],
+    input_buf: &[u8],
+    size: usize,
+    page: &mut Vec<u8>,
+    zstd_dctx: Option<&mut zstd::zstd_safe::DCtx<'static>>,
+) -> Result<()> {
+    let start = prefix.len();
+    let result = if start > size || size > page.capacity() {
+        Err(Error::oos(format!(
+            "no room for a page of {size} bytes, {start} of them uncompressed"
+        )))
+    } else if compression == Compression::Zstd {
+        page.clear();
+        page.extend_from_slice(prefix);
+        let mut end = std::io::Cursor::new(&mut *page);
+        end.set_position(start as u64);
+        match zstd_dctx {
+            Some(dctx) => zstd_pages::decompress_with_dctx(dctx, input_buf, &mut end, size - start),
+            None => zstd_pages::decompress(input_buf, &mut end, size - start),
+        }
+    } else {
+        decompress_page_inner(compression, prefix, input_buf, size, page)
+    };
+    if result.is_err() {
+        page.clear();
+    }
+    result
+}
+
+fn decompress_page_inner(
+    compression: Compression,
+    prefix: &[u8],
+    input_buf: &[u8],
+    size: usize,
+    page: &mut Vec<u8>,
+) -> Result<()> {
     let start = prefix.len();
     let result = if start > size || size > page.capacity() {
         Err(Error::oos(format!(
             "no room for a page of {size} bytes, {start} of them uncompressed"
         )))
     } else {
-        match compression {
-            // appends to the page, so nobody has to initialize its memory
-            #[cfg(feature = "zstd")]
-            Compression::Zstd => {
-                page.clear();
-                page.extend_from_slice(prefix);
-                let mut end = std::io::Cursor::new(&mut *page);
-                end.set_position(start as u64);
-                zstd_pages::decompress(input_buf, &mut end, size - start)
-            }
-            // The other decoders write over initialized memory only. That of an earlier page is,
-            // so the zeros are for the bytes that this page has more.
-            _ => {
-                page.resize(size, 0);
-                page[..start].copy_from_slice(prefix);
-                decompress(compression, input_buf, &mut page[start..])
-            }
-        }
+        // The other decoders write over initialized memory only. A warm pooled buffer keeps its
+        // previous initialized length so resize only zeroes the delta, if any.
+        page.resize(size, 0);
+        page[..start].copy_from_slice(prefix);
+        decompress(compression, input_buf, &mut page[start..])
     };
     if result.is_err() {
         page.clear();
@@ -362,6 +400,27 @@ mod zstd_pages {
         pub(super) static CREATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
+    /// Decompresses the frames of `input`, which have `size` bytes, straight into `output`,
+    /// using the provided reusable decompression context.
+    pub(super) fn decompress_with_dctx<C: WriteBuf + ?Sized>(
+        context: &mut DCtx<'static>,
+        input: &[u8],
+        output: &mut C,
+        size: usize,
+    ) -> Result<()> {
+        // a page of nulls may have no frame at all
+        if input.is_empty() && size == 0 {
+            return Ok(());
+        }
+        let written = context.decompress(output, input).map_err(|code| {
+            Error::oos(format!(
+                "could not decompress ZSTD page: {}",
+                get_error_name(code)
+            ))
+        })?;
+        check_size("zstd", written, size)
+    }
+
     /// Decompresses the frames of `input`, which have `size` bytes, straight into `output`.
     pub(super) fn decompress<C: WriteBuf + ?Sized>(
         input: &[u8],
@@ -372,19 +431,16 @@ mod zstd_pages {
         if input.is_empty() && size == 0 {
             return Ok(());
         }
-        let written = CONTEXT
+        CONTEXT
             .try_with(|context| {
                 let mut context = context.borrow_mut();
                 let context = match context.as_mut() {
                     Some(context) => context,
                     None => context.insert(create()?),
                 };
-                context
-                    .decompress(output, input)
-                    .map_err(|code| Error::oos(format!("zstd: {}", get_error_name(code))))
+                decompress_with_dctx(context, input, output, size)
             })
-            .map_err(|_| Error::oos("zstd: the thread is ending"))??;
-        check_size("zstd", written, size)
+            .map_err(|_| Error::oos("zstd: the thread is ending"))?
     }
 
     fn create() -> Result<DCtx<'static>> {
