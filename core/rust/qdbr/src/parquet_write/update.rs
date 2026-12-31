@@ -138,15 +138,15 @@ pub struct ParquetUpdater {
     /// The QuestDB type of each column of the old file, in the order of its schema, as its QDB
     /// metadata gives it, see is_row_group_rewrite_unchanged().
     old_column_types: Vec<ColumnType>,
-    /// The columns whose old top the chunk null counts cannot verify. with_kept_column_tops()
-    /// keeps such a top only over rows the caller passes as 0.
+    /// The columns whose old top the chunk null counts cannot verify.
     unverified_column_tops: HashSet<i32>,
-    /// The row at which with_kept_column_tops() found a value below an unverified top, keyed by
-    /// column id: the column keeps no top from that row on.
+    /// The row at which with_kept_column_tops() or check_kept_tops_against_written_row_group()
+    /// found a value below a kept top, keyed by column id: the column keeps no top from that
+    /// row on.
     lowered_column_tops: RapidHashMap<i32, usize>,
     /// Row count of the old file, the top of a column the old file lacks.
     old_row_count: usize,
-    /// The update keeps a column top below this row count: the rows below it keep their
+    /// The update keeps a column top at or below this row count: the rows below it keep their
     /// position and values. 0 (the default) zeroes every top.
     column_top_row_limit: usize,
     parquet_meta_fd: Option<File>,
@@ -752,9 +752,9 @@ impl ParquetUpdater {
         }
     }
 
-    /// Sets the row count below which the update keeps the old column tops: the caller
+    /// Sets the row count at or below which the update keeps the old column tops: the caller
     /// guarantees that the rows below it keep their position and values in the output.
-    /// `end()` writes a top below the limit to the file, and each re-encoded row group
+    /// `end()` writes a top at or below the limit to the file, and each re-encoded row group
     /// starting below it encodes the top rows of a BOOLEAN, BYTE, SHORT or CHAR column as
     /// NULL definition levels. Other types carry the NULL sentinel in their top rows.
     pub fn set_column_top_row_limit(&mut self, limit: usize) {
@@ -763,7 +763,7 @@ impl ParquetUpdater {
 
     /// The top that the output keeps for the column: its old top (the old row count for a
     /// column the old file lacks), lowered where with_kept_column_tops() found a value below
-    /// it, when it is below the limit, 0 otherwise.
+    /// it, when it is at or below the limit, 0 otherwise.
     fn kept_column_top(&self, column_id: i32) -> usize {
         let top = self
             .old_column_tops
@@ -774,7 +774,7 @@ impl ParquetUpdater {
             .lowered_column_tops
             .get(&column_id)
             .map_or(top, |&lowered| top.min(lowered));
-        if top < self.column_top_row_limit {
+        if top <= self.column_top_row_limit {
             top
         } else {
             0
@@ -856,9 +856,10 @@ impl ParquetUpdater {
     /// with the rows of the kept top that fall into it, as a column top, for a row group
     /// that starts at output row `row_offset`. Returns `None` when no column needs it.
     ///
-    /// A top that the chunk null counts cannot verify is kept only over rows that the
-    /// partition holds as 0, the value of a NULL of these types: a row with another value
-    /// shows the top stale, and the column keeps no top from `row_offset` on. The row groups
+    /// A kept top is encoded as NULLs only over rows that the partition holds as 0, the
+    /// value of a NULL of these types: a row with another value shows the top no longer
+    /// holds (a stale legacy top or rows reordered below the limit), and the column keeps
+    /// no top from `row_offset` on so no non-zero value is ever discarded. The row groups
     /// come in output row order, so the rows before `row_offset` that already went out as
     /// the top hold 0.
     fn with_kept_column_tops(
@@ -894,9 +895,7 @@ impl ParquetUpdater {
                 ));
             }
             let (skipped_data, primary_data) = col.primary_data.split_at(skipped_bytes);
-            if self.unverified_column_tops.contains(&col.id)
-                && skipped_data.iter().any(|&byte| byte != 0)
-            {
+            if skipped_data.iter().any(|&byte| byte != 0) {
                 self.lowered_column_tops.insert(col.id, row_offset);
                 continue;
             }
@@ -1893,10 +1892,10 @@ impl ParquetUpdater {
         // uses column_top together with the *new* row group sizes to skip
         // the row groups below the top and to read the leading NULLs of a
         // BOOLEAN, BYTE, SHORT or CHAR column, which have no NULL sentinel.
-        // A top at or past the first changed row would hide real rows, so
-        // the file keeps a top only below column_top_row_limit, the rows
-        // that keep their position and values; kept_column_top() zeroes
-        // the others. The re-encoded row groups below a kept top encode its
+        // A top past the first changed row would hide real rows, so the
+        // file keeps a top at or below column_top_row_limit, the rows that
+        // keep their position and values; kept_column_top() zeroes the
+        // others. The re-encoded row groups below a kept top encode its
         // rows as NULLs (with_kept_column_tops), copied row groups keep
         // their NULL definition levels, and the merged rows past the limit
         // carry the NULLs the merge wrote for them.
@@ -4137,14 +4136,35 @@ mod tests {
     #[test]
     fn copy_row_group_with_null_columns_keeps_null_chunk_of_kept_top() -> Result<(), Box<dyn Error>>
     {
-        // a limit past the 4 rows keeps the added column's top: NULL rows, footer top 4
+        // a limit at or past the 4 rows keeps the added column's top: NULL rows, footer top 4
+        for limit in [4, 5] {
+            for tag in [ColumnTypeTag::Boolean, ColumnTypeTag::Byte] {
+                let (chunk, _, out) = added_column_chunk(tag.into_type(), true, limit, 4)?;
+                assert_eq!(chunk.null_count, 4, "{tag:?} limit={limit}");
+                assert_eq!(
+                    read_column_as_i64(&out, "added")?,
+                    vec![None; 4],
+                    "{tag:?} limit={limit}"
+                );
+                assert_eq!(
+                    footer_column_tops(&read_footer(&out)?),
+                    vec![0, 0, 4],
+                    "{tag:?} limit={limit}"
+                );
+            }
+        }
+        // a limit strictly below the 4 rows ends the added column's top
         for tag in [ColumnTypeTag::Boolean, ColumnTypeTag::Byte] {
-            let (chunk, _, out) = added_column_chunk(tag.into_type(), true, 5, 4)?;
-            assert_eq!(chunk.null_count, 4, "{tag:?}");
-            assert_eq!(read_column_as_i64(&out, "added")?, vec![None; 4], "{tag:?}");
+            let (chunk, _, out) = added_column_chunk(tag.into_type(), true, 3, 4)?;
+            assert_eq!(chunk.null_count, 0, "{tag:?}");
+            assert_eq!(
+                read_column_as_i64(&out, "added")?,
+                vec![Some(0); 4],
+                "{tag:?}"
+            );
             assert_eq!(
                 footer_column_tops(&read_footer(&out)?),
-                vec![0, 0, 4],
+                vec![0, 0, 0],
                 "{tag:?}"
             );
         }
@@ -9916,8 +9936,14 @@ mod tests {
     }
 
     #[test]
-    fn end_zeroes_column_top_at_limit() -> Result<(), Box<dyn Error>> {
-        assert_eq!(append_with_limit(Some(2))?, vec![0; 6]);
+    fn end_keeps_column_top_at_limit() -> Result<(), Box<dyn Error>> {
+        assert_eq!(append_with_limit(Some(2))?, vec![0, 2, 2, 2, 2, 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn end_zeroes_column_top_above_limit() -> Result<(), Box<dyn Error>> {
+        assert_eq!(append_with_limit(Some(1))?, vec![0; 6]);
         Ok(())
     }
 
@@ -9966,28 +9992,32 @@ mod tests {
 
     #[test]
     fn target_schema_absent_column_top_is_old_row_count() -> Result<(), Box<dyn Error>> {
-        // a limit at the old row count keeps the tops below it, not the absent column's
+        // a limit at the old row count keeps both the tops below it and the absent column's;
+        // a limit strictly below the old row count zeroes the absent column's top
         let alloc = crate::allocator::TestAllocatorState::new();
         let (src, src_len) = write_topped_source([2; 5])?;
-        let out = NamedTempFile::new()?;
-        let mut updater = open_topped_updater(&alloc, &src, src_len, Some(&out))?;
-        updater.set_column_top_row_limit(8);
-        let mut target = topped_partition(&[0], [0; 5], |_| 0);
-        target.columns.push(make_column_with_id(
-            9,
-            "n",
-            ColumnTypeTag::Byte.into_type(),
-            &[0i8],
-        ));
-        updater.set_target_schema(&target)?;
-        let null_columns = [(6, ColumnTypeTag::Byte.into_type())];
-        updater.copy_row_group_with_null_columns(0, &null_columns)?;
-        updater.copy_row_group_with_null_columns(1, &null_columns)?;
-        updater.end(None)?;
-        assert_eq!(
-            footer_column_tops(&read_footer(&out)?),
-            vec![0, 2, 2, 2, 2, 2, 0]
-        );
+        for (limit, expected_absent_top) in [(8, 8), (7, 0)] {
+            let out = NamedTempFile::new()?;
+            let mut updater = open_topped_updater(&alloc, &src, src_len, Some(&out))?;
+            updater.set_column_top_row_limit(limit);
+            let mut target = topped_partition(&[0], [0; 5], |_| 0);
+            target.columns.push(make_column_with_id(
+                9,
+                "n",
+                ColumnTypeTag::Byte.into_type(),
+                &[0i8],
+            ));
+            updater.set_target_schema(&target)?;
+            let null_columns = [(6, ColumnTypeTag::Byte.into_type())];
+            updater.copy_row_group_with_null_columns(0, &null_columns)?;
+            updater.copy_row_group_with_null_columns(1, &null_columns)?;
+            updater.end(None)?;
+            assert_eq!(
+                footer_column_tops(&read_footer(&out)?),
+                vec![0, 2, 2, 2, 2, 2, expected_absent_top],
+                "limit={limit}"
+            );
+        }
         Ok(())
     }
 
@@ -10139,18 +10169,22 @@ mod tests {
 
     #[test]
     fn row_group_rewrite_unchanged_keeps_null_rows_of_kept_top() -> Result<(), Box<dyn Error>> {
-        // top 2, the merge after row 2 (limit 3): the rows 0, 1 of row group 0 stay NULL in a
-        // re-encode, the INT NULLs count as many rows as its top covers
-        let (is_unchanged, _, _) = update_topped_source([2; 5], [2; 5], 3, Some(0))?;
-        assert!(is_unchanged);
-        // the limit at the top ends it: the re-encode writes 0 over rows 0, 1
-        let (is_unchanged, tops, null_counts) = update_topped_source([2; 5], [2; 5], 2, Some(0))?;
+        // top 2, the merge after row 2 (limit 3) or right at the top (limit 2): the rows 0, 1 of
+        // row group 0 stay NULL in a re-encode, the INT NULLs count as many rows as its top covers
+        for limit in [2, 3] {
+            let (is_unchanged, _, _) = update_topped_source([2; 5], [2; 5], limit, Some(0))?;
+            assert!(is_unchanged, "limit={limit}");
+        }
+        // a limit strictly below the top ends it: the re-encode writes 0 over rows 0, 1
+        let (is_unchanged, tops, null_counts) = update_topped_source([2; 5], [2; 5], 1, Some(0))?;
         assert!(!is_unchanged);
         assert_eq!(tops, vec![0; 6]);
         assert_eq!(null_counts[0], vec![0, 0, 0, 2]);
-        // top 6 runs into row group 1 and stays (limit 7): its rows 4, 5 stay NULL
-        let (is_unchanged, _, _) = update_topped_source([6; 5], [6; 5], 7, Some(1))?;
-        assert!(is_unchanged);
+        // top 6 runs into row group 1 and stays at limit 6 and 7: its rows 4, 5 stay NULL
+        for limit in [6, 7] {
+            let (is_unchanged, _, _) = update_topped_source([6; 5], [6; 5], limit, Some(1))?;
+            assert!(is_unchanged, "limit={limit}");
+        }
         Ok(())
     }
 
@@ -10556,6 +10590,45 @@ mod tests {
     }
 
     #[test]
+    fn verified_top_ends_at_row_group_with_non_zero_value_below_it() -> Result<(), Box<dyn Error>> {
+        // Every no-sentinel column starts with a verified top of 6 (row group 0 holds 4 NULLs,
+        // row group 1 starts with 2 NULLs). Passing a non-zero value at row 4 (< top) must never
+        // discard it: with_kept_column_tops() lowers each verified top to row_offset (4) and
+        // preserves the written non-zero value.
+        let alloc = crate::allocator::TestAllocatorState::new();
+        let (src, src_len) = write_topped_source([6; 5])?;
+        let out = NamedTempFile::new()?;
+        let mut updater = open_topped_updater(&alloc, &src, src_len, Some(&out))?;
+        for col_id in 1..=4 {
+            assert!(!updater.unverified_column_tops.contains(&col_id));
+        }
+        updater.set_column_top_row_limit(7);
+        updater.insert_row_group(
+            &topped_partition(&[10, 20, 30, 40], [0; 5], |_| NULL_BELOW_TOP),
+            0,
+            0,
+        )?;
+        updater.insert_row_group(
+            &topped_partition(&[50, 60, 70, 80], [0; 5], |row| match row {
+                0 => 42,
+                1 => NULL_BELOW_TOP,
+                row => row as i64 + 5,
+            }),
+            1,
+            4,
+        )?;
+        updater.end(None)?;
+        let md = read_footer(&out)?;
+        assert_eq!(footer_column_tops(&md), vec![0, 4, 4, 4, 4, 0]);
+        assert_eq!(topped_null_counts(&md, 0), vec![4, 4, 4, 4, 4]);
+        assert_eq!(topped_null_counts(&md, 1), vec![0, 0, 0, 0, 1]);
+        let byte_stats = chunk_statistics(&md, 1, 2);
+        assert_eq!(byte_stats.min_value, Some(0i32.to_le_bytes().to_vec()));
+        assert_eq!(byte_stats.max_value, Some(42i32.to_le_bytes().to_vec()));
+        Ok(())
+    }
+
+    #[test]
     fn rewrite_row_group_columns_keeps_top_of_retyped_column() -> Result<(), Box<dyn Error>> {
         // the hybrid rewrite re-encodes BYTE only; its row groups start where the source
         // ones do, so the top (6) covers row group 0 and rows 4, 5 of row group 1
@@ -10592,7 +10665,13 @@ mod tests {
         let (src, src_len) = write_topped_source([6; 5])?;
         let mut updater = open_topped_updater(&alloc, &src, src_len, None)?;
         updater.set_column_top_row_limit(7);
-        let partition = topped_partition(&[10, 20, 30, 40], [0; 5], |row| row as i64);
+        let partition = topped_partition(&[10, 20, 30, 40], [0; 5], |row| {
+            if row < 2 {
+                0
+            } else {
+                row as i64
+            }
+        });
         // at or past the limit, or past the kept top: no copy
         assert!(updater.with_kept_column_tops(&partition, 7)?.is_none());
         assert!(updater.with_kept_column_tops(&partition, 6)?.is_none());
@@ -10604,9 +10683,15 @@ mod tests {
         assert!(updater.with_kept_column_tops(&int_only, 0)?.is_none());
 
         // row group from row 4: rows 4, 5 of the top; a column that already has a top of
-        // 1 skips one more value
+        // 1 skips one more value (which holds 0 for a NULL below the top)
         let mut partition = partition;
-        partition.columns[2] = topped_column(2, "b", ColumnTypeTag::Byte, 1, 4, |row| row as i64);
+        partition.columns[2] = topped_column(2, "b", ColumnTypeTag::Byte, 1, 4, |row| {
+            if row < 2 {
+                0
+            } else {
+                row as i64
+            }
+        });
         let topped = updater
             .with_kept_column_tops(&partition, 4)?
             .expect("a copy");

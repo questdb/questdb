@@ -49,6 +49,8 @@ public class O3ParquetMergeContext extends ParquetConversionContext {
     // nothing in this descriptor needs to be freed by the descriptor itself.
     private PartitionDescriptor freshPartitionDescriptor;
     private LongList gapO3Ranges;
+    // Whether dedup key sorting reordered at least one equal-timestamp run of the current merge index
+    private boolean isMergeKeyReordered;
     // Whether the merge index waits for the pass that puts the rows of each timestamp in dedup key order, see
     // setMergeKeySortPending()
     private boolean isMergeKeySortPending;
@@ -176,6 +178,7 @@ public class O3ParquetMergeContext extends ParquetConversionContext {
         mergeIndexSize = 0;
         mergeActiveColCount = 0;
         mergeDedupSortVersion = ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET;
+        isMergeKeyReordered = false;
         isMergeKeySortPending = false;
         mergeFirstStageDecodedColumnCount = 0;
         mergeTimestampDataAddr = 0;
@@ -306,6 +309,10 @@ public class O3ParquetMergeContext extends ParquetConversionContext {
         return srcPtrs;
     }
 
+    public boolean isMergeKeyReordered() {
+        return isMergeKeyReordered;
+    }
+
     public boolean isMergeKeySortPending() {
         return isMergeKeySortPending;
     }
@@ -357,6 +364,7 @@ public class O3ParquetMergeContext extends ParquetConversionContext {
         mergeActiveToDecodeIdx.setPos(columnCount);
         mergeActiveColCount = 0;
         mergeDedupSortVersion = ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET;
+        isMergeKeyReordered = false;
         isMergeKeySortPending = false;
     }
 
@@ -416,6 +424,10 @@ public class O3ParquetMergeContext extends ParquetConversionContext {
     public void setMergeFirstStage(long timestampDataAddr, int decodedColumnCount) {
         mergeTimestampDataAddr = timestampDataAddr;
         mergeFirstStageDecodedColumnCount = decodedColumnCount;
+    }
+
+    public void setMergeKeyReordered(boolean isMergeKeyReordered) {
+        this.isMergeKeyReordered = isMergeKeyReordered;
     }
 
     /**

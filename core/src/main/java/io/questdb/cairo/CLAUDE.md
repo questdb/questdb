@@ -139,7 +139,7 @@ worker did not build has no files. Pinned by `ParquetInPlaceIndexPinnedReaderTes
 concurrent readers and purge jobs by `ParquetInPlaceIndexConcurrentReaderTest`.
 
 **`_cv` invariant.** After any parquet O3 publish (rewrite or in-place), every live column's
-`_cv` top is 0. update.rs `end()` keeps in the file only the column tops below the first row the
+`_cv` top is 0. update.rs `end()` keeps in the file only the column tops at or below the first row the
 update changed (`PartitionUpdater.setColumnTopRowLimit()`, see `computeColumnTopRowLimit()`), and
 the decoder reads those rows as NULL, so `_cv` keeps no top. TableWriter's publish branches (rewrite, in-place update and fresh FORMAT PARQUET partition) call
 `zeroColumnTopsAfterParquetRewrite` so the two agree. A new publish branch must do the same, or
