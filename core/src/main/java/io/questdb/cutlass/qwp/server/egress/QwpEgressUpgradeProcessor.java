@@ -1002,12 +1002,6 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
         fut.await();
     }
 
-    /**
-     * Returns {@code true} when a compiled query should stream result rows back
-     * to the client. {@code SELECT} and {@code EXPLAIN} always do; {@code
-     * PSEUDO_SELECT} only when the compiler produced a cursor (it returns null
-     * for synchronous variants like certain {@code COPY} forms).
-     */
     private static boolean isLiveViewRefreshFencingDrop(int sqlType, Operation op) {
         if (sqlType != CompiledQuery.DROP) {
             return false;
@@ -1016,6 +1010,12 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                 || (op instanceof GenericDropOperation drop && drop.getOperationCode() == OperationCodes.DROP_LIVE_VIEW);
     }
 
+    /**
+     * Returns {@code true} when a compiled query should stream result rows back
+     * to the client. {@code SELECT} and {@code EXPLAIN} always do; {@code
+     * PSEUDO_SELECT} only when the compiler produced a cursor (it returns null
+     * for synchronous variants like certain {@code COPY} forms).
+     */
     private static boolean isStreamingType(short type, CompiledQuery cq) {
         if (type == CompiledQuery.SELECT || type == CompiledQuery.EXPLAIN) {
             return true;
