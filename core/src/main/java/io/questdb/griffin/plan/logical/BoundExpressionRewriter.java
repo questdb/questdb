@@ -145,9 +145,11 @@ public final class BoundExpressionRewriter implements Mutable {
         return TreeWalk.CONTINUE;
     };
     private final ExpressionVisitor inAllHarvester = expression -> {
-        final IntList cols = expression.getInAllFoldedColumns();
-        if (cols != null && cols.size() > 0) {
-            inAllFoldedColumnIds.addAll(cols);
+        final int count = expression.getInAllFoldedColumnCount();
+        if (count > 0) {
+            for (int i = 0; i < count; i++) {
+                inAllFoldedColumnIds.add(expression.getInAllFoldedColumn(i));
+            }
             expression.clearInAllFoldedColumns();
         }
         return TreeWalk.CONTINUE;
@@ -166,7 +168,7 @@ public final class BoundExpressionRewriter implements Mutable {
     };
     private final PlanVisitor inAllClearPlanVisitor = this::clearUnselectedPlanInAllColumns;
     private final PlanVisitor inAllHarvestPlanVisitor = this::harvestPlanInAllColumns;
-    private final ExpressionVisitor foreignInAllExtractor = this::extractForeignInAllColumn;
+    private final ExpressionVisitor unretainedInAllExtractor = this::extractUnretainedInAllColumn;
     private final IntHashSet inAllIds = new IntHashSet();
     private final RetainedRoom inAllIdsRoom = new RetainedRoom(OutputSchema.MAX_RETAINED_CAPACITY);
     private final IntHashSet matchedInAllIds = new IntHashSet();
@@ -176,10 +178,10 @@ public final class BoundExpressionRewriter implements Mutable {
         if (columnId > -1) {
             inAllIds.add(columnId);
         }
-        final IntList cols = expression.getInAllFoldedColumns();
-        if (cols != null && cols.size() > 0) {
-            for (int i = 0, n = cols.size(); i < n; i++) {
-                inAllIds.add(cols.getQuick(i));
+        final int count = expression.getInAllFoldedColumnCount();
+        if (count > 0) {
+            for (int i = 0; i < count; i++) {
+                inAllIds.add(expression.getInAllFoldedColumn(i));
             }
             expression.clearInAllFoldedColumns();
         }
@@ -198,13 +200,13 @@ public final class BoundExpressionRewriter implements Mutable {
             return expression;
         }
     };
+    private @Nullable ConstantExpression extractedInAllCarrier;
+    private int extractedInAllCarrierPosition;
     private BoundExpression foldedSubqueryTarget;
-    private IntList foreignInAllSink;
-    private JoinPlan foreignJoin;
-    private int foreignTargetInput;
     private @Nullable IntHashSet harvestLiveColumnIds;
     private BoundExpression inAllFoldedColumnTarget;
     private boolean isInAllFoldedColumnFound;
+    private @Nullable ColumnIdPredicate retainedInAllColumnTest;
     // Records expression sub-queries dropped by false-conjunction folds onto the resulting ConstantExpression during a
     // view definition compile so surviving WHERE clauses lend their columns while pruned expressions still drop them.
     // clear() leaves this unchanged; the caller that sets it resets it.
@@ -290,18 +292,25 @@ public final class BoundExpressionRewriter implements Mutable {
     }
 
     /**
-     * Removes any {@code IN ALL}-folded column ids attached to {@code expression} (or its descendants) whose owning
-     * join input differs from {@code targetInput}, appending those foreign column ids into {@code foreignIdsSink}.
+     * Walks {@code expression}, moving the {@code IN ALL}-folded columns of any node that contains a column id failing
+     * {@code isRetained} onto {@code extractedCarrier} (allocated lazily at {@code carrierPosition}) and clearing them
+     * from that node. Returns the resulting carrier, or {@code null} when nothing was extracted.
      */
-    public void extractForeignInAllColumns(BoundExpression expression, JoinPlan join, int targetInput, IntList foreignIdsSink) {
-        foreignJoin = join;
-        foreignTargetInput = targetInput;
-        foreignInAllSink = foreignIdsSink;
+    public @Nullable ConstantExpression extractUnretainedInAllColumns(
+            BoundExpression expression,
+            ColumnIdPredicate isRetained,
+            @Nullable ConstantExpression extractedCarrier,
+            int carrierPosition
+    ) {
+        retainedInAllColumnTest = isRetained;
+        extractedInAllCarrier = extractedCarrier;
+        extractedInAllCarrierPosition = carrierPosition;
         try {
-            expression.walk(foreignInAllExtractor);
+            expression.walk(unretainedInAllExtractor);
+            return extractedInAllCarrier;
         } finally {
-            foreignJoin = null;
-            foreignInAllSink = null;
+            retainedInAllColumnTest = null;
+            extractedInAllCarrier = null;
         }
     }
 
@@ -424,6 +433,22 @@ public final class BoundExpressionRewriter implements Mutable {
                 if (!hasSubqueries && !isCollectingInAll && isInAll == constant.isInAllFolded()
                         && (isInAll || !constant.hasInAllFoldedColumns())
                         && (fact == null || fact == constant.getAdministrativeFact())) {
+                    return constant.markLiteral();
+                }
+                if (isCollectingInAll && !hasSubqueries
+                        && constant.isInAllFolded()
+                        && constant.getDataType() == ColumnType.BOOLEAN
+                        && (fact == null || fact == constant.getAdministrativeFact())) {
+                    if (filter instanceof ConstantExpression filterConst
+                            && filterConst.getLongValue() == 0
+                            && filterConst.isInAllFolded()
+                            && filterConst.getDataType() == ColumnType.BOOLEAN
+                            && (fact == null || fact == filterConst.getAdministrativeFact())
+                            && filterConst.getInAllFoldedColumnCount() >= constant.getInAllFoldedColumnCount()) {
+                        collectInAllColumnsOnto(filterConst, constant);
+                        return filterConst.markLiteral();
+                    }
+                    collectInAllColumnsOnto(constant, filter);
                     return constant.markLiteral();
                 }
                 final ConstantExpression result = constants.next()
@@ -1237,27 +1262,23 @@ public final class BoundExpressionRewriter implements Mutable {
         return false;
     }
 
-    private TreeWalk extractForeignInAllColumn(BoundExpression expression) {
-        final IntList cols = expression.getInAllFoldedColumns();
-        if (cols != null && cols.size() > 0) {
-            final int base = inAllRemapScratch.size();
-            boolean hasForeign = false;
-            for (int i = 0, n = cols.size(); i < n; i++) {
-                final int id = cols.getQuick(i);
-                if (LogicalPlans.findJoinColumnSource(foreignJoin, id) != foreignTargetInput) {
-                    foreignInAllSink.add(id);
-                    hasForeign = true;
-                } else {
-                    inAllRemapScratch.add(id);
+    private TreeWalk extractUnretainedInAllColumn(BoundExpression expression) {
+        final int count = expression.getInAllFoldedColumnCount();
+        if (count > 0) {
+            boolean hasUnretained = false;
+            for (int i = 0; i < count; i++) {
+                if (!retainedInAllColumnTest.test(expression.getInAllFoldedColumn(i))) {
+                    hasUnretained = true;
+                    break;
                 }
             }
-            if (hasForeign) {
+            if (hasUnretained) {
+                if (extractedInAllCarrier == null) {
+                    extractedInAllCarrier = newInAllCarrier(extractedInAllCarrierPosition);
+                }
+                extractedInAllCarrier.copyInAllFoldedColumnsFrom(expression);
                 expression.clearInAllFoldedColumns();
-                for (int i = base, n = inAllRemapScratch.size(); i < n; i++) {
-                    expression.addInAllFoldedColumn(inAllRemapScratch.getQuick(i));
-                }
             }
-            inAllRemapScratch.setPos(base);
         }
         return TreeWalk.CONTINUE;
     }
@@ -1689,6 +1710,14 @@ public final class BoundExpressionRewriter implements Mutable {
     private BoundExpression substituteColumns(BoundExpression expression, IntList columnIds, ObjList<BoundExpression> replacements) {
         isReplacementPlaced = true;
         return map(expression, substitution.of(columnIds, replacements), false);
+    }
+
+    /**
+     * Decides whether a column id stays on the expression being pushed down.
+     */
+    @FunctionalInterface
+    public interface ColumnIdPredicate {
+        boolean test(int columnId);
     }
 
     /**

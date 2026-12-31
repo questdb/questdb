@@ -103,6 +103,7 @@ final class JoinBinder implements Mutable {
     private int equalityLeftIndex = -1;
     private int equalityRightIndex = -1;
     private ExpressionNode firstForwardJoinReference;
+    private @Nullable ConstantExpression inAllAdminConstant;
     /**
      * Whether an inner ON conjunct that waits for a later source filters the joined rows once the source is joined:
      * after an outer or temporal join, or when deferring its inner join would make the join order cyclic.
@@ -167,6 +168,7 @@ final class JoinBinder implements Mutable {
         equalityLeftIndex = -1;
         equalityRightIndex = -1;
         firstForwardJoinReference = null;
+        inAllAdminConstant = null;
         isForwardInnerFiltered = false;
         isForwardLeftKeyFiltered = false;
         rejectedTerms = null;
@@ -855,12 +857,35 @@ final class JoinBinder implements Mutable {
         if (onFilter != null) {
             final JoinKind joinType = slave.getJoinType();
             if (joinType == JoinKind.SPLICE) {
-                final ExpressionNode unsupported = filterInAllTrueJoinConjuncts(onFilter, join, source, executionContext);
+                final ConstantExpression previousAdminConstant = inAllAdminConstant;
+                inAllAdminConstant = null;
+                final ExpressionNode unsupported;
+                final ConstantExpression adminConstant;
+                try {
+                    unsupported = filterInAllTrueJoinConjuncts(onFilter, join, source, executionContext);
+                    adminConstant = inAllAdminConstant;
+                } finally {
+                    inAllAdminConstant = previousAdminConstant;
+                }
                 if (unsupported != null) {
                     throw spliceResidualError(unsupported, join);
                 }
+                if (adminConstant != null) {
+                    filteredTemporalSteps.add(input);
+                    filteredTemporalInputs.add(slave.getInput());
+                    slave.setInput(ctx.planNodes.filters.next().of(slave.getInput(), adminConstant, adminConstant.getPosition()));
+                }
             } else if (joinType == JoinKind.ASOF || joinType == JoinKind.LT) {
-                final ExpressionNode remaining = filterInAllTrueJoinConjuncts(onFilter, join, source, executionContext);
+                final ConstantExpression previousAdminConstant = inAllAdminConstant;
+                inAllAdminConstant = null;
+                final ExpressionNode remaining;
+                final ConstantExpression adminConstant;
+                try {
+                    remaining = filterInAllTrueJoinConjuncts(onFilter, join, source, executionContext);
+                    adminConstant = inAllAdminConstant;
+                } finally {
+                    inAllAdminConstant = previousAdminConstant;
+                }
                 if (remaining != null) {
                     if (hasPrecedingMasterNullingJoin(join, slave)) {
                         throw SqlException.$(slave.getPosition(), "left side of time series join has no timestamp");
@@ -870,10 +895,17 @@ final class JoinBinder implements Mutable {
                     if (tmpConjuncts.size() > 0) {
                         throw unsupportedConjunctsError(joinType == JoinKind.ASOF ? "ASOF" : "LT");
                     }
-                    final BoundExpression outerKeys = bindJoinConjunct(remaining, remaining, hasKeyConjuncts, join, source, input, input, executionContext);
+                    BoundExpression outerKeys = bindJoinConjunct(remaining, remaining, hasKeyConjuncts, join, source, input, input, executionContext);
+                    if (adminConstant != null) {
+                        outerKeys = ctx.expressionRewriter.combineConjunction(outerKeys, adminConstant, adminConstant.getPosition());
+                    }
                     filteredTemporalSteps.add(input);
                     filteredTemporalInputs.add(slave.getInput());
                     slave.setInput(ctx.planNodes.filters.next().of(slave.getInput(), outerKeys, outerKeys.getPosition()));
+                } else if (adminConstant != null) {
+                    filteredTemporalSteps.add(input);
+                    filteredTemporalInputs.add(slave.getInput());
+                    slave.setInput(ctx.planNodes.filters.next().of(slave.getInput(), adminConstant, adminConstant.getPosition()));
                 }
             } else {
                 validateOuterJoinColumns(onFilter, join.getOutput());
@@ -2046,6 +2078,9 @@ final class JoinBinder implements Mutable {
             if (bound instanceof ConstantExpression constant
                     && constant.isInAllFolded()
                     && constant.getLongValue() != 0) {
+                if (constant.getAdministrativeFact() != null && inAllAdminConstant == null) {
+                    inAllAdminConstant = constant;
+                }
                 return;
             }
         }

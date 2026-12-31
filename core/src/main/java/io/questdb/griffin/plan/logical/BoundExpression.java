@@ -127,8 +127,12 @@ public abstract sealed class BoundExpression implements Mutable
     private int functionFlags;
     // Column ids dropped by folding an IN ALL-dependent expression into this expression during a view definition
     // compile. Discarded automatically if an enclosing plain constant absorbs this expression.
-    private @Nullable IntList inAllFoldedColumns;
+    // The first inAllFoldedColumnCount elements belong to this expression; any trailing elements belong to a
+    // conjunction that extended it via FunctionExpression.ofConjunction().
+    private int inAllFoldedColumnCount;
     private @Nullable IntHashSet inAllFoldedColumnSet;
+    private @Nullable IntList inAllFoldedColumns;
+    private @Nullable IntList ownInAllFoldedColumns;
     private int position = -1;
 
     /**
@@ -164,26 +168,35 @@ public abstract sealed class BoundExpression implements Mutable
 
     public void addInAllFoldedColumn(int columnId) {
         if (inAllFoldedColumns == null) {
-            inAllFoldedColumns = new IntList(2);
+            if (ownInAllFoldedColumns == null || ownInAllFoldedColumns.size() > 0) {
+                ownInAllFoldedColumns = new IntList(2);
+            }
+            inAllFoldedColumns = ownInAllFoldedColumns;
             inAllFoldedColumns.add(columnId);
+            inAllFoldedColumnCount = 1;
             return;
+        }
+        if (inAllFoldedColumns.size() != inAllFoldedColumnCount) {
+            detachSharedInAllFoldedColumns();
         }
         if (inAllFoldedColumnSet != null && inAllFoldedColumnSet.size() > 0) {
             if (inAllFoldedColumnSet.add(columnId)) {
                 inAllFoldedColumns.add(columnId);
+                inAllFoldedColumnCount++;
             }
             return;
         }
-        final int size = inAllFoldedColumns.size();
-        if (size >= IN_ALL_SET_THRESHOLD) {
+        if (inAllFoldedColumnCount >= IN_ALL_SET_THRESHOLD) {
             populateInAllColumnSet();
             if (inAllFoldedColumnSet.add(columnId)) {
                 inAllFoldedColumns.add(columnId);
+                inAllFoldedColumnCount++;
             }
             return;
         }
-        if (inAllFoldedColumns.indexOf(columnId, 0, size) < 0) {
+        if (inAllFoldedColumns.indexOf(columnId, 0, inAllFoldedColumnCount) < 0) {
             inAllFoldedColumns.add(columnId);
+            inAllFoldedColumnCount++;
         }
     }
 
@@ -194,14 +207,25 @@ public abstract sealed class BoundExpression implements Mutable
             foldedSubqueries.clear();
         }
         functionFlags = 0;
-        clearInAllFoldedColumns();
+        if (ownInAllFoldedColumns != null) {
+            ownInAllFoldedColumns.clearAndTrim(OutputSchema.MAX_RETAINED_CAPACITY);
+        }
+        inAllFoldedColumns = ownInAllFoldedColumns;
+        inAllFoldedColumnCount = 0;
+        inAllFoldedColumnSet = null;
         position = -1;
     }
 
     public void clearInAllFoldedColumns() {
-        if (inAllFoldedColumns != null) {
-            inAllFoldedColumns.clearAndTrim(OutputSchema.MAX_RETAINED_CAPACITY);
+        if (ownInAllFoldedColumns != null
+                && inAllFoldedColumns == ownInAllFoldedColumns
+                && ownInAllFoldedColumns.size() == inAllFoldedColumnCount) {
+            ownInAllFoldedColumns.clearAndTrim(OutputSchema.MAX_RETAINED_CAPACITY);
+            inAllFoldedColumns = ownInAllFoldedColumns;
+        } else {
+            inAllFoldedColumns = null;
         }
+        inAllFoldedColumnCount = 0;
         inAllFoldedColumnSet = null;
     }
 
@@ -223,17 +247,27 @@ public abstract sealed class BoundExpression implements Mutable
     }
 
     public void copyInAllFoldedColumnsFrom(BoundExpression other) {
-        final IntList source = other.inAllFoldedColumns;
-        if (source == null || source.size() == 0) {
+        final int sourceCount = other.inAllFoldedColumnCount;
+        if (sourceCount == 0) {
             return;
         }
-        if (inAllFoldedColumns == null) {
-            inAllFoldedColumns = new IntList(Math.min(source.size(), OutputSchema.MAX_RETAINED_CAPACITY));
-            inAllFoldedColumns.addAll(source);
-        } else if (inAllFoldedColumns.size() == 0) {
-            inAllFoldedColumns.addAll(source);
+        final IntList source = other.inAllFoldedColumns;
+        assert source != null;
+        if (inAllFoldedColumnCount == 0) {
+            if (inAllFoldedColumns == null) {
+                if (ownInAllFoldedColumns == null || ownInAllFoldedColumns.size() > 0) {
+                    ownInAllFoldedColumns = new IntList(Math.min(sourceCount, OutputSchema.MAX_RETAINED_CAPACITY));
+                }
+                inAllFoldedColumns = ownInAllFoldedColumns;
+            } else if (inAllFoldedColumns.size() != 0) {
+                detachSharedInAllFoldedColumns();
+            }
+            for (int i = 0; i < sourceCount; i++) {
+                inAllFoldedColumns.add(source.getQuick(i));
+            }
+            inAllFoldedColumnCount = sourceCount;
         } else {
-            for (int i = 0, n = source.size(); i < n; i++) {
+            for (int i = 0; i < sourceCount; i++) {
                 addInAllFoldedColumn(source.getQuick(i));
             }
         }
@@ -259,21 +293,29 @@ public abstract sealed class BoundExpression implements Mutable
         return functionFlags;
     }
 
+    public int getInAllFoldedColumn(int index) {
+        assert index < inAllFoldedColumnCount && inAllFoldedColumns != null;
+        return inAllFoldedColumns.getQuick(index);
+    }
+
     public int getInAllFoldedColumnCount() {
-        return inAllFoldedColumns != null ? inAllFoldedColumns.size() : 0;
+        return inAllFoldedColumnCount;
     }
 
     public @Nullable IntList getInAllFoldedColumns() {
-        return inAllFoldedColumns;
+        if (inAllFoldedColumns == null || inAllFoldedColumns.size() == inAllFoldedColumnCount) {
+            return inAllFoldedColumns;
+        }
+        final IntList list = new IntList(inAllFoldedColumnCount);
+        for (int i = 0; i < inAllFoldedColumnCount; i++) {
+            list.add(inAllFoldedColumns.getQuick(i));
+        }
+        return list;
     }
 
-    private void populateInAllColumnSet() {
-        if (inAllFoldedColumnSet == null) {
-            inAllFoldedColumnSet = new IntHashSet(Math.min(Math.max(inAllFoldedColumns.size() * 2, 32), OutputSchema.MAX_RETAINED_CAPACITY));
-        }
-        for (int i = 0, n = inAllFoldedColumns.size(); i < n; i++) {
-            inAllFoldedColumnSet.add(inAllFoldedColumns.getQuick(i));
-        }
+    @TestOnly
+    public int getRetainedInAllFoldedColumnsCapacity() {
+        return ownInAllFoldedColumns != null ? ownInAllFoldedColumns.capacity() : 0;
     }
 
     public boolean hasFoldedSubqueries() {
@@ -281,7 +323,7 @@ public abstract sealed class BoundExpression implements Mutable
     }
 
     public boolean hasInAllFoldedColumns() {
-        return inAllFoldedColumns != null && inAllFoldedColumns.size() > 0;
+        return inAllFoldedColumnCount > 0;
     }
 
     @TestOnly
@@ -334,5 +376,40 @@ public abstract sealed class BoundExpression implements Mutable
     protected void configure(int dataType, int position, int functionFlags) {
         configure(dataType, position);
         this.functionFlags = functionFlags;
+    }
+
+    void shareInAllFoldedColumnsFrom(BoundExpression other) {
+        if (other.inAllFoldedColumnCount == 0) {
+            return;
+        }
+        assert other.inAllFoldedColumns != null;
+        if (other.inAllFoldedColumns.size() == other.inAllFoldedColumnCount) {
+            inAllFoldedColumns = other.inAllFoldedColumns;
+            inAllFoldedColumnCount = other.inAllFoldedColumnCount;
+            inAllFoldedColumnSet = other.inAllFoldedColumnSet;
+            other.inAllFoldedColumnSet = null;
+        } else {
+            copyInAllFoldedColumnsFrom(other);
+        }
+    }
+
+    private void detachSharedInAllFoldedColumns() {
+        if (ownInAllFoldedColumns == null || ownInAllFoldedColumns.size() > 0) {
+            ownInAllFoldedColumns = new IntList(Math.min(Math.max(inAllFoldedColumnCount, 2), OutputSchema.MAX_RETAINED_CAPACITY));
+        }
+        for (int i = 0; i < inAllFoldedColumnCount; i++) {
+            ownInAllFoldedColumns.add(inAllFoldedColumns.getQuick(i));
+        }
+        inAllFoldedColumns = ownInAllFoldedColumns;
+        inAllFoldedColumnSet = null;
+    }
+
+    private void populateInAllColumnSet() {
+        if (inAllFoldedColumnSet == null) {
+            inAllFoldedColumnSet = new IntHashSet(Math.min(Math.max(inAllFoldedColumnCount * 2, 32), OutputSchema.MAX_RETAINED_CAPACITY));
+        }
+        for (int i = 0; i < inAllFoldedColumnCount; i++) {
+            inAllFoldedColumnSet.add(inAllFoldedColumns.getQuick(i));
+        }
     }
 }

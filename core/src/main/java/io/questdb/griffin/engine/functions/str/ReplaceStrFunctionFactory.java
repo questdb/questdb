@@ -89,6 +89,11 @@ public class ReplaceStrFunctionFactory implements FallibleFunctionFactory {
             return result.markInAllFolded();
         }
         if (isPlainEmpty0) {
+            if (arg1 instanceof ConstantExpression c1 && c1.isInAllFolded()
+                    || arg2 instanceof ConstantExpression c2 && c2.isInAllFolded()) {
+                bindContext.markInAllFoldedValueOnly();
+                return bindContext.nextConstant().ofString("", position).markInAllFolded();
+            }
             return ColumnType.tagOf(arg0.getDataType()) == ColumnType.STRING
                     ? arg0
                     : bindContext.nextConstant().ofString("", position);
@@ -96,6 +101,17 @@ public class ReplaceStrFunctionFactory implements FallibleFunctionFactory {
         if (arg1 instanceof ConstantExpression term && term.getStr().isEmpty()) {
             if (term.isInAllFolded() || term.hasInAllFoldedColumns()) {
                 bindContext.markInAllFoldedDecision();
+                return arg0;
+            }
+            if (arg0 instanceof ConstantExpression c0 && !c0.isInAllFolded()
+                    && arg2 instanceof ConstantExpression c2 && c2.isInAllFolded()) {
+                final ConstantExpression result = bindContext.nextConstant()
+                        .of(c0, c0.getSource())
+                        .withAdministrativeFact(c0.getAdministrativeFact())
+                        .markInAllFolded();
+                bindContext.collectInAllFoldedColumns(result, c0);
+                bindContext.markInAllFoldedValueOnly();
+                return result;
             }
             return arg0;
         }

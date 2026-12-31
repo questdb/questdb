@@ -746,6 +746,20 @@ public class InAllTest extends AbstractCairoTest {
                         + "SELECT t.s FROM t ASOF JOIN b ON t.s = b.s AND admin_in_all_test() IN ALL)))")
                         .noLeakCheck()
                         .failsWith("administrative function cannot be used in view PIVOT IN subquery: admin_in_all_test");
+                // Nested subqueries inside a view PIVOT IN subquery also reject administrative functions in
+                // ASOF/LT/SPLICE ON ... AND <admin>() IN ALL (where JoinBinder strips IN ALL-folded TRUE conjuncts).
+                for (String joinKind : new String[]{"ASOF", "LT", "SPLICE"}) {
+                    assertQuery("CREATE VIEW v_admin_nested_pivot_from_" + joinKind.toLowerCase() + " AS ("
+                            + "SELECT * FROM data PIVOT (SUM(val) FOR cat IN ("
+                            + "SELECT s FROM (SELECT t.s FROM t " + joinKind + " JOIN b ON t.s = b.s AND admin_in_all_test() IN ALL))))")
+                            .noLeakCheck()
+                            .failsWith("administrative function cannot be used in view PIVOT IN subquery: admin_in_all_test");
+                    assertQuery("CREATE VIEW v_admin_nested_pivot_in_" + joinKind.toLowerCase() + " AS ("
+                            + "SELECT * FROM data PIVOT (SUM(val) FOR cat IN ("
+                            + "SELECT t.s FROM t WHERE t.s IN (SELECT t.s FROM t " + joinKind + " JOIN b ON t.s = b.s AND admin_in_all_test() IN ALL))))")
+                            .noLeakCheck()
+                            .failsWith("administrative function cannot be used in view PIVOT IN subquery: admin_in_all_test");
+                }
             } finally {
                 factories.remove("admin_in_all_test");
             }

@@ -108,8 +108,6 @@ final class FilterPushdown implements OptimiserPass {
     private final IntList equivalentTargetIds = new IntList();
     private final ObjList<JoinInput> equivalentTargets = new ObjList<>();
     private final ObjectPool<FilterPlan> filters;
-    private final IntList foreignInAllColumnIds = new IntList();
-    private final ObjList<ConstantExpression> foreignOwnerCarriers = new ObjList<>();
     // the conjuncts under the guard of a guarded filter a split reads, and where each goes, see splitGuardedConjunctions()
     private final IntList guardedConjunctTargets = new IntList();
     private final ObjList<BoundExpression> guardedConjuncts = new ObjList<>();
@@ -141,6 +139,12 @@ final class FilterPushdown implements OptimiserPass {
     private ProjectPlan conjunctScope;
     private final ConjunctTest computedProjectionConjuncts = conjunct -> isComputedProjectionPushable(conjunct, conjunctScope);
     private final ConjunctTest projectionConjuncts = conjunct -> canPushThroughProjection(conjunct, conjunctScope);
+    private ProjectPlan inAllPushdownProject;
+    private OutputSchema inAllTargetOutput;
+    private final BoundExpressionRewriter.ColumnIdPredicate computedProjectionColumnIds = id -> isComputedProjectionColumnPushable(inAllPushdownProject, id);
+    private final BoundExpressionRewriter.ColumnIdPredicate mappedColumnIds;
+    private final BoundExpressionRewriter.ColumnIdPredicate projectionColumnIds = id -> isProjectionColumnPushable(inAllPushdownProject, id);
+    private final BoundExpressionRewriter.ColumnIdPredicate targetOutputColumnIds = id -> inAllTargetOutput.getColumnIndexById(id) >= 0;
     private JoinPlan hoistJoin;
     private int hoistPosition;
     private boolean isHoistFallibleKept;
@@ -292,6 +296,7 @@ final class FilterPushdown implements OptimiserPass {
         this.filters = filters;
         this.columnMap = columnMap;
         this.keyConjuncts = conjunct -> LogicalPlans.readsOnly(conjunct, columnMap);
+        this.mappedColumnIds = id -> columnMap.get(id) >= 0;
         this.joinConjunctTargets = joinConjunctTargets;
         this.transitiveFactOrigins = transitiveFactOrigins;
         this.transitiveFactNullRejections = transitiveFactNullRejections;
@@ -311,12 +316,12 @@ final class FilterPushdown implements OptimiserPass {
     public void clear() {
         conjunctScope = null;
         conjunctSplit.clear();
-        foreignInAllColumnIds.clear();
-        foreignOwnerCarriers.clear();
         guardedConjuncts.clear();
         guardedConjunctTargets.clear();
         guardedPartIndexes.clear();
         guardedParts.clear();
+        inAllPushdownProject = null;
+        inAllTargetOutput = null;
         splitConjuncts.clear();
         splitJoin = null;
         splitTest = null;
@@ -433,6 +438,31 @@ final class FilterPushdown implements OptimiserPass {
         }
         final ColumnExpression column = transitiveFilterColumn(predicate);
         return column != null && !LogicalPlans.readsColumn(call.argumentAt(call.argumentAt(0) == column ? 1 : 0));
+    }
+
+    private static boolean isComputedProjectionColumnPushable(ProjectPlan project, int columnId) {
+        final OutputSchema output = project.getOutput();
+        final int index = output.getColumnIndexById(columnId);
+        if (index < 0) {
+            return false;
+        }
+        final BoundExpression projected = project.getExpressions().getQuick(index);
+        if (projected instanceof ColumnExpression reference) {
+            return project.getChild().getOutput().getColumnIndexById(reference.getColumnId()) >= 0
+                    && (!ColumnType.isTimestamp(output.getColumnType(index)) || reference.isDirectReference());
+        }
+        final ColumnExpression shifted = LogicalPlans.timestampOffsetColumn(projected, project.getChild().getOutput().getTimestampColumnId());
+        return shifted != null && shifted.isDirectReference() && !hasInputTimestamp(project);
+    }
+
+    private static boolean isProjectionColumnPushable(ProjectPlan project, int columnId) {
+        final OutputSchema output = project.getOutput();
+        final int index = output.getColumnIndexById(columnId);
+        if (index < 0) {
+            return false;
+        }
+        return !ColumnType.isTimestamp(output.getColumnType(index))
+                || ((ColumnExpression) project.getExpressions().getQuick(index)).isDirectReference();
     }
 
     /**
@@ -1630,13 +1660,21 @@ final class FilterPushdown implements OptimiserPass {
         if (!mapGroupingKeys(aggregate) || isUnstable(filter.getPredicate())) {
             return result;
         }
-        context.getRewriter().splitConjuncts(splitGuardedConjunctionsOnTest(filter.getPredicate(), keyConjuncts), keyConjuncts, conjunctSplit);
-        final BoundExpression movable = conjunctSplit.getMatched();
+        final BoundExpressionRewriter rewriter = context.getRewriter();
+        rewriter.splitConjuncts(splitGuardedConjunctionsOnTest(filter.getPredicate(), keyConjuncts), keyConjuncts, conjunctSplit);
+        BoundExpression movable = conjunctSplit.getMatched();
         if (movable == null) {
             return result;
         }
-        final BoundExpression residual = conjunctSplit.getRemainder();
-        final BoundExpression remapped = context.getRewriter().remapColumns(movable, columnMap);
+        BoundExpression residual = conjunctSplit.getRemainder();
+        if (rewriter.isPreservingViewSubqueries() && rewriter.hasAnyInAllFoldedColumns(movable)) {
+            movable = rewriter.copy(movable);
+            final ConstantExpression carrier = rewriter.extractUnretainedInAllColumns(movable, mappedColumnIds, null, movable.getPosition());
+            if (carrier != null) {
+                residual = rewriter.combineConstantFilter(residual, carrier, movable.getPosition());
+            }
+        }
+        final BoundExpression remapped = rewriter.remapColumns(movable, columnMap);
         final FilterPlan pushed = filters.next().of(aggregate.getChild(), remapped, remapped.getPosition());
         aggregate.replaceInput(0, pushDownScopedFilter(pushed));
         return spliceResidual(result, parent, filter, aggregate, residual);
@@ -1647,21 +1685,35 @@ final class FilterPushdown implements OptimiserPass {
      * the expressions they read.
      */
     private LogicalPlan pushDownFilterBelowComputedProjection(LogicalPlan result, UnaryPlan parent, FilterPlan filter, ProjectPlan project) throws SqlException {
+        final BoundExpressionRewriter rewriter = context.getRewriter();
         conjunctScope = project;
         try {
-            context.getRewriter().splitConjuncts(splitGuardedConjunctionsOnTest(filter.getPredicate(), computedProjectionConjuncts),
+            rewriter.splitConjuncts(splitGuardedConjunctionsOnTest(filter.getPredicate(), computedProjectionConjuncts),
                     computedProjectionConjuncts, conjunctSplit);
         } finally {
             conjunctScope = null;
         }
-        final BoundExpression movable = conjunctSplit.getMatched();
+        BoundExpression movable = conjunctSplit.getMatched();
         if (movable == null) {
             return result;
         }
-        final BoundExpression residual = conjunctSplit.getRemainder();
-        final BoundExpression substituted = context.getRewriter().trySubstituteProjection(movable, project);
+        BoundExpression residual = conjunctSplit.getRemainder();
+        ConstantExpression carrier = null;
+        if (rewriter.isPreservingViewSubqueries() && rewriter.hasAnyInAllFoldedColumns(movable)) {
+            movable = rewriter.copy(movable);
+            inAllPushdownProject = project;
+            try {
+                carrier = rewriter.extractUnretainedInAllColumns(movable, computedProjectionColumnIds, null, movable.getPosition());
+            } finally {
+                inAllPushdownProject = null;
+            }
+        }
+        final BoundExpression substituted = rewriter.trySubstituteProjection(movable, project);
         if (substituted == null) {
             return result;
+        }
+        if (carrier != null) {
+            residual = rewriter.combineConstantFilter(residual, carrier, movable.getPosition());
         }
         final FilterPlan pushed = filters.next().of(project.getChild(), substituted, substituted.getPosition());
         project.replaceInput(0, pushDownScopedFilter(pushed));
@@ -1678,12 +1730,20 @@ final class FilterPushdown implements OptimiserPass {
                 || !LogicalPlans.isOrderIndependent(filter.getPredicate())) {
             return result;
         }
-        context.getRewriter().splitConjuncts(splitGuardedConjunctionsOnTest(filter.getPredicate(), keyConjuncts), keyConjuncts, conjunctSplit);
-        final BoundExpression movable = conjunctSplit.getMatched();
+        final BoundExpressionRewriter rewriter = context.getRewriter();
+        rewriter.splitConjuncts(splitGuardedConjunctionsOnTest(filter.getPredicate(), keyConjuncts), keyConjuncts, conjunctSplit);
+        BoundExpression movable = conjunctSplit.getMatched();
         if (movable == null) {
             return result;
         }
-        final BoundExpression residual = conjunctSplit.getRemainder();
+        BoundExpression residual = conjunctSplit.getRemainder();
+        if (rewriter.isPreservingViewSubqueries() && rewriter.hasAnyInAllFoldedColumns(movable)) {
+            movable = rewriter.copy(movable);
+            final ConstantExpression carrier = rewriter.extractUnretainedInAllColumns(movable, mappedColumnIds, null, movable.getPosition());
+            if (carrier != null) {
+                residual = rewriter.combineConstantFilter(residual, carrier, movable.getPosition());
+            }
+        }
         final FilterPlan pushed = filters.next().of(fillInput, movable, movable.getPosition());
         fill.replaceInput(0, pushDownFilter(pushed));
         return spliceResidual(result, parent, filter, fill, residual);
@@ -1727,19 +1787,33 @@ final class FilterPushdown implements OptimiserPass {
         if (!LogicalPlans.isOrderIndependent(filter.getPredicate())) {
             return result;
         }
+        final BoundExpressionRewriter rewriter = context.getRewriter();
         conjunctScope = project;
         try {
-            context.getRewriter().splitConjuncts(splitGuardedConjunctionsOnTest(filter.getPredicate(), projectionConjuncts),
+            rewriter.splitConjuncts(splitGuardedConjunctionsOnTest(filter.getPredicate(), projectionConjuncts),
                     projectionConjuncts, conjunctSplit);
         } finally {
             conjunctScope = null;
         }
-        final BoundExpression movable = conjunctSplit.getMatched();
+        BoundExpression movable = conjunctSplit.getMatched();
         if (movable == null) {
             return result;
         }
-        final BoundExpression residual = conjunctSplit.getRemainder();
-        final BoundExpression remapped = context.getRewriter().remapColumns(movable, project);
+        BoundExpression residual = conjunctSplit.getRemainder();
+        if (rewriter.isPreservingViewSubqueries() && rewriter.hasAnyInAllFoldedColumns(movable)) {
+            movable = rewriter.copy(movable);
+            inAllPushdownProject = project;
+            final ConstantExpression carrier;
+            try {
+                carrier = rewriter.extractUnretainedInAllColumns(movable, projectionColumnIds, null, movable.getPosition());
+            } finally {
+                inAllPushdownProject = null;
+            }
+            if (carrier != null) {
+                residual = rewriter.combineConstantFilter(residual, carrier, movable.getPosition());
+            }
+        }
+        final BoundExpression remapped = rewriter.remapColumns(movable, project);
         final FilterPlan pushed = filters.next().of(project.getChild(), remapped, remapped.getPosition());
         project.replaceInput(0, pushDownFilter(pushed));
         return spliceResidual(result, parent, filter, project, residual);
@@ -1768,12 +1842,20 @@ final class FilterPushdown implements OptimiserPass {
         if (!mapPartitionKeys(window) || isUnstable(filter.getPredicate())) {
             return result;
         }
-        context.getRewriter().splitConjuncts(splitGuardedConjunctionsOnTest(filter.getPredicate(), keyConjuncts), keyConjuncts, conjunctSplit);
-        final BoundExpression movable = conjunctSplit.getMatched();
+        final BoundExpressionRewriter rewriter = context.getRewriter();
+        rewriter.splitConjuncts(splitGuardedConjunctionsOnTest(filter.getPredicate(), keyConjuncts), keyConjuncts, conjunctSplit);
+        BoundExpression movable = conjunctSplit.getMatched();
         if (movable == null) {
             return result;
         }
-        final BoundExpression residual = conjunctSplit.getRemainder();
+        BoundExpression residual = conjunctSplit.getRemainder();
+        if (rewriter.isPreservingViewSubqueries() && rewriter.hasAnyInAllFoldedColumns(movable)) {
+            movable = rewriter.copy(movable);
+            final ConstantExpression carrier = rewriter.extractUnretainedInAllColumns(movable, mappedColumnIds, null, movable.getPosition());
+            if (carrier != null) {
+                residual = rewriter.combineConstantFilter(residual, carrier, movable.getPosition());
+            }
+        }
         final FilterPlan pushed = filters.next().of(window.getChild(), movable, movable.getPosition());
         window.replaceInput(0, pushDownScopedFilter(pushed));
         return spliceResidual(result, parent, filter, window, residual);
@@ -1992,59 +2074,30 @@ final class FilterPushdown implements OptimiserPass {
         tmpExpressions.clear();
         BoundExpression residual = selectJoinConjuncts(predicate, base, -1);
         final BoundExpressionRewriter rewriter = context.getRewriter();
-        final int foreignBase = foreignInAllColumnIds.size();
         final boolean isPreservingView = rewriter.isPreservingViewSubqueries();
-        for (int i = 0, n = join.getInputs().size(); i < n; i++) {
+        ConstantExpression foreignCarrier = null;
+        final ObjList<JoinInput> inputs = join.getInputs();
+        for (int i = 0, n = inputs.size(); i < n; i++) {
+            final JoinInput input = inputs.getQuick(i);
             BoundExpression pushed = selectJoinConjuncts(predicate, base, i);
             if (isPreservingView && pushed != null && rewriter.hasAnyInAllFoldedColumns(pushed)) {
                 pushed = rewriter.copy(pushed);
-                rewriter.extractForeignInAllColumns(pushed, join, i, foreignInAllColumnIds);
+                inAllTargetOutput = input.getSourceOutput();
+                try {
+                    foreignCarrier = rewriter.extractUnretainedInAllColumns(
+                            pushed,
+                            targetOutputColumnIds,
+                            foreignCarrier,
+                            predicate.getPosition()
+                    );
+                } finally {
+                    inAllTargetOutput = null;
+                }
             }
-            pushSourceJoinFilter(join.getInputs().getQuick(i), pushed);
+            pushSourceJoinFilter(input, pushed);
         }
-        if (foreignInAllColumnIds.size() > foreignBase) {
-            final ObjList<JoinInput> inputs = join.getInputs();
-            final int inputCount = inputs.size();
-            final int carrierBase = foreignOwnerCarriers.size();
-            ConstantExpression outerCarrier = null;
-            for (int o = 0; o < inputCount; o++) {
-                foreignOwnerCarriers.add(null);
-            }
-            try {
-                for (int k = foreignBase, m = foreignInAllColumnIds.size(); k < m; k++) {
-                    final int colId = foreignInAllColumnIds.getQuick(k);
-                    final int owner = LogicalPlans.findJoinColumnSource(join, colId);
-                    if (owner >= 0 && inputs.getQuick(owner).getInput() != null) {
-                        ConstantExpression ownerCarrier = foreignOwnerCarriers.getQuick(carrierBase + owner);
-                        if (ownerCarrier == null) {
-                            ownerCarrier = rewriter.newInAllCarrier(predicate.getPosition());
-                            foreignOwnerCarriers.setQuick(carrierBase + owner, ownerCarrier);
-                        }
-                        ownerCarrier.addInAllFoldedColumn(colId);
-                    } else {
-                        if (outerCarrier == null) {
-                            outerCarrier = rewriter.newInAllCarrier(predicate.getPosition());
-                        }
-                        outerCarrier.addInAllFoldedColumn(colId);
-                    }
-                }
-                foreignInAllColumnIds.setPos(foreignBase);
-                for (int owner = 0; owner < inputCount; owner++) {
-                    final ConstantExpression ownerCarrier = foreignOwnerCarriers.getQuick(carrierBase + owner);
-                    if (ownerCarrier != null) {
-                        pushSourceJoinFilter(inputs.getQuick(owner), ownerCarrier);
-                    }
-                }
-            } finally {
-                foreignInAllColumnIds.setPos(foreignBase);
-                for (int o = 0; o < inputCount; o++) {
-                    foreignOwnerCarriers.setQuick(carrierBase + o, null);
-                }
-                foreignOwnerCarriers.setPos(carrierBase);
-            }
-            if (outerCarrier != null) {
-                residual = rewriter.combineConstantFilter(residual, outerCarrier, predicate.getPosition());
-            }
+        if (foreignCarrier != null) {
+            residual = rewriter.combineConstantFilter(residual, foreignCarrier, predicate.getPosition());
         }
         joinConjunctTargets.setPos(base);
         return residual;

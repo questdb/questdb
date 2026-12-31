@@ -85,6 +85,17 @@ public class ReplaceVarcharFunctionFactory implements FallibleFunctionFactory {
         if (arg1 instanceof ConstantExpression lookFor && lookFor.getUtf8().size() == 0) {
             if (lookFor.isInAllFolded() || lookFor.hasInAllFoldedColumns()) {
                 bindContext.markInAllFoldedDecision();
+                return arg0;
+            }
+            if (arg0 instanceof ConstantExpression c0 && !c0.isInAllFolded()
+                    && arg2 instanceof ConstantExpression c2 && c2.isInAllFolded()) {
+                final ConstantExpression result = bindContext.nextConstant()
+                        .of(c0, c0.getSource())
+                        .withAdministrativeFact(c0.getAdministrativeFact())
+                        .markInAllFolded();
+                bindContext.collectInAllFoldedColumns(result, c0);
+                bindContext.markInAllFoldedValueOnly();
+                return result;
             }
             return arg0;
         }

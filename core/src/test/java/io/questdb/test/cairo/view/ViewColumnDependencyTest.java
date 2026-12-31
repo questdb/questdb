@@ -2499,6 +2499,221 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
                     "{x=[a, b, k], y=[k]}",
                     readsB
             );
+
+            // D1: FilterPushdown below Aggregate, Window, Fill, and ComputedProjection must keep non-pushable
+            // inAllFoldedColumns above the operator when the child has a FilterPlan(FALSE).
+            assertReads(
+                    false,
+                    """
+                            DECLARE OVERRIDABLE @b := ALL
+                            SELECT k FROM (
+                                SELECT k, sum(a) AS s
+                                FROM (SELECT k, a FROM x WHERE false)
+                                GROUP BY k
+                            )
+                            WHERE CAST((k = 'k1' AND (s IN @b)) AS BOOLEAN)""",
+                    "{x=[a, k]}",
+                    readsB
+            );
+            assertReads(
+                    false,
+                    """
+                            DECLARE OVERRIDABLE @b := ALL
+                            SELECT k FROM (
+                                SELECT k, sum(a) OVER (PARTITION BY k) AS w
+                                FROM (SELECT k, a FROM x WHERE false)
+                            )
+                            WHERE CAST((k = 'k1' AND (w IN @b)) AS BOOLEAN)""",
+                    "{x=[a, k]}",
+                    readsB
+            );
+            assertReads(
+                    false,
+                    """
+                            DECLARE OVERRIDABLE @b := ALL
+                            SELECT k FROM (
+                                SELECT ts, k, sum(a) AS s
+                                FROM (SELECT ts, k, a FROM x WHERE false)
+                                SAMPLE BY 1h FILL(NULL)
+                            )
+                            WHERE CAST((k = 'k1' AND (s IN @b)) AS BOOLEAN)""",
+                    "{x=[a, k, ts]}",
+                    readsB
+            );
+            assertReads(
+                    false,
+                    """
+                            DECLARE OVERRIDABLE @b := ALL
+                            SELECT k FROM (
+                                SELECT k, a + 1 AS d
+                                FROM x
+                                WHERE false
+                            )
+                            WHERE CAST((k = 'k1' AND (d IN @b)) AS BOOLEAN)""",
+                    "{x=[a, k]}",
+                    readsB
+            );
+            assertReads(
+                    false,
+                    """
+                            DECLARE OVERRIDABLE @k := ALL
+                            SELECT a FROM (
+                                SELECT a, k, b + 1 AS d
+                                FROM x
+                                WHERE false
+                            )
+                            WHERE CAST((k = 'k1' AND (k IN @k OR d > 0)) AS BOOLEAN)""",
+                    "{x=[a, b, k]}",
+                    "SELECT * FROM v",
+                    "DECLARE @k := ('other',) SELECT * FROM v"
+            );
+            // Negative control: pushable-only IN ALL column over WHERE false stays dead and is not over-lent.
+            assertReads(
+                    false,
+                    """
+                            DECLARE OVERRIDABLE @k := ALL
+                            SELECT a FROM (
+                                SELECT a, k, b + 1 AS d
+                                FROM x
+                                WHERE false
+                            )
+                            WHERE k IN @k""",
+                    "{x=[a]}",
+                    "SELECT * FROM v",
+                    "DECLARE @k := ('other',) SELECT * FROM v"
+            );
+
+            // D2: FilterPushdown pushing a single-source conjunct into a join input when the foreign column's owning
+            // join input itself has a FilterPlan(FALSE) must preserve the foreign folded column above the join.
+            assertReads(
+                    false,
+                    """
+                            DECLARE OVERRIDABLE @b := ALL, OVERRIDABLE @mode := 'summary'
+                            SELECT k, c FROM (
+                                SELECT x.k, x.a, x.b, y.c
+                                FROM (SELECT k, a, b FROM x WHERE @mode = 'detail') x
+                                LEFT JOIN y ON x.k = y.k
+                            )
+                            WHERE CAST((c > 0 AND (b IN @b OR a > 0)) AS BOOLEAN)""",
+                    "{x=[a, b, k], y=[c, k]}",
+                    toggleReads
+            );
+            assertReads(
+                    false,
+                    """
+                            DECLARE OVERRIDABLE @b := ALL, OVERRIDABLE @mode := 'summary'
+                            SELECT k, c FROM (
+                                SELECT x.k, x.a, x.b, y.c
+                                FROM (SELECT k, a, b FROM x WHERE @mode = 'detail') x
+                                JOIN y ON x.k = y.k
+                            )
+                            WHERE CAST((c > 0 AND (b IN @b OR a > 0)) AS BOOLEAN)""",
+                    "{x=[a, b, k], y=[c, k]}",
+                    toggleReads
+            );
+
+            // D5: TemporalLiteralBinder empty-interval tick member that is isInAllFolded beside a plain unmatchable
+            // sub-precision member must still mark FOLD_FALSE as inAllFolded and lend enclosing AND/NOT-OR siblings.
+            assertReads(
+                    false,
+                    """
+                            DECLARE OVERRIDABLE @b := ALL
+                            SELECT a FROM x
+                            WHERE ts IN (
+                                '2024-01-01T00:00:00.0000001Z',
+                                CASE WHEN 1 IN @b THEN '2024-01-01#weekend' ELSE '2024-01-01T00:00:00.000000Z' END
+                            ) AND k = 'k1'""",
+                    "{x=[a, k, ts]}",
+                    readsB
+            );
+
+            // D6: TemporalLiteralBinder.dropMembers must retain a dropped isInAllFolded sub-precision member even
+            // when it carries no inAllFoldedColumns, so constant-folded IN predicates still mark FALSE as inAllFolded
+            // and lend enclosing AND siblings.
+            assertReads(
+                    false,
+                    """
+                            DECLARE OVERRIDABLE @b := ALL
+                            SELECT a FROM x
+                            WHERE '2024-01-02T00:00:00.000000Z'::TIMESTAMP IN (
+                                '2024-01-01T00:00:00.000000Z',
+                                CASE WHEN 1 IN @b THEN '2024-01-01T00:00:00.0000001Z' ELSE '2024-01-02T00:00:00.000000Z' END
+                            ) AND k = 'k1'""",
+                    "{x=[a, k]}",
+                    readsB
+            );
+
+            // D7: SubStringFunctionFactory (STRING & VARCHAR) plain len == 0 short-circuit with an isInAllFolded
+            // non-NULL strArg or startArg preserves isInAllFolded for enclosing predicates without lending dead args.
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @b := ALL SELECT a FROM x WHERE substring(CASE WHEN 1 IN @b THEN 'x' ELSE NULL::STRING END, 1, 0) = '' OR k = 'k1'",
+                    "{x=[a, k]}",
+                    readsB
+            );
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @b := ALL SELECT a FROM x WHERE substring('x', CASE WHEN 1 IN @b THEN 1 ELSE NULL::INT END, 0) = '' OR k = 'k1'",
+                    "{x=[a, k]}",
+                    readsB
+            );
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @b := ALL SELECT a FROM x WHERE substring(CASE WHEN 1 IN @b THEN 'x'::VARCHAR ELSE NULL::VARCHAR END, 1, 0) = '' OR k = 'k1'",
+                    "{x=[a, k]}",
+                    readsB
+            );
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @b := ALL SELECT a FROM x WHERE substring('x'::VARCHAR, CASE WHEN 1 IN @b THEN 1 ELSE NULL::INT END, 0) = '' OR k = 'k1'",
+                    "{x=[a, k]}",
+                    readsB
+            );
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @b := ALL SELECT a, substring(CASE WHEN b IN @b THEN 'x' ELSE 'y' END, 1, 0) AS s FROM x",
+                    "{x=[a]}",
+                    readsB
+            );
+
+            // D8: ReplaceStr & ReplaceVarchar plain empty-arg0 / empty-arg1 short-circuits with an isInAllFolded
+            // non-NULL other arg preserve isInAllFolded for enclosing predicates without lending dead args.
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @b := ALL SELECT a FROM x WHERE replace('', CASE WHEN 1 IN @b THEN 'a' ELSE NULL::STRING END, 'x') = '' OR k = 'k1'",
+                    "{x=[a, k]}",
+                    readsB
+            );
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @b := ALL SELECT a FROM x WHERE replace('', 'a', CASE WHEN 1 IN @b THEN 'x' ELSE NULL::STRING END) = '' OR k = 'k1'",
+                    "{x=[a, k]}",
+                    readsB
+            );
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @b := ALL SELECT a FROM x WHERE replace('abc', '', CASE WHEN 1 IN @b THEN 'x' ELSE NULL::STRING END) = 'abc' OR k = 'k1'",
+                    "{x=[a, k]}",
+                    readsB
+            );
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @b := ALL SELECT a FROM x WHERE replace('abc'::VARCHAR, ''::VARCHAR, CASE WHEN 1 IN @b THEN 'x'::VARCHAR ELSE NULL::VARCHAR END) = 'abc'::VARCHAR OR k = 'k1'",
+                    "{x=[a, k]}",
+                    readsB
+            );
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @b := ALL SELECT a, replace('', CASE WHEN b IN @b THEN 'a' ELSE 'c' END, cast(k AS STRING)) AS s FROM x",
+                    "{x=[a]}",
+                    readsB
+            );
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @b := ALL SELECT a, replace('abc'::VARCHAR, ''::VARCHAR, CASE WHEN b IN @b THEN 'x'::VARCHAR ELSE cast(k AS VARCHAR) END) AS s FROM x",
+                    "{x=[a]}",
+                    readsB
+            );
         });
     }
 

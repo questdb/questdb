@@ -85,7 +85,15 @@ public class SubStringFunctionFactory implements FunctionFactory {
             }
             if (len == 0) {
                 final ConstantExpression empty = bindContext.nextConstant().ofString("", position);
-                return l.isInAllFolded() ? empty.markInAllFolded() : empty;
+                if (l.isInAllFolded()) {
+                    return empty.markInAllFolded();
+                }
+                if (strArg instanceof ConstantExpression s && s.isInAllFolded()
+                        || startArg instanceof ConstantExpression st && st.isInAllFolded()) {
+                    bindContext.markInAllFoldedValueOnly();
+                    return empty.markInAllFolded();
+                }
+                return empty;
             }
         }
         return null;

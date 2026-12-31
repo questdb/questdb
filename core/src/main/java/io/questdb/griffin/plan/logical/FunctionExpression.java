@@ -392,7 +392,7 @@ public final class FunctionExpression extends BoundExpression {
             arguments = call.arguments;
             argumentPositions = call.argumentPositions;
             copyFoldedSubqueriesFrom(call);
-            copyInAllFoldedColumnsFrom(call);
+            shareInAllFoldedColumnsFrom(call);
         } else {
             addConjuncts(left);
         }

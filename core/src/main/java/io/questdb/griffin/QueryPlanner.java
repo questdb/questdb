@@ -563,6 +563,11 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     }
 
     @TestOnly
+    int getTotalExpressionInAllFoldedColumnsCapacity() {
+        return planNodePools.getTotalExpressionInAllFoldedColumnsCapacity();
+    }
+
+    @TestOnly
     int getViewDefinitionReadsAuthorizedColumnSetCapacity() {
         return viewDefinitionReads.getAuthorizedColumnSetCapacity();
     }

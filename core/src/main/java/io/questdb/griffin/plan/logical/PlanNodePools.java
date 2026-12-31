@@ -198,6 +198,19 @@ public final class PlanNodePools implements Mutable {
         return count;
     }
 
+    @TestOnly
+    public int getTotalExpressionInAllFoldedColumnsCapacity() {
+        int total = 0;
+        total += totalInAllFoldedColumnsCapacity(columns);
+        total += totalInAllFoldedColumnsCapacity(constants);
+        total += totalInAllFoldedColumnsCapacity(cursors);
+        total += totalInAllFoldedColumnsCapacity(functions);
+        total += totalInAllFoldedColumnsCapacity(outerColumns);
+        total += totalInAllFoldedColumnsCapacity(parameters);
+        total += totalInAllFoldedColumnsCapacity(types);
+        return total;
+    }
+
     /**
      * Recycles all plan nodes and expressions without ending the statement's retention window.
      */
@@ -215,10 +228,7 @@ public final class PlanNodePools implements Mutable {
     private static int maxInAllFoldedColumnsCapacity(ObjectPool<? extends BoundExpression> pool, int currentMax) {
         int max = currentMax;
         for (int i = 0, n = pool.getCapacity(); i < n; i++) {
-            final IntList cols = pool.peekQuick(i).getInAllFoldedColumns();
-            if (cols != null) {
-                max = Math.max(max, cols.capacity());
-            }
+            max = Math.max(max, pool.peekQuick(i).getRetainedInAllFoldedColumnsCapacity());
         }
         return max;
     }
@@ -239,6 +249,14 @@ public final class PlanNodePools implements Mutable {
             }
         }
         return count;
+    }
+
+    private static int totalInAllFoldedColumnsCapacity(ObjectPool<? extends BoundExpression> pool) {
+        int total = 0;
+        for (int i = 0, n = pool.getCapacity(); i < n; i++) {
+            total += pool.peekQuick(i).getRetainedInAllFoldedColumnsCapacity();
+        }
+        return total;
     }
 
     private void clear(boolean isEndOfStatement) {
