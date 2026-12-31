@@ -780,17 +780,17 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                     + pgVersion + "\t" + pgVersion + "\t"
                     + buildInfo + "\t" + Math.PI + "\tnull\n";
             assertBatchData("select x, current_catalog(), current_database(), current_schema(), "
-                    + "pg_catalog.current_database(), pg_catalog.current_schema(), current_data_id(), "
-                    + "version(), pg_catalog.version(), build(), pi(), -null from long_sequence(2)",
+                            + "pg_catalog.current_database(), pg_catalog.current_schema(), current_data_id(), "
+                            + "version(), pg_catalog.version(), build(), pi(), -null from long_sequence(2)",
                     "1" + catRowSuffix + "2" + catRowSuffix, 12);
             final String pgRow = "123000\t0\ttrue\tpublic\t\tfalse\tfalse\t\t\t\t\t\t\tDECIMAL(34,2)\tVARCHAR\n";
             assertBatchData("select current_setting('server_version_num'), pg_catalog.age(x), "
-                    + "pg_catalog.pg_table_is_visible(x::int), pg_catalog.pg_get_userbyid(x::int), "
-                    + "format_type(x::int,2), pg_is_in_recovery(), pg_catalog.pg_is_in_recovery(), "
-                    + "pg_get_partkeydef(x::int), pg_catalog.pg_get_partkeydef(x::int), "
-                    + "pg_get_expr('x',x::int), pg_catalog.pg_get_expr('x',x::int), "
-                    + "pg_get_expr('x',x::int,true), pg_catalog.pg_get_expr('x',x::int,false), "
-                    + "typeof(x::decimal(34,2)), typeof(x::varchar) from long_sequence(3)",
+                            + "pg_catalog.pg_table_is_visible(x::int), pg_catalog.pg_get_userbyid(x::int), "
+                            + "format_type(x::int,2), pg_is_in_recovery(), pg_catalog.pg_is_in_recovery(), "
+                            + "pg_get_partkeydef(x::int), pg_catalog.pg_get_partkeydef(x::int), "
+                            + "pg_get_expr('x',x::int), pg_catalog.pg_get_expr('x',x::int), "
+                            + "pg_get_expr('x',x::int,true), pg_catalog.pg_get_expr('x',x::int,false), "
+                            + "typeof(x::decimal(34,2)), typeof(x::varchar) from long_sequence(3)",
                     pgRow + pgRow + pgRow, 15);
             assertBatchData("select cast(null as double[]), current_schemas(x=2), pg_catalog.current_schemas(x=1) from long_sequence(2)",
                     "null\t{public}\t{public}\nnull\t{public}\t{public}\n", 3);
@@ -909,7 +909,7 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
             final String md5Empty = hexDigest("MD5", new byte[0]);
             final String md5Ab = hexDigest("MD5", new byte[]{'a', 'b'});
             assertBatchData("select from_base64(s), from_base64(v), length(from_base64(s)), "
-                    + "base64(from_base64(v),10), md5(from_base64(v)) from base64_input",
+                            + "base64(from_base64(v),10), md5(from_base64(v)) from base64_input",
                     "00000000 ff e0\t00000000 ff e0\t2\t/+A=\t" + md5FfE0 + "\n"
                             + "\t\t0\t\t" + md5Empty + "\n"
                             + "\t\t-1\t\t\n"
@@ -1006,9 +1006,9 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
             execute("insert into documents values ('{\"a\":17,\"b\":\"μ😀\"}'), "
                     + "('{\"a\":-3.5,\"b\":\"2024-02-29\"}'), ('{\"a\":true,\"b\":\"10.0.0.1\"}'), ('{'), (null)");
             assertBatchData("select json_extract(j,'$.a'), json_extract(j,'$.b'), length(json_extract(j,'$.b')), "
-                    + "json_extract(j,'$.a')::short, json_extract(j,'$.a')::int, json_extract(j,'$.a')::long, "
-                    + "json_extract(j,'$.a')::float, json_extract(j,'$.a')::double, json_extract(j,'$.a')::boolean, "
-                    + "json_extract(j,'$.b')::date, json_extract(j,'$.b')::timestamp_ns, json_extract(j,'$.b')::ipv4 from documents",
+                            + "json_extract(j,'$.a')::short, json_extract(j,'$.a')::int, json_extract(j,'$.a')::long, "
+                            + "json_extract(j,'$.a')::float, json_extract(j,'$.a')::double, json_extract(j,'$.a')::boolean, "
+                            + "json_extract(j,'$.b')::date, json_extract(j,'$.b')::timestamp_ns, json_extract(j,'$.b')::ipv4 from documents",
                     """
                             17\tμ😀\t2\t17\t17\t17\t17.0\t17.0\tfalse\t\t\t
                             -3.5\t2024-02-29\t10\t-3\t-3\t-3\t-3.5\t-3.5\tfalse\t2024-02-29T00:00:00.000Z\t2024-02-29T00:00:00.000000000Z\t
@@ -1084,7 +1084,7 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
             execute("create table regex_input (s string, v varchar, k symbol index)");
             execute("insert into regex_input values ('βx','βx','βx'), ('','x',''), (null,null,null), ('foo','FOO','foo')");
             assertBatchData("select s ~ '^β', v ~ 'x$', k ~ 'o+', s !~ 'o+', v !~ '^β', "
-                    + "glob(s,'*x'), glob(v,'?oo'), glob(upper(s),'F*') from regex_input",
+                            + "glob(s,'*x'), glob(v,'?oo'), glob(upper(s),'F*') from regex_input",
                     """
                             true\ttrue\tfalse\ttrue\tfalse\ttrue\tfalse\tfalse
                             false\ttrue\tfalse\ttrue\ttrue\tfalse\tfalse\tfalse
@@ -1116,8 +1116,8 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
             execute("create table replacements (s string, v varchar)");
             execute("insert into replacements values ('abc','abc'), ('x-β😀','x-β😀'), ('x','x'), ('',''), (null,null)");
             assertBatchData("select regexp_replace(s,'[ab]','0'), regexp_replace(v,'[ab]','0'), "
-                    + "regexp_replace(v,'^x-(.*)$','$1'), regexp_replace(v,'^x-(β.*)$','$1'), "
-                    + "regexp_replace(v,'^(a)?x$','$1') from replacements",
+                            + "regexp_replace(v,'^x-(.*)$','$1'), regexp_replace(v,'^x-(β.*)$','$1'), "
+                            + "regexp_replace(v,'^(a)?x$','$1') from replacements",
                     """
                             00c\t00c\tabc\tabc\tabc
                             x-β😀\tx-β😀\tβ😀\tβ😀\tx-β😀
@@ -1183,7 +1183,7 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
             execute("create table names (s string, v varchar, k symbol index)");
             execute("insert into names values ('a','a','a'), ('β','β','β'), ('public','public','public'), (null,null,null)");
             assertBatchData("select s <> all('{a,β}'::text[]), v <> all('{a,β}'::text[]), "
-                    + "s <> all(current_schemas(true)), v <> all('{}'::text[]) from names",
+                            + "s <> all(current_schemas(true)), v <> all('{}'::text[]) from names",
                     """
                             false\tfalse\ttrue\ttrue
                             false\tfalse\ttrue\ttrue
@@ -1293,7 +1293,7 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                         .put(qCharLen).put('\t').put(qByteLen).put('\t').put(md5OfSha1B).put('\n');
             }
             assertBatchData("select md5(s), md5(v), md5(b), sha1(s), sha1(v), sha1(b), sha256(s), "
-                    + "sha256(v), sha256(b), length(quote_ident(s)), length_bytes(quote_ident(v)), md5(sha1(b)) from t",
+                            + "sha256(v), sha256(b), length(quote_ident(s)), length_bytes(quote_ident(v)), md5(sha1(b)) from t",
                     exp.toString(), 12);
         });
     }
@@ -1306,7 +1306,7 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
             assertBatch("select base64(b,2) b, size_pretty(n) size, bar(x,0.0,2.0,4) bar from t limit 1",
                     "b\tsize\tbar\nAQI=\t1.0 KiB\t██\n", null);
             assertBatchData("select to_char(b), length(to_char(b)), base64(b,20), length(base64(b,20)), "
-                    + "size_pretty(n), bar(x,0.0,2.0,4), length_bytes(bar(x,0.0,2.0,4)) from t",
+                            + "size_pretty(n), bar(x,0.0,2.0,4), length_bytes(bar(x,0.0,2.0,4)) from t",
                     "00000000 01 02 03 04\t20\tAQIDBA==\t8\t1.0 KiB\t██\t6\n"
                             + "\t-1\t\t0\t0.0 B\t\t0\n"
                             + "\t-1\t\t-1\t\t\t-1\n",
@@ -1375,7 +1375,7 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                     rndExp.put(b1).put('\t').put(b2).put('\t').put(refRnd.nextLong()).put('\n');
                 }
                 assertBatchRandom("select rnd_str(1,3,2)" + op + "cast(null as string), "
-                        + "cast(null as varchar)" + op + "rnd_varchar(1,3,2), rnd_long() from text_order",
+                                + "cast(null as varchar)" + op + "rnd_varchar(1,3,2), rnd_long() from text_order",
                         42, 7, rndExp.toString(), 3, refRnd.getSeed0(), refRnd.getSeed1());
             }
         });
@@ -1390,7 +1390,7 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
             assertBatch("select lpad(v,n,g) l, rpad(v,n,g) r, length(lpad(s,n,f)) n from t limit 2",
                     "l\tr\tn\nößöβ😀\tβ😀ößö\t5\nab\tcd\t2\n", null);
             assertBatchData("select lpad(s,n), rpad(s,n), lpad(s,n,f), rpad(s,n,f), lpad(v,n), rpad(v,n), "
-                    + "lpad(v,n,g), rpad(v,n,g), length(rpad(s,n,f)), length_bytes(lpad(v,n,g)) from t",
+                            + "lpad(v,n,g), rpad(v,n,g), length(rpad(s,n,f)), length_bytes(lpad(v,n,g)) from t",
                     """
                               β😀\tβ😀  \tößβ😀\tβ😀öß\t   β😀\tβ😀   \tößöβ😀\tβ😀ößö\t5\t12
                             ab\tcd\tab\tcd\tab\tcd\tab\tcd\t2\t2
@@ -1423,7 +1423,7 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                 rndExp.put('\t').put(refRnd.nextLong()).put('\n');
             }
             assertBatchRandom("select lpad('abc'::varchar,rnd_int(2,8,0),rnd_varchar(1,3,1)), "
-                    + "rpad(rnd_str(2,6,1),rnd_int(2,8,0),rnd_str(1,3,1)), rnd_long() from t",
+                            + "rpad(rnd_str(2,6,1),rnd_int(2,8,0),rnd_str(1,3,1)), rnd_long() from t",
                     42, 7, rndExp.toString(), 3, refRnd.getSeed0(), refRnd.getSeed1());
         });
     }
@@ -1587,7 +1587,7 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                 rndExp.put('\t').put(refRnd.nextLong()).put('\n');
             }
             assertBatchRandom("select replace(rnd_str(1,3,2),'',rnd_str(1,2,0)), replace(rnd_varchar(1,3,2),"
-                    + "'x'::varchar,rnd_varchar(1,3,0)), rnd_long() from t",
+                            + "'x'::varchar,rnd_varchar(1,3,0)), rnd_long() from t",
                     42, 7, rndExp.toString(), 3, refRnd.getSeed0(), refRnd.getSeed1());
         });
     }
@@ -1601,7 +1601,7 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
             assertBatch("select left(s,n) l, right(v,n) r, length(right(s,n)) n, length(left(v,n)) m from t",
                     "l\tr\tn\tm\nβ😀\t😀z\t3\t2\na\tb\t1\t1\n\t\t0\t0\n\txyz\t-1\t3\n\t\t0\t-1\n\t\t-1\t-1\n", null);
             assertBatchData("select left(s,n), left(v,n), right(s,n), right(v,n), "
-                    + "left(right(v,-1),n), length(left(s,n)), length_bytes(right(v,n)) from t",
+                            + "left(right(v,-1),n), length(left(s,n)), length_bytes(right(v,n)) from t",
                     """
                             β😀\tβ😀\t😀z\t😀z\t😀\t3\t5
                             a\ta\tb\tb\tb\t1\t1
@@ -1612,7 +1612,7 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                             """,
                     7);
             assertBatchData("select substring(s,n,2), substring(v,1,n+100), length(substring(s,1,n)), "
-                    + "length(substring(v,-10,2)), substring(left(v,n),1,2) from t",
+                            + "length(substring(v,-10,2)), substring(left(v,n),1,2) from t",
                     "\tβ😀z\t0\t0\tβ\uD83D\n"
                             + "ab\tab\t1\t0\ta\n"
                             + "\t\t0\t0\t\n"
@@ -1639,7 +1639,7 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                 rndExp.put('\t').put(refRnd.nextLong()).put('\n');
             }
             assertBatchRandom("select length(left(rnd_str(1,4,2),rnd_int(-2,3,2))), "
-                    + "right(rnd_varchar(1,4,2),rnd_int(-2,3,2)), rnd_long() from t",
+                            + "right(rnd_varchar(1,4,2),rnd_int(-2,3,2)), rnd_long() from t",
                     42, 7, rndExp.toString(), 3, refRnd.getSeed0(), refRnd.getSeed1());
         });
     }
@@ -4776,7 +4776,7 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                     expRnd.append(wr).append('\t').append(gr).append('\t').append(fmtLong(rl)).append('\n');
                 }
                 assertBatchRandom("select within_radius(rnd_double(),rnd_double(),0,0,r), "
-                        + "geo_within_radius_latlon(rnd_double(),rnd_double(),0,0,r), rnd_long() from points",
+                                + "geo_within_radius_latlon(rnd_double(),rnd_double(),0,0,r), rnd_long() from points",
                         seeds[0], seeds[1], expRnd.toString(), 3, rnd.getSeed0(), rnd.getSeed1());
             }
             execute("create table positions (lat double, lon double)");
@@ -6933,10 +6933,10 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                         upper(vc2) q, sym2 = 'n1' r, length(b2) t, concat(s, vc, sym, s2, vc2, sym2) u, length_bytes(vc) v, length_bytes(vc2) w
                     FROM operand_text_layout""", q1.toString(), null);
             assertBatch("""
-                    SELECT x, us, tv, b FROM (
-                        SELECT x, upper(s) us, ltrim(vc) tv, b FROM operand_text_layout
-                        UNION ALL SELECT x, s2, vc2, b2 FROM operand_text_layout
-                    ) WHERE length(us) > 3 AND tv LIKE '%-of-%' AND length_bytes(tv) > 20 AND length(b) > 1 AND us <> 'S10'""",
+                            SELECT x, us, tv, b FROM (
+                                SELECT x, upper(s) us, ltrim(vc) tv, b FROM operand_text_layout
+                                UNION ALL SELECT x, s2, vc2, b2 FROM operand_text_layout
+                            ) WHERE length(us) > 3 AND tv LIKE '%-of-%' AND length_bytes(tv) > 20 AND length(b) > 1 AND us <> 'S10'""",
                     q2.toString(), null);
             assertBatch("SELECT x, s2, vc2 FROM (SELECT x, s2, vc2 FROM operand_text_layout UNION ALL SELECT x, s, vc FROM operand_text_layout) WHERE s2 IS NULL OR vc2 = 'ü3'",
                     q3a.toString() + q3b, null);
@@ -8115,7 +8115,7 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                 expCase.append(fmtInt(c0)).append('\t').append(fmtInt(c1)).append('\t').append(fmtLong(c2)).append('\n');
             }
             assertBatchRandom("select case when rnd_boolean() then rnd_int(7,21,1) else rnd_short() end,"
-                    + " rnd_int(),rnd_long() from rng where x%3=0 and rnd_boolean() limit 37",
+                            + " rnd_int(),rnd_long() from rng where x%3=0 and rnd_boolean() limit 37",
                     42, 7, expCase.toString(), 3, rndCase.getSeed0(), rndCase.getSeed1());
 
             final Rnd rndMemo = new Rnd(42, 7);
@@ -8362,7 +8362,7 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                 e1.put('\t').put(fmtLong(r1.nextLong())).put('\n');
             }
             assertBatchRandom("select rnd_decimal(2,1,3),rnd_decimal(4,3,3),rnd_decimal(9,2,3),"
-                    + "rnd_decimal(17,5,3),rnd_decimal(36,9,3),rnd_decimal(72,12,3),rnd_long() from rng",
+                            + "rnd_decimal(17,5,3),rnd_decimal(36,9,3),rnd_decimal(72,12,3),rnd_long() from rng",
                     42, 7, e1.toString(), 7, r1.getSeed0(), r1.getSeed1());
 
             final Rnd r2 = new Rnd(42, 7);
@@ -8377,7 +8377,7 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                 e2.append("\tnull\t").append(fmtLong(r2.nextLong())).append('\n');
             }
             assertBatchRandom("select rnd_double_array(1),rnd_double_array(2,3,4),rnd_double_array(2,0,0,2,3),"
-                    + "rnd_double_array(0),rnd_long() from rng where x%2=0 limit 37",
+                            + "rnd_double_array(0),rnd_long() from rng where x%2=0 limit 37",
                     42, 7, e2.toString(), 5, r2.getSeed0(), r2.getSeed1());
 
             final Rnd r3 = new Rnd(42, 7);
@@ -8398,7 +8398,7 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                         .append(fmtDouble(decD)).append('\t').append(fmtLong(r3.nextLong())).append('\n');
             }
             assertBatchRandom("select array_sum(rnd_double_array(1,2,4)),list('a',null,'β','a'),"
-                    + "rnd_decimal(8,2,3)::double,rnd_long() from rng limit 51",
+                            + "rnd_decimal(8,2,3)::double,rnd_long() from rng limit 51",
                     42, 7, e3.toString(), 4, r3.getSeed0(), r3.getSeed1());
 
             final Rnd r4 = new Rnd(42, 7);
@@ -8671,7 +8671,7 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                         .append(s2).append('\t').append(fmtLong(l)).append('\n');
             }
             assertBatchRandom("select length(rnd_symbol('ax',null,'β')),rnd_symbol(12,1,4,1)='XY',"
-                    + "rnd_symbol_zipf(12,1.5)::string, rnd_long() from rng where x%2=1 limit 64",
+                            + "rnd_symbol_zipf(12,1.5)::string, rnd_long() from rng where x%2=1 limit 64",
                     42, 7, e3.toString(), 4, r3.getSeed0(), r3.getSeed1());
 
             final Rnd r4 = new Rnd(42, 7);
@@ -8687,7 +8687,7 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                 e4.append(s == null ? "" : s).append('\n');
             }
             assertBatchRandom("select rnd_symbol('a','b',null) s from rng where x<=5 union all "
-                    + "select rnd_symbol('b','c',null) from rng where x<=10",
+                            + "select rnd_symbol('b','c',null) from rng where x<=10",
                     42, 7, e4.toString(), 1, r4.getSeed0(), r4.getSeed1());
 
             final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
@@ -8762,8 +8762,8 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                         .append(fmtLong(c10)).append('\n');
             }
             assertBatchRandom("select rnd_str(),rnd_str(3,3,1),rnd_str(0,0,0),rnd_str(2,9,3),"
-                    + "rnd_str(17,2,9,2),rnd_str('ab',null,'猫'),rnd_varchar(),rnd_varchar(4,4,1),"
-                    + "rnd_varchar(2,9,2),rnd_varchar('β',null,'猫'),rnd_long() from rng",
+                            + "rnd_str(17,2,9,2),rnd_str('ab',null,'猫'),rnd_varchar(),rnd_varchar(4,4,1),"
+                            + "rnd_varchar(2,9,2),rnd_varchar('β',null,'猫'),rnd_long() from rng",
                     42, 7, e1.toString(), 11, r1.getSeed0(), r1.getSeed1());
 
             final Rnd r2 = new Rnd(42, 7);
@@ -8787,8 +8787,8 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                         .append(Objects.equals(va, vb)).append('\t').append(fmtLong(c3)).append('\n');
             }
             assertBatchRandom("select case when x%2=1 then rnd_str(1,4,0) else rnd_str(4,2,6,1) end,"
-                    + "length(rnd_varchar(2,8,2)), rnd_varchar(1,4,1)=rnd_varchar(1,4,1),rnd_long() from rng "
-                    + "where x%3=0 and rnd_boolean() limit 51",
+                            + "length(rnd_varchar(2,8,2)), rnd_varchar(1,4,1)=rnd_varchar(1,4,1),rnd_long() from rng "
+                            + "where x%3=0 and rnd_boolean() limit 51",
                     42, 7, e2.toString(), 4, r2.getSeed0(), r2.getSeed1());
 
             final Rnd r3 = new Rnd(42, 7);
@@ -8914,7 +8914,7 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                 e3.put('\t').put(fmtLong(l)).put('\n');
             }
             assertBatchRandom("select rnd_uuid4()=rnd_uuid4(2),rnd_long256(2)=rnd_long256(),"
-                    + "interval_start(rnd_interval()),rnd_long() from rng where x%3=1 limit 37",
+                            + "interval_start(rnd_interval()),rnd_long() from rng where x%3=1 limit 37",
                     42, 7, e3.toString(), 4, r3.getSeed0(), r3.getSeed1());
 
             final Rnd r4 = new Rnd(42, 7);
@@ -12433,7 +12433,8 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
         return switch (ColumnType.tagOf(colType)) {
             case ColumnType.BOOLEAN -> "false";
             case ColumnType.BYTE, ColumnType.SHORT -> "0";
-            case ColumnType.INT, ColumnType.LONG, ColumnType.FLOAT, ColumnType.DOUBLE, ColumnType.ARRAY, ColumnType.NULL -> "null";
+            case ColumnType.INT, ColumnType.LONG, ColumnType.FLOAT, ColumnType.DOUBLE, ColumnType.ARRAY,
+                 ColumnType.NULL -> "null";
             default -> "";
         };
     }

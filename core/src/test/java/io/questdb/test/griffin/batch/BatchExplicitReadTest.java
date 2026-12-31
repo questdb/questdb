@@ -4864,7 +4864,8 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
         // a filter reads its columns before the others, the metadata rules out row groups, values convert to the type that the
         // column took since, and a window function reads the columns it passes on back: whole row groups or windows of a few
         // rows, and mapped files, over files that an insert into their day wrote again too
-        record ParquetRow(String x, long i, String k, double d, @Nullable String v, @Nullable String s, long ts, @Nullable String late) {
+        record ParquetRow(String x, long i, String k, double d, @Nullable String v, @Nullable String s, long ts,
+                          @Nullable String late) {
         }
         final List<ParquetRow> allRows = new ArrayList<>(12_700);
         for (int x = 1; x <= 12_000; x++) {
@@ -4932,7 +4933,8 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                                 case 12 -> r.d() < 3.0;
                                 case 13 -> "2150".equals(r.x());
                                 case 14 -> r.late() != null;
-                                case 15 -> r.ts() >= 50_400_000_000L && r.ts() < 52_800_000_000L && "rare".equals(r.k());
+                                case 15 ->
+                                        r.ts() >= 50_400_000_000L && r.ts() < 52_800_000_000L && "rare".equals(r.k());
                                 case 16 -> r.ts() > 172_200_000_000L && r.i() % 3 == 0;
                                 default -> throw new AssertionError("unexpected filter " + f);
                             };

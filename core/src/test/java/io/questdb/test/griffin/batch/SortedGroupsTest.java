@@ -1275,7 +1275,8 @@ public class SortedGroupsTest extends AbstractCairoTest {
         final List<BuildRowGroup> copy = new ArrayList<>(groups);
         copy.sort(switch (o) {
             case 0 -> Comparator.comparingLong((BuildRowGroup g) -> g.n).reversed().thenComparingLong(g -> g.id);
-            case 1 -> Comparator.comparingLong((BuildRowGroup g) -> g.n).thenComparing(Comparator.comparingLong((BuildRowGroup g) -> g.id).reversed());
+            case 1 ->
+                    Comparator.comparingLong((BuildRowGroup g) -> g.n).thenComparing(Comparator.comparingLong((BuildRowGroup g) -> g.id).reversed());
             case 2 -> Comparator.comparingLong(g -> g.id);
             case 3 -> Comparator.comparingLong((BuildRowGroup g) -> g.id).reversed();
             case 4 -> Comparator.comparingLong((BuildRowGroup g) -> g.n).thenComparingLong(g -> g.id);
@@ -1294,7 +1295,8 @@ public class SortedGroupsTest extends AbstractCairoTest {
         final List<BuildRowGroup> copy = new ArrayList<>(groups);
         copy.sort(switch (o) {
             case 0 -> Comparator.comparingLong((BuildRowGroup g) -> g.n).reversed().thenComparing(g -> g.name);
-            case 1 -> Comparator.comparingLong((BuildRowGroup g) -> g.n).thenComparing(g -> g.name, Comparator.reverseOrder());
+            case 1 ->
+                    Comparator.comparingLong((BuildRowGroup g) -> g.n).thenComparing(g -> g.name, Comparator.reverseOrder());
             case 2 -> Comparator.comparing(g -> g.name);
             case 3 -> Comparator.comparing((BuildRowGroup g) -> g.name, Comparator.reverseOrder());
             case 4 -> Comparator.comparingLong((BuildRowGroup g) -> g.n).thenComparing(g -> g.name);
@@ -1401,7 +1403,8 @@ public class SortedGroupsTest extends AbstractCairoTest {
         final List<StageJGroup> copy = new ArrayList<>(groups);
         copy.sort(switch (o) {
             case 0 -> Comparator.comparingLong((StageJGroup g) -> g.n).reversed().thenComparingLong(g -> g.j);
-            case 1 -> Comparator.comparingLong((StageJGroup g) -> g.n).thenComparing(Comparator.comparingLong((StageJGroup g) -> g.j).reversed());
+            case 1 ->
+                    Comparator.comparingLong((StageJGroup g) -> g.n).thenComparing(Comparator.comparingLong((StageJGroup g) -> g.j).reversed());
             case 2 -> Comparator.comparingLong(g -> g.j);
             case 3 -> Comparator.comparingLong((StageJGroup g) -> g.j).reversed();
             case 4 -> Comparator.comparingLong((StageJGroup g) -> g.n).thenComparingLong(g -> g.j);
@@ -1588,7 +1591,8 @@ public class SortedGroupsTest extends AbstractCairoTest {
     private static void sortStageU(List<StageUGroup> list, int o) {
         list.sort(switch (o) {
             case 0 -> Comparator.comparingLong((StageUGroup g) -> g.n).reversed().thenComparing(g -> g.u);
-            case 1 -> Comparator.comparingLong((StageUGroup g) -> g.n).thenComparing(g -> g.u, Comparator.reverseOrder());
+            case 1 ->
+                    Comparator.comparingLong((StageUGroup g) -> g.n).thenComparing(g -> g.u, Comparator.reverseOrder());
             case 2 -> Comparator.comparing(g -> g.u);
             case 3 -> Comparator.comparing((StageUGroup g) -> g.u, Comparator.reverseOrder());
             case 4 -> Comparator.comparingLong((StageUGroup g) -> g.n).thenComparing(g -> g.u);

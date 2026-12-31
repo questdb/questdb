@@ -683,7 +683,7 @@ public class BatchEngineMemoryAndFaultTest extends AbstractBatchEngineTest {
             for (int x = 1; x <= 242_321; x++) {
                 final long k = x == 145_301 ? -7L
                         : (x >= 195_001 && x <= 196_500) ? x + 100_000L
-                        : (x % 257 == 0 ? Numbers.LONG_NULL : x % 257L);
+                          : (x % 257 == 0 ? Numbers.LONG_NULL : x % 257L);
                 final double d = x % 3 == 0 ? -1.0e9 : x % 3 == 1 ? 1.0e9 : (double) x;
                 sumD.computeIfAbsent(k, ignored -> new double[1])[0] += d;
                 long[] acc = accMap.get(k);
@@ -5624,10 +5624,8 @@ public class BatchEngineMemoryAndFaultTest extends AbstractBatchEngineTest {
                             Assert.assertFalse(sql, hasRow);
                         } else {
                             // Unordered inner join: verify exact multiset digest of (t.id, u.id) pairs and every u.v value
-                            @SuppressWarnings("unchecked")
-                            final IntList[][] tByKeyRem = new IntList[4][89];
-                            @SuppressWarnings("unchecked")
-                            final IntList[][] uByKeyRem = new IntList[4][89];
+                            @SuppressWarnings("unchecked") final IntList[][] tByKeyRem = new IntList[4][89];
+                            @SuppressWarnings("unchecked") final IntList[][] uByKeyRem = new IntList[4][89];
                             for (int key = 0; key < 4; key++) {
                                 for (int rem = 0; rem < 89; rem++) {
                                     tByKeyRem[key][rem] = new IntList();
@@ -11658,12 +11656,9 @@ public class BatchEngineMemoryAndFaultTest extends AbstractBatchEngineTest {
         final int kCount = keys.length;
 
         // Per-key observed bucket lists
-        @SuppressWarnings("unchecked")
-        final List<long[]>[] obsBuckets = new List[kCount]; // [bucketIdx, sumInt (or LONG_NULL)]
-        @SuppressWarnings("unchecked")
-        final List<Double>[] obsAvgs = new List[kCount];
-        @SuppressWarnings("unchecked")
-        final List<String>[] obsLasts = new List[kCount];
+        @SuppressWarnings("unchecked") final List<long[]>[] obsBuckets = new List[kCount]; // [bucketIdx, sumInt (or LONG_NULL)]
+        @SuppressWarnings("unchecked") final List<Double>[] obsAvgs = new List[kCount];
+        @SuppressWarnings("unchecked") final List<String>[] obsLasts = new List[kCount];
         for (int k = 0; k < kCount; k++) {
             obsBuckets[k] = new ArrayList<>();
             obsAvgs[k] = new ArrayList<>();

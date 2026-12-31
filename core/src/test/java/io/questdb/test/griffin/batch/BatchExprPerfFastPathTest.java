@@ -493,17 +493,17 @@ public class BatchExprPerfFastPathTest extends AbstractCairoTest {
             // Single-bucket fast path (first 256 rows all inside 05:00..05:05Z)
             assertBatchCursor(
                     """
-                    SELECT id,
-                        date_trunc('hour', ts), date_trunc('day', ts), date_trunc('week', ts),
-                        date_trunc('month', ts), date_trunc('quarter', ts), date_trunc('year', ts),
-                        timestamp_floor('15m', ts), timestamp_floor('1h', ts), timestamp_floor('1d', ts),
-                        extract(year FROM ts), extract(month FROM ts), extract(day FROM ts),
-                        extract(hour FROM ts), extract(minute FROM ts), extract(doy FROM ts),
-                        extract(dow FROM ts), extract(isodow FROM ts), extract(week FROM ts),
-                        extract(quarter FROM ts), extract(century FROM ts), extract(decade FROM ts),
-                        to_timezone(ts, 'America/New_York'), to_utc(ts, 'America/New_York'),
-                        timestamp_floor('1d', ts, '2024-01-01T00:00:00.000000Z'::TIMESTAMP, '00:00', 'America/New_York')
-                    FROM ts_sorted WHERE id < 256 ORDER BY id""",
+                            SELECT id,
+                                date_trunc('hour', ts), date_trunc('day', ts), date_trunc('week', ts),
+                                date_trunc('month', ts), date_trunc('quarter', ts), date_trunc('year', ts),
+                                timestamp_floor('15m', ts), timestamp_floor('1h', ts), timestamp_floor('1d', ts),
+                                extract(year FROM ts), extract(month FROM ts), extract(day FROM ts),
+                                extract(hour FROM ts), extract(minute FROM ts), extract(doy FROM ts),
+                                extract(dow FROM ts), extract(isodow FROM ts), extract(week FROM ts),
+                                extract(quarter FROM ts), extract(century FROM ts), extract(decade FROM ts),
+                                to_timezone(ts, 'America/New_York'), to_utc(ts, 'America/New_York'),
+                                timestamp_floor('1d', ts, '2024-01-01T00:00:00.000000Z'::TIMESTAMP, '00:00', 'America/New_York')
+                            FROM ts_sorted WHERE id < 256 ORDER BY id""",
                     (cursor, metadata) -> {
                         final Record r = cursor.getRecord();
                         for (int i = 0; i < 256; i++) {
@@ -542,11 +542,11 @@ public class BatchExprPerfFastPathTest extends AbstractCairoTest {
             // Nanosecond precision single-bucket + multi-bucket
             assertBatchCursor(
                     """
-                    SELECT id,
-                        date_trunc('hour', tns), date_trunc('day', tns), date_trunc('month', tns),
-                        timestamp_floor('1h', tns), extract(year FROM tns), extract(hour FROM tns),
-                        to_timezone(tns, 'Europe/Berlin'), to_utc(tns, 'Europe/Berlin')
-                    FROM ts_sorted ORDER BY id""",
+                            SELECT id,
+                                date_trunc('hour', tns), date_trunc('day', tns), date_trunc('month', tns),
+                                timestamp_floor('1h', tns), extract(year FROM tns), extract(hour FROM tns),
+                                to_timezone(tns, 'Europe/Berlin'), to_utc(tns, 'Europe/Berlin')
+                            FROM ts_sorted ORDER BY id""",
                     (cursor, metadata) -> {
                         final Record r = cursor.getRecord();
                         for (int i = 0; i < 512; i++) {
@@ -569,11 +569,11 @@ public class BatchExprPerfFastPathTest extends AbstractCairoTest {
             // Mixed NULL in middle of sorted batch (must NOT fast-path away the NULL!)
             assertBatchCursor(
                     """
-                    SELECT id,
-                        date_trunc('hour', nullable_ts), date_trunc('day', nullable_ts),
-                        extract(year FROM nullable_ts), extract(hour FROM nullable_ts),
-                        to_timezone(nullable_ts, 'America/New_York')
-                    FROM ts_sorted ORDER BY id""",
+                            SELECT id,
+                                date_trunc('hour', nullable_ts), date_trunc('day', nullable_ts),
+                                extract(year FROM nullable_ts), extract(hour FROM nullable_ts),
+                                to_timezone(nullable_ts, 'America/New_York')
+                            FROM ts_sorted ORDER BY id""",
                     (cursor, metadata) -> {
                         final Record r = cursor.getRecord();
                         for (int i = 0; i < 512; i++) {
@@ -601,12 +601,12 @@ public class BatchExprPerfFastPathTest extends AbstractCairoTest {
             // Pre-1970 negative timestamps (including ISO week & quarter/year)
             assertBatchCursor(
                     """
-                    SELECT id,
-                        date_trunc('hour', pre70), date_trunc('day', pre70), date_trunc('week', pre70),
-                        date_trunc('month', pre70), date_trunc('year', pre70),
-                        extract(year FROM pre70), extract(week FROM pre70), extract(doy FROM pre70),
-                        extract(dow FROM pre70), extract(isodow FROM pre70)
-                    FROM ts_sorted ORDER BY id""",
+                            SELECT id,
+                                date_trunc('hour', pre70), date_trunc('day', pre70), date_trunc('week', pre70),
+                                date_trunc('month', pre70), date_trunc('year', pre70),
+                                extract(year FROM pre70), extract(week FROM pre70), extract(doy FROM pre70),
+                                extract(dow FROM pre70), extract(isodow FROM pre70)
+                            FROM ts_sorted ORDER BY id""",
                     (cursor, metadata) -> {
                         final Record r = cursor.getRecord();
                         for (int i = 0; i < 512; i++) {
@@ -631,13 +631,13 @@ public class BatchExprPerfFastPathTest extends AbstractCairoTest {
             // DST spring-forward & fall-back straddling (NY & Berlin)
             assertBatchCursor(
                     """
-                    SELECT id,
-                        to_timezone(dst_ny, 'America/New_York'), to_utc(dst_ny, 'America/New_York'),
-                        timestamp_floor('1h', dst_ny, '2024-01-01T00:00:00.000000Z'::TIMESTAMP, '00:00', 'America/New_York'),
-                        timestamp_floor('1d', dst_ny, '2024-01-01T00:00:00.000000Z'::TIMESTAMP, '00:00', 'America/New_York'),
-                        to_timezone(dst_eu, 'Europe/Berlin'), to_utc(dst_eu, 'Europe/Berlin'),
-                        timestamp_floor('1h', dst_eu, '2024-01-01T00:00:00.000000Z'::TIMESTAMP, '00:00', 'Europe/Berlin')
-                    FROM ts_sorted ORDER BY id""",
+                            SELECT id,
+                                to_timezone(dst_ny, 'America/New_York'), to_utc(dst_ny, 'America/New_York'),
+                                timestamp_floor('1h', dst_ny, '2024-01-01T00:00:00.000000Z'::TIMESTAMP, '00:00', 'America/New_York'),
+                                timestamp_floor('1d', dst_ny, '2024-01-01T00:00:00.000000Z'::TIMESTAMP, '00:00', 'America/New_York'),
+                                to_timezone(dst_eu, 'Europe/Berlin'), to_utc(dst_eu, 'Europe/Berlin'),
+                                timestamp_floor('1h', dst_eu, '2024-01-01T00:00:00.000000Z'::TIMESTAMP, '00:00', 'Europe/Berlin')
+                            FROM ts_sorted ORDER BY id""",
                     (cursor, metadata) -> {
                         final Record r = cursor.getRecord();
                         for (int i = 0; i < 512; i++) {

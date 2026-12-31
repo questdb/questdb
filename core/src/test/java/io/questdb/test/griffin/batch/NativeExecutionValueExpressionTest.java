@@ -594,7 +594,8 @@ public class NativeExecutionValueExpressionTest extends AbstractCairoTest {
             switch (projection) {
                 case 0 -> sink.put("true\ttrue\t").put(i + 1).put('\n');
                 case 1 -> sink.put(i > 1000 || o).put('\t').put(i > 1000).put('\n');
-                case 2 -> sink.put(l).put("\tfalse\t").put(l == Numbers.LONG_NULL ? Numbers.LONG_NULL : l * 2).put('\t').put(choice).put('\n');
+                case 2 ->
+                        sink.put(l).put("\tfalse\t").put(l == Numbers.LONG_NULL ? Numbers.LONG_NULL : l * 2).put('\t').put(choice).put('\n');
                 case 3 -> sink.put("false\tfalse\t").put(s == null ? -1 : s.length()).put('\n');
                 case 4 -> sink.put(choice ? "x" : (s == null ? "" : s)).put('\t')
                         .put(choice || y == null ? "" : y).put('\t')

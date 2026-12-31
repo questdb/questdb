@@ -412,8 +412,7 @@ public class BatchValueFactoryTest extends AbstractCairoTest {
                     final String first = (String) c[0];
                     final String second = (String) c[1];
                     final String expectedOutput = (String) c[2];
-                    @SuppressWarnings("unchecked")
-                    final List<String> expectedReads = (List<String>) c[3];
+                    @SuppressWarnings("unchecked") final List<String> expectedReads = (List<String>) c[3];
                     final String left = "case when i=1 then null when branch_probe(1,i)>0 then " + first
                             + " when branch_probe(9,i)=0 then " + first + " end";
                     final String right = "case when branch_probe(2,i)>0 then " + second

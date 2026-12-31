@@ -2386,7 +2386,7 @@ public class BatchEngineGroupByTest extends AbstractBatchEngineTest {
                             + formatTimestamp(3, ColumnType.TIMESTAMP) + "\télan\t\t,東京\t,東京\n"
                             + formatTimestamp(5, ColumnType.TIMESTAMP) + "\t🙂\t🙂\t🙂\t🙂\n");
             assertBatchKernel("SELECT m.ts, arg_max(s.s,s.i), arg_min(s.k,s.i), string_agg(s.k,',') "
-                    + "FROM words m WINDOW JOIN words s RANGE BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE PREVAILING",
+                            + "FROM words m WINDOW JOIN words s RANGE BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE PREVAILING",
                     "ts\targ_max\targ_min\tstring_agg\n"
                             + formatTimestamp(1, ColumnType.TIMESTAMP) + "\t漢字\tασ\tασ\n"
                             + formatTimestamp(2, ColumnType.TIMESTAMP) + "\t\tασ\tασ\n"
@@ -2394,7 +2394,7 @@ public class BatchEngineGroupByTest extends AbstractBatchEngineTest {
                             + formatTimestamp(4, ColumnType.TIMESTAMP) + "\télan\t\t,東京\n"
                             + formatTimestamp(5, ColumnType.TIMESTAMP) + "\t🙂\t東京\t東京,🙂\n");
             assertBatchKernel("SELECT arg_max((s || '界')::STRING,i), arg_min((k || 'é')::SYMBOL,-i), "
-                    + "string_agg((s || '∞')::SYMBOL,',') FROM words",
+                            + "string_agg((s || '∞')::SYMBOL,',') FROM words",
                     "arg_max\targ_min\tstring_agg\n🙂界\t🙂é\t漢字∞,∞,∞,élan∞,🙂∞\n");
         });
     }
@@ -7135,7 +7135,7 @@ public class BatchEngineGroupByTest extends AbstractBatchEngineTest {
                 final String fnName = call.substring(0, call.indexOf('('));
                 final RefCol agg = call.contains(", z)") ? refBivariateStat("v", yFn, zFn, fnName)
                         : call.contains(", w)") ? refWeightedStat("v", yFn, wFn, fnName)
-                        : refUnivariateStat("v", yFn, fnName);
+                          : refUnivariateStat("v", yFn, fnName);
                 queries.add(new String[]{
                         "SELECT k, " + call + " v" + orderedSum + " FROM st ORDER BY k",
                         refGroupBy(st, null, new String[]{"k"}, new RefKeyFn[]{kFn}, new RefKeyFmt[]{kFmt}, List.of(agg, osCol), byInt0),
@@ -13337,8 +13337,7 @@ public class BatchEngineGroupByTest extends AbstractBatchEngineTest {
             final long[][] sumProd = new long[7][3];
             final long[][] sumMod10 = new long[7][3];
             final String[][] maxV = new String[7][3];
-            @SuppressWarnings("unchecked")
-            final Set<Long>[][] dist251 = new HashSet[7][3];
+            @SuppressWarnings("unchecked") final Set<Long>[][] dist251 = new HashSet[7][3];
             for (int k = 0; k < 7; k++) {
                 for (int s = 0; s < 3; s++) {
                     dist251[k][s] = new HashSet<>();
@@ -16206,7 +16205,7 @@ public class BatchEngineGroupByTest extends AbstractBatchEngineTest {
                                 row.longs[i] = v;
                             }
                             case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32,
-                                    ColumnType.DECIMAL64, ColumnType.DECIMAL128, ColumnType.DECIMAL256 -> {
+                                 ColumnType.DECIMAL64, ColumnType.DECIMAL128, ColumnType.DECIMAL256 -> {
                                 row.isNull[i] = row.printed[i].isEmpty();
                                 row.objs[i] = row.isNull[i] ? null : new BigDecimal(row.printed[i]);
                             }
@@ -16277,7 +16276,8 @@ public class BatchEngineGroupByTest extends AbstractBatchEngineTest {
                                     row.objs[i] = new RefArray(shape, flat);
                                 }
                             }
-                            default -> throw new AssertionError("Unsupported RefTable type: " + ColumnType.nameOf(type));
+                            default ->
+                                    throw new AssertionError("Unsupported RefTable type: " + ColumnType.nameOf(type));
                         }
                     }
                     table.rows.add(row);
@@ -16301,9 +16301,9 @@ public class BatchEngineGroupByTest extends AbstractBatchEngineTest {
             }
             return switch (ColumnType.tagOf(types[colIdx])) {
                 case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.CHAR,
-                        ColumnType.INT, ColumnType.IPv4, ColumnType.LONG, ColumnType.DATE,
-                        ColumnType.TIMESTAMP, ColumnType.GEOBYTE, ColumnType.GEOSHORT,
-                        ColumnType.GEOINT, ColumnType.GEOLONG -> row.longs[colIdx];
+                     ColumnType.INT, ColumnType.IPv4, ColumnType.LONG, ColumnType.DATE,
+                     ColumnType.TIMESTAMP, ColumnType.GEOBYTE, ColumnType.GEOSHORT,
+                     ColumnType.GEOINT, ColumnType.GEOLONG -> row.longs[colIdx];
                 case ColumnType.FLOAT -> {
                     final float f = (float) row.doubles[colIdx];
                     yield Float.floatToIntBits(f == 0.0f ? 0.0f : f);
@@ -16313,8 +16313,9 @@ public class BatchEngineGroupByTest extends AbstractBatchEngineTest {
                     yield Double.doubleToLongBits(d == 0.0 ? 0.0 : d);
                 }
                 case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32,
-                        ColumnType.DECIMAL64, ColumnType.DECIMAL128, ColumnType.DECIMAL256 -> row.objs[colIdx];
-                case ColumnType.UUID, ColumnType.LONG128, ColumnType.LONG256 -> new RefLongArray((long[]) row.objs[colIdx]);
+                     ColumnType.DECIMAL64, ColumnType.DECIMAL128, ColumnType.DECIMAL256 -> row.objs[colIdx];
+                case ColumnType.UUID, ColumnType.LONG128, ColumnType.LONG256 ->
+                        new RefLongArray((long[]) row.objs[colIdx]);
                 case ColumnType.VARCHAR, ColumnType.BINARY -> new RefByteArray((byte[]) row.objs[colIdx]);
                 case ColumnType.STRING, ColumnType.SYMBOL -> row.objs[colIdx];
                 case ColumnType.ARRAY -> row.objs[colIdx];
@@ -16502,7 +16503,7 @@ public class BatchEngineGroupByTest extends AbstractBatchEngineTest {
             case ColumnType.BYTE, ColumnType.SHORT -> forcedNull ? "0" : row.printed[colIdx];
             case ColumnType.CHAR -> isNull ? "\u0000" : row.printed[colIdx];
             case ColumnType.INT, ColumnType.LONG, ColumnType.DECIMAL8, ColumnType.DECIMAL16,
-                    ColumnType.DECIMAL32, ColumnType.DECIMAL64, ColumnType.DECIMAL128, ColumnType.DECIMAL256 ->
+                 ColumnType.DECIMAL32, ColumnType.DECIMAL64, ColumnType.DECIMAL128, ColumnType.DECIMAL256 ->
                     isNull ? "null" : row.printed[colIdx];
             case ColumnType.FLOAT, ColumnType.DOUBLE -> isNull ? "NaN" : row.printed[colIdx];
             case ColumnType.DATE -> isNull ? "null" : Long.toString(row.longs[colIdx]);
@@ -17047,12 +17048,12 @@ public class BatchEngineGroupByTest extends AbstractBatchEngineTest {
         return switch (ColumnType.tagOf(table.types[colIdx])) {
             case ColumnType.BOOLEAN -> Boolean.compare(a.longs[colIdx] != 0, b.longs[colIdx] != 0);
             case ColumnType.BYTE, ColumnType.SHORT, ColumnType.CHAR, ColumnType.INT, ColumnType.LONG,
-                    ColumnType.DATE, ColumnType.TIMESTAMP -> Long.compare(a.longs[colIdx], b.longs[colIdx]);
+                 ColumnType.DATE, ColumnType.TIMESTAMP -> Long.compare(a.longs[colIdx], b.longs[colIdx]);
             case ColumnType.IPv4 -> Integer.compareUnsigned((int) a.longs[colIdx], (int) b.longs[colIdx]);
             case ColumnType.FLOAT -> Float.compare((float) a.doubles[colIdx], (float) b.doubles[colIdx]);
             case ColumnType.DOUBLE -> Double.compare(a.doubles[colIdx], b.doubles[colIdx]);
             case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32,
-                    ColumnType.DECIMAL64, ColumnType.DECIMAL128, ColumnType.DECIMAL256 ->
+                 ColumnType.DECIMAL64, ColumnType.DECIMAL128, ColumnType.DECIMAL256 ->
                     ((BigDecimal) a.objs[colIdx]).compareTo((BigDecimal) b.objs[colIdx]);
             case ColumnType.UUID, ColumnType.LONG128 -> {
                 final long[] u1 = (long[]) a.objs[colIdx];
@@ -17074,8 +17075,7 @@ public class BatchEngineGroupByTest extends AbstractBatchEngineTest {
             }
             case ColumnType.STRING, ColumnType.SYMBOL ->
                     Chars.compare((String) a.objs[colIdx], (String) b.objs[colIdx]);
-            case ColumnType.VARCHAR ->
-                    Arrays.compareUnsigned((byte[]) a.objs[colIdx], (byte[]) b.objs[colIdx]);
+            case ColumnType.VARCHAR -> Arrays.compareUnsigned((byte[]) a.objs[colIdx], (byte[]) b.objs[colIdx]);
             default -> throw new AssertionError("Cannot compare type: " + ColumnType.nameOf(table.types[colIdx]));
         };
     }
@@ -17215,9 +17215,11 @@ public class BatchEngineGroupByTest extends AbstractBatchEngineTest {
                     return;
                 }
                 final long h = switch (tag) {
-                    case ColumnType.INT, ColumnType.IPv4, ColumnType.SYMBOL -> Hash.murmur3ToLong((int) row.longs[colIdx]);
+                    case ColumnType.INT, ColumnType.IPv4, ColumnType.SYMBOL ->
+                            Hash.murmur3ToLong((int) row.longs[colIdx]);
                     case ColumnType.LONG -> Hash.murmur3ToLong(row.longs[colIdx]);
-                    default -> throw new AssertionError("Unsupported HLL type: " + ColumnType.nameOf(table.types[colIdx]));
+                    default ->
+                            throw new AssertionError("Unsupported HLL type: " + ColumnType.nameOf(table.types[colIdx]));
                 };
                 hashes.add(h);
             }
@@ -17612,6 +17614,7 @@ public class BatchEngineGroupByTest extends AbstractBatchEngineTest {
     private static RefCol refApproxPercentileDouble(String name, ToDoubleFunction<RefRow> fn, double p, int precision) {
         return refCol(name, () -> new RefAcc() {
             final DoubleHistogram h = new DoubleHistogram(1000, precision);
+
             {
                 h.setAutoResize(true);
             }
@@ -17634,6 +17637,7 @@ public class BatchEngineGroupByTest extends AbstractBatchEngineTest {
     private static RefCol refMultiApproxPercentileDouble(String name, ToDoubleFunction<RefRow> fn, double[] ps, int precision) {
         return refCol(name, () -> new RefAcc() {
             final DoubleHistogram h = new DoubleHistogram(1000, precision);
+
             {
                 h.setAutoResize(true);
             }
@@ -17663,6 +17667,7 @@ public class BatchEngineGroupByTest extends AbstractBatchEngineTest {
     private static RefCol refApproxPercentileLong(String name, ToLongFunction<RefRow> fn, double p, int precision) {
         return refCol(name, () -> new RefAcc() {
             final Histogram h = new Histogram(1, 1000, precision);
+
             {
                 h.setAutoResize(true);
             }
@@ -17685,6 +17690,7 @@ public class BatchEngineGroupByTest extends AbstractBatchEngineTest {
     private static RefCol refMultiApproxPercentileLong(String name, ToLongFunction<RefRow> fn, double[] ps, int precision) {
         return refCol(name, () -> new RefAcc() {
             final Histogram h = new Histogram(1, 1000, precision);
+
             {
                 h.setAutoResize(true);
             }
@@ -17945,7 +17951,8 @@ public class BatchEngineGroupByTest extends AbstractBatchEngineTest {
                     case "stddev_samp", "stddev" -> n < 2 ? Double.NaN : Math.sqrt(m2 / (nd - 1.0));
                     case "var_pop" -> n < 1 ? Double.NaN : m2 / nd;
                     case "var_samp", "variance" -> n < 2 ? Double.NaN : m2 / (nd - 1.0);
-                    case "skewness_pop" -> (n < 1 || m2 == 0.0) ? Double.NaN : Math.sqrt(nd) * m3 / (m2 * Math.sqrt(m2));
+                    case "skewness_pop" ->
+                            (n < 1 || m2 == 0.0) ? Double.NaN : Math.sqrt(nd) * m3 / (m2 * Math.sqrt(m2));
                     case "skewness_samp", "skewness" ->
                             (n < 3 || m2 == 0.0) ? Double.NaN : (nd * Math.sqrt(nd - 1.0) / (nd - 2.0)) * m3 / (m2 * Math.sqrt(m2));
                     case "kurtosis_pop" -> (n < 1 || m2 == 0.0) ? Double.NaN : nd * m4 / (m2 * m2) - 3.0;

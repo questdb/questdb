@@ -347,22 +347,14 @@ public class BatchSingleStageDistinctTest extends AbstractCairoTest {
                 final Map<Long, SparseGroup> sparseGroups = new HashMap<>(512);
                 final Map<Long, CompGroup> comp2Groups = new HashMap<>(64);
                 final Map<Long, CompGroup> comp3Groups = new HashMap<>(64);
-                @SuppressWarnings("unchecked")
-                final Set<Integer>[] k1Int = new HashSet[16];
-                @SuppressWarnings("unchecked")
-                final Set<Long>[] k1Long = new HashSet[16];
-                @SuppressWarnings("unchecked")
-                final Set<Short>[] k1Short = new HashSet[16];
-                @SuppressWarnings("unchecked")
-                final Set<Integer>[] k1Ip = new HashSet[16];
-                @SuppressWarnings("unchecked")
-                final Set<Long>[] k1Date = new HashSet[16];
-                @SuppressWarnings("unchecked")
-                final Set<Long>[] k1Ts = new HashSet[16];
-                @SuppressWarnings("unchecked")
-                final Set<Integer>[] k1Sym = new HashSet[16];
-                @SuppressWarnings("unchecked")
-                final Set<Integer>[] k1Vc = new HashSet[16];
+                @SuppressWarnings("unchecked") final Set<Integer>[] k1Int = new HashSet[16];
+                @SuppressWarnings("unchecked") final Set<Long>[] k1Long = new HashSet[16];
+                @SuppressWarnings("unchecked") final Set<Short>[] k1Short = new HashSet[16];
+                @SuppressWarnings("unchecked") final Set<Integer>[] k1Ip = new HashSet[16];
+                @SuppressWarnings("unchecked") final Set<Long>[] k1Date = new HashSet[16];
+                @SuppressWarnings("unchecked") final Set<Long>[] k1Ts = new HashSet[16];
+                @SuppressWarnings("unchecked") final Set<Integer>[] k1Sym = new HashSet[16];
+                @SuppressWarnings("unchecked") final Set<Integer>[] k1Vc = new HashSet[16];
                 for (int i = 0; i < 16; i++) {
                     k1Int[i] = new HashSet<>();
                     k1Long[i] = new HashSet<>();
@@ -622,8 +614,7 @@ public class BatchSingleStageDistinctTest extends AbstractCairoTest {
                         ) TIMESTAMP(ts) PARTITION BY DAY
                         """, context);
 
-                @SuppressWarnings("unchecked")
-                final Set<Integer>[] vcSets = new HashSet[32];
+                @SuppressWarnings("unchecked") final Set<Integer>[] vcSets = new HashSet[32];
                 final long[] tsNanoCounts = new long[32];
                 for (int k = 0; k < 32; k++) {
                     vcSets[k] = new HashSet<>();

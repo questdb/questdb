@@ -6415,8 +6415,8 @@ public class BatchEngineTimeJoinTest extends AbstractBatchEngineTest {
             final String expected = """
                     1970-01-01T02:00:00.000000000Z
                     1970-01-02T00:00:00.000000001Z
-
-
+                    
+                    
                     error: inconvertible value: `NaN` [VARCHAR -> INT]
                     """;
             final StringSink actual = new StringSink();
@@ -7898,8 +7898,8 @@ public class BatchEngineTimeJoinTest extends AbstractBatchEngineTest {
                 final BiPredicate<Integer, Integer> match = column.equals("a_float")
                         ? (mi, sj) -> Numbers.equals((float) a.doubleVals[mi][ac], (float) b.doubleVals[sj][bc])
                         : column.equals("a_double")
-                        ? (mi, sj) -> Numbers.equals(a.doubleVals[mi][ac], b.doubleVals[sj][bc])
-                        : (mi, sj) -> Objects.equals(a.key(mi, ac), b.key(sj, bc));
+                          ? (mi, sj) -> Numbers.equals(a.doubleVals[mi][ac], b.doubleVals[sj][bc])
+                          : (mi, sj) -> Objects.equals(a.key(mi, ac), b.key(sj, bc));
                 assertBatchWindowJoinKeys(a, b, "a." + column + " = b." + column, isKey ? "condition: " + column + " = " + column : "filter: ", match);
             }
             final int aSym = a.col("a_symbol");
@@ -8203,8 +8203,10 @@ public class BatchEngineTimeJoinTest extends AbstractBatchEngineTest {
                                         return switch (ci) {
                                             case 0 -> Numbers.lessThan(mw, sv, false);
                                             case 1 -> Numbers.lessThan(mw, sv, true) && Numbers.lessThan(sv, mw, true);
-                                            case 2 -> mw != Numbers.LONG_NULL && sv != Numbers.LONG_NULL && sv > mw + 5_000L;
-                                            case 3 -> Objects.equals(mk, slave.key(j, sK)) && Numbers.lessThan(sv, mw, false);
+                                            case 2 ->
+                                                    mw != Numbers.LONG_NULL && sv != Numbers.LONG_NULL && sv > mw + 5_000L;
+                                            case 3 ->
+                                                    Objects.equals(mk, slave.key(j, sK)) && Numbers.lessThan(sv, mw, false);
                                             case 4 -> Objects.equals(mk, slave.key(j, sK))
                                                     && Numbers.lessThan(mw, sv, true) && Numbers.lessThan(sv, mw, true)
                                                     && slave.longVals[j][sId] > 100L;
@@ -8799,7 +8801,8 @@ public class BatchEngineTimeJoinTest extends AbstractBatchEngineTest {
 
     private static String nullCell(int columnType) {
         return switch (ColumnType.tagOf(columnType)) {
-            case ColumnType.INT, ColumnType.LONG, ColumnType.FLOAT, ColumnType.DOUBLE, ColumnType.NULL, ColumnType.ARRAY -> "null";
+            case ColumnType.INT, ColumnType.LONG, ColumnType.FLOAT, ColumnType.DOUBLE, ColumnType.NULL,
+                 ColumnType.ARRAY -> "null";
             case ColumnType.BOOLEAN -> "false";
             case ColumnType.BYTE, ColumnType.SHORT -> "0";
             default -> "";
@@ -8833,7 +8836,7 @@ public class BatchEngineTimeJoinTest extends AbstractBatchEngineTest {
         int s = 0;
         while (m < master.rowCount || s < slave.rowCount) {
             final int order = s == slave.rowCount ? -1 : m == master.rowCount ? 1
-                    : Long.compare(isMixed ? master.tsNanos(m) : master.ts(m), isMixed ? slave.tsNanos(s) : slave.ts(s));
+                                                         : Long.compare(isMixed ? master.tsNanos(m) : master.ts(m), isMixed ? slave.tsNanos(s) : slave.ts(s));
             if (order < 0) {
                 final Object mk = masterKey != null ? masterKey.apply(m) : null;
                 final Integer partner = slaveLatest.get(mk);

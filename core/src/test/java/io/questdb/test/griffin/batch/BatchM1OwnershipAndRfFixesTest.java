@@ -1504,7 +1504,8 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
             final String bin = winningBins[x - 6_001];
             final String arr = x % 29 == 0 ? "null" : formatPair(x, x * 2, arrSink);
             switch (mode) {
-                case "all" -> sink.put('k').put(x % 3_000).put('\t').put(vc).put('\t').put(str).put('\t').put(bin).put('\t').put(arr).put('\n');
+                case "all" ->
+                        sink.put('k').put(x % 3_000).put('\t').put(vc).put('\t').put(str).put('\t').put(bin).put('\t').put(arr).put('\n');
                 case "vc" -> sink.put(vc).put('\n');
                 case "vc_notnull" -> {
                     if (!vc.isEmpty()) {

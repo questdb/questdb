@@ -507,26 +507,16 @@ public class BatchM11AuditFixesTest extends AbstractCairoTest {
                         + "FROM long_sequence(1_500)", context);
             }
 
-            @SuppressWarnings("unchecked")
-            final LinkedHashSet<String>[] yMod2 = new LinkedHashSet[7];
-            @SuppressWarnings("unchecked")
-            final LinkedHashSet<String>[] yMod3 = new LinkedHashSet[7];
-            @SuppressWarnings("unchecked")
-            final LinkedHashMap<String, Integer>[] yMod2Freq = new LinkedHashMap[7];
-            @SuppressWarnings("unchecked")
-            final LinkedHashSet<String>[] vAll = new LinkedHashSet[7];
-            @SuppressWarnings("unchecked")
-            final LinkedHashMap<String, Integer>[] vAllFreq = new LinkedHashMap[7];
-            @SuppressWarnings("unchecked")
-            final LinkedHashSet<String>[] vMod2 = new LinkedHashSet[7];
-            @SuppressWarnings("unchecked")
-            final LinkedHashMap<String, Integer>[] vMod2Freq = new LinkedHashMap[7];
-            @SuppressWarnings("unchecked")
-            final LinkedHashSet<String>[] vMod3 = new LinkedHashSet[7];
-            @SuppressWarnings("unchecked")
-            final LinkedHashSet<String>[] vConcatSMod3 = new LinkedHashSet[7];
-            @SuppressWarnings("unchecked")
-            final LinkedHashSet<String>[] vConcatXMod5 = new LinkedHashSet[7];
+            @SuppressWarnings("unchecked") final LinkedHashSet<String>[] yMod2 = new LinkedHashSet[7];
+            @SuppressWarnings("unchecked") final LinkedHashSet<String>[] yMod3 = new LinkedHashSet[7];
+            @SuppressWarnings("unchecked") final LinkedHashMap<String, Integer>[] yMod2Freq = new LinkedHashMap[7];
+            @SuppressWarnings("unchecked") final LinkedHashSet<String>[] vAll = new LinkedHashSet[7];
+            @SuppressWarnings("unchecked") final LinkedHashMap<String, Integer>[] vAllFreq = new LinkedHashMap[7];
+            @SuppressWarnings("unchecked") final LinkedHashSet<String>[] vMod2 = new LinkedHashSet[7];
+            @SuppressWarnings("unchecked") final LinkedHashMap<String, Integer>[] vMod2Freq = new LinkedHashMap[7];
+            @SuppressWarnings("unchecked") final LinkedHashSet<String>[] vMod3 = new LinkedHashSet[7];
+            @SuppressWarnings("unchecked") final LinkedHashSet<String>[] vConcatSMod3 = new LinkedHashSet[7];
+            @SuppressWarnings("unchecked") final LinkedHashSet<String>[] vConcatXMod5 = new LinkedHashSet[7];
             for (int k = 0; k < 7; k++) {
                 yMod2[k] = new LinkedHashSet<>();
                 yMod3[k] = new LinkedHashSet<>();

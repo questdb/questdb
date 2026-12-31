@@ -378,8 +378,7 @@ public class BatchS5FixesTest extends AbstractCairoTest {
                 };
                 for (Object[] tc : singleBatchCases) {
                     final String sql = (String) tc[0];
-                    @SuppressWarnings("unchecked")
-                    final Set<String> set = (Set<String>) tc[1];
+                    @SuppressWarnings("unchecked") final Set<String> set = (Set<String>) tc[1];
                     zeroCopyFlag.set(-1);
                     assertBatch(sql, expectedMainT("sym", set, false));
                     Assert.assertEquals("Expected zero-copy path for: " + sql, 1, zeroCopyFlag.get());

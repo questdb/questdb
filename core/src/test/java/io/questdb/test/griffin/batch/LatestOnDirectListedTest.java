@@ -935,7 +935,8 @@ public class LatestOnDirectListedTest extends AbstractCairoTest {
         return out;
     }
 
-    private record CoverRow(long ts, String sym, double price, long qty, int id, String tag, boolean flag, byte b, short sh, String u) {
+    private record CoverRow(long ts, String sym, double price, long qty, int id, String tag, boolean flag, byte b,
+                            short sh, String u) {
     }
 
     private record DelivRow(String sym, long ts, double price, long qty) {

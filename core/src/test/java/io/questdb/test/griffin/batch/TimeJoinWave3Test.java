@@ -457,7 +457,7 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
             for (int x = 1; x <= 120; x++) {
                 final long ts = x <= 6 ? Numbers.LONG_NULL
                         : x <= 12 ? tJan1 + (x - 7L) * 5_000_000L
-                        : tJan5 + (x - 13L) * 10_000_000L;
+                          : tJan5 + (x - 13L) * 10_000_000L;
                 elRows[x - 1] = new TimeRow(x, x % 3, ts, x, null);
             }
             final TimeRow[] erRows = new TimeRow[12];
@@ -1080,8 +1080,8 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
             for (int x = 1; x <= 1_600; x++) {
                 final long ts = x <= 20 ? Numbers.LONG_NULL
                         : x <= 120 ? tDec31 + x * 1_000_000L
-                        : x <= 1_300 ? tJan1 + (x - 120L) * 5_000_000L
-                        : tJan2 + (x - 1_300L) * 10_000_000L;
+                          : x <= 1_300 ? tJan1 + (x - 120L) * 5_000_000L
+                            : tJan2 + (x - 1_300L) * 10_000_000L;
                 alRows[x - 1] = new TimeRow(x, 0, ts, x, null);
             }
             final String[] queries = {

@@ -1860,8 +1860,7 @@ public class BatchSubqueryAsofTest extends AbstractCairoTest {
                 final String filteredSql = "SELECT l.id, q.p2, q.vc2 FROM (SELECT * FROM um_l WHERE id % 4 = 1 OR id % 4 = 2) l "
                         + joinKind + " (SELECT ts, sym, p * 2 AS p2, concat(vc, '_m') AS vc2 FROM um_r) q ON (sym)";
                 final String[] sqls = {slicedSql, filteredSql};
-                @SuppressWarnings("unchecked")
-                final List<Integer>[] idLists = new List[]{slicedSub, filteredIds};
+                @SuppressWarnings("unchecked") final List<Integer>[] idLists = new List[]{slicedSub, filteredIds};
                 for (int si = 0; si < sqls.length; si++) {
                     final String sql = sqls[si];
                     final List<Integer> ids = idLists[si];

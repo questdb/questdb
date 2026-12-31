@@ -1425,8 +1425,8 @@ public final class IndexScan implements QuietCloseable {
                         divisor = !hasNativeSampled
                                 ? COVERING_PATTERN_PARQUET_MULTI_DIVISOR
                                 : isWideProjection
-                                ? COVERING_PATTERN_NATIVE_MULTI_WIDE_DIVISOR
-                                : COVERING_PATTERN_NATIVE_MULTI_DIVISOR;
+                                  ? COVERING_PATTERN_NATIVE_MULTI_WIDE_DIVISOR
+                                  : COVERING_PATTERN_NATIVE_MULTI_DIVISOR;
                     }
                 } else {
                     divisor = keyCount == 1 ? SINGLE_KEY_SHARE_DIVISOR : MULTI_KEY_SHARE_DIVISOR;

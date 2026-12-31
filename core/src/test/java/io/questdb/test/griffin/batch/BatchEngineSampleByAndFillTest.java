@@ -6820,7 +6820,8 @@ public class BatchEngineSampleByAndFillTest extends AbstractBatchEngineTest {
                     case 2 -> !data.isNull[r][vCol] && data.longVals[r][vCol] > 1_000_000;
                     case 3 -> data.longVals[r][tsCol] < ts20240104T12;
                     case 4 -> data.longVals[r][tsCol] < ts20240103T19;
-                    case 5 -> data.longVals[r][tsCol] < ts20240103T19 && !data.isNull[r][vCol] && data.longVals[r][vCol] % 7 == 0;
+                    case 5 ->
+                            data.longVals[r][tsCol] < ts20240103T19 && !data.isNull[r][vCol] && data.longVals[r][vCol] % 7 == 0;
                     case 6 -> !data.isNull[r][vCol] && data.longVals[r][vCol] > keysCount;
                     case 7 -> data.longVals[r][tsCol] >= ts20240102 && data.longVals[r][tsCol] < ts20240103;
                     case 9 -> !data.isNull[r][wCol] && data.longVals[r][wCol] > 100;
@@ -6837,8 +6838,9 @@ public class BatchEngineSampleByAndFillTest extends AbstractBatchEngineTest {
         return switch (queryIndex) {
             case 80 -> latestOnTable(data, null, tsCol, new int[]{symCol}, null);
             case 81 -> latestOnTable(data, r -> data.longVals[r][tsCol] < ts20240105, tsCol, new int[]{symCol}, null);
-            case 82 -> latestOnTable(data, r -> data.longVals[r][tsCol] >= ts20240102 && data.longVals[r][tsCol] < ts20240103,
-                    tsCol, new int[]{symCol}, new int[]{symCol, wCol});
+            case 82 ->
+                    latestOnTable(data, r -> data.longVals[r][tsCol] >= ts20240102 && data.longVals[r][tsCol] < ts20240103,
+                            tsCol, new int[]{symCol}, new int[]{symCol, wCol});
             case 83 -> {
                 final int[] winners = latestWinners(data, data.filterRows(r -> {
                     final String sym = data.stringOrNull(r, symCol);
@@ -6981,7 +6983,8 @@ public class BatchEngineSampleByAndFillTest extends AbstractBatchEngineTest {
         final int aCol = 5;
         final int[] lRows = switch (q) {
             case 0, 2 -> latestWinners(t, allRowIndices(t.rowCount), tsCol, new int[]{sCol}, LatestOrder.TABLE);
-            case 1 -> latestWinners(t, t.filterRows(r -> t.longVals[r][aCol] > 3), tsCol, new int[]{sCol}, LatestOrder.TABLE);
+            case 1 ->
+                    latestWinners(t, t.filterRows(r -> t.longVals[r][aCol] > 3), tsCol, new int[]{sCol}, LatestOrder.TABLE);
             default -> throw new IllegalArgumentException("unexpected join query: " + q);
         };
         final StringSink sink = new StringSink();
@@ -7046,7 +7049,8 @@ public class BatchEngineSampleByAndFillTest extends AbstractBatchEngineTest {
                 final String k = t.stringOrNull(r, kCol);
                 return ("x".equals(k) || k == null) && "A".equals(t.stringOrNull(r, sCol));
             }, tsCol, new int[]{sCol, kCol}, null);
-            case 6 -> latestOnTable(t, r -> "x".equals(t.stringOrNull(r, kCol)) || "A".equals(t.stringOrNull(r, sCol)), tsCol, new int[]{sCol, kCol}, null);
+            case 6 ->
+                    latestOnTable(t, r -> "x".equals(t.stringOrNull(r, kCol)) || "A".equals(t.stringOrNull(r, sCol)), tsCol, new int[]{sCol, kCol}, null);
             case 7 -> latestOnTable(t, r -> !"x".equals(t.stringOrNull(r, kCol)), tsCol, new int[]{sCol, kCol}, null);
             case 8 -> latestOnTable(t, null, tsCol, new int[]{iCol}, null);
             case 9 -> latestOnTable(t, r -> t.longVals[r][aCol] > 500, tsCol, new int[]{iCol, sCol}, null);
@@ -7056,15 +7060,17 @@ public class BatchEngineSampleByAndFillTest extends AbstractBatchEngineTest {
                 return "A".equals(s) || "C".equals(s);
             }, tsCol, new int[]{sCol}, null);
             case 12 -> latestOnTable(t, r -> t.longVals[r][tsCol] < ts20240103, tsCol, new int[]{sCol}, null);
-            case 13 -> latestOnTable(t, r -> t.longVals[r][tsCol] >= ts20240102 && t.longVals[r][tsCol] < ts20240103 && "B".equals(t.stringOrNull(r, sCol)),
-                    tsCol, new int[]{sCol}, null);
+            case 13 ->
+                    latestOnTable(t, r -> t.longVals[r][tsCol] >= ts20240102 && t.longVals[r][tsCol] < ts20240103 && "B".equals(t.stringOrNull(r, sCol)),
+                            tsCol, new int[]{sCol}, null);
             case 14 -> latestOnTable(t, r -> {
                 final long ts = t.longVals[r][tsCol];
                 return (ts >= ts20240102 && ts < ts20240103) || (ts >= ts20240105 && ts < ts20240106);
             }, tsCol, new int[]{sCol, kCol}, null);
             case 15 -> latestOnTable(t, r -> t.longVals[r][tsCol] > ts20300101, tsCol, new int[]{sCol}, null);
             case 16 -> latestOnTable(t, null, tsCol, new int[]{sCol}, new int[]{sCol, aCol});
-            case 17 -> latestOnTable(t, r -> "y".equals(t.stringOrNull(r, kCol)), tsCol, new int[]{sCol, kCol}, new int[]{aCol});
+            case 17 ->
+                    latestOnTable(t, r -> "y".equals(t.stringOrNull(r, kCol)), tsCol, new int[]{sCol, kCol}, new int[]{aCol});
             case 18 -> {
                 final int[] winners = latestWinners(t, allRowIndices(t.rowCount), tsCol, new int[]{sCol}, LatestOrder.TABLE);
                 final StringSink sink = new StringSink();
@@ -7173,7 +7179,8 @@ public class BatchEngineSampleByAndFillTest extends AbstractBatchEngineTest {
     private static String expectedLatestOnTableShape(TableData data, int shape) {
         return switch (shape) {
             case 0 -> latestOnTable(data, null, 0, new int[]{1}, null);
-            case 1 -> latestOnTable(data, r -> !data.isNull[r][3] && data.longVals[r][3] % 3 == 0, 0, new int[]{1}, null);
+            case 1 ->
+                    latestOnTable(data, r -> !data.isNull[r][3] && data.longVals[r][3] % 3 == 0, 0, new int[]{1}, null);
             case 2 -> latestOnTable(data, null, 0, new int[]{1, 2}, null);
             case 3 -> latestOnTable(data, null, 0, new int[]{3}, null);
             case 4 -> latestOnTable(data, r -> {
@@ -7320,7 +7327,8 @@ public class BatchEngineSampleByAndFillTest extends AbstractBatchEngineTest {
         return switch (q) {
             case 0 -> sampleBy(sk, null, 7, new int[]{}, fullCalls, SampleBySpecModel.firstObs(1, 's'));
             case 1 -> sampleBy(sk, null, 7, new int[]{1}, fullCalls, SampleBySpecModel.firstObs(1, 'm'));
-            case 2 -> limitRows(sampleBy(sk, r -> sk.longVals[r][0] % 3 != 1, 7, new int[]{1}, fullCalls, SampleBySpecModel.firstObs(7, 's')), 2_500);
+            case 2 ->
+                    limitRows(sampleBy(sk, r -> sk.longVals[r][0] % 3 != 1, 7, new int[]{1}, fullCalls, SampleBySpecModel.firstObs(7, 's')), 2_500);
             case 3 -> sampleBy(sk, null, 7, new int[]{}, new SampleByAgg[]{
                     SampleByAgg.count("c"), SampleByAgg.sumLong("s", 2), SampleByAgg.avgDouble("a", 3), SampleByAgg.minInt("m", 4)
             }, SampleBySpecModel.firstObs(30, 's').fill(FillSpecModel.nulls()));
@@ -7777,7 +7785,8 @@ public class BatchEngineSampleByAndFillTest extends AbstractBatchEngineTest {
                             case NULL -> nullTextOf(aggs[a].resultType(data));
                             case CONSTANT -> fc.constantText;
                             case PREV -> prev == null ? nullTextOf(aggs[a].resultType(data)) : prev[a];
-                            case PREV_OF -> prev == null ? nullTextOf(aggs[a].resultType(data)) : prev[fc.sourceAggIndex];
+                            case PREV_OF ->
+                                    prev == null ? nullTextOf(aggs[a].resultType(data)) : prev[fc.sourceAggIndex];
                             default -> throw new IllegalStateException("unsupported fill in grouping sets: " + fc.kind);
                         };
                     }
@@ -8310,9 +8319,12 @@ public class BatchEngineSampleByAndFillTest extends AbstractBatchEngineTest {
                         switch (fc.kind) {
                             case NULL -> sink.put(nullTextOf(resType));
                             case CONSTANT -> sink.put(fc.constantText);
-                            case PREV -> sink.put(nextIdx > 0 ? series.get(nextIdx - 1).values[a].text : nullTextOf(resType));
-                            case PREV_OF -> sink.put(nextIdx > 0 ? series.get(nextIdx - 1).values[fc.sourceAggIndex].text : nullTextOf(resType));
-                            case LINEAR -> sink.put(linearFillCell(resType, series, nextIdx, line, b, a, hasKeys, emittedBuckets));
+                            case PREV ->
+                                    sink.put(nextIdx > 0 ? series.get(nextIdx - 1).values[a].text : nullTextOf(resType));
+                            case PREV_OF ->
+                                    sink.put(nextIdx > 0 ? series.get(nextIdx - 1).values[fc.sourceAggIndex].text : nullTextOf(resType));
+                            case LINEAR ->
+                                    sink.put(linearFillCell(resType, series, nextIdx, line, b, a, hasKeys, emittedBuckets));
                         }
                     }
                 }
@@ -9740,9 +9752,12 @@ public class BatchEngineSampleByAndFillTest extends AbstractBatchEngineTest {
 
         int resultType(TableData data) {
             return switch (kind) {
-                case COUNT, COUNT_DISTINCT, SUM_INT, SUM_LONG, SUM_LONG_TIMES2, LAST_LONG_FROM_INT, FIRST_ROW_INDEX -> ColumnType.LONG;
-                case SUM_DOUBLE, KSUM_DOUBLE, AVG_DOUBLE, AVG_LONG, MIN_DOUBLE, MAX_DOUBLE, APPROX_PERCENTILE_INT, HAVERSINE -> ColumnType.DOUBLE;
-                case SUM_FLOAT_FROM_DOUBLE, MIN_FLOAT, MIN_FLOAT_FROM_DOUBLE, FIRST_FLOAT_FROM_DOUBLE -> ColumnType.FLOAT;
+                case COUNT, COUNT_DISTINCT, SUM_INT, SUM_LONG, SUM_LONG_TIMES2, LAST_LONG_FROM_INT, FIRST_ROW_INDEX ->
+                        ColumnType.LONG;
+                case SUM_DOUBLE, KSUM_DOUBLE, AVG_DOUBLE, AVG_LONG, MIN_DOUBLE, MAX_DOUBLE, APPROX_PERCENTILE_INT,
+                     HAVERSINE -> ColumnType.DOUBLE;
+                case SUM_FLOAT_FROM_DOUBLE, MIN_FLOAT, MIN_FLOAT_FROM_DOUBLE, FIRST_FLOAT_FROM_DOUBLE ->
+                        ColumnType.FLOAT;
                 case MIN_INT, MAX_INT, MAX_SHORT, MAX_SHORT_FROM_INT, MIN_BYTE_FROM_INT -> ColumnType.INT;
                 case LAST_SHORT_FROM_INT -> ColumnType.SHORT;
                 case FIRST_BYTE_FROM_INT -> ColumnType.BYTE;

@@ -177,8 +177,7 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                         s1[3] = (Double) s1[3] + aDouble;
                         s1[4] = true;
                     }
-                    @SuppressWarnings("unchecked")
-                    final HashSet<Short> shorts = (HashSet<Short>) s1[6];
+                    @SuppressWarnings("unchecked") final HashSet<Short> shorts = (HashSet<Short>) s1[6];
                     shorts.add(aShort);
                 }
 
@@ -217,8 +216,7 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
 
             final StringBuilder e1 = new StringBuilder("a_long\ta_int\tc\ts\tf\tcd\n");
             for (Object[] s1 : g1.values()) {
-                @SuppressWarnings("unchecked")
-                final HashSet<Short> shorts = (HashSet<Short>) s1[6];
+                @SuppressWarnings("unchecked") final HashSet<Short> shorts = (HashSet<Short>) s1[6];
                 e1.append(s1[0]).append('\t').append(s1[1]).append('\t').append(s1[2]).append('\t')
                         .append((Boolean) s1[4] ? formatDouble((Double) s1[3]) : "null").append('\t')
                         .append(s1[5]).append('\t').append(shorts.size()).append('\n');
@@ -2058,14 +2056,12 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                             st[3] = ((Double) st[3]) + all.getDouble(r, cDouble);
                             st[4] = Boolean.TRUE;
                         }
-                        @SuppressWarnings("unchecked")
-                        final Set<Short> shorts = (Set<Short>) st[6];
+                        @SuppressWarnings("unchecked") final Set<Short> shorts = (Set<Short>) st[6];
                         shorts.add(all.getShort(r, cShort));
                     }
                 }
                 for (Object[] st : groups.values()) {
-                    @SuppressWarnings("unchecked")
-                    final Set<Short> shorts = (Set<Short>) st[6];
+                    @SuppressWarnings("unchecked") final Set<Short> shorts = (Set<Short>) st[6];
                     exp0.append(st[0]).append('\t').append(st[1]).append('\t').append(g).append('\t')
                             .append(st[2]).append('\t')
                             .append((Boolean) st[4] ? formatDouble((Double) st[3]) : "null").append('\t')
@@ -9321,8 +9317,7 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             final BigDecimal[] minPrice = new BigDecimal[700];
             final BigDecimal[] sumPrice = new BigDecimal[700];
             final int[] cntPrice = new int[700];
-            @SuppressWarnings("unchecked")
-            final List<Double>[] dvByPk = new List[700];
+            @SuppressWarnings("unchecked") final List<Double>[] dvByPk = new List[700];
             final boolean[] okKeysMatch = new boolean[300];
             final boolean[] okCondMatch = new boolean[300];
             for (int r = 0; r < li.rowCount; r++) {
@@ -9580,7 +9575,8 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                                 continue;
                             }
                             final String keyStr = switch (ki) {
-                                case 0 -> x % 43 == 0 ? "null" : x % 11 == 0 ? "0" : Integer.toString((int) ((x * 7_919L) % 4_093L - 2_046L));
+                                case 0 ->
+                                        x % 43 == 0 ? "null" : x % 11 == 0 ? "0" : Integer.toString((int) ((x * 7_919L) % 4_093L - 2_046L));
                                 case 1 -> x % 19 == 0 ? "" : formatIpv4((int) ((x % 257) + 1));
                                 case 2 -> x % 17 == 0 ? "" : ("s" + (x % 251));
                                 default -> throw new AssertionError();
@@ -11515,7 +11511,8 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                                 rec.getDecimal256(c, d256);
                                 nr[c] = d256.isNull();
                             }
-                            case ColumnType.UUID, ColumnType.LONG128 -> nr[c] = Uuid.isNull(rec.getLong128Lo(c), rec.getLong128Hi(c));
+                            case ColumnType.UUID, ColumnType.LONG128 ->
+                                    nr[c] = Uuid.isNull(rec.getLong128Lo(c), rec.getLong128Hi(c));
                             case ColumnType.LONG256 -> {
                                 final Long256 l256 = rec.getLong256A(c);
                                 nr[c] = Long256Impl.isNull(l256);

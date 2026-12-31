@@ -405,8 +405,8 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
                     final String expected = limit == 0
                             ? expectedIdSymVRange(1, 0, 13)
                             : limit > 0
-                            ? expectedIdSymVRange(1, limit, 13)
-                            : expectedIdSymVRange(80_000 + limit + 1, 80_000, 13);
+                              ? expectedIdSymVRange(1, limit, 13)
+                              : expectedIdSymVRange(80_000 + limit + 1, 80_000, 13);
                     final long launchesBefore = runtime.getLaunchCount(LaunchResult.LAUNCHED);
                     final String actual = rows(factory, ctx);
                     TestUtils.assertEquals("bind limit=" + limit, expected, actual);

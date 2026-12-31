@@ -313,12 +313,9 @@ public class AggregateLoweringTest extends AbstractCairoTest {
             expectedAll.put('\n');
 
             // Independently compute expected outputs for all 5 query shapes from v = 1..9_000.
-            @SuppressWarnings("unchecked")
-            final LinkedHashSet<String>[] byKey = new LinkedHashSet[3];
-            @SuppressWarnings("unchecked")
-            final LinkedHashSet<String>[] byKeyFiltered = new LinkedHashSet[3];
-            @SuppressWarnings("unchecked")
-            final LinkedHashSet<String>[][] byHourKey = new LinkedHashSet[3][3];
+            @SuppressWarnings("unchecked") final LinkedHashSet<String>[] byKey = new LinkedHashSet[3];
+            @SuppressWarnings("unchecked") final LinkedHashSet<String>[] byKeyFiltered = new LinkedHashSet[3];
+            @SuppressWarnings("unchecked") final LinkedHashSet<String>[][] byHourKey = new LinkedHashSet[3][3];
             for (int k = 0; k < 3; k++) {
                 byKey[k] = new LinkedHashSet<>();
                 byKeyFiltered[k] = new LinkedHashSet<>();

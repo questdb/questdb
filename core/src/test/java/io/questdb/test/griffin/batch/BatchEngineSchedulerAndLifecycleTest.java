@@ -5755,7 +5755,7 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                 }
             }
             assertBatchParallel(compiler, context, "SELECT a.ts, b.ts FROM all_types a JOIN b "
-                    + "ON a.a_int = b.a_int AND a.a_symbol = b.a_symbol AND a.a_long256 = b.a_long256 AND a.a_varchar = b.a_varchar",
+                            + "ON a.a_int = b.a_int AND a.a_symbol = b.a_symbol AND a.a_long256 = b.a_long256 AND a.a_varchar = b.a_varchar",
                     expMulti1.toString(), false);
             // multi-column join 2: a_uuid(13), a_decimal256(12)
             final Map<List<Object>, IntList> bMulti2 = new HashMap<>();
@@ -7001,7 +7001,8 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                         caseColNulls[i] = switch (ColumnType.tagOf(meta.getColumnType(caseColIndices[i]))) {
                             case ColumnType.BOOLEAN -> "false";
                             case ColumnType.BYTE, ColumnType.SHORT -> "0";
-                            case ColumnType.INT, ColumnType.FLOAT, ColumnType.LONG, ColumnType.DOUBLE, ColumnType.ARRAY -> "null";
+                            case ColumnType.INT, ColumnType.FLOAT, ColumnType.LONG, ColumnType.DOUBLE,
+                                 ColumnType.ARRAY -> "null";
                             default -> "";
                         };
                     }
@@ -7477,7 +7478,8 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                         final int mk = mId % 17;
                         final int ms = mId % 3;
                         final int match = switch (jIdx) {
-                            case 0 -> mk < 11 && lastByK[mk] > 0 && mTs - (lastByK[mk] / 2) * 60_000_000L <= 180_000_000L ? lastByK[mk] : 0;
+                            case 0 ->
+                                    mk < 11 && lastByK[mk] > 0 && mTs - (lastByK[mk] / 2) * 60_000_000L <= 180_000_000L ? lastByK[mk] : 0;
                             case 1 -> lastAll > 0 && mTs - (lastAll / 2) * 60_000_000L <= 120_000_000L ? lastAll : 0;
                             case 2 -> mk < 11 ? lastByKSym[mk][ms] : 0;
                             default -> lastBySym[ms];
@@ -10195,11 +10197,11 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
             assertBatch("select test_timestamp_counter(i::string), test_timestamp_drift(i::varchar),"
                             + "test_rt_const_ts_counter(1::timestamp) from worker_probe",
                     """
-                    test_timestamp_counter\ttest_timestamp_drift\ttest_rt_const_ts_counter
-                    -1\t-1\t1970-01-01T00:00:00.000001Z
-                    1\t1\t1970-01-01T00:00:00.000001Z
-                    2\t2\t1970-01-01T00:00:00.000001Z
-                    """, null);
+                            test_timestamp_counter\ttest_timestamp_drift\ttest_rt_const_ts_counter
+                            -1\t-1\t1970-01-01T00:00:00.000001Z
+                            1\t1\t1970-01-01T00:00:00.000001Z
+                            2\t2\t1970-01-01T00:00:00.000001Z
+                            """, null);
             assertBatchFails("select test_worker_clone(i>0,i::double) from worker_probe", "test_worker_clone runs in dev mode only");
             setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
             final AtomicInteger cursorCloses = new AtomicInteger();

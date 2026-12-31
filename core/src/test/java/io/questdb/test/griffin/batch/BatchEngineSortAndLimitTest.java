@@ -401,8 +401,7 @@ public class BatchEngineSortAndLimitTest extends AbstractBatchEngineTest {
                             {"(SELECT " + columns + " FROM l LIMIT 1) " + operation + " SELECT " + columns + " FROM r", evalSetOp(lOne, rRows, operation)}
                     };
                     for (Object[] p : pairs) {
-                        @SuppressWarnings("unchecked")
-                        final String expected = formatSetRows(header, (List<SetRow>) p[1]);
+                        @SuppressWarnings("unchecked") final String expected = formatSetRows(header, (List<SetRow>) p[1]);
                         if (ordered) {
                             assertBatch((String) p[0], expected, null);
                         } else {
@@ -1497,14 +1496,10 @@ public class BatchEngineSortAndLimitTest extends AbstractBatchEngineTest {
         final List<String> allVc = new ArrayList<>(400);
         final List<Integer> allSymKey = new ArrayList<>(400);
         final String[] symByKey = new String[100];
-        @SuppressWarnings("unchecked")
-        final List<Short>[] grpS = new List[]{new ArrayList<>(), new ArrayList<>(), new ArrayList<>()};
-        @SuppressWarnings("unchecked")
-        final List<Double>[] grpD = new List[]{new ArrayList<>(), new ArrayList<>(), new ArrayList<>()};
-        @SuppressWarnings("unchecked")
-        final List<String>[] grpVc = new List[]{new ArrayList<>(), new ArrayList<>(), new ArrayList<>()};
-        @SuppressWarnings("unchecked")
-        final List<Integer>[] grpSymKey = new List[]{new ArrayList<>(), new ArrayList<>(), new ArrayList<>()};
+        @SuppressWarnings("unchecked") final List<Short>[] grpS = new List[]{new ArrayList<>(), new ArrayList<>(), new ArrayList<>()};
+        @SuppressWarnings("unchecked") final List<Double>[] grpD = new List[]{new ArrayList<>(), new ArrayList<>(), new ArrayList<>()};
+        @SuppressWarnings("unchecked") final List<String>[] grpVc = new List[]{new ArrayList<>(), new ArrayList<>(), new ArrayList<>()};
+        @SuppressWarnings("unchecked") final List<Integer>[] grpSymKey = new List[]{new ArrayList<>(), new ArrayList<>(), new ArrayList<>()};
         for (int x = 1; x <= 400; x++) {
             final int k = x % 3;
             final short s = (short) ((x * 7_919L) % 100 - 50);
@@ -2160,8 +2155,7 @@ public class BatchEngineSortAndLimitTest extends AbstractBatchEngineTest {
                             "a\tts\n", mergeByTs(List.of(t1A, seqLast5Asc), false)}
             };
             for (Object[] c : tsCases) {
-                @SuppressWarnings("unchecked")
-                final List<TsRow> rows = (List<TsRow>) c[2];
+                @SuppressWarnings("unchecked") final List<TsRow> rows = (List<TsRow>) c[2];
                 assertBatch((String) c[0], formatLines((String) c[1], rows.stream().map(r -> r.line).toList()), "ts");
             }
             assertBatch("SELECT a FROM (SELECT a, ts FROM t1 UNION ALL SELECT a, ts FROM t2 ORDER BY ts)",
@@ -2238,8 +2232,7 @@ public class BatchEngineSortAndLimitTest extends AbstractBatchEngineTest {
             };
             for (Object[] u : unions) {
                 final String union = (String) u[0];
-                @SuppressWarnings("unchecked")
-                final List<List<TsRow>> ascBranches = (List<List<TsRow>>) u[1];
+                @SuppressWarnings("unchecked") final List<List<TsRow>> ascBranches = (List<List<TsRow>>) u[1];
                 final List<List<TsRow>> descBranches = new ArrayList<>(ascBranches.size());
                 for (List<TsRow> b : ascBranches) {
                     final List<TsRow> rev = new ArrayList<>(b);
@@ -2798,8 +2791,7 @@ public class BatchEngineSortAndLimitTest extends AbstractBatchEngineTest {
             final String reversedExpected;
             try (DirectArray arr = new DirectArray(configuration)) {
                 arr.setType(ColumnType.encodeArrayType(ColumnType.DOUBLE, 1));
-                @SuppressWarnings("unchecked")
-                final Function<Rnd, String>[] drawers = new Function[28];
+                @SuppressWarnings("unchecked") final Function<Rnd, String>[] drawers = new Function[28];
                 final int[] listPos = {0};
                 final long[] tsSeq = {0};
                 drawers[0] = rnd -> {
@@ -4738,8 +4730,7 @@ public class BatchEngineSortAndLimitTest extends AbstractBatchEngineTest {
                     final List<RecRow> base = inputData.get(inIdx);
                     for (Object[] ord : orders) {
                         final String order = (String) ord[0];
-                        @SuppressWarnings("unchecked")
-                        final Comparator<RecRow> cmp = (Comparator<RecRow>) ord[1];
+                        @SuppressWarnings("unchecked") final Comparator<RecRow> cmp = (Comparator<RecRow>) ord[1];
                         final String lim = (String) ord[2];
                         final String sql = "SELECT x, k, (r).oid n, (r).relnamespace m FROM (SELECT * FROM (" + input + ") ORDER BY " + order + ")";
                         if (workers > 1) {
@@ -4807,8 +4798,7 @@ public class BatchEngineSortAndLimitTest extends AbstractBatchEngineTest {
                         final List<TextArrRow> base = inputData.get(inIdx);
                         for (Object[] ord : orders) {
                             final String order = (String) ord[0];
-                            @SuppressWarnings("unchecked")
-                            final Comparator<TextArrRow> cmp = (Comparator<TextArrRow>) ord[1];
+                            @SuppressWarnings("unchecked") final Comparator<TextArrRow> cmp = (Comparator<TextArrRow>) ord[1];
                             final String lim = (String) ord[2];
                             final String sql = "SELECT k, support_text_length(a) n, a, ts FROM (SELECT * FROM (" + input + ") ORDER BY " + order + ")";
                             final List<TextArrRow> sorted = new ArrayList<>(base);
@@ -6654,8 +6644,7 @@ public class BatchEngineSortAndLimitTest extends AbstractBatchEngineTest {
                 limit *= 2;
                 final T[] oldSlots = slots;
                 final long[] oldHashes = hashes;
-                @SuppressWarnings("unchecked")
-                final T[] nextSlots = (T[]) new Object[capacity];
+                @SuppressWarnings("unchecked") final T[] nextSlots = (T[]) new Object[capacity];
                 final long[] nextHashes = new long[capacity];
                 for (int i = 0; i < oldSlots.length; i++) {
                     if (oldSlots[i] != null) {
@@ -6980,7 +6969,7 @@ public class BatchEngineSortAndLimitTest extends AbstractBatchEngineTest {
             case ColumnType.INT -> Integer.compare((Integer) a, (Integer) b);
             case ColumnType.IPv4 -> Integer.compareUnsigned((Integer) a, (Integer) b);
             case ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP,
-                    ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT, ColumnType.GEOLONG ->
+                 ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT, ColumnType.GEOLONG ->
                     Long.compare((Long) a, (Long) b);
             case ColumnType.FLOAT -> {
                 final float fa = (Float) a;
@@ -6993,7 +6982,7 @@ public class BatchEngineSortAndLimitTest extends AbstractBatchEngineTest {
                 yield Double.compare(da == 0.0 ? 0.0 : da, db == 0.0 ? 0.0 : db);
             }
             case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32,
-                    ColumnType.DECIMAL64, ColumnType.DECIMAL128, ColumnType.DECIMAL256 ->
+                 ColumnType.DECIMAL64, ColumnType.DECIMAL128, ColumnType.DECIMAL256 ->
                     ((BigInteger) a).compareTo((BigInteger) b);
             case ColumnType.UUID -> {
                 final long[] ua = (long[]) a;
@@ -7705,10 +7694,8 @@ public class BatchEngineSortAndLimitTest extends AbstractBatchEngineTest {
                     colIndexes.add(i);
                     colSizeShifts.add(ColumnType.pow2SizeOf(types[i]));
                 }
-                @SuppressWarnings("unchecked")
-                final List<String>[] cellLists = new List[colCount];
-                @SuppressWarnings("unchecked")
-                final List<Object>[] rawLists = new List[colCount];
+                @SuppressWarnings("unchecked") final List<String>[] cellLists = new List[colCount];
+                @SuppressWarnings("unchecked") final List<Object>[] rawLists = new List[colCount];
                 final IntList[] symKeyLists = new IntList[colCount];
                 for (int i = 0; i < colCount; i++) {
                     cellLists[i] = new ArrayList<>();

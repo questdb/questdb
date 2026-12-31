@@ -143,12 +143,12 @@ public class BatchSampleByFirstObservationTest extends AbstractCairoTest {
                                 + "FROM long_sequence(200)"
                                 + ") TIMESTAMP(ts) SAMPLE BY 1h ALIGN TO FIRST OBSERVATION",
                         """
-                        ts\tsum
-                        \t1275
-                        2024-01-01T01:10:00.000000Z\t4830
-                        2024-01-01T02:10:00.000000Z\t8430
-                        2024-01-01T03:10:00.000000Z\t5565
-                        """
+                                ts\tsum
+                                \t1275
+                                2024-01-01T01:10:00.000000Z\t4830
+                                2024-01-01T02:10:00.000000Z\t8430
+                                2024-01-01T03:10:00.000000Z\t5565
+                                """
                 );
             } finally {
                 engine.getBatchTestHooks().setSmallDataShared(false);

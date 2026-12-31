@@ -97,16 +97,13 @@ public class BatchGroupMergeTest extends AbstractCairoTest {
             final HashSet<Integer> distinctNull = new HashSet<>();
             final HashSet<Integer> distinctSparse = new HashSet<>();
             final HashSet<Integer> distinctSparseMod3 = new HashSet<>();
-            @SuppressWarnings("unchecked")
-            final HashSet<Integer>[] distinctSparseByG16 = new HashSet[16];
-            @SuppressWarnings("unchecked")
-            final HashSet<Integer>[] distinctNullByG16 = new HashSet[16];
+            @SuppressWarnings("unchecked") final HashSet<Integer>[] distinctSparseByG16 = new HashSet[16];
+            @SuppressWarnings("unchecked") final HashSet<Integer>[] distinctNullByG16 = new HashSet[16];
             for (int g = 0; g < 16; g++) {
                 distinctSparseByG16[g] = new HashSet<>();
                 distinctNullByG16[g] = new HashSet<>();
             }
-            @SuppressWarnings("unchecked")
-            final HashSet<Integer>[] distinctNullMod2ByG100 = new HashSet[100];
+            @SuppressWarnings("unchecked") final HashSet<Integer>[] distinctNullMod2ByG100 = new HashSet[100];
             for (int g = 0; g < 100; g++) {
                 distinctNullMod2ByG100[g] = new HashSet<>();
             }

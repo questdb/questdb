@@ -553,7 +553,8 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                             TestUtils.assertContains(outcome(batch.getQuick(10)), "does not exist");
                         }
                         case 7 -> Assert.assertFalse(outcome(batch.getQuick(2)).contains("v2\t"));
-                        case 8 -> TestUtils.assertContains(outcome(batch.getQuick(8)), "table does not exist [table=base]");
+                        case 8 ->
+                                TestUtils.assertContains(outcome(batch.getQuick(8)), "table does not exist [table=base]");
                     }
                 }
                 TestUtils.assertContains(outcome(batch.getQuick(4)), "table does not exist: base");
@@ -915,12 +916,14 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                     switch (c) {
                         case 0 -> TestUtils.assertContains(outcome(batch.getQuick(0)), "\nv\n");
                         case 1 -> TestUtils.assertContains(outcome(batch.getQuick(3)), "\nc\tSYMBOL\ttrue\t256\n");
-                        case 2 -> TestUtils.assertContains(outcome(batch.getQuick(5)), "\n2\t2024-01-03\t1\tfalse\tfalse\n");
+                        case 2 ->
+                                TestUtils.assertContains(outcome(batch.getQuick(5)), "\n2\t2024-01-03\t1\tfalse\tfalse\n");
                         case 3 -> TestUtils.assertContains(outcome(batch.getQuick(3)), "\naa\tINT\tfalse\t0\n");
                         case 4 -> Assert.assertFalse(outcome(batch.getQuick(3)).contains("\nc\t"));
                         case 5 -> TestUtils.assertContains(outcome(batch.getQuick(2)), "t\tDAY\t3\tDAY\t");
                         case 6 -> TestUtils.assertContains(outcome(batch.getQuick(2)), "t\tDAY\t3\tDAY\t7\n");
-                        case 7 -> TestUtils.assertContains(outcome(batch.getQuick(5)), "2024-01-01.detached\t1\ttrue\tfalse\n");
+                        case 7 ->
+                                TestUtils.assertContains(outcome(batch.getQuick(5)), "2024-01-01.detached\t1\ttrue\tfalse\n");
                         case 8 -> Assert.assertFalse(outcome(batch.getQuick(5)).contains("2024-01-02"));
                         case 9 -> Assert.assertFalse(outcome(batch.getQuick(5)).contains("2024-01-03"));
                         case 10 -> Assert.assertFalse(outcome(batch.getQuick(0)).contains("\nv\n"));
@@ -1476,7 +1479,8 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                         final int mod5 = x % 5;
                         switch (value) {
                             case "-b" -> appendCastFromLong(expected, (byte) -bs[mod5], false, target);
-                            case "abs(b)" -> appendCastFromLong(expected, (short) Math.abs((short) bs[mod5]), false, target);
+                            case "abs(b)" ->
+                                    appendCastFromLong(expected, (short) Math.abs((short) bs[mod5]), false, target);
                             case "-s" -> appendCastFromLong(expected, (short) -ss[mod5], false, target);
                             case "abs(s)" -> appendCastFromLong(expected, (short) Math.abs(ss[mod5]), false, target);
                             case "d::CHAR" -> appendCastFromLong(expected, x % 10, false, target);
@@ -1846,10 +1850,10 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
             appendDouble(constConvExpected, (double) -0.0f);
             constConvExpected.put('\t').put((char) 300).put("\tnull\tnull\n");
             assertBatch("""
-                    SELECT 2_147_483_647::long a, CAST(-2_147_483_647 AS FLOAT) b, 16_777_217::double c, 9_007_199_254_740_993L::double e,
-                    CAST(9_007_199_254_740_993L AS FLOAT) g, CAST(-0.0 AS FLOAT)::double h, 300::short::char k, null::int::long m, null::int::double n
-                    FROM long_sequence(1)
-                    """,
+                            SELECT 2_147_483_647::long a, CAST(-2_147_483_647 AS FLOAT) b, 16_777_217::double c, 9_007_199_254_740_993L::double e,
+                            CAST(9_007_199_254_740_993L AS FLOAT) g, CAST(-0.0 AS FLOAT)::double h, 300::short::char k, null::int::long m, null::int::double n
+                            FROM long_sequence(1)
+                            """,
                     constConvExpected.toString(),
                     null);
             assertBatch("SELECT i[1] a, i[i] b FROM conv", "a\tb\n0\t0\n0\t0\n0\t0\n0\t0\n0\t0\n0\t0\n", null);
@@ -4655,7 +4659,7 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                 q8.put('\n');
             }
             assertBatch("SELECT x, COALESCE(d128, 0::DECIMAL(38, 6)) c, COALESCE(d8, d8) e, NULLIF(d64, 3001.8750m) n, NULLIF(d16, d16) m,"
-                    + " d128 > d64 g, d256 = d256 q, d32::DOUBLE f, d64::LONG o, d16::DECIMAL(10, 3) w, CASE WHEN x > 3 THEN d32 END k FROM operand_wide",
+                            + " d128 > d64 g, d256 = d256 q, d32::DOUBLE f, d64::LONG o, d16::DECIMAL(10, 3) w, CASE WHEN x > 3 THEN d32 END k FROM operand_wide",
                     q8.toString(), null);
             // Query 9: intervals
             final StringSink q9 = new StringSink();
@@ -4669,7 +4673,7 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                 q9.put("\ttrue\ttrue\n");
             }
             assertBatch("SELECT x, interval_start(interval(ts, dateadd('s', x::INT, ts))) s, interval_end(interval(ts, dateadd('s', x::INT, ts))) e,"
-                    + " interval(ts, dateadd('h', 1, ts)) = interval(ts, dateadd('m', 60, ts)) q, ts IN interval(ts, ts) i FROM operand_wide",
+                            + " interval(ts, dateadd('h', 1, ts)) = interval(ts, dateadd('m', 60, ts)) q, ts IN interval(ts, ts) i FROM operand_wide",
                     q9.toString(), null);
             // Query 10: arrays
             final StringSink q10 = new StringSink();
@@ -5041,7 +5045,7 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                     expected.put('\n');
                 }
                 assertBatch("SELECT b" + op + "t, b" + op + "'T', l" + op + "c, i" + op + "'10', y" + op + "NULL, s" + op + "NULL, "
-                        + "b" + op + "NULL, c" + op + "NULL, x" + op + "NULL, 'T'" + op + "b, c" + op + "l, '10'" + op + "i FROM pc_cmp",
+                                + "b" + op + "NULL, c" + op + "NULL, x" + op + "NULL, 'T'" + op + "b, c" + op + "l, '10'" + op + "i FROM pc_cmp",
                         expected.toString(), null);
             }
             assertBatch("SELECT x='128.0.0.1'::symbol, :ip::symbol>=x, x!=:ip::symbol FROM pc_cmp", """
@@ -5082,7 +5086,7 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                             } else {
                                 final long targetNs = time == null ? Numbers.LONG_NULL
                                         : "1969-12-31T23:59:59.999999999Z".equals(time) ? -1L
-                                        : "1970-01-01".equals(time) ? 0L : ts1971Ns;
+                                          : "1970-01-01".equals(time) ? 0L : ts1971Ns;
                                 final int targetIp = addr == null ? Numbers.IPv4_NULL : Numbers.parseIPv4(addr);
                                 expected.clear();
                                 expected.put("i\tcolumn\tcolumn1\tcolumn2\tcolumn3\tcolumn4\tcolumn5\tcolumn6\tcolumn7\n");
@@ -5949,7 +5953,8 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                         expected.put(tsErr);
                     }
                     case 13 -> {
-                        for (int x = 1; x < 70; x++) expected.put(x).put('\t').put(ts2024).put('\t').put(ts2024).put('\n');
+                        for (int x = 1; x < 70; x++)
+                            expected.put(x).put('\t').put(ts2024).put('\t').put(ts2024).put('\n');
                         expected.put(tsErr);
                     }
                     case 15 -> {
@@ -7494,7 +7499,7 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                     }
                 }
                 assertBatch("SELECT r.a_symbol, s.a_symbol FROM support_rows('SELECT * FROM all_types WHERE a_int > 900') r"
-                        + " JOIN support_rows('SELECT * FROM all_types WHERE a_int < -900') s ON r.a_symbol = s.a_symbol ORDER BY r.ts, s.ts",
+                                + " JOIN support_rows('SELECT * FROM all_types WHERE a_int < -900') s ON r.a_symbol = s.a_symbol ORDER BY r.ts, s.ts",
                         expected.toString(), null);
                 // 9: IN subquery
                 final Set<String> hiSyms = new HashSet<>();
@@ -8864,8 +8869,8 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                 expected.put('\t').put(aBool[r] ? colStrs[10][r] : "00000000-0000-0000-0000-000000000001").put('\n');
             }
             assertBatch("SELECT nullif(a_decimal64,a_decimal16), coalesce(a_decimal32,a_decimal64), "
-                    + "case when a_boolean then a_decimal8 else a_decimal128 end, "
-                    + "case when a_boolean then a_uuid else '00000000-0000-0000-0000-000000000001' end FROM all_types",
+                            + "case when a_boolean then a_decimal8 else a_decimal128 end, "
+                            + "case when a_boolean then a_uuid else '00000000-0000-0000-0000-000000000001' end FROM all_types",
                     expected.toString(), null);
 
             expected.clear();
@@ -8890,8 +8895,8 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                         .put('\t').put(aBool[r] ? aArrDim1[r] : Numbers.INT_NULL).put('\n');
             }
             assertBatch("SELECT (case when a_boolean then a_uuid end) = a_uuid, "
-                    + "(case when a_boolean then a_long256 end) = a_long256, "
-                    + "length(case when a_boolean then a_binary end), dim_length(case when a_boolean then a_array end,1) FROM all_types",
+                            + "(case when a_boolean then a_long256 end) = a_long256, "
+                            + "length(case when a_boolean then a_binary end), dim_length(case when a_boolean then a_array end,1) FROM all_types",
                     expected.toString(), null);
         });
     }
@@ -8924,15 +8929,22 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
 
     private static void appendCastFromFloat(StringSink sink, float f, String target) {
         switch (target) {
-            case "BYTE" -> sink.put(Numbers.isNull(f) || f > Byte.MAX_VALUE || f < Byte.MIN_VALUE ? (byte) 0 : (byte) f);
-            case "SHORT" -> sink.put(Numbers.isNull(f) || f > Short.MAX_VALUE || f < Short.MIN_VALUE ? (short) 0 : (short) f);
-            case "INT" -> sink.put(Numbers.isNull(f) || f > Integer.MAX_VALUE || f < Integer.MIN_VALUE ? Numbers.INT_NULL : (int) f);
-            case "LONG" -> sink.put(Numbers.isNull(f) || f > Long.MAX_VALUE || f < Long.MIN_VALUE ? Numbers.LONG_NULL : (long) f);
+            case "BYTE" ->
+                    sink.put(Numbers.isNull(f) || f > Byte.MAX_VALUE || f < Byte.MIN_VALUE ? (byte) 0 : (byte) f);
+            case "SHORT" ->
+                    sink.put(Numbers.isNull(f) || f > Short.MAX_VALUE || f < Short.MIN_VALUE ? (short) 0 : (short) f);
+            case "INT" ->
+                    sink.put(Numbers.isNull(f) || f > Integer.MAX_VALUE || f < Integer.MIN_VALUE ? Numbers.INT_NULL : (int) f);
+            case "LONG" ->
+                    sink.put(Numbers.isNull(f) || f > Long.MAX_VALUE || f < Long.MIN_VALUE ? Numbers.LONG_NULL : (long) f);
             // PG-style ::FLOAT casts to DOUBLE (see SqlParser.rewritePgCast)
             case "FLOAT", "DOUBLE" -> appendDouble(sink, (double) f);
-            case "DATE" -> DateFormatUtils.appendDateTime(sink, Numbers.isNull(f) || f > Long.MAX_VALUE || f < Long.MIN_VALUE ? Numbers.LONG_NULL : (long) f);
-            case "TIMESTAMP" -> MicrosTimestampDriver.INSTANCE.append(sink, Numbers.isNull(f) || f > Long.MAX_VALUE || f < Long.MIN_VALUE ? Numbers.LONG_NULL : (long) f);
-            case "TIMESTAMP_NS" -> NanosTimestampDriver.INSTANCE.append(sink, Numbers.isNull(f) || f > Long.MAX_VALUE || f < Long.MIN_VALUE ? Numbers.LONG_NULL : (long) f);
+            case "DATE" ->
+                    DateFormatUtils.appendDateTime(sink, Numbers.isNull(f) || f > Long.MAX_VALUE || f < Long.MIN_VALUE ? Numbers.LONG_NULL : (long) f);
+            case "TIMESTAMP" ->
+                    MicrosTimestampDriver.INSTANCE.append(sink, Numbers.isNull(f) || f > Long.MAX_VALUE || f < Long.MIN_VALUE ? Numbers.LONG_NULL : (long) f);
+            case "TIMESTAMP_NS" ->
+                    NanosTimestampDriver.INSTANCE.append(sink, Numbers.isNull(f) || f > Long.MAX_VALUE || f < Long.MIN_VALUE ? Numbers.LONG_NULL : (long) f);
             default -> throw new AssertionError(target);
         }
     }
@@ -9112,42 +9124,57 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
             case 'f' -> {
                 switch (target) {
                     case "boolean" -> sink.put(!Numbers.isNull(fv) && Math.signum(fv) != 0);
-                    case "byte" -> sink.put(Numbers.isNull(fv) || fv > Byte.MAX_VALUE || fv < Byte.MIN_VALUE ? (byte) 0 : (byte) fv);
-                    case "short" -> sink.put(Numbers.isNull(fv) || fv > Short.MAX_VALUE || fv < Short.MIN_VALUE ? (short) 0 : (short) fv);
+                    case "byte" ->
+                            sink.put(Numbers.isNull(fv) || fv > Byte.MAX_VALUE || fv < Byte.MIN_VALUE ? (byte) 0 : (byte) fv);
+                    case "short" ->
+                            sink.put(Numbers.isNull(fv) || fv > Short.MAX_VALUE || fv < Short.MIN_VALUE ? (short) 0 : (short) fv);
                     case "char" -> {
                         final char ch = (char) fv;
                         if (ch > 0) {
                             sink.put(ch);
                         }
                     }
-                    case "int" -> sink.put(Numbers.isNull(fv) || fv > Integer.MAX_VALUE || fv < Integer.MIN_VALUE ? Numbers.INT_NULL : (int) fv);
-                    case "long" -> sink.put(Numbers.isNull(fv) || fv > Long.MAX_VALUE || fv < Long.MIN_VALUE ? Numbers.LONG_NULL : (long) fv);
+                    case "int" ->
+                            sink.put(Numbers.isNull(fv) || fv > Integer.MAX_VALUE || fv < Integer.MIN_VALUE ? Numbers.INT_NULL : (int) fv);
+                    case "long" ->
+                            sink.put(Numbers.isNull(fv) || fv > Long.MAX_VALUE || fv < Long.MIN_VALUE ? Numbers.LONG_NULL : (long) fv);
                     case "float4" -> appendFloat(sink, fv);
                     case "double" -> appendDouble(sink, (double) fv);
-                    case "date" -> DateFormatUtils.appendDateTime(sink, Numbers.isNull(fv) || fv > Long.MAX_VALUE || fv < Long.MIN_VALUE ? Numbers.LONG_NULL : (long) fv);
-                    case "timestamp" -> MicrosTimestampDriver.INSTANCE.append(sink, Numbers.isNull(fv) || fv > Long.MAX_VALUE || fv < Long.MIN_VALUE ? Numbers.LONG_NULL : (long) fv);
-                    case "timestamp_ns" -> NanosTimestampDriver.INSTANCE.append(sink, Numbers.isNull(fv) || fv > Long.MAX_VALUE || fv < Long.MIN_VALUE ? Numbers.LONG_NULL : (long) fv);
+                    case "date" ->
+                            DateFormatUtils.appendDateTime(sink, Numbers.isNull(fv) || fv > Long.MAX_VALUE || fv < Long.MIN_VALUE ? Numbers.LONG_NULL : (long) fv);
+                    case "timestamp" ->
+                            MicrosTimestampDriver.INSTANCE.append(sink, Numbers.isNull(fv) || fv > Long.MAX_VALUE || fv < Long.MIN_VALUE ? Numbers.LONG_NULL : (long) fv);
+                    case "timestamp_ns" ->
+                            NanosTimestampDriver.INSTANCE.append(sink, Numbers.isNull(fv) || fv > Long.MAX_VALUE || fv < Long.MIN_VALUE ? Numbers.LONG_NULL : (long) fv);
                     default -> throw new AssertionError(target);
                 }
             }
             case 'd' -> {
                 switch (target) {
                     case "boolean" -> sink.put(!Numbers.isNull(dv) && Math.signum(dv) != 0);
-                    case "byte" -> sink.put(Numbers.isNull(dv) || dv > Byte.MAX_VALUE || dv < Byte.MIN_VALUE ? (byte) 0 : (byte) dv);
-                    case "short" -> sink.put(Numbers.isNull(dv) || dv > Short.MAX_VALUE || dv < Short.MIN_VALUE ? (short) 0 : (short) dv);
+                    case "byte" ->
+                            sink.put(Numbers.isNull(dv) || dv > Byte.MAX_VALUE || dv < Byte.MIN_VALUE ? (byte) 0 : (byte) dv);
+                    case "short" ->
+                            sink.put(Numbers.isNull(dv) || dv > Short.MAX_VALUE || dv < Short.MIN_VALUE ? (short) 0 : (short) dv);
                     case "char" -> {
                         final char ch = (char) dv;
                         if (ch > 0) {
                             sink.put(ch);
                         }
                     }
-                    case "int" -> sink.put(Numbers.isNull(dv) || dv > Integer.MAX_VALUE || dv < Integer.MIN_VALUE ? Numbers.INT_NULL : (int) dv);
-                    case "long" -> sink.put(Numbers.isNull(dv) || dv > Long.MAX_VALUE || dv < Long.MIN_VALUE ? Numbers.LONG_NULL : (long) dv);
-                    case "float4" -> appendFloat(sink, Numbers.isNull(dv) || dv > Float.MAX_VALUE || dv < -Float.MAX_VALUE ? Float.NaN : (float) dv);
+                    case "int" ->
+                            sink.put(Numbers.isNull(dv) || dv > Integer.MAX_VALUE || dv < Integer.MIN_VALUE ? Numbers.INT_NULL : (int) dv);
+                    case "long" ->
+                            sink.put(Numbers.isNull(dv) || dv > Long.MAX_VALUE || dv < Long.MIN_VALUE ? Numbers.LONG_NULL : (long) dv);
+                    case "float4" ->
+                            appendFloat(sink, Numbers.isNull(dv) || dv > Float.MAX_VALUE || dv < -Float.MAX_VALUE ? Float.NaN : (float) dv);
                     case "double" -> appendDouble(sink, dv);
-                    case "date" -> DateFormatUtils.appendDateTime(sink, Numbers.isNull(dv) || dv > Long.MAX_VALUE || dv < Long.MIN_VALUE ? Numbers.LONG_NULL : (long) dv);
-                    case "timestamp" -> MicrosTimestampDriver.INSTANCE.append(sink, Numbers.isNull(dv) || dv > Long.MAX_VALUE || dv < Long.MIN_VALUE ? Numbers.LONG_NULL : (long) dv);
-                    case "timestamp_ns" -> NanosTimestampDriver.INSTANCE.append(sink, Numbers.isNull(dv) || dv > Long.MAX_VALUE || dv < Long.MIN_VALUE ? Numbers.LONG_NULL : (long) dv);
+                    case "date" ->
+                            DateFormatUtils.appendDateTime(sink, Numbers.isNull(dv) || dv > Long.MAX_VALUE || dv < Long.MIN_VALUE ? Numbers.LONG_NULL : (long) dv);
+                    case "timestamp" ->
+                            MicrosTimestampDriver.INSTANCE.append(sink, Numbers.isNull(dv) || dv > Long.MAX_VALUE || dv < Long.MIN_VALUE ? Numbers.LONG_NULL : (long) dv);
+                    case "timestamp_ns" ->
+                            NanosTimestampDriver.INSTANCE.append(sink, Numbers.isNull(dv) || dv > Long.MAX_VALUE || dv < Long.MIN_VALUE ? Numbers.LONG_NULL : (long) dv);
                     default -> throw new AssertionError(target);
                 }
             }
@@ -9167,8 +9194,10 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                     case "float4" -> appendFloat(sink, Numbers.longToFloat(time));
                     case "double" -> appendDouble(sink, time == Numbers.LONG_NULL ? Double.NaN : (double) time);
                     case "date" -> DateFormatUtils.appendDateTime(sink, time);
-                    case "timestamp" -> MicrosTimestampDriver.INSTANCE.append(sink, MicrosTimestampDriver.INSTANCE.fromDate(time));
-                    case "timestamp_ns" -> NanosTimestampDriver.INSTANCE.append(sink, NanosTimestampDriver.INSTANCE.fromDate(time));
+                    case "timestamp" ->
+                            MicrosTimestampDriver.INSTANCE.append(sink, MicrosTimestampDriver.INSTANCE.fromDate(time));
+                    case "timestamp_ns" ->
+                            NanosTimestampDriver.INSTANCE.append(sink, NanosTimestampDriver.INSTANCE.fromDate(time));
                     default -> throw new AssertionError(target);
                 }
             }
@@ -9189,7 +9218,8 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                     case "double" -> appendDouble(sink, time == Numbers.LONG_NULL ? Double.NaN : (double) time);
                     case "date" -> DateFormatUtils.appendDateTime(sink, MicrosTimestampDriver.INSTANCE.toDate(time));
                     case "timestamp" -> MicrosTimestampDriver.INSTANCE.append(sink, time);
-                    case "timestamp_ns" -> NanosTimestampDriver.INSTANCE.append(sink, NanosTimestampDriver.INSTANCE.from(time, ColumnType.TIMESTAMP_MICRO));
+                    case "timestamp_ns" ->
+                            NanosTimestampDriver.INSTANCE.append(sink, NanosTimestampDriver.INSTANCE.from(time, ColumnType.TIMESTAMP_MICRO));
                     default -> throw new AssertionError(target);
                 }
             }
@@ -9209,7 +9239,8 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                     case "float4" -> appendFloat(sink, Numbers.longToFloat(time));
                     case "double" -> appendDouble(sink, time == Numbers.LONG_NULL ? Double.NaN : (double) time);
                     case "date" -> DateFormatUtils.appendDateTime(sink, NanosTimestampDriver.INSTANCE.toDate(time));
-                    case "timestamp" -> MicrosTimestampDriver.INSTANCE.append(sink, MicrosTimestampDriver.INSTANCE.from(time, ColumnType.TIMESTAMP_NANO));
+                    case "timestamp" ->
+                            MicrosTimestampDriver.INSTANCE.append(sink, MicrosTimestampDriver.INSTANCE.from(time, ColumnType.TIMESTAMP_NANO));
                     case "timestamp_ns" -> NanosTimestampDriver.INSTANCE.append(sink, time);
                     default -> throw new AssertionError(target);
                 }

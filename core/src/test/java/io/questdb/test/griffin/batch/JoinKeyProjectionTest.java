@@ -889,7 +889,7 @@ public class JoinKeyProjectionTest extends AbstractCairoTest {
                         + fmtLong(windowSumTbV(tb.left.ts, 5_000_000L)) + "\t" + fmtInt(windowMaxTbId(tb.left.ts, 9_000_000L)));
             }
             assertKeyed("SELECT t.id, b.id bid, sum(u.v) s, max(w.id) m FROM ta t LEFT JOIN b ON t.id * 2 = b.y" + window
-                    + window.replace("tb u", "tb w").replace("5 S", "9 S"),
+                            + window.replace("tb u", "tb w").replace("5 S", "9 S"),
                     "t.id * 2 = b.y", formatResult("id\tbid\ts\tm", win2));
 
             final List<Pair<RowT, RowB>> taBK = join(TABLE_TA, TABLE_B, "JOIN", (t, b) -> t.id == b.k);

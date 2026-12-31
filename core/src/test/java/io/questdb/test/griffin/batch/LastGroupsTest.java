@@ -1106,7 +1106,8 @@ public class LastGroupsTest extends AbstractCairoTest {
                 allXs.sort(Comparator.comparingLong((Integer x) -> x / 3L).thenComparingInt(x -> (x / 2) % 3));
                 yield allXs.subList(TIES_ROWS - 200, TIES_ROWS - 50).stream().map(x -> formatTs((x / 3L) * 60_000_000L) + '\t' + ((x / 2) % 3)).toList();
             }
-            case 18 -> allXs.subList(TIES_ROWS - 5, TIES_ROWS).stream().map(x -> formatTs((x / 3L) * 60_000_000L)).toList();
+            case 18 ->
+                    allXs.subList(TIES_ROWS - 5, TIES_ROWS).stream().map(x -> formatTs((x / 3L) * 60_000_000L)).toList();
             case 19, 22 -> expectedTiesSampledKeys(HOUR_MICROS, false, false, false);
             case 20, 26 -> expectedTiesSampledKeys(5L * 60_000_000L, false, false, false);
             case 21 -> expectedTiesSampledKeys(HOUR_MICROS, true, false, false);

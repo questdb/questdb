@@ -300,10 +300,12 @@ public class BatchEngineWindowTest extends AbstractBatchEngineTest {
                         case " ROWS BETWEEN 2 PRECEDING AND 4 FOLLOWING" -> RefWindow.Frame.rows(-2, 4);
                         case " ROWS BETWEEN CURRENT ROW AND CURRENT ROW" -> RefWindow.Frame.rows(0, 0);
                         case " ROWS BETWEEN 1 PRECEDING AND 3 PRECEDING" -> RefWindow.Frame.rows(-1, -3);
-                        case " ROWS BETWEEN 5 PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW" -> RefWindow.Frame.rows(-5, 0, true);
+                        case " ROWS BETWEEN 5 PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW" ->
+                                RefWindow.Frame.rows(-5, 0, true);
                         case " ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING",
-                                " RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING" -> RefWindow.Frame.whole();
-                        case " RANGE BETWEEN 10 SECOND PRECEDING AND CURRENT ROW" -> RefWindow.Frame.timeRange(-10_000_000L, 0, false);
+                             " RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING" -> RefWindow.Frame.whole();
+                        case " RANGE BETWEEN 10 SECOND PRECEDING AND CURRENT ROW" ->
+                                RefWindow.Frame.timeRange(-10_000_000L, 0, false);
                         default -> throw new AssertionError(frame);
                     };
                     final String over = " OVER (" + window + frame + ")";
@@ -649,8 +651,10 @@ public class BatchEngineWindowTest extends AbstractBatchEngineTest {
                                         : "x\tresult\n1\t1\n2\t2\n3\t\n4\t4\n5\t5\n6\t6\n";
                             } else {
                                 expected = switch (function) {
-                                    case "first_value($)", "nth_value($,1)" -> "x\tresult\n1\t1\n2\t1\n3\t\n4\t\n5\t5\n6\t5\n";
-                                    case "first_value($) IGNORE NULLS" -> "x\tresult\n1\t1\n2\t1\n3\t\n4\t4\n5\t5\n6\t5\n";
+                                    case "first_value($)", "nth_value($,1)" ->
+                                            "x\tresult\n1\t1\n2\t1\n3\t\n4\t\n5\t5\n6\t5\n";
+                                    case "first_value($) IGNORE NULLS" ->
+                                            "x\tresult\n1\t1\n2\t1\n3\t\n4\t4\n5\t5\n6\t5\n";
                                     case "nth_value($,2)" -> "x\tresult\n1\t\n2\t2\n3\t\n4\t4\n5\t\n6\t6\n";
                                     default -> throw new AssertionError(function);
                                 };
@@ -2760,8 +2764,8 @@ public class BatchEngineWindowTest extends AbstractBatchEngineTest {
                     + "(SELECT id, k, rpad((id * 3)::VARCHAR, 200, 'w') w FROM t WHERE id % 2 = 0 UNION ALL SELECT id, k, rpad((id * 5)::VARCHAR, 100, 'v') w FROM t WHERE id % 3 = 0))";
             assertBatchExact(union, buildTable("id\tw\trn", uCount, uIdText, uW, uRowNum));
             assertBatchPendingMatches("SELECT id, k, c, w, rank() OVER (PARTITION BY k ORDER BY id DESC) rn FROM "
-                    + "(SELECT id, k, test_latched_counter() c, rpad((id * 3)::VARCHAR, 200, 'w') w FROM t WHERE id % 2 = 0 "
-                    + "UNION ALL SELECT id, k, test_latched_counter() c, rpad((id * 5)::VARCHAR, 100, 'v') w FROM t WHERE id % 3 = 0)", 7,
+                            + "(SELECT id, k, test_latched_counter() c, rpad((id * 3)::VARCHAR, 200, 'w') w FROM t WHERE id % 2 = 0 "
+                            + "UNION ALL SELECT id, k, test_latched_counter() c, rpad((id * 5)::VARCHAR, 100, 'v') w FROM t WHERE id % 3 = 0)", 7,
                     buildTable("id\tk\tc\tw\trn", uCount, uIdText, uKText, uC, uW, uRank));
         });
     }
@@ -4461,7 +4465,8 @@ public class BatchEngineWindowTest extends AbstractBatchEngineTest {
                     case "" -> RefWindow.partition(n, null);
                     case "PARTITION BY k" -> RefWindow.partition(n, r -> k[r]);
                     case "PARTITION BY y" -> RefWindow.partition(n, r -> yNull[r] ? null : y[r]);
-                    case "PARTITION BY s, k % 3" -> RefWindow.partition(n, r -> (sNull[r] ? "<NULL>" : "V:" + s[r]) + "|" + (k[r] % 3));
+                    case "PARTITION BY s, k % 3" ->
+                            RefWindow.partition(n, r -> (sNull[r] ? "<NULL>" : "V:" + s[r]) + "|" + (k[r] % 3));
                     default -> throw new IllegalArgumentException(window);
                 };
                 final String over = " OVER (" + window + ") + 0.0 ";
@@ -5284,16 +5289,18 @@ public class BatchEngineWindowTest extends AbstractBatchEngineTest {
             final long[] ts = wk.longs("ts");
             for (String window : new String[]{"PARTITION BY k ORDER BY ts", "ORDER BY ts", "PARTITION BY s ORDER BY ts DESC"}) {
                 final int[][] parts = switch (window) {
-                    case "PARTITION BY k ORDER BY ts" -> RefWindow.partitionAndSort(n, r -> k[r], (a, b) -> Long.compare(ts[a], ts[b]));
+                    case "PARTITION BY k ORDER BY ts" ->
+                            RefWindow.partitionAndSort(n, r -> k[r], (a, b) -> Long.compare(ts[a], ts[b]));
                     case "ORDER BY ts" -> RefWindow.partitionAndSort(n, null, (a, b) -> Long.compare(ts[a], ts[b]));
-                    case "PARTITION BY s ORDER BY ts DESC" -> RefWindow.partitionAndSort(n, r -> sNull[r] ? null : s[r], (a, b) -> Long.compare(ts[b], ts[a]));
+                    case "PARTITION BY s ORDER BY ts DESC" ->
+                            RefWindow.partitionAndSort(n, r -> sNull[r] ? null : s[r], (a, b) -> Long.compare(ts[b], ts[a]));
                     default -> throw new IllegalArgumentException(window);
                 };
                 final int[][] partsBackward = window.equals("PARTITION BY s ORDER BY ts DESC")
                         ? RefWindow.partitionAndSort(n, r -> sNull[r] ? null : s[r], (a, b) -> {
-                            final int c = Long.compare(ts[b], ts[a]);
-                            return c != 0 ? c : Integer.compare(b, a);
-                        })
+                    final int c = Long.compare(ts[b], ts[a]);
+                    return c != 0 ? c : Integer.compare(b, a);
+                })
                         : parts;
                 for (String frame : new String[]{"RANGE BETWEEN 10 MINUTE PRECEDING AND 30 SECOND PRECEDING",
                         "RANGE BETWEEN UNBOUNDED PRECEDING AND 30 SECOND PRECEDING", "RANGE BETWEEN 30 SECOND PRECEDING AND 1 MINUTE PRECEDING",
@@ -5358,12 +5365,15 @@ public class BatchEngineWindowTest extends AbstractBatchEngineTest {
             for (String window : new String[]{"ORDER BY ts", "PARTITION BY k ORDER BY ts", "PARTITION BY y ORDER BY g, id", "ORDER BY ts DESC"}) {
                 final int[][] parts = switch (window) {
                     case "ORDER BY ts" -> RefWindow.partitionAndSort(n, null, (a, b) -> Long.compare(ts[a], ts[b]));
-                    case "PARTITION BY k ORDER BY ts" -> RefWindow.partitionAndSort(n, r -> k[r], (a, b) -> Long.compare(ts[a], ts[b]));
-                    case "PARTITION BY y ORDER BY g, id" -> RefWindow.partitionAndSort(n, r -> yNull[r] ? null : y[r], (a, b) -> {
-                        final int c = Long.compare(g[a], g[b]);
-                        return c != 0 ? c : Long.compare(id[a], id[b]);
-                    });
-                    case "ORDER BY ts DESC" -> RefWindow.partitionAndSort(n, null, (a, b) -> Long.compare(ts[b], ts[a]));
+                    case "PARTITION BY k ORDER BY ts" ->
+                            RefWindow.partitionAndSort(n, r -> k[r], (a, b) -> Long.compare(ts[a], ts[b]));
+                    case "PARTITION BY y ORDER BY g, id" ->
+                            RefWindow.partitionAndSort(n, r -> yNull[r] ? null : y[r], (a, b) -> {
+                                final int c = Long.compare(g[a], g[b]);
+                                return c != 0 ? c : Long.compare(id[a], id[b]);
+                            });
+                    case "ORDER BY ts DESC" ->
+                            RefWindow.partitionAndSort(n, null, (a, b) -> Long.compare(ts[b], ts[a]));
                     default -> throw new IllegalArgumentException(window);
                 };
                 final String over = " OVER (" + window + ") ";
@@ -5409,7 +5419,8 @@ public class BatchEngineWindowTest extends AbstractBatchEngineTest {
                     case "" -> RefWindow.partition(n, null);
                     case "PARTITION BY k" -> RefWindow.partition(n, r -> k[r]);
                     case "PARTITION BY y" -> RefWindow.partition(n, r -> yNull[r] ? null : y[r]);
-                    case "PARTITION BY s, k % 3" -> RefWindow.partition(n, r -> (sNull[r] ? "<NULL>" : "V:" + s[r]) + "|" + (k[r] % 3));
+                    case "PARTITION BY s, k % 3" ->
+                            RefWindow.partition(n, r -> (sNull[r] ? "<NULL>" : "V:" + s[r]) + "|" + (k[r] % 3));
                     default -> throw new IllegalArgumentException(window);
                 };
                 final String over = " OVER (" + window + ") ";
@@ -5920,8 +5931,10 @@ public class BatchEngineWindowTest extends AbstractBatchEngineTest {
             for (String window : new String[]{"ORDER BY ts", "PARTITION BY k ORDER BY ts", "PARTITION BY k ORDER BY id DESC"}) {
                 final int[][] parts = switch (window) {
                     case "ORDER BY ts" -> RefWindow.partitionAndSort(n, null, (a, b) -> Long.compare(ts[a], ts[b]));
-                    case "PARTITION BY k ORDER BY ts" -> RefWindow.partitionAndSort(n, r -> k[r], (a, b) -> Long.compare(ts[a], ts[b]));
-                    case "PARTITION BY k ORDER BY id DESC" -> RefWindow.partitionAndSort(n, r -> k[r], (a, b) -> Long.compare(id[b], id[a]));
+                    case "PARTITION BY k ORDER BY ts" ->
+                            RefWindow.partitionAndSort(n, r -> k[r], (a, b) -> Long.compare(ts[a], ts[b]));
+                    case "PARTITION BY k ORDER BY id DESC" ->
+                            RefWindow.partitionAndSort(n, r -> k[r], (a, b) -> Long.compare(id[b], id[a]));
                     default -> throw new IllegalArgumentException(window);
                 };
                 final String sql = "SELECT id, lag(y) OVER (" + window + ") ly, lag(y, 2) IGNORE NULLS OVER (" + window + ") lyi, "
@@ -6482,11 +6495,12 @@ public class BatchEngineWindowTest extends AbstractBatchEngineTest {
                 final int[][] partsRev = isSorted ? partitionAndSortWkReversed(wk, window) : null;
                 final IntBinaryOperator peerCmp = switch (window) {
                     case "", "PARTITION BY k" -> (a, b) -> 0;
-                    case "ORDER BY ts", "PARTITION BY k ORDER BY ts", "ORDER BY ts DESC", "PARTITION BY y ORDER BY ts DESC" ->
-                            (a, b) -> Long.compare(ts[a], ts[b]);
+                    case "ORDER BY ts", "PARTITION BY k ORDER BY ts", "ORDER BY ts DESC",
+                         "PARTITION BY y ORDER BY ts DESC" -> (a, b) -> Long.compare(ts[a], ts[b]);
                     case "ORDER BY g, id DESC" -> (a, b) -> a == b ? 0 : 1;
                     case "PARTITION BY s ORDER BY g" -> (a, b) -> Long.compare(g[a], g[b]);
-                    case "PARTITION BY s, k % 3 ORDER BY d DESC" -> (a, b) -> RefWindow.peerDouble(d[a], d[b], false) ? 0 : 1;
+                    case "PARTITION BY s, k % 3 ORDER BY d DESC" ->
+                            (a, b) -> RefWindow.peerDouble(d[a], d[b], false) ? 0 : 1;
                     default -> throw new IllegalArgumentException(window);
                 };
                 final StringSink calls = new StringSink();
@@ -8250,11 +8264,11 @@ public class BatchEngineWindowTest extends AbstractBatchEngineTest {
                 q4RnRev[i] = Integer.toString(n - i);
             }
             assertParallelBatch(compiler, context, """
-                    SELECT id, g, k, v,
-                        row_number() OVER (ORDER BY g, k, v) rn_fwd,
-                        rank() OVER (ORDER BY g, k, v) rk_fwd,
-                        row_number() OVER (ORDER BY g DESC, k DESC, v) rn_rev
-                    FROM (SELECT id, g, k, v FROM t ORDER BY g, k)""",
+                            SELECT id, g, k, v,
+                                row_number() OVER (ORDER BY g, k, v) rn_fwd,
+                                rank() OVER (ORDER BY g, k, v) rk_fwd,
+                                row_number() OVER (ORDER BY g DESC, k DESC, v) rn_rev
+                            FROM (SELECT id, g, k, v FROM t ORDER BY g, k)""",
                     buildTable("id\tg\tk\tv\trn_fwd\trk_fwd\trn_rev", n,
                             q4IdT, q4GT, q4KT, q4VT, q4RnFwd, q4RnFwd, q4RnRev));
 
@@ -10469,7 +10483,7 @@ public class BatchEngineWindowTest extends AbstractBatchEngineTest {
                         case ColumnType.STRING -> nr[c] = rec.getStrA(c) == null;
                         case ColumnType.VARCHAR -> nr[c] = rec.getVarcharA(c) == null;
                         case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32,
-                                ColumnType.DECIMAL64, ColumnType.DECIMAL128, ColumnType.DECIMAL256 -> {
+                             ColumnType.DECIMAL64, ColumnType.DECIMAL128, ColumnType.DECIMAL256 -> {
                             nr[c] = tr[c].isEmpty();
                             if (!nr[c]) {
                                 br[c] = new BigDecimal(tr[c]);
@@ -11900,7 +11914,8 @@ public class BatchEngineWindowTest extends AbstractBatchEngineTest {
             return switch (kind) {
                 case "covar_pop" -> cnt == 0 ? Double.NaN : cXY / cnt;
                 case "covar_samp" -> cnt <= 1 ? Double.NaN : cXY / (cnt - 1);
-                case "corr" -> cnt <= 1 ? Double.NaN : Numbers.corrFromSums(cXY, Math.max(0.0, cXX), Math.max(0.0, cYY));
+                case "corr" ->
+                        cnt <= 1 ? Double.NaN : Numbers.corrFromSums(cXY, Math.max(0.0, cXX), Math.max(0.0, cYY));
                 default -> throw new IllegalArgumentException(kind);
             };
         }
@@ -12970,12 +12985,14 @@ public class BatchEngineWindowTest extends AbstractBatchEngineTest {
             case "" -> RefWindow.partitionAndSort(n, null, null);
             case "PARTITION BY k" -> RefWindow.partitionAndSort(n, r -> k[r], null);
             case "ORDER BY ts" -> RefWindow.partitionAndSort(n, null, (a, b) -> Long.compare(ts[a], ts[b]));
-            case "PARTITION BY k ORDER BY ts" -> RefWindow.partitionAndSort(n, r -> k[r], (a, b) -> Long.compare(ts[a], ts[b]));
+            case "PARTITION BY k ORDER BY ts" ->
+                    RefWindow.partitionAndSort(n, r -> k[r], (a, b) -> Long.compare(ts[a], ts[b]));
             case "ORDER BY g, id DESC" -> RefWindow.partitionAndSort(n, null, (a, b) -> {
                 final int c = Long.compare(g[a], g[b]);
                 return c != 0 ? c : Long.compare(id[b], id[a]);
             });
-            case "PARTITION BY g ORDER BY ts DESC" -> RefWindow.partitionAndSort(n, r -> g[r], (a, b) -> Long.compare(ts[b], ts[a]));
+            case "PARTITION BY g ORDER BY ts DESC" ->
+                    RefWindow.partitionAndSort(n, r -> g[r], (a, b) -> Long.compare(ts[b], ts[a]));
             default -> throw new IllegalArgumentException(window);
         };
     }
@@ -13066,17 +13083,20 @@ public class BatchEngineWindowTest extends AbstractBatchEngineTest {
             case "" -> RefWindow.partitionAndSort(n, null, null);
             case "PARTITION BY k" -> RefWindow.partitionAndSort(n, r -> k[r], null);
             case "ORDER BY ts" -> RefWindow.partitionAndSort(n, null, (a, b) -> Long.compare(ts[a], ts[b]));
-            case "PARTITION BY k ORDER BY ts" -> RefWindow.partitionAndSort(n, r -> k[r], (a, b) -> Long.compare(ts[a], ts[b]));
+            case "PARTITION BY k ORDER BY ts" ->
+                    RefWindow.partitionAndSort(n, r -> k[r], (a, b) -> Long.compare(ts[a], ts[b]));
             case "ORDER BY g, id DESC" -> RefWindow.partitionAndSort(n, null, (a, b) -> {
                 final int c = Long.compare(g[a], g[b]);
                 return c != 0 ? c : Long.compare(id[b], id[a]);
             });
-            case "PARTITION BY s ORDER BY g" -> RefWindow.partitionAndSort(n, r -> sNull[r] ? null : s[r], (a, b) -> Long.compare(g[a], g[b]));
+            case "PARTITION BY s ORDER BY g" ->
+                    RefWindow.partitionAndSort(n, r -> sNull[r] ? null : s[r], (a, b) -> Long.compare(g[a], g[b]));
             case "PARTITION BY s, k % 3 ORDER BY d DESC" -> RefWindow.partitionAndSort(n,
                     r -> (sNull[r] ? "<NULL>" : "V:" + s[r]) + "|" + (k[r] % 3),
                     (a, b) -> RefWindow.cmpDouble(d[a], d[b], false));
             case "ORDER BY ts DESC" -> RefWindow.partitionAndSort(n, null, (a, b) -> Long.compare(ts[b], ts[a]));
-            case "PARTITION BY y ORDER BY ts DESC" -> RefWindow.partitionAndSort(n, r -> yNull[r] ? null : y[r], (a, b) -> Long.compare(ts[b], ts[a]));
+            case "PARTITION BY y ORDER BY ts DESC" ->
+                    RefWindow.partitionAndSort(n, r -> yNull[r] ? null : y[r], (a, b) -> Long.compare(ts[b], ts[a]));
             default -> throw new IllegalArgumentException(window);
         };
     }
@@ -13097,12 +13117,14 @@ public class BatchEngineWindowTest extends AbstractBatchEngineTest {
                 final int c = Long.compare(g[b], g[a]);
                 return c != 0 ? c : Long.compare(id[a], id[b]);
             });
-            case "PARTITION BY s ORDER BY g" -> RefWindow.partitionAndSort(n, r -> sNull[r] ? null : s[r], (a, b) -> Long.compare(g[b], g[a]));
+            case "PARTITION BY s ORDER BY g" ->
+                    RefWindow.partitionAndSort(n, r -> sNull[r] ? null : s[r], (a, b) -> Long.compare(g[b], g[a]));
             case "PARTITION BY s, k % 3 ORDER BY d DESC" -> RefWindow.partitionAndSort(n,
                     r -> (sNull[r] ? "<NULL>" : "V:" + s[r]) + "|" + (k[r] % 3),
                     (a, b) -> RefWindow.cmpDouble(d[a], d[b], true));
             case "ORDER BY ts DESC" -> RefWindow.partitionAndSort(n, null, (a, b) -> Long.compare(ts[a], ts[b]));
-            case "PARTITION BY y ORDER BY ts DESC" -> RefWindow.partitionAndSort(n, r -> yNull[r] ? null : y[r], (a, b) -> Long.compare(ts[a], ts[b]));
+            case "PARTITION BY y ORDER BY ts DESC" ->
+                    RefWindow.partitionAndSort(n, r -> yNull[r] ? null : y[r], (a, b) -> Long.compare(ts[a], ts[b]));
             default -> throw new IllegalArgumentException(window);
         };
     }
@@ -13118,7 +13140,8 @@ public class BatchEngineWindowTest extends AbstractBatchEngineTest {
         };
         return switch (window) {
             case "ORDER BY ts DESC" -> RefWindow.partitionAndSort(n, null, cmpTsDescRevTies);
-            case "PARTITION BY y ORDER BY ts DESC" -> RefWindow.partitionAndSort(n, r -> yNull[r] ? null : y[r], cmpTsDescRevTies);
+            case "PARTITION BY y ORDER BY ts DESC" ->
+                    RefWindow.partitionAndSort(n, r -> yNull[r] ? null : y[r], cmpTsDescRevTies);
             default -> throw new IllegalArgumentException(window);
         };
     }

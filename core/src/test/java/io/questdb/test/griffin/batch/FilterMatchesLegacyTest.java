@@ -480,7 +480,8 @@ public class FilterMatchesLegacyTest extends AbstractCairoTest {
             case "d >= 0.1 AND d <= 0.5" -> cmpDouble(row.d, ">=", 0.1) && cmpDouble(row.d, "<=", 0.5);
             case "l NOT BETWEEN 1 AND 4" -> !(cmpLong(row.l, ">=", 1L) && cmpLong(row.l, "<=", 4L));
             case "ts BETWEEN 50 AND 5_000" -> cmpLong(row.ts, ">=", 50L) && cmpLong(row.ts, "<=", 5_000L);
-            case "sym = 'a' OR sym = 'c' OR i = 1" -> Objects.equals("a", row.sym) || Objects.equals("c", row.sym) || row.i == 1;
+            case "sym = 'a' OR sym = 'c' OR i = 1" ->
+                    Objects.equals("a", row.sym) || Objects.equals("c", row.sym) || row.i == 1;
             default -> throw new IllegalArgumentException(predicate);
         };
     }

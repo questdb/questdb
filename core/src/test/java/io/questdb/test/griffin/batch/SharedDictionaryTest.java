@@ -151,8 +151,7 @@ public class SharedDictionaryTest extends AbstractCairoTest {
         runParallel((engine, compiler, context) -> {
             createTables(engine, context);
             final Set<String> allDistinct = new HashSet<>();
-            @SuppressWarnings("unchecked")
-            final Set<String>[] byK = new Set[7];
+            @SuppressWarnings("unchecked") final Set<String>[] byK = new Set[7];
             for (int k = 0; k < 7; k++) {
                 byK[k] = new HashSet<>();
             }
