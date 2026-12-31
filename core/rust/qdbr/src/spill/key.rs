@@ -44,7 +44,9 @@ use std::cmp::Ordering;
 use qdb_core::col_type::nulls;
 
 use crate::allocator::{AcVec, QdbAllocator};
-use crate::spill::store::{read_and_decompress, read_and_decompress_into_slice};
+use crate::spill::store::{
+    read_and_decompress_from_source, read_and_decompress_into_slice_from_source, BlockSource,
+};
 use crate::spill::{
     ColDirEntry, SpillError, SpillFileHandle, SpillResult, VARCHAR_AUX_ENTRY_BYTES,
     VARCHAR_HEADER_FLAGS_WIDTH, VARCHAR_HEADER_FLAG_INLINED, VARCHAR_HEADER_FLAG_NULL,
@@ -96,6 +98,19 @@ pub trait MergeKeySpec {
     /// Validates that `self` is compatible with a spill block having `num_cols` columns.
     fn validate(&self, num_cols: usize) -> SpillResult<()>;
 
+    /// Decompresses ONLY the key column(s) for one block from `source` into `out_block`.
+    #[allow(clippy::too_many_arguments)]
+    fn load_block_from_source(
+        &self,
+        source: BlockSource<'_>,
+        payload_base: u64,
+        row_count: usize,
+        col_dir: &[ColDirEntry],
+        io_scratch: &mut AcVec<u8>,
+        raw_scratch: &mut AcVec<u8>,
+        out_block: &mut Self::Block,
+    ) -> SpillResult<()>;
+
     /// Decompresses ONLY the key column(s) for one block into `out_block`.
     #[allow(clippy::too_many_arguments)]
     fn load_block(
@@ -107,7 +122,17 @@ pub trait MergeKeySpec {
         io_scratch: &mut AcVec<u8>,
         raw_scratch: &mut AcVec<u8>,
         out_block: &mut Self::Block,
-    ) -> SpillResult<()>;
+    ) -> SpillResult<()> {
+        self.load_block_from_source(
+            BlockSource::File(file),
+            payload_base,
+            row_count,
+            col_dir,
+            io_scratch,
+            raw_scratch,
+            out_block,
+        )
+    }
 
     /// Extracts the inline key (or order-preserving prefix) for `row` in `block`.
     fn inline_key(&self, block: &Self::Block, row: usize) -> Self::Inline;
@@ -152,9 +177,9 @@ impl MergeKeySpec for I64AscKey {
         Ok(())
     }
 
-    fn load_block(
+    fn load_block_from_source(
         &self,
-        file: &SpillFileHandle,
+        source: BlockSource<'_>,
         payload_base: u64,
         row_count: usize,
         col_dir: &[ColDirEntry],
@@ -181,8 +206,8 @@ impl MergeKeySpec for I64AscKey {
         let dst_bytes = unsafe {
             std::slice::from_raw_parts_mut(out_block.as_mut_ptr() as *mut u8, expected_bytes)
         };
-        read_and_decompress_into_slice(
-            file,
+        read_and_decompress_into_slice_from_source(
+            source,
             payload_base,
             entry.data_rel_off,
             entry.data_comp_tagged,
@@ -239,9 +264,9 @@ impl MergeKeySpec for U64Key {
         Ok(())
     }
 
-    fn load_block(
+    fn load_block_from_source(
         &self,
-        file: &SpillFileHandle,
+        source: BlockSource<'_>,
         payload_base: u64,
         row_count: usize,
         col_dir: &[ColDirEntry],
@@ -268,8 +293,8 @@ impl MergeKeySpec for U64Key {
         let dst_bytes = unsafe {
             std::slice::from_raw_parts_mut(out_block.as_mut_ptr() as *mut u8, expected_bytes)
         };
-        read_and_decompress_into_slice(
-            file,
+        read_and_decompress_into_slice_from_source(
+            source,
             payload_base,
             entry.data_rel_off,
             entry.data_comp_tagged,
@@ -338,9 +363,9 @@ impl MergeKeySpec for FixedBytesKey {
         Ok(())
     }
 
-    fn load_block(
+    fn load_block_from_source(
         &self,
-        file: &SpillFileHandle,
+        source: BlockSource<'_>,
         payload_base: u64,
         row_count: usize,
         col_dir: &[ColDirEntry],
@@ -349,8 +374,8 @@ impl MergeKeySpec for FixedBytesKey {
         out_block: &mut Self::Block,
     ) -> SpillResult<()> {
         let entry = col_dir[self.col_idx];
-        read_and_decompress(
-            file,
+        read_and_decompress_from_source(
+            source,
             payload_base,
             entry.data_rel_off,
             entry.data_comp_tagged,
@@ -452,9 +477,9 @@ impl MergeKeySpec for VarBytesKey {
         Ok(())
     }
 
-    fn load_block(
+    fn load_block_from_source(
         &self,
-        file: &SpillFileHandle,
+        source: BlockSource<'_>,
         payload_base: u64,
         row_count: usize,
         col_dir: &[ColDirEntry],
@@ -464,7 +489,7 @@ impl MergeKeySpec for VarBytesKey {
     ) -> SpillResult<()> {
         let entry = col_dir[self.col_idx];
         load_varlen_aux_and_data(
-            file,
+            source,
             payload_base,
             row_count,
             entry,
@@ -642,9 +667,9 @@ impl MergeKeySpec for CompositeKeySpec {
         Ok(())
     }
 
-    fn load_block(
+    fn load_block_from_source(
         &self,
-        file: &SpillFileHandle,
+        source: BlockSource<'_>,
         payload_base: u64,
         row_count: usize,
         col_dir: &[ColDirEntry],
@@ -656,8 +681,8 @@ impl MergeKeySpec for CompositeKeySpec {
             let entry = col_dir[k.col_idx];
             match (k.col_type, dst) {
                 (KeyColType::Varchar, LoadedKeyCol::Varchar { aux, data }) => {
-                    read_and_decompress(
-                        file,
+                    read_and_decompress_from_source(
+                        source,
                         payload_base,
                         entry.aux_rel_off,
                         entry.aux_comp_tagged,
@@ -675,8 +700,8 @@ impl MergeKeySpec for CompositeKeySpec {
                             needed_aux
                         )));
                     }
-                    read_and_decompress(
-                        file,
+                    read_and_decompress_from_source(
+                        source,
                         payload_base,
                         entry.data_rel_off,
                         entry.data_comp_tagged,
@@ -716,7 +741,7 @@ impl MergeKeySpec for CompositeKeySpec {
                 }
                 (KeyColType::String, LoadedKeyCol::Varlen { aux, data }) => {
                     load_varlen_aux_and_data(
-                        file,
+                        source,
                         payload_base,
                         row_count,
                         entry,
@@ -758,7 +783,7 @@ impl MergeKeySpec for CompositeKeySpec {
                 }
                 (KeyColType::Binary, LoadedKeyCol::Varlen { aux, data }) => {
                     load_varlen_aux_and_data(
-                        file,
+                        source,
                         payload_base,
                         row_count,
                         entry,
@@ -800,8 +825,8 @@ impl MergeKeySpec for CompositeKeySpec {
                 }
                 (fixed_ty, LoadedKeyCol::Fixed(buf)) => {
                     let width = fixed_ty.fixed_width().unwrap();
-                    read_and_decompress(
-                        file,
+                    read_and_decompress_from_source(
+                        source,
                         payload_base,
                         entry.data_rel_off,
                         entry.data_comp_tagged,
@@ -1119,7 +1144,7 @@ fn primary_col_inline_prefix(k: &KeyColumn, col: &LoadedKeyCol, row: usize) -> u
 
 #[allow(clippy::too_many_arguments)]
 fn load_varlen_aux_and_data(
-    file: &SpillFileHandle,
+    source: BlockSource<'_>,
     payload_base: u64,
     row_count: usize,
     entry: ColDirEntry,
@@ -1128,8 +1153,8 @@ fn load_varlen_aux_and_data(
     out_aux: &mut AcVec<i64>,
     out_data: &mut AcVec<u8>,
 ) -> SpillResult<()> {
-    read_and_decompress(
-        file,
+    read_and_decompress_from_source(
+        source,
         payload_base,
         entry.aux_rel_off,
         entry.aux_comp_tagged,
@@ -1147,8 +1172,8 @@ fn load_varlen_aux_and_data(
             needed_aux
         )));
     }
-    read_and_decompress(
-        file,
+    read_and_decompress_from_source(
+        source,
         payload_base,
         entry.data_rel_off,
         entry.data_comp_tagged,

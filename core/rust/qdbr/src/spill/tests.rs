@@ -33,10 +33,10 @@ use crate::allocator::{AcVec, TestAllocatorState};
 use crate::parquet_write::varchar::{HEADER_FLAG_ASCII, VARCHAR_MAX_BYTES_FULLY_INLINED};
 use crate::spill::{
     CompositeKeySpec, FixedBytesKey, GroupedPicks, I64AscKey, KeyColType, KeyColumn,
-    MergeColScratch, NullOrder, SortDirection, SpillColKind, SpillColSlice, SpillMergeCursor,
-    SpillRunMeta, SpillRunReader, SpillWriter, U64Key, VarBytesKey, SPILL_MAX_BLOCK_RAW_BYTES,
-    SPILL_MIN_BLOCK_RAW_BYTES, VARCHAR_HEADER_FLAGS_WIDTH, VARCHAR_HEADER_FLAG_INLINED,
-    VARCHAR_HEADER_FLAG_NULL,
+    MergeColScratch, NullOrder, SortDirection, SpillColKind, SpillColSlice, SpillError,
+    SpillMergeCursor, SpillRunMeta, SpillRunReader, SpillWriter, U64Key, VarBytesKey,
+    SPILL_MAX_BLOCK_RAW_BYTES, SPILL_MIN_BLOCK_RAW_BYTES, VARCHAR_HEADER_FLAGS_WIDTH,
+    VARCHAR_HEADER_FLAG_INLINED, VARCHAR_HEADER_FLAG_NULL,
 };
 
 fn push_varchar(aux: &mut Vec<u8>, data: &mut Vec<u8>, val: Option<&[u8]>) {
@@ -2231,6 +2231,7 @@ fn test_ram_first_real_allocator_oom_fallback() {
                 for (i, &t) in out_ts.iter().enumerate() {
                     assert_eq!(t, i as i64);
                 }
+                drop(slices);
                 drop(cursor);
                 drop(out_ts);
                 drop(handles);
@@ -3061,5 +3062,487 @@ fn test_composite_key_all_types_as_primary_all_orders() {
         }
     }
 
+    assert_eq!(alloc_state.rss_mem_used(), 0);
+}
+
+#[test]
+fn test_consume_once_ram_blocks_monotonic_rss_drop_multi_chunk_and_hybrid() {
+    let alloc_state = TestAllocatorState::new();
+    let alloc = alloc_state.allocator();
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Single-run AND 2-run consuming merges over multi-block RAM runs where each block
+    //    straddles 3 chunks, verifying monotonic live_ram_block_count + RSS drop and exact output.
+    for num_runs in [1usize, 2usize] {
+        let mut handles = Vec::new();
+        let mut run_inputs = Vec::new();
+        let mut expected: Vec<(i64, i32, String, String, Vec<u8>)> = Vec::new();
+
+        for w in 0..num_runs {
+            let mut writer = SpillWriter::create_with_ram_budget(
+                tmp.path(),
+                w as u32,
+                SPILL_MIN_BLOCK_RAW_BYTES,
+                Some(Arc::new(AtomicUsize::new(64 * 1024 * 1024))),
+                alloc.clone(),
+            )
+            .unwrap();
+            // 12_000 rows * (~90 bytes/row) > 1 MiB raw => >= 4 RAM blocks at 256 KiB cap.
+            let n = 12_000usize;
+            let mut ts = Vec::with_capacity(n);
+            let mut vals = Vec::with_capacity(n * 4);
+            let mut vc_aux = Vec::new();
+            let mut vc_data = Vec::new();
+            let mut s_aux = vec![0i64];
+            let mut s_data = Vec::new();
+            let mut b_aux = vec![0i64];
+            let mut b_data = Vec::new();
+            for i in 0..n {
+                let t = (i as i64) * (num_runs as i64) + (w as i64);
+                let v = (i as i32).wrapping_mul(31).wrapping_add(w as i32);
+                let vc = format!("ram_consume_w{w}_row_{i:06}_payload_padding_abcdefghij");
+                let st = format!("str_{w}_{i:05}");
+                let bin = vec![(w as u8) ^ 0x5A, (i & 0xFF) as u8, ((i >> 8) & 0xFF) as u8];
+                ts.push(t);
+                vals.extend_from_slice(&v.to_le_bytes());
+                push_varchar(&mut vc_aux, &mut vc_data, Some(vc.as_bytes()));
+                push_string(&mut s_aux, &mut s_data, Some(&st));
+                push_binary(&mut b_aux, &mut b_data, Some(&bin));
+                expected.push((t, v, vc, st, bin));
+            }
+            let cols = [
+                SpillColSlice::from_i64(&ts),
+                SpillColSlice::Fixed { data: &vals, elem_size: 4 },
+                SpillColSlice::Varchar { aux: &vc_aux, data: &vc_data },
+                SpillColSlice::String { aux: &s_aux, data: &s_data },
+                SpillColSlice::Binary { aux: &b_aux, data: &b_data },
+            ];
+            writer.spill_run(0, n, &cols, None, None).unwrap();
+            let (h, runs) = writer.finish().unwrap();
+            assert!(h.path().is_none(), "expected pure RAM spill");
+            assert!(
+                h.ram_block_count() >= 4,
+                "expected >= 4 RAM blocks, got {}",
+                h.ram_block_count()
+            );
+            assert_eq!(h.live_ram_block_count(), h.ram_block_count());
+            let f = handles.len();
+            handles.push(h);
+            for r in runs {
+                run_inputs.push((f, r));
+            }
+        }
+        expected.sort_by_key(|r| r.0);
+
+        let handles = Arc::new(handles);
+        let initial_blocks: usize = handles.iter().map(|h| h.ram_block_count()).sum();
+        let initial_rss = alloc_state.rss_mem_used();
+        assert!(initial_rss > 0);
+
+        {
+            // Chunk size = 900 rows (< ~3000 rows per block => each block straddles ~3 chunks!).
+            let mut cursor = SpillMergeCursor::new_consuming(
+                Arc::clone(&handles),
+                5,
+                I64AscKey { col_idx: 0 },
+                run_inputs.clone(),
+                alloc.clone(),
+            )
+            .unwrap();
+            // Opening a second consuming cursor over already-consumed block 0 must fail!
+            let dup = SpillMergeCursor::new_consuming(
+                Arc::clone(&handles),
+                5,
+                I64AscKey { col_idx: 0 },
+                run_inputs,
+                alloc.clone(),
+            );
+            assert!(
+                matches!(dup, Err(SpillError::InvalidLayout(_))),
+                "double-consume must return InvalidLayout"
+            );
+            // Reading consumed block 0 via read_exact_at must also return InvalidLayout.
+            let mut probe = [0u8; 4];
+            assert!(matches!(
+                handles[0].read_exact_at(&mut probe, 0),
+                Err(SpillError::InvalidLayout(_))
+            ));
+
+            let mut picks = Vec::new();
+            let mut slices = Vec::new();
+            let mut grouped = GroupedPicks::new();
+            let mut scratch = MergeColScratch::new(alloc.clone());
+            let mut out_ts = AcVec::new_in(alloc.clone());
+            let mut d1 = AcVec::new_in(alloc.clone());
+            let mut d2 = AcVec::new_in(alloc.clone());
+            let mut a2 = AcVec::new_in(alloc.clone());
+            let mut d3 = AcVec::new_in(alloc.clone());
+            let mut i3 = AcVec::new_in(alloc.clone());
+            let mut d4 = AcVec::new_in(alloc.clone());
+            let mut i4 = AcVec::new_in(alloc.clone());
+            let mut da = AcVec::new_in(alloc.clone());
+            let mut di = AcVec::new_in(alloc.clone());
+
+            let mut prev_live: usize = handles.iter().map(|h| h.live_ram_block_count()).sum();
+            assert_eq!(prev_live, initial_blocks - num_runs);
+            let mut prev_rss_after_release = usize::MAX;
+            let mut saw_rss_drop = false;
+            let mut pos = 0usize;
+
+            loop {
+                out_ts.clear();
+                let got = cursor
+                    .next_chunk_with(900, &mut picks, &mut slices, None, |blk, r| {
+                        out_ts.push(blk[r]).map_err(|_| SpillError::out_of_memory())
+                    })
+                    .unwrap();
+                if got == 0 {
+                    break;
+                }
+                grouped.build(&picks, &slices).unwrap();
+                cursor
+                    .materialize_column(
+                        1,
+                        SpillColKind::Fixed { elem_size: 4 },
+                        &grouped,
+                        &slices,
+                        None,
+                        &mut d1,
+                        &mut da,
+                        &mut di,
+                        &mut scratch,
+                        None,
+                    )
+                    .unwrap();
+                cursor
+                    .materialize_column(
+                        2,
+                        SpillColKind::Varchar,
+                        &grouped,
+                        &slices,
+                        None,
+                        &mut d2,
+                        &mut a2,
+                        &mut di,
+                        &mut scratch,
+                        None,
+                    )
+                    .unwrap();
+                cursor
+                    .materialize_column(
+                        3,
+                        SpillColKind::String,
+                        &grouped,
+                        &slices,
+                        None,
+                        &mut d3,
+                        &mut da,
+                        &mut i3,
+                        &mut scratch,
+                        None,
+                    )
+                    .unwrap();
+                cursor
+                    .materialize_column(
+                        4,
+                        SpillColKind::Binary,
+                        &grouped,
+                        &slices,
+                        None,
+                        &mut d4,
+                        &mut da,
+                        &mut i4,
+                        &mut scratch,
+                        None,
+                    )
+                    .unwrap();
+
+                // Releasing active_slices drops finished RAM blocks immediately.
+                slices.clear();
+
+                let cur_live: usize = handles.iter().map(|h| h.live_ram_block_count()).sum();
+                assert!(
+                    cur_live <= prev_live,
+                    "live RAM block count must drop monotonically: {cur_live} > {prev_live}"
+                );
+                if cur_live < prev_live {
+                    let cur_rss = alloc_state.rss_mem_used();
+                    if prev_rss_after_release != usize::MAX && cur_rss < prev_rss_after_release {
+                        saw_rss_drop = true;
+                    }
+                    prev_rss_after_release = cur_rss;
+                    prev_live = cur_live;
+                }
+
+                for i in 0..got {
+                    let exp = &expected[pos + i];
+                    assert_eq!(out_ts[i], exp.0);
+                    let got_v = i32::from_le_bytes(d1[i * 4..i * 4 + 4].try_into().unwrap());
+                    assert_eq!(got_v, exp.1);
+                    let got_vc =
+                        String::from_utf8(read_varchar(&a2, &d2, i).unwrap().to_vec()).unwrap();
+                    assert_eq!(got_vc, exp.2);
+                    assert_eq!(read_string(&i3, &d3, i).as_deref(), Some(exp.3.as_str()));
+                    assert_eq!(read_binary(&i4, &d4, i), Some(exp.4.as_slice()));
+                }
+                pos += got;
+            }
+            assert_eq!(pos, expected.len());
+            assert!(
+                saw_rss_drop,
+                "expected RSS to drop monotonically as RAM blocks are consumed (num_runs={num_runs})"
+            );
+            for h in handles.iter() {
+                assert_eq!(h.live_ram_block_count(), 0);
+                // ram_block_count() stays unchanged for metadata inspection.
+                assert!(h.ram_block_count() >= 4);
+            }
+        }
+        // After cursor is dropped, handles still exist but hold 0 live RAM blocks -> 0 RSS!
+        assert_eq!(
+            alloc_state.rss_mem_used(),
+            0,
+            "consumed SpillFileHandle must hold 0 RSS even before Drop"
+        );
+        drop(handles);
+    }
+
+    // 2. Hybrid RAM + disk run with consuming merge AND mid-merge cancellation zero-leak test.
+    {
+        let mut expected_ts = Vec::new();
+        let mut writer = SpillWriter::create_with_ram_budget(
+            tmp.path(),
+            7,
+            SPILL_MIN_BLOCK_RAW_BYTES,
+            Some(Arc::new(AtomicUsize::new(120 * 1024))), // ~1-2 blocks in RAM, rest on disk
+            alloc.clone(),
+        )
+        .unwrap();
+        let n = 16_000usize;
+        let ts: Vec<i64> = (0..n as i64).collect();
+        let mut vc_aux = Vec::new();
+        let mut vc_data = Vec::new();
+        for (i, &t) in ts.iter().enumerate() {
+            let s = format!(
+                "hybrid_block_val_{i:06}_{:016x}",
+                i.wrapping_mul(2654435761)
+            );
+            push_varchar(&mut vc_aux, &mut vc_data, Some(s.as_bytes()));
+            expected_ts.push(t);
+        }
+        writer
+            .spill_run(
+                0,
+                n,
+                &[
+                    SpillColSlice::from_i64(&ts),
+                    SpillColSlice::Varchar { aux: &vc_aux, data: &vc_data },
+                ],
+                None,
+                None,
+            )
+            .unwrap();
+        let (h, runs) = writer.finish().unwrap();
+        assert!(h.ram_block_count() >= 1);
+        assert!(h.path().is_some(), "expected hybrid RAM+disk spill");
+        let handles = Arc::new(vec![h]);
+        let run_inputs: Vec<(usize, SpillRunMeta)> = runs.into_iter().map(|r| (0, r)).collect();
+
+        let mut cursor = SpillMergeCursor::new_consuming(
+            Arc::clone(&handles),
+            2,
+            I64AscKey { col_idx: 0 },
+            run_inputs,
+            alloc.clone(),
+        )
+        .unwrap();
+        let mut picks = Vec::new();
+        let mut slices = Vec::new();
+        let mut grouped = GroupedPicks::new();
+        let mut scratch = MergeColScratch::new(alloc.clone());
+        let mut d1 = AcVec::new_in(alloc.clone());
+        let mut a1 = AcVec::new_in(alloc.clone());
+        let mut di = AcVec::new_in(alloc.clone());
+        let mut got_ts = Vec::new();
+        loop {
+            let got = cursor
+                .next_chunk_with(1_000, &mut picks, &mut slices, None, |blk, r| {
+                    got_ts.push(blk[r]);
+                    Ok(())
+                })
+                .unwrap();
+            if got == 0 {
+                break;
+            }
+            grouped.build(&picks, &slices).unwrap();
+            cursor
+                .materialize_column(
+                    1,
+                    SpillColKind::Varchar,
+                    &grouped,
+                    &slices,
+                    None,
+                    &mut d1,
+                    &mut a1,
+                    &mut di,
+                    &mut scratch,
+                    None,
+                )
+                .unwrap();
+            slices.clear();
+        }
+        assert_eq!(got_ts, expected_ts);
+        assert_eq!(handles[0].live_ram_block_count(), 0);
+        drop(cursor);
+        drop((d1, a1, di, scratch));
+        assert_eq!(alloc_state.rss_mem_used(), 0);
+    }
+
+    // 3. Mid-merge cancellation on consuming cursor must leave 0 leaked bytes.
+    {
+        let mut writer = SpillWriter::create_with_ram_budget(
+            tmp.path(),
+            9,
+            SPILL_MIN_BLOCK_RAW_BYTES,
+            Some(Arc::new(AtomicUsize::new(32 * 1024 * 1024))),
+            alloc.clone(),
+        )
+        .unwrap();
+        let n = 10_000usize;
+        let ts: Vec<i64> = (0..n as i64).collect();
+        let vals: Vec<u8> = (0..n as u32).flat_map(|i| i.to_le_bytes()).collect();
+        writer
+            .spill_run(
+                0,
+                n,
+                &[
+                    SpillColSlice::from_i64(&ts),
+                    SpillColSlice::Fixed { data: &vals, elem_size: 4 },
+                ],
+                None,
+                None,
+            )
+            .unwrap();
+        let (h, runs) = writer.finish().unwrap();
+        let handles = Arc::new(vec![h]);
+        let run_inputs: Vec<(usize, SpillRunMeta)> = runs.into_iter().map(|r| (0, r)).collect();
+        let mut cursor = SpillMergeCursor::new_consuming(
+            Arc::clone(&handles),
+            2,
+            I64AscKey { col_idx: 0 },
+            run_inputs,
+            alloc.clone(),
+        )
+        .unwrap();
+        let mut picks = Vec::new();
+        let mut slices = Vec::new();
+        let got = cursor
+            .next_chunk(500, &mut picks, &mut slices, None)
+            .unwrap();
+        assert_eq!(got, 500);
+        let cancel = AtomicBool::new(true);
+        let err = cursor
+            .next_chunk(500, &mut picks, &mut slices, Some(&cancel))
+            .unwrap_err();
+        assert!(err.is_cancelled());
+    }
+    assert_eq!(alloc_state.rss_mem_used(), 0);
+}
+
+#[test]
+fn test_spill_writer_staging_retention_low_reallocs_and_oversized_spike_release() {
+    let alloc_state = TestAllocatorState::new();
+    let alloc = alloc_state.allocator();
+    let tmp = tempfile::tempdir().unwrap();
+
+    // Pure disk-backed writer so RSS reflects ONLY staging buffers!
+    let mut writer =
+        SpillWriter::create(tmp.path(), 0, SPILL_MIN_BLOCK_RAW_BYTES, alloc.clone()).unwrap();
+
+    let n = 1_500usize;
+    let ts: Vec<i64> = (0..n as i64).rev().collect();
+    let order: Vec<u32> = (0..n as u32).rev().collect();
+    let mut vc_aux = Vec::new();
+    let mut vc_data = Vec::new();
+    let mut s_aux = vec![0i64];
+    let mut s_data = Vec::new();
+    for i in 0..n {
+        let s = format!("steady_state_row_{i:05}_value");
+        push_varchar(&mut vc_aux, &mut vc_data, Some(s.as_bytes()));
+        push_string(&mut s_aux, &mut s_data, Some(&s));
+    }
+    let cols = [
+        SpillColSlice::from_i64(&ts),
+        SpillColSlice::Varchar { aux: &vc_aux, data: &vc_data },
+        SpillColSlice::String { aux: &s_aux, data: &s_data },
+    ];
+
+    // Warm up staging buffers over 2 runs.
+    for _ in 0..2 {
+        writer.spill_run(0, n, &cols, Some(&order), None).unwrap();
+    }
+    let warm_rss = alloc_state.rss_mem_used();
+    assert!(
+        warm_rss > 0 && warm_rss <= 6 * SPILL_MIN_BLOCK_RAW_BYTES,
+        "expected warm bounded staging RSS, got {warm_rss}"
+    );
+
+    // Next 48 runs must reuse warm staging buffers with ZERO reallocs and ZERO mallocs!
+    let reallocs_before = alloc_state.realloc_count();
+    let mallocs_before = alloc_state.malloc_count();
+    for _ in 0..48 {
+        writer.spill_run(0, n, &cols, Some(&order), None).unwrap();
+    }
+    let steady_reallocs = alloc_state.realloc_count() - reallocs_before;
+    let steady_mallocs = alloc_state.malloc_count() - mallocs_before;
+    assert_eq!(
+        steady_reallocs, 0,
+        "warm SpillWriter::spill_run must do 0 reallocs over 48 runs, got {steady_reallocs}"
+    );
+    assert_eq!(
+        steady_mallocs, 0,
+        "warm SpillWriter::spill_run must do 0 QdbAllocator mallocs over 48 runs, got {steady_mallocs}"
+    );
+
+    // Spill one oversized 1 MiB single-row spike (> 2 * SPILL_MIN_BLOCK_RAW_BYTES = 512 KiB)
+    // and verify staging buffers exceeding their cap are released immediately after spill_run!
+    let big_ts = [42i64];
+    let big_payload = vec![b'X'; 1024 * 1024];
+    let mut big_vc_aux = Vec::new();
+    let mut big_vc_data = Vec::new();
+    push_varchar(&mut big_vc_aux, &mut big_vc_data, Some(&big_payload));
+    let mut big_s_aux = vec![0i64];
+    let mut big_s_data = Vec::new();
+    push_string(&mut big_s_aux, &mut big_s_data, Some("ok"));
+    writer
+        .spill_run(
+            0,
+            1,
+            &[
+                SpillColSlice::from_i64(&big_ts),
+                SpillColSlice::Varchar { aux: &big_vc_aux, data: &big_vc_data },
+                SpillColSlice::String { aux: &big_s_aux, data: &big_s_data },
+            ],
+            None,
+            None,
+        )
+        .unwrap();
+    let post_spike_rss = alloc_state.rss_mem_used();
+    assert!(
+        post_spike_rss <= 6 * SPILL_MIN_BLOCK_RAW_BYTES,
+        "oversized spike must not stay retained in SpillWriter staging buffers (rss={post_spike_rss})"
+    );
+
+    // Explicit release_staging_buffers must drop disk writer RSS to 0 immediately.
+    writer.release_staging_buffers();
+    assert_eq!(
+        alloc_state.rss_mem_used(),
+        0,
+        "release_staging_buffers must free all tracked staging memory"
+    );
+
+    let (handle, runs) = writer.finish().unwrap();
+    assert_eq!(runs.len(), 51);
+    drop(handle);
     assert_eq!(alloc_state.rss_mem_used(), 0);
 }

@@ -46,7 +46,10 @@ use std::sync::Arc;
 
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::spill::key::MergeKeySpec;
-use crate::spill::store::{read_and_decompress, read_block_header, BLOCK_HEADER_FIXED_BYTES};
+use crate::spill::store::{
+    read_and_decompress_from_source, read_block_header_from_source, BlockSource,
+    BLOCK_HEADER_FIXED_BYTES, SPILL_MAX_BLOCK_RAW_BYTES,
+};
 use crate::spill::{
     ColDirEntry, SpillBlockMeta, SpillColKind, SpillError, SpillFileHandle, SpillResult,
     SpillRunMeta, ARRAY_AUX_ENTRY_BYTES, ARRAY_MAX_COLUMN_SIZE, COL_DIR_ENTRY_BYTES,
@@ -72,6 +75,30 @@ pub struct ActiveBlockSlice {
     pub row_count: usize,
     pub payload_base: u64,
     pub col_dir: Vec<ColDirEntry>,
+    pub(crate) ram_block: Option<(u64, Arc<AcVec<u8>>)>,
+}
+
+#[inline]
+fn block_source_from_ram<'a>(
+    files: &'a [SpillFileHandle],
+    file_idx: usize,
+    ram_block: &'a Option<(u64, Arc<AcVec<u8>>)>,
+) -> BlockSource<'a> {
+    match ram_block.as_ref() {
+        Some((start_offset, buf)) => {
+            BlockSource::Ram { start_offset: *start_offset, data: buf.as_slice() }
+        }
+        None => BlockSource::File(&files[file_idx]),
+    }
+}
+
+#[inline]
+fn trim_acvec_cap(buf: &mut AcVec<u8>, cap_bytes: usize) {
+    buf.clear();
+    if buf.capacity() > cap_bytes {
+        let alloc = buf.allocator().clone();
+        *buf = AcVec::new_in(alloc);
+    }
 }
 
 /// Reusable slice-grouped row picks computed ONCE per K-way merge chunk and shared read-only
@@ -223,6 +250,7 @@ struct RunStreamState<B> {
     block_rows: usize,
     key_block: B,
     col_dir: Vec<ColDirEntry>,
+    ram_block: Option<(u64, Arc<AcVec<u8>>)>,
     /// Index in `active_slices` for the current block during the active `next_chunk` call, or `u32::MAX`.
     active_slice_id: u32,
 }
@@ -237,6 +265,7 @@ pub struct SpillMergeCursor<K: MergeKeySpec> {
     num_cols: usize,
     key_spec: K,
     allocator: QdbAllocator,
+    consume_ram: bool,
     /// Ordered deterministically by `(worker_id, run_seq)` so `run_idx` itself defines
     /// exact stability tie-breaking.
     runs: Vec<RunStreamState<K::Block>>,
@@ -259,13 +288,37 @@ const _: () = {
 impl<K: MergeKeySpec> SpillMergeCursor<K> {
     /// Creates a streaming K-way merge cursor for `run_inputs` ordered by `key_spec`.
     /// `run_inputs` carries `(file_idx, SpillRunMeta)` which are deterministically ordered
-    /// by `(worker_id, run_seq)` for stable tie-breaking.
+    /// by `(worker_id, run_seq)` for stable tie-breaking. Does NOT consume RAM blocks.
     pub fn new(
+        files: Arc<Vec<SpillFileHandle>>,
+        num_cols: usize,
+        key_spec: K,
+        run_inputs: Vec<(usize, SpillRunMeta)>,
+        allocator: QdbAllocator,
+    ) -> SpillResult<Self> {
+        Self::new_inner(files, num_cols, key_spec, run_inputs, allocator, false)
+    }
+
+    /// Creates a streaming K-way merge cursor that consumes each checked-out RAM block from
+    /// [`SpillFileHandle`] on first load, allowing spill RSS to drop monotonically as blocks
+    /// are merged and materialized.
+    pub fn new_consuming(
+        files: Arc<Vec<SpillFileHandle>>,
+        num_cols: usize,
+        key_spec: K,
+        run_inputs: Vec<(usize, SpillRunMeta)>,
+        allocator: QdbAllocator,
+    ) -> SpillResult<Self> {
+        Self::new_inner(files, num_cols, key_spec, run_inputs, allocator, true)
+    }
+
+    fn new_inner(
         files: Arc<Vec<SpillFileHandle>>,
         num_cols: usize,
         key_spec: K,
         mut run_inputs: Vec<(usize, SpillRunMeta)>,
         allocator: QdbAllocator,
+        consume_ram: bool,
     ) -> SpillResult<Self> {
         if num_cols == 0 {
             return Err(SpillError::invalid_layout(
@@ -292,17 +345,19 @@ impl<K: MergeKeySpec> SpillMergeCursor<K> {
                 )));
             }
             let block0 = &meta.blocks[0];
+            let ram_block = files[file_idx].checkout_ram_block(block0.file_offset, consume_ram)?;
+            let source = block_source_from_ram(&files, file_idx, &ram_block);
             let mut col_dir = Vec::new();
-            let payload_base = read_block_header(
-                &files[file_idx],
+            let payload_base = read_block_header_from_source(
+                source,
                 block0,
                 num_cols,
                 &mut header_scratch,
                 &mut col_dir,
             )?;
             let mut key_block = key_spec.new_block(&allocator);
-            key_spec.load_block(
-                &files[file_idx],
+            key_spec.load_block_from_source(
+                source,
                 payload_base,
                 block0.row_count as usize,
                 &col_dir,
@@ -319,6 +374,7 @@ impl<K: MergeKeySpec> SpillMergeCursor<K> {
                 row_in_block: 0,
                 key_block,
                 col_dir,
+                ram_block,
                 active_slice_id: u32::MAX,
             });
         }
@@ -373,6 +429,7 @@ impl<K: MergeKeySpec> SpillMergeCursor<K> {
             num_cols,
             key_spec,
             allocator,
+            consume_ram,
             runs,
             tree,
             tree_leaves,
@@ -446,6 +503,7 @@ impl<K: MergeKeySpec> SpillMergeCursor<K> {
                         row_count: block.row_count as usize,
                         payload_base: block.file_offset + header_len,
                         col_dir: run.col_dir.clone(),
+                        ram_block: run.ram_block.as_ref().map(|(off, b)| (*off, Arc::clone(b))),
                     });
                     run.active_slice_id = slice_id;
                 }
@@ -472,10 +530,21 @@ impl<K: MergeKeySpec> SpillMergeCursor<K> {
                     run.row_in_block = 0;
                     run.block_rows = 0;
                     run.active_slice_id = u32::MAX;
+                    run.ram_block = None;
                     if run.block_idx < run.blocks.len() {
                         let next_block = &run.blocks[run.block_idx];
-                        let payload_base = match read_block_header(
-                            &self.files[run.file_idx],
+                        let next_ram = match self.files[run.file_idx]
+                            .checkout_ram_block(next_block.file_offset, self.consume_ram)
+                        {
+                            Ok(rb) => rb,
+                            Err(err) => {
+                                self.poisoned = true;
+                                return Err(err);
+                            }
+                        };
+                        let source = block_source_from_ram(&self.files, run.file_idx, &next_ram);
+                        let payload_base = match read_block_header_from_source(
+                            source,
                             next_block,
                             self.num_cols,
                             &mut self.header_scratch,
@@ -487,8 +556,8 @@ impl<K: MergeKeySpec> SpillMergeCursor<K> {
                                 return Err(err);
                             }
                         };
-                        if let Err(err) = self.key_spec.load_block(
-                            &self.files[run.file_idx],
+                        if let Err(err) = self.key_spec.load_block_from_source(
+                            source,
                             payload_base,
                             next_block.row_count as usize,
                             &run.col_dir,
@@ -499,6 +568,7 @@ impl<K: MergeKeySpec> SpillMergeCursor<K> {
                             self.poisoned = true;
                             return Err(err);
                         }
+                        run.ram_block = next_ram;
                         run.block_rows = next_block.row_count as usize;
                     } else {
                         self.key_spec
@@ -545,6 +615,7 @@ impl<K: MergeKeySpec> SpillMergeCursor<K> {
                     row_count: block.row_count as usize,
                     payload_base: block.file_offset + header_len,
                     col_dir: run.col_dir.clone(),
+                    ram_block: run.ram_block.as_ref().map(|(off, b)| (*off, Arc::clone(b))),
                 });
                 run.active_slice_id = slice_id;
             }
@@ -563,10 +634,22 @@ impl<K: MergeKeySpec> SpillMergeCursor<K> {
                 run.row_in_block = 0;
                 run.block_rows = 0;
                 run.active_slice_id = u32::MAX;
+                run.ram_block = None;
                 if run.block_idx < run.blocks.len() {
                     let next_block = &run.blocks[run.block_idx];
-                    let payload_base = match read_block_header(
-                        &self.files[run.file_idx],
+                    let next_ram = match self.files[run.file_idx]
+                        .checkout_ram_block(next_block.file_offset, self.consume_ram)
+                    {
+                        Ok(rb) => rb,
+                        Err(err) => {
+                            self.tree[0] = TreeNode::empty();
+                            self.poisoned = true;
+                            return Err(err);
+                        }
+                    };
+                    let source = block_source_from_ram(&self.files, run.file_idx, &next_ram);
+                    let payload_base = match read_block_header_from_source(
+                        source,
                         next_block,
                         self.num_cols,
                         &mut self.header_scratch,
@@ -579,8 +662,8 @@ impl<K: MergeKeySpec> SpillMergeCursor<K> {
                             return Err(err);
                         }
                     };
-                    if let Err(err) = self.key_spec.load_block(
-                        &self.files[run.file_idx],
+                    if let Err(err) = self.key_spec.load_block_from_source(
+                        source,
                         payload_base,
                         next_block.row_count as usize,
                         &run.col_dir,
@@ -592,6 +675,7 @@ impl<K: MergeKeySpec> SpillMergeCursor<K> {
                         self.poisoned = true;
                         return Err(err);
                     }
+                    run.ram_block = next_ram;
                     run.block_rows = next_block.row_count as usize;
                     TreeNode {
                         key: self.key_spec.inline_key(&run.key_block, 0),
@@ -701,8 +785,8 @@ impl<K: MergeKeySpec> SpillMergeCursor<K> {
                         grouped_picks.slice_min_rows[s],
                         col_idx,
                     )?;
-                    read_and_decompress(
-                        &self.files[slice.file_idx],
+                    read_and_decompress_from_source(
+                        block_source_from_ram(&self.files, slice.file_idx, &slice.ram_block),
                         slice.payload_base,
                         entry.data_rel_off,
                         entry.data_comp_tagged,
@@ -810,8 +894,8 @@ impl<K: MergeKeySpec> SpillMergeCursor<K> {
                         grouped_picks.slice_min_rows[s],
                         col_idx,
                     )?;
-                    read_and_decompress(
-                        &self.files[slice.file_idx],
+                    read_and_decompress_from_source(
+                        block_source_from_ram(&self.files, slice.file_idx, &slice.ram_block),
                         slice.payload_base,
                         entry.aux_rel_off,
                         entry.aux_comp_tagged,
@@ -903,8 +987,8 @@ impl<K: MergeKeySpec> SpillMergeCursor<K> {
                         }
                     }
                     let entry = slice.col_dir[col_idx];
-                    read_and_decompress(
-                        &self.files[slice.file_idx],
+                    read_and_decompress_from_source(
+                        block_source_from_ram(&self.files, slice.file_idx, &slice.ram_block),
                         slice.payload_base,
                         entry.data_rel_off,
                         entry.data_comp_tagged,
@@ -968,8 +1052,8 @@ impl<K: MergeKeySpec> SpillMergeCursor<K> {
                         grouped_picks.slice_min_rows[s],
                         col_idx,
                     )?;
-                    read_and_decompress(
-                        &self.files[slice.file_idx],
+                    read_and_decompress_from_source(
+                        block_source_from_ram(&self.files, slice.file_idx, &slice.ram_block),
                         slice.payload_base,
                         entry.aux_rel_off,
                         entry.aux_comp_tagged,
@@ -1055,8 +1139,8 @@ impl<K: MergeKeySpec> SpillMergeCursor<K> {
                         }
                     }
                     let entry = slice.col_dir[col_idx];
-                    read_and_decompress(
-                        &self.files[slice.file_idx],
+                    read_and_decompress_from_source(
+                        block_source_from_ram(&self.files, slice.file_idx, &slice.ram_block),
                         slice.payload_base,
                         entry.data_rel_off,
                         entry.data_comp_tagged,
@@ -1113,8 +1197,8 @@ impl<K: MergeKeySpec> SpillMergeCursor<K> {
                         grouped_picks.slice_min_rows[s],
                         col_idx,
                     )?;
-                    read_and_decompress(
-                        &self.files[slice.file_idx],
+                    read_and_decompress_from_source(
+                        block_source_from_ram(&self.files, slice.file_idx, &slice.ram_block),
                         slice.payload_base,
                         entry.aux_rel_off,
                         entry.aux_comp_tagged,
@@ -1202,8 +1286,8 @@ impl<K: MergeKeySpec> SpillMergeCursor<K> {
                         }
                     }
                     let entry = slice.col_dir[col_idx];
-                    read_and_decompress(
-                        &self.files[slice.file_idx],
+                    read_and_decompress_from_source(
+                        block_source_from_ram(&self.files, slice.file_idx, &slice.ram_block),
                         slice.payload_base,
                         entry.data_rel_off,
                         entry.data_comp_tagged,
@@ -1235,8 +1319,9 @@ impl<K: MergeKeySpec> SpillMergeCursor<K> {
             }
         }
 
-        scratch.one_data.clear();
-        scratch.one_aux.clear();
+        trim_acvec_cap(&mut scratch.one_data, SPILL_MAX_BLOCK_RAW_BYTES);
+        trim_acvec_cap(&mut scratch.one_aux, SPILL_MAX_BLOCK_RAW_BYTES);
+        trim_acvec_cap(&mut scratch.io_scratch, SPILL_MAX_BLOCK_RAW_BYTES);
         Ok(())
     }
 

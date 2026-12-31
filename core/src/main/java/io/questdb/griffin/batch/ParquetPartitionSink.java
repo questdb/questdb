@@ -939,6 +939,12 @@ public final class ParquetPartitionSink {
 
     public static native int nativeGetMergePlanPartitionCount(long planPtr);
 
+    public static native int nativeGetMergePlanPartitionRawBytes(
+            long planPtr,
+            long outPtr,
+            int capacity
+    ) throws CairoException;
+
     public static native int nativeGetMergePlanPartitionSummaries(
             long planPtr,
             long outPtr,
@@ -964,6 +970,12 @@ public final class ParquetPartitionSink {
     public static native int nativeGetSessionWindowRgs(long sessionPtr);
 
     public static native int nativeGetSpillRunSetPartitionCount(long runSetPtr);
+
+    public static native int nativeGetSpillRunSetPartitionRawBytes(
+            long runSetPtr,
+            long outPtr,
+            int capacity
+    ) throws CairoException;
 
     public static native int nativeGetSpillRunSetPartitions(
             long runSetPtr,

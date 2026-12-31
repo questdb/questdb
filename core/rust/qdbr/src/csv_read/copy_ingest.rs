@@ -2369,59 +2369,64 @@ mod tests {
 
         // --- 2) Spilled parallel CopyIngestPlan -> SpillRunSet -> Parquet + Native Multi-Chunk ---
         {
-            let spill_dir = tmp.path().join("spill");
-            std::fs::create_dir_all(&spill_dir).unwrap();
-            let source = CsvInputSource::open_file(&csv_path, file_len).unwrap();
-            let plan = CopyIngestPlan::create(
-                allocator.clone(),
-                "copy_spilled".into(),
-                specs,
-                0,
-                PARTITION_BY_DAY,
-                false,
-                source,
-                0,
-                1,
-                b',',
-                4,
-                false,
-                4,
-                Some(spill_dir),
-                512 * 1024, // Tiny budget forces spilling across workers!
-                0,
-            );
-            let slices = plan.slice_count();
-            std::thread::scope(|s| {
-                for w in 0..slices {
-                    let plan_ref = &plan;
-                    s.spawn(move || plan_ref.parse_slice(w, None).unwrap());
-                }
-            });
-            let mut session = plan.reconcile(None).unwrap();
-            assert!(session.has_spilled());
-            assert_eq!(session.stats().rows_valid as usize, TOTAL_ROWS);
+            let build_spilled_run_set = |tag: &str| -> SpillRunSet {
+                let spill_dir = tmp.path().join(format!("spill_{tag}"));
+                std::fs::create_dir_all(&spill_dir).unwrap();
+                let source = CsvInputSource::open_file(&csv_path, file_len).unwrap();
+                let plan = CopyIngestPlan::create(
+                    allocator.clone(),
+                    "copy_spilled".into(),
+                    specs.clone(),
+                    0,
+                    PARTITION_BY_DAY,
+                    false,
+                    source,
+                    0,
+                    1,
+                    b',',
+                    4,
+                    false,
+                    4,
+                    Some(spill_dir),
+                    512 * 1024, // Tiny budget forces spilling across workers!
+                    0,
+                );
+                let slices = plan.slice_count();
+                std::thread::scope(|s| {
+                    for w in 0..slices {
+                        let plan_ref = &plan;
+                        s.spawn(move || plan_ref.parse_slice(w, None).unwrap());
+                    }
+                });
+                let mut session = plan.reconcile(None).unwrap();
+                assert!(session.has_spilled());
+                assert_eq!(session.stats().rows_valid as usize, TOTAL_ROWS);
 
-            let (_, unified_vals) =
-                decode_unified_symbols_first_col(session.unified_symbols_wire());
-            let u2g: Vec<i32> = unified_vals
-                .iter()
-                .map(|v| global_syms.iter().position(|g| g == v).unwrap() as i32)
-                .collect();
-            let unified_to_global = [None, Some(u2g.as_slice()), None, None];
+                let (_, unified_vals) =
+                    decode_unified_symbols_first_col(session.unified_symbols_wire());
+                let u2g: Vec<i32> = unified_vals
+                    .iter()
+                    .map(|v| global_syms.iter().position(|g| g == v).unwrap() as i32)
+                    .collect();
+                let unified_to_global = [None, Some(u2g.as_slice()), None, None];
 
-            // Parallel tail flush across workers.
-            let wc = session.worker_count();
-            std::thread::scope(|s| {
-                for w in 0..wc {
-                    let sess_ref = &session;
-                    s.spawn(move || sess_ref.flush_worker_to_spill(w, None).unwrap());
-                }
-            });
+                // Parallel tail flush across workers.
+                let wc = session.worker_count();
+                std::thread::scope(|s| {
+                    for w in 0..wc {
+                        let sess_ref = &session;
+                        s.spawn(move || sess_ref.flush_worker_to_spill(w, None).unwrap());
+                    }
+                });
 
-            let run_set = session
-                .create_spill_run_set(&unified_to_global, None)
-                .unwrap();
+                session
+                    .create_spill_run_set(&unified_to_global, None)
+                    .unwrap()
+            };
+
+            let run_set = build_spilled_run_set("pq");
             assert_eq!(run_set.partition_count(), 1);
+            assert!(run_set.partition_raw_bytes()[0] > 0);
             let part_ts = run_set.partition_summaries()[0].0;
 
             // 2a) SpilledParquetPartitionMerger with ColBufDesc validation
@@ -2446,6 +2451,11 @@ mod tests {
                 None,
             )
             .unwrap();
+            // Opening the same partition a second time on the same SpillRunSet must fail.
+            let dup_dir = tmp.path().join("native_dup");
+            std::fs::create_dir_all(&dup_dir).unwrap();
+            assert!(SpilledNativePartitionMerger::open(&run_set, part_ts, dup_dir, None).is_err());
+
             let mut pq_seen = 0usize;
             let mut pq_chunks = 0usize;
             while {
@@ -2489,13 +2499,15 @@ mod tests {
             assert!(pq_chunks >= 2);
             let pq_res = pq_merger.finish(None).unwrap();
             assert_eq!(pq_res.row_count as usize, TOTAL_ROWS);
+            drop(run_set);
 
             // 2b) SpilledNativePartitionMerger: >65_536 rows -> 2 chunks; verify 0-based RAM
             // ColBufDesc on chunk 1 AND cumulative-shifted `.i` on disk!
+            let nat_run_set = build_spilled_run_set("nat");
             let native_dir = tmp.path().join("native_out");
             std::fs::create_dir_all(&native_dir).unwrap();
             let mut nat_merger =
-                SpilledNativePartitionMerger::open(&run_set, part_ts, native_dir.clone(), None)
+                SpilledNativePartitionMerger::open(&nat_run_set, part_ts, native_dir.clone(), None)
                     .unwrap();
             let mut nat_seen = 0usize;
             let mut nat_chunks = 0usize;

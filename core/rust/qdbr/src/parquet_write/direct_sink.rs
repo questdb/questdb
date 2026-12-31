@@ -131,6 +131,8 @@ pub const MAX_VALID_TS_NANOS: i64 = i64::MAX;
 
 const VARCHAR_AUX_ENTRY_BYTES: usize = 16;
 const VARCHAR_INLINED_PREFIX_BYTES: usize = 6;
+const SORT_SCRATCH_CAP_BYTES: usize = 8 * 1024 * 1024;
+const STAGE2_CHUNK_COL_RETAIN_CAP_BYTES: usize = 16 * 1024 * 1024;
 
 /// Exact 5-long (40-byte) column buffer descriptor matching Java
 /// `io.questdb.cairo.idx.PartitionIndexStreamBuilder`:
@@ -725,21 +727,58 @@ impl ColBuffer {
         }
     }
 
-    fn reset_for_reuse(&mut self, allocator: &QdbAllocator) -> ParquetResult<()> {
+    fn capacity_bytes(&self) -> usize {
+        match self {
+            ColBuffer::Timestamps(data) => data.capacity() * std::mem::size_of::<i64>(),
+            ColBuffer::Fixed { data, .. } => data.capacity(),
+            ColBuffer::Varchar { aux, data } => aux.capacity() + data.capacity(),
+            ColBuffer::String { aux, data } | ColBuffer::Binary { aux, data } => {
+                aux.capacity() * std::mem::size_of::<i64>() + data.capacity()
+            }
+        }
+    }
+
+    fn reset_for_reuse_capped(
+        &mut self,
+        allocator: &QdbAllocator,
+        max_retain_bytes: usize,
+    ) -> ParquetResult<()> {
         match self {
             ColBuffer::Timestamps(data) => {
-                *data = AcVec::new_in(allocator.clone());
+                data.clear();
+                if max_retain_bytes == 0
+                    || data.capacity() * std::mem::size_of::<i64>() > max_retain_bytes
+                {
+                    *data = AcVec::new_in(allocator.clone());
+                }
             }
             ColBuffer::Fixed { data, .. } => {
-                *data = AcVec::new_in(allocator.clone());
+                data.clear();
+                if max_retain_bytes == 0 || data.capacity() > max_retain_bytes {
+                    *data = AcVec::new_in(allocator.clone());
+                }
             }
             ColBuffer::Varchar { aux, data } => {
-                *aux = AcVec::new_in(allocator.clone());
-                *data = AcVec::new_in(allocator.clone());
+                aux.clear();
+                if max_retain_bytes == 0 || aux.capacity() > max_retain_bytes {
+                    *aux = AcVec::new_in(allocator.clone());
+                }
+                data.clear();
+                if max_retain_bytes == 0 || data.capacity() > max_retain_bytes {
+                    *data = AcVec::new_in(allocator.clone());
+                }
             }
             ColBuffer::String { aux, data } | ColBuffer::Binary { aux, data } => {
-                *aux = AcVec::new_in(allocator.clone());
-                *data = AcVec::new_in(allocator.clone());
+                aux.clear();
+                if max_retain_bytes == 0
+                    || aux.capacity() * std::mem::size_of::<i64>() > max_retain_bytes
+                {
+                    *aux = AcVec::new_in(allocator.clone());
+                }
+                data.clear();
+                if max_retain_bytes == 0 || data.capacity() > max_retain_bytes {
+                    *data = AcVec::new_in(allocator.clone());
+                }
                 vec_push(aux, 0i64)?;
             }
         }
@@ -1149,6 +1188,26 @@ fn append_col_range(
 
             // General VARCHAR / VARCHAR_SLICE / LAYOUT_DICT path (zero Java overhead!).
             vec_reserve(aux, count * 16)?;
+            if desc.layout == LAYOUT_VARCHAR_SLICE && desc.aux_ptr != 0 {
+                let mut out_of_line_bytes = 0usize;
+                let aux_base = desc.aux_ptr as *const u8;
+                for r in lo..hi {
+                    // SAFETY: caller guarantees valid descriptors for rows in [lo..hi).
+                    let header = unsafe {
+                        let phys = mapped_row(desc, r);
+                        ptr::read_unaligned(aux_base.add(phys * 16) as *const u32)
+                    };
+                    if (header & (HEADER_FLAG_NULL as u32)) == 0 {
+                        let len = (header >> HEADER_FLAGS_WIDTH) as usize;
+                        if len > VARCHAR_MAX_BYTES_FULLY_INLINED && len < LENGTH_LIMIT_BYTES {
+                            out_of_line_bytes = out_of_line_bytes.saturating_add(len);
+                        }
+                    }
+                }
+                if out_of_line_bytes > 0 {
+                    vec_reserve(data, out_of_line_bytes)?;
+                }
+            }
             for r in lo..hi {
                 // SAFETY: caller guarantees valid descriptors for rows in [lo..hi).
                 let (bytes, is_ascii) = unsafe {
@@ -1204,6 +1263,23 @@ fn append_col_range(
                 }
             }
             vec_reserve(aux, count)?;
+            let mut total_data_bytes = 0usize;
+            for r in lo..hi {
+                // SAFETY: caller guarantees valid string data/aux pointers.
+                let byte_len = unsafe {
+                    let phys = mapped_row(desc, r);
+                    let off = *(desc.aux_ptr as *const i64).add(phys) as usize;
+                    let cell_ptr = (desc.data_ptr as *const u8).add(off);
+                    let char_len = ptr::read_unaligned(cell_ptr as *const i32);
+                    if char_len < 0 {
+                        4
+                    } else {
+                        4 + (char_len as usize) * 2
+                    }
+                };
+                total_data_bytes = total_data_bytes.saturating_add(byte_len);
+            }
+            vec_reserve(data, total_data_bytes)?;
             for r in lo..hi {
                 // SAFETY: caller guarantees valid string data/aux pointers.
                 unsafe {
@@ -1266,6 +1342,23 @@ fn append_col_range(
                 }
             }
             vec_reserve(aux, count)?;
+            let mut total_data_bytes = 0usize;
+            for r in lo..hi {
+                // SAFETY: caller guarantees valid binary data/aux pointers.
+                let byte_len = unsafe {
+                    let phys = mapped_row(desc, r);
+                    let off = *(desc.aux_ptr as *const i64).add(phys) as usize;
+                    let cell_ptr = (desc.data_ptr as *const u8).add(off);
+                    let bin_len = ptr::read_unaligned(cell_ptr as *const i64);
+                    if bin_len < 0 {
+                        8
+                    } else {
+                        8 + (bin_len as usize)
+                    }
+                };
+                total_data_bytes = total_data_bytes.saturating_add(byte_len);
+            }
+            vec_reserve(data, total_data_bytes)?;
             for r in lo..hi {
                 // SAFETY: caller guarantees valid binary data/aux pointers.
                 unsafe {
@@ -1373,6 +1466,45 @@ fn append_col_indexed(buf: &mut ColBuffer, desc: &ColumnDesc, rows: &[u32]) -> P
         }
         ColBuffer::Varchar { aux, data } => {
             vec_reserve(aux, count * 16)?;
+            if desc.layout == LAYOUT_VARCHAR_SLICE && desc.aux_ptr != 0 {
+                let mut out_of_line_bytes = 0usize;
+                let aux_base = desc.aux_ptr as *const u8;
+                for &r in rows {
+                    // SAFETY: r is a valid row index in the batch.
+                    let header = unsafe {
+                        let phys = mapped_row(desc, r as usize);
+                        ptr::read_unaligned(aux_base.add(phys * 16) as *const u32)
+                    };
+                    if (header & (HEADER_FLAG_NULL as u32)) == 0 {
+                        let len = (header >> HEADER_FLAGS_WIDTH) as usize;
+                        if len > VARCHAR_MAX_BYTES_FULLY_INLINED && len < LENGTH_LIMIT_BYTES {
+                            out_of_line_bytes = out_of_line_bytes.saturating_add(len);
+                        }
+                    }
+                }
+                if out_of_line_bytes > 0 {
+                    vec_reserve(data, out_of_line_bytes)?;
+                }
+            } else if desc.layout == LAYOUT_VARCHAR && desc.aux_ptr != 0 {
+                let mut out_of_line_bytes = 0usize;
+                let aux_base = desc.aux_ptr as *const u8;
+                for &r in rows {
+                    // SAFETY: r is a valid row index in the batch.
+                    let raw = unsafe {
+                        let phys = mapped_row(desc, r as usize);
+                        ptr::read_unaligned(aux_base.add(phys * 16) as *const u32)
+                    };
+                    if (raw & ((HEADER_FLAG_NULL | HEADER_FLAG_INLINED) as u32)) == 0 {
+                        let len = ((raw >> HEADER_FLAGS_WIDTH) & 0x0FFF_FFFF) as usize;
+                        if len > VARCHAR_MAX_BYTES_FULLY_INLINED && len < LENGTH_LIMIT_BYTES {
+                            out_of_line_bytes = out_of_line_bytes.saturating_add(len);
+                        }
+                    }
+                }
+                if out_of_line_bytes > 0 {
+                    vec_reserve(data, out_of_line_bytes)?;
+                }
+            }
             for &r in rows {
                 // SAFETY: r is a valid row index in the batch.
                 let (bytes, is_ascii) = unsafe {
@@ -1385,6 +1517,23 @@ fn append_col_indexed(buf: &mut ColBuffer, desc: &ColumnDesc, rows: &[u32]) -> P
         }
         ColBuffer::String { aux, data } => {
             vec_reserve(aux, count)?;
+            let mut total_data_bytes = 0usize;
+            for &r in rows {
+                // SAFETY: r is a valid row index in the batch.
+                let byte_len = unsafe {
+                    let phys = mapped_row(desc, r as usize);
+                    let off = *(desc.aux_ptr as *const i64).add(phys) as usize;
+                    let cell_ptr = (desc.data_ptr as *const u8).add(off);
+                    let char_len = ptr::read_unaligned(cell_ptr as *const i32);
+                    if char_len < 0 {
+                        4
+                    } else {
+                        4 + (char_len as usize) * 2
+                    }
+                };
+                total_data_bytes = total_data_bytes.saturating_add(byte_len);
+            }
+            vec_reserve(data, total_data_bytes)?;
             for &r in rows {
                 // SAFETY: r is a valid row index in the batch.
                 unsafe {
@@ -1405,6 +1554,23 @@ fn append_col_indexed(buf: &mut ColBuffer, desc: &ColumnDesc, rows: &[u32]) -> P
         }
         ColBuffer::Binary { aux, data } => {
             vec_reserve(aux, count)?;
+            let mut total_data_bytes = 0usize;
+            for &r in rows {
+                // SAFETY: r is a valid row index in the batch.
+                let byte_len = unsafe {
+                    let phys = mapped_row(desc, r as usize);
+                    let off = *(desc.aux_ptr as *const i64).add(phys) as usize;
+                    let cell_ptr = (desc.data_ptr as *const u8).add(off);
+                    let bin_len = ptr::read_unaligned(cell_ptr as *const i64);
+                    if bin_len < 0 {
+                        8
+                    } else {
+                        8 + (bin_len as usize)
+                    }
+                };
+                total_data_bytes = total_data_bytes.saturating_add(byte_len);
+            }
+            vec_reserve(data, total_data_bytes)?;
             for &r in rows {
                 // SAFETY: r is a valid row index in the batch.
                 unsafe {
@@ -1473,6 +1639,48 @@ pub(crate) fn sort_timestamps(
         order.push(e.row as u32).map_err(|_| oom_err())?;
     }
     Ok((sorted_ts, order))
+}
+
+/// Computes ONLY the stable sort permutation `order` for signed `i64` timestamps `ts` ascending,
+/// reusing caller-owned scratch buffers to avoid allocating `sorted_ts` and repeated sort buffers.
+fn sort_timestamps_order_only(
+    ts: &[i64],
+    allocator: &QdbAllocator,
+    entries: &mut AcVec<Fixed<1>>,
+    order: &mut AcVec<u32>,
+    scratch: &mut Option<Scratch<Fixed<1>>>,
+) -> ParquetResult<()> {
+    const SIGN_FLIP: u64 = 1u64 << 63;
+
+    entries.clear();
+    order.clear();
+    let n = ts.len();
+    if n == 0 {
+        return Ok(());
+    }
+    if n > u32::MAX as usize {
+        return Err(fmt_err!(
+            Unsupported,
+            "partition row count {} exceeds u32::MAX",
+            n
+        ));
+    }
+
+    vec_reserve(entries, n)?;
+    for (i, &v) in ts.iter().enumerate() {
+        entries
+            .push(Fixed { words: [(v as u64) ^ SIGN_FLIP], row: i as u64 })
+            .map_err(|_| oom_err())?;
+    }
+    let sc =
+        scratch.get_or_insert_with(|| Scratch::<Fixed<1>>::new(allocator.clone(), Tier::detect()));
+    sort_run(entries, sc, true, KeyOrder::Unknown);
+
+    vec_reserve(order, n)?;
+    for e in entries.iter() {
+        order.push(e.row as u32).map_err(|_| oom_err())?;
+    }
+    Ok(())
 }
 
 /// Permutes a column buffer in place according to `order`, immediately releasing old memory.
@@ -1950,6 +2158,8 @@ struct PartitionBuffer {
     flushed_max_ts: i64,
     is_sorted: bool,
     cols: Vec<ColSlot>,
+    /// Retained capacity bytes while `buffered_rows == 0 && !cols.is_empty()` between spills.
+    idle_retained_cap_bytes: usize,
     /// Temporary sort permutation computed by `prepare_sort` and consumed by parallel
     /// `permute_column_disjoint` calls before being released in `finish_sort`.
     sort_order: Option<AcVec<u32>>,
@@ -1986,6 +2196,7 @@ impl PartitionBuffer {
             flushed_max_ts: i64::MIN,
             is_sorted: true,
             cols,
+            idle_retained_cap_bytes: 0,
             sort_order: None,
             remapped_syms,
             stream_writer: None,
@@ -2029,9 +2240,28 @@ impl PartitionBuffer {
             .sum()
     }
 
+    fn capacity_bytes(&self) -> usize {
+        self.cols
+            .iter()
+            .map(|c| {
+                // SAFETY: called under shared read with no concurrent column writer.
+                unsafe { c.as_ref_unchecked() }.capacity_bytes()
+            })
+            .sum()
+    }
+
     fn clear_cols_for_reuse(&mut self, allocator: &QdbAllocator) -> ParquetResult<()> {
+        self.clear_cols_for_reuse_capped(allocator, 0)
+    }
+
+    fn clear_cols_for_reuse_capped(
+        &mut self,
+        allocator: &QdbAllocator,
+        max_retain_bytes: usize,
+    ) -> ParquetResult<()> {
         for col in &mut self.cols {
-            col.get_mut().reset_for_reuse(allocator)?;
+            col.get_mut()
+                .reset_for_reuse_capped(allocator, max_retain_bytes)?;
         }
         self.clear_remapped_syms();
         Ok(())
@@ -2324,6 +2554,7 @@ pub struct DirectParquetSink {
     spill_worker_id: u32,
     spill_writer: Option<SpillWriter>,
     has_spilled: bool,
+    retained_idle_cap_bytes: usize,
     // Reusable batch-level scratch buffers tracked by QdbAllocator.
     scratch_ts: AcVec<i64>,
     scratch_part_ts: AcVec<i64>,
@@ -2332,6 +2563,10 @@ pub struct DirectParquetSink {
     scratch_offsets: AcVec<u32>,
     scratch_cursors: AcVec<u32>,
     scratch_part_ids: AcVec<u32>,
+    // Reusable spill-sort scratch buffers capped at SORT_SCRATCH_CAP_BYTES.
+    sort_entries_scratch: AcVec<Fixed<1>>,
+    sort_order_scratch: AcVec<u32>,
+    sort_scratch: Option<Scratch<Fixed<1>>>,
 }
 
 impl DirectParquetSink {
@@ -2398,6 +2633,9 @@ impl DirectParquetSink {
             scratch_offsets: AcVec::new_in(allocator.clone()),
             scratch_cursors: AcVec::new_in(allocator.clone()),
             scratch_part_ids: AcVec::new_in(allocator.clone()),
+            sort_entries_scratch: AcVec::new_in(allocator.clone()),
+            sort_order_scratch: AcVec::new_in(allocator.clone()),
+            sort_scratch: None,
             allocator,
             table_name,
             specs,
@@ -2420,6 +2658,7 @@ impl DirectParquetSink {
             spill_worker_id: 0,
             spill_writer: None,
             has_spilled: false,
+            retained_idle_cap_bytes: 0,
         })
     }
 
@@ -2454,25 +2693,82 @@ impl DirectParquetSink {
         self.has_any_streamed
     }
 
+    fn evict_idle_retained_partitions(&mut self) {
+        for slot in &mut self.partitions {
+            let part = slot.get_mut();
+            if part.buffered_rows == 0 && !part.cols.is_empty() {
+                part.cols = Vec::new();
+                part.clear_remapped_syms();
+                part.idle_retained_cap_bytes = 0;
+            }
+        }
+        self.retained_idle_cap_bytes = 0;
+    }
+
+    fn trim_sort_scratch(&mut self, release: bool) {
+        if release {
+            self.sort_entries_scratch = AcVec::new_in(self.allocator.clone());
+            self.sort_order_scratch = AcVec::new_in(self.allocator.clone());
+            self.sort_scratch = None;
+            return;
+        }
+        self.sort_entries_scratch.clear();
+        if self.sort_entries_scratch.capacity() * std::mem::size_of::<Fixed<1>>()
+            > SORT_SCRATCH_CAP_BYTES
+        {
+            self.sort_entries_scratch = AcVec::new_in(self.allocator.clone());
+        }
+        self.sort_order_scratch.clear();
+        if self.sort_order_scratch.capacity() * std::mem::size_of::<u32>() > SORT_SCRATCH_CAP_BYTES
+        {
+            self.sort_order_scratch = AcVec::new_in(self.allocator.clone());
+        }
+        if self
+            .sort_scratch
+            .as_ref()
+            .is_some_and(|s| s.allocated() > SORT_SCRATCH_CAP_BYTES)
+        {
+            self.sort_scratch = None;
+        }
+    }
+
     /// Spills all currently buffered partitions to this sink's LZ4 sorted-run file if
-    /// `total_buffered_bytes() >= spill_threshold_bytes`. Returns `Ok(true)` if a spill ran.
+    /// `total_buffered_bytes() >= spill_threshold_bytes`. First evicts cold idle partitions
+    /// whose retained column capacities push `buffered + retained_idle_cap_bytes` over threshold.
+    /// Returns `Ok(true)` if a spill ran.
     pub fn maybe_spill(&mut self, cancel_flag: Option<&AtomicBool>) -> ParquetResult<bool> {
         if self.spill_dir.is_none() || self.spill_threshold_bytes == 0 || self.has_any_streamed {
             return Ok(false);
         }
-        if self.total_buffered_bytes() < self.spill_threshold_bytes {
+        let buffered = self.total_buffered_bytes();
+        if buffered.saturating_add(self.retained_idle_cap_bytes) < self.spill_threshold_bytes {
             return Ok(false);
         }
-        self.spill_all_buffered_partitions(cancel_flag)?;
+        if self.retained_idle_cap_bytes > 0 {
+            self.evict_idle_retained_partitions();
+        }
+        if buffered < self.spill_threshold_bytes {
+            return Ok(false);
+        }
+        let release_buffers = self.spill_threshold_bytes < 4 * 1024 * 1024;
+        self.spill_all_buffered_partitions_inner(cancel_flag, release_buffers)?;
         Ok(true)
     }
 
-    /// Sorts every partition with `buffered_rows > 0` in place, writes LZ4-compressed columnar
-    /// blocks to this sink's single append-only spill file, and frees all buffered `AcVec`s
-    /// immediately back to `QdbAllocator`.
+    /// Sorts every partition with `buffered_rows > 0`, writes LZ4-compressed columnar blocks
+    /// to this sink's single append-only spill file, and releases all buffered `AcVec`s,
+    /// idle retained capacities, sort scratch, and writer staging buffers back to `QdbAllocator`.
     pub fn spill_all_buffered_partitions(
         &mut self,
         cancel_flag: Option<&AtomicBool>,
+    ) -> ParquetResult<()> {
+        self.spill_all_buffered_partitions_inner(cancel_flag, true)
+    }
+
+    fn spill_all_buffered_partitions_inner(
+        &mut self,
+        cancel_flag: Option<&AtomicBool>,
+        release_buffers: bool,
     ) -> ParquetResult<()> {
         if self.has_any_streamed {
             return Err(fmt_err!(
@@ -2491,6 +2787,13 @@ impl DirectParquetSink {
             .iter_mut()
             .any(|p| p.get_mut().buffered_rows > 0);
         if !any_buffered {
+            if release_buffers {
+                self.evict_idle_retained_partitions();
+                self.trim_sort_scratch(true);
+                if let Some(w) = self.spill_writer.as_mut() {
+                    w.release_staging_buffers();
+                }
+            }
             return Ok(());
         }
         if self.spill_writer.is_none() {
@@ -2512,6 +2815,11 @@ impl DirectParquetSink {
         let allocator = &self.allocator;
         let specs_len = self.specs.len();
         let has_spilled = &mut self.has_spilled;
+        let retained_idle_cap_bytes = &mut self.retained_idle_cap_bytes;
+        let sort_entries_scratch = &mut self.sort_entries_scratch;
+        let sort_order_scratch = &mut self.sort_order_scratch;
+        let sort_scratch = &mut self.sort_scratch;
+        let col_retain_cap = (self.spill_threshold_bytes / 16).clamp(64 * 1024, 4 * 1024 * 1024);
 
         for slot in &mut self.partitions {
             let part = slot.get_mut();
@@ -2523,18 +2831,27 @@ impl DirectParquetSink {
                     return Err(fmt_err!(Unsupported, "direct sink spill cancelled"));
                 }
             }
-            // Compute ONLY the timestamp sort permutation (4 B/row) without duplicating
-            // whole column buffers via `permute_col_buffer`, eliminating 2x RAM spikes.
-            let sort_order: Option<AcVec<u32>> = if part.buffered_rows > 1 && !part.is_sorted {
+            // Compute ONLY the timestamp sort permutation (4 B/row) reusing scratch buffers,
+            // without duplicating whole column buffers via `permute_col_buffer`.
+            let use_order = if part.buffered_rows > 1 && !part.is_sorted {
                 if is_non_decreasing_ts_simd(part.timestamp_slice(ts_col_idx)) {
                     part.is_sorted = true;
-                    None
+                    false
                 } else {
-                    let (sorted_ts, order) =
-                        sort_timestamps(part.timestamp_slice(ts_col_idx), allocator)?;
-                    drop(sorted_ts);
-                    Some(order)
+                    sort_timestamps_order_only(
+                        part.timestamp_slice(ts_col_idx),
+                        allocator,
+                        sort_entries_scratch,
+                        sort_order_scratch,
+                        sort_scratch,
+                    )?;
+                    true
                 }
+            } else {
+                false
+            };
+            let order_opt = if use_order {
+                Some(sort_order_scratch.as_slice())
             } else {
                 None
             };
@@ -2564,7 +2881,7 @@ impl DirectParquetSink {
                     part.partition_ts,
                     part.buffered_rows,
                     &col_slices,
-                    sort_order.as_deref(),
+                    order_opt,
                     cancel_flag,
                 )?;
             }
@@ -2576,8 +2893,25 @@ impl DirectParquetSink {
             part.last_ts = i64::MIN;
             part.sort_order = None;
             part.clear_remapped_syms();
-            // Release all column AcVec allocations immediately back to QdbAllocator.
-            part.cols = Vec::new();
+            if release_buffers {
+                // Release all column AcVec allocations immediately back to QdbAllocator.
+                part.cols = Vec::new();
+                part.idle_retained_cap_bytes = 0;
+            } else {
+                part.clear_cols_for_reuse_capped(allocator, col_retain_cap)?;
+                let cap = part.capacity_bytes();
+                part.idle_retained_cap_bytes = cap;
+                *retained_idle_cap_bytes = retained_idle_cap_bytes.saturating_add(cap);
+            }
+        }
+        if release_buffers {
+            self.evict_idle_retained_partitions();
+            self.trim_sort_scratch(true);
+            if let Some(w) = self.spill_writer.as_mut() {
+                w.release_staging_buffers();
+            }
+        } else {
+            self.trim_sort_scratch(false);
         }
         Ok(())
     }
@@ -2590,6 +2924,7 @@ impl DirectParquetSink {
         self.scratch_offsets = AcVec::new_in(self.allocator.clone());
         self.scratch_cursors = AcVec::new_in(self.allocator.clone());
         self.scratch_part_ids = AcVec::new_in(self.allocator.clone());
+        self.trim_sort_scratch(true);
     }
 
     pub(crate) fn finish_spill_writer(
@@ -2660,12 +2995,24 @@ impl DirectParquetSink {
             if part.cols.is_empty() {
                 part.ensure_cols_initialized(&self.specs, &self.allocator)?;
             }
+            if part.idle_retained_cap_bytes > 0 {
+                self.retained_idle_cap_bytes = self
+                    .retained_idle_cap_bytes
+                    .saturating_sub(part.idle_retained_cap_bytes);
+                part.idle_retained_cap_bytes = 0;
+            }
             return Ok(idx);
         }
         let idx = if let Some(&existing) = self.partition_map.get(&part_ts) {
             let part = self.partitions[existing].get_mut();
             if part.cols.is_empty() {
                 part.ensure_cols_initialized(&self.specs, &self.allocator)?;
+            }
+            if part.idle_retained_cap_bytes > 0 {
+                self.retained_idle_cap_bytes = self
+                    .retained_idle_cap_bytes
+                    .saturating_sub(part.idle_retained_cap_bytes);
+                part.idle_retained_cap_bytes = 0;
             }
             existing
         } else {
@@ -4458,6 +4805,7 @@ pub struct PartitionMergePlan {
     specs: Vec<ColSpec>,
     ts_col_idx: usize,
     partition_summaries: Vec<(i64, usize, i64, i64)>,
+    part_raw_bytes: Vec<u64>,
     worker_remaps: Vec<Vec<Option<AcVec<i32>>>>,
     by_part: Vec<UnsafeCell<Vec<(usize, PartitionBuffer)>>>,
     merged: Vec<UnsafeCell<Option<PartitionBuffer>>>,
@@ -4555,14 +4903,17 @@ impl PartitionMergePlan {
         groups.sort_unstable_by_key(|(ts, _)| *ts);
 
         let mut partition_summaries = Vec::with_capacity(groups.len());
+        let mut part_raw_bytes = Vec::with_capacity(groups.len());
         let mut by_part = Vec::with_capacity(groups.len());
         let mut merged = Vec::with_capacity(groups.len());
         for (part_ts, contributors) in groups {
             let mut total_rows = 0usize;
+            let mut total_raw_bytes = 0u64;
             let mut min_ts = i64::MAX;
             let mut max_ts = i64::MIN;
             for (_, p) in &contributors {
                 total_rows += p.row_count;
+                total_raw_bytes = total_raw_bytes.saturating_add(p.buffered_bytes() as u64);
                 if p.min_ts < min_ts {
                     min_ts = p.min_ts;
                 }
@@ -4571,6 +4922,7 @@ impl PartitionMergePlan {
                 }
             }
             partition_summaries.push((part_ts, total_rows, min_ts, max_ts));
+            part_raw_bytes.push(total_raw_bytes);
             by_part.push(UnsafeCell::new(contributors));
             merged.push(UnsafeCell::new(None));
         }
@@ -4581,6 +4933,7 @@ impl PartitionMergePlan {
             specs,
             ts_col_idx,
             partition_summaries,
+            part_raw_bytes,
             worker_remaps,
             by_part,
             merged,
@@ -4595,6 +4948,11 @@ impl PartitionMergePlan {
     #[inline]
     pub fn partition_summaries(&self) -> &[(i64, usize, i64, i64)] {
         &self.partition_summaries
+    }
+
+    #[inline]
+    pub fn partition_raw_bytes(&self) -> &[u64] {
+        &self.part_raw_bytes
     }
 
     /// Merges all worker contributors for `part_idx` (remapping per-worker local symbol keys to
@@ -4831,13 +5189,17 @@ impl PartitionMergePlan {
             spill_worker_id: 0,
             spill_writer: None,
             has_spilled: false,
+            retained_idle_cap_bytes: 0,
             scratch_ts: AcVec::new_in(self.allocator.clone()),
             scratch_part_ts: AcVec::new_in(self.allocator.clone()),
             scratch_indices: AcVec::new_in(self.allocator.clone()),
             scratch_counts: AcVec::new_in(self.allocator.clone()),
             scratch_offsets: AcVec::new_in(self.allocator.clone()),
             scratch_cursors: AcVec::new_in(self.allocator.clone()),
-            scratch_part_ids: AcVec::new_in(self.allocator),
+            scratch_part_ids: AcVec::new_in(self.allocator.clone()),
+            sort_entries_scratch: AcVec::new_in(self.allocator.clone()),
+            sort_order_scratch: AcVec::new_in(self.allocator),
+            sort_scratch: None,
         })
     }
 }
@@ -5047,13 +5409,15 @@ fn merge_contributors_into_partition(
 // ---------------------------------------------------------------------------
 
 type ColRemaps = Vec<Option<Vec<Option<AcVec<i32>>>>>;
-type SpillRunsByPartition = BTreeMap<i64, Vec<(usize, SpillRunMeta)>>;
+type SpillRunsByPartition = BTreeMap<i64, (AtomicBool, Vec<(usize, SpillRunMeta)>)>;
 
 /// Immutable, `Send + Sync` catalog of finalized spill files & run metadata across `1..=D` sinks.
 ///
 /// Created once on the coordinator thread after all worker sinks finish spilling, then shared
-/// read-only across Java `WorkerPool` threads opening [`SpilledParquetPartitionMerger`] or
-/// [`SpilledNativePartitionMerger`] instances concurrently for distinct partitions with ZERO locks.
+/// across Java `WorkerPool` threads opening [`SpilledParquetPartitionMerger`] or
+/// [`SpilledNativePartitionMerger`] instances concurrently for distinct partitions. Each
+/// partition may be claimed at most once so in-RAM spill blocks can be consumed and released
+/// monotonically during merge.
 pub struct SpillRunSet {
     pub(crate) allocator: QdbAllocator,
     pub(crate) table_name: String,
@@ -5062,6 +5426,7 @@ pub struct SpillRunSet {
     handles: Arc<Vec<SpillFileHandle>>,
     by_part_ts: SpillRunsByPartition,
     part_summaries: Vec<(i64, usize)>,
+    part_raw_bytes: Vec<u64>,
     col_remaps: Option<Arc<ColRemaps>>,
 }
 
@@ -5115,7 +5480,7 @@ impl SpillRunSet {
         }
 
         let mut handles = Vec::with_capacity(workers.len());
-        let mut by_part_ts: SpillRunsByPartition = BTreeMap::new();
+        let mut raw_by_part_ts: BTreeMap<i64, Vec<(usize, SpillRunMeta)>> = BTreeMap::new();
         for (w_idx, w) in workers.iter_mut().enumerate() {
             let normalized_worker_id = u32::try_from(w_idx)
                 .map_err(|_| fmt_err!(InvalidLayout, "worker index {} exceeds u32::MAX", w_idx))?;
@@ -5126,7 +5491,7 @@ impl SpillRunSet {
                     // Normalize `run.worker_id` to `workers` slice index `w_idx` so it unconditionally
                     // aligns with `worker_sym_remaps[w_idx]` regardless of each sink's `spill_worker_id`.
                     run.worker_id = normalized_worker_id;
-                    by_part_ts
+                    raw_by_part_ts
                         .entry(run.group_key)
                         .or_default()
                         .push((file_idx, run));
@@ -5136,16 +5501,26 @@ impl SpillRunSet {
                 let p = slot.get_mut();
                 p.buffered_rows = 0;
                 p.spilled_rows = 0;
+                p.idle_retained_cap_bytes = 0;
                 p.cols = Vec::new();
                 p.clear_remapped_syms();
             }
+            w.retained_idle_cap_bytes = 0;
             w.has_any_streamed = true;
         }
 
-        let part_summaries: Vec<(i64, usize)> = by_part_ts
-            .iter()
-            .map(|(&pts, runs)| (pts, runs.iter().map(|(_, r)| r.total_rows).sum()))
-            .collect();
+        let mut part_summaries = Vec::with_capacity(raw_by_part_ts.len());
+        let mut part_raw_bytes = Vec::with_capacity(raw_by_part_ts.len());
+        let mut by_part_ts: SpillRunsByPartition = BTreeMap::new();
+        for (pts, runs) in raw_by_part_ts {
+            let total_rows: usize = runs.iter().map(|(_, r)| r.total_rows).sum();
+            let raw_bytes: u64 = runs
+                .iter()
+                .fold(0u64, |acc, (_, r)| acc.saturating_add(r.raw_bytes));
+            part_summaries.push((pts, total_rows));
+            part_raw_bytes.push(raw_bytes);
+            by_part_ts.insert(pts, (AtomicBool::new(false), runs));
+        }
 
         let col_remaps = match worker_sym_remaps {
             Some(w) => Some(Arc::new(transpose_worker_sym_remaps(w, specs.len())?)),
@@ -5160,6 +5535,7 @@ impl SpillRunSet {
             handles: Arc::new(handles),
             by_part_ts,
             part_summaries,
+            part_raw_bytes,
             col_remaps,
         })
     }
@@ -5172,6 +5548,25 @@ impl SpillRunSet {
     #[inline]
     pub fn partition_summaries(&self) -> &[(i64, usize)] {
         &self.part_summaries
+    }
+
+    #[inline]
+    pub fn partition_raw_bytes(&self) -> &[u64] {
+        &self.part_raw_bytes
+    }
+
+    pub(crate) fn claim_runs(&self, part_ts: i64) -> ParquetResult<Vec<(usize, SpillRunMeta)>> {
+        let Some((claimed, runs)) = self.by_part_ts.get(&part_ts) else {
+            return Ok(Vec::new());
+        };
+        if claimed.swap(true, Ordering::AcqRel) {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "spilled partition {} was already opened",
+                part_ts
+            ));
+        }
+        Ok(runs.clone())
     }
 }
 
@@ -5302,11 +5697,7 @@ impl SpilledParquetPartitionMerger {
             }
         }
 
-        let runs = run_set
-            .by_part_ts
-            .get(&part_ts)
-            .cloned()
-            .unwrap_or_default();
+        let runs = run_set.claim_runs(part_ts)?;
         let total_rows: usize = runs.iter().map(|(_, r)| r.total_rows).sum();
         let total_raw_bytes: u64 = runs
             .iter()
@@ -5329,7 +5720,7 @@ impl SpilledParquetPartitionMerger {
         };
 
         let cursor = if total_rows > 0 {
-            Some(SpillMergeCursor::new(
+            Some(SpillMergeCursor::new_consuming(
                 Arc::clone(&run_set.handles),
                 num_cols,
                 I64AscKey { col_idx: run_set.ts_col_idx },
@@ -5517,6 +5908,9 @@ impl SpilledParquetPartitionMerger {
     /// Prepares the materialized chunk for Parquet encoding (opens the Parquet writer on chunk 0,
     /// computes `rg_ranges`, and resizes `slots`). Returns `rg_count` (typically 1).
     pub fn prepare_chunk_encode(&mut self) -> ParquetResult<usize> {
+        // Release checked-out RAM spill blocks referenced only by this chunk BEFORE Parquet
+        // encoding allocates compressed page buffers.
+        self.active_slices.clear();
         if self.current_chunk_rows == 0 {
             self.rg_ranges.clear();
             return Ok(0);
@@ -5646,7 +6040,8 @@ impl SpilledParquetPartitionMerger {
         }
         self.chunk_partition = None;
         self.rg_ranges.clear();
-        self.chunk_part.clear_cols_for_reuse(&self.allocator)?;
+        self.chunk_part
+            .clear_cols_for_reuse_capped(&self.allocator, STAGE2_CHUNK_COL_RETAIN_CAP_BYTES)?;
         self.total_rows_written += self.current_chunk_rows;
         self.current_chunk_rows = 0;
         Ok(())
@@ -5741,6 +6136,25 @@ impl NativeMergeColScratch {
             shifted_i64_buf: AcVec::new_in(allocator.clone()),
         }
     }
+
+    fn trim_after_chunk(&mut self, allocator: &QdbAllocator) {
+        self.shifted_aux_buf.clear();
+        if self.shifted_aux_buf.capacity() > SPILL_MAX_BLOCK_RAW_BYTES {
+            self.shifted_aux_buf = AcVec::new_in(allocator.clone());
+        }
+        self.shifted_i64_buf.clear();
+        if self.shifted_i64_buf.capacity() > SPILL_MAX_BLOCK_RAW_BYTES {
+            self.shifted_i64_buf = AcVec::new_in(allocator.clone());
+        }
+        self.dummy_aux.clear();
+        if self.dummy_aux.capacity() > SPILL_MAX_BLOCK_RAW_BYTES {
+            self.dummy_aux = AcVec::new_in(allocator.clone());
+        }
+        self.dummy_aux_i64.clear();
+        if self.dummy_aux_i64.capacity() * std::mem::size_of::<i64>() > SPILL_MAX_BLOCK_RAW_BYTES {
+            self.dummy_aux_i64 = AcVec::new_in(allocator.clone());
+        }
+    }
 }
 
 /// Single-threaded, lock-free K-way pull merger for ONE spilled partition -> Native `.d`/`.i`
@@ -5801,16 +6215,12 @@ impl SpilledNativePartitionMerger {
                 ));
             }
         }
-        let runs = run_set
-            .by_part_ts
-            .get(&part_ts)
-            .cloned()
-            .unwrap_or_default();
+        let runs = run_set.claim_runs(part_ts)?;
         let total_rows: usize = runs.iter().map(|(_, r)| r.total_rows).sum();
         let part_chunk_rows = total_rows.min(NATIVE_STREAM_CHUNK_ROWS);
 
         let cursor = if total_rows > 0 {
-            Some(SpillMergeCursor::new(
+            Some(SpillMergeCursor::new_consuming(
                 Arc::clone(&run_set.handles),
                 num_cols,
                 I64AscKey { col_idx: run_set.ts_col_idx },
@@ -6121,9 +6531,15 @@ impl SpilledNativePartitionMerger {
         }
     }
 
-    /// Advances chunk counters and clears `chunk_part` buffers for the next chunk.
+    /// Advances chunk counters, releases consumed RAM blocks for this chunk, and clears
+    /// `chunk_part` buffers for reuse (capped at 16 MiB per column).
     pub fn commit_chunk(&mut self) -> ParquetResult<()> {
-        self.chunk_part.clear_cols_for_reuse(&self.allocator)?;
+        self.active_slices.clear();
+        self.chunk_part
+            .clear_cols_for_reuse_capped(&self.allocator, STAGE2_CHUNK_COL_RETAIN_CAP_BYTES)?;
+        for ws in &mut self.col_scratches {
+            ws.get_mut().trim_after_chunk(&self.allocator);
+        }
         self.total_rows_written += self.current_chunk_rows;
         self.current_chunk_rows = 0;
         self.chunk_idx += 1;
@@ -8324,6 +8740,51 @@ mod jni_bridge {
         }
     }
 
+    /// Writes `count` longs: raw uncompressed bytes per partition in the same ascending
+    /// `partition_ts` order as `nativeGetMergePlanPartitionSummaries`.
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeGetMergePlanPartitionRawBytes(
+        mut env: JNIEnv,
+        _class: JClass,
+        plan_ptr: *const PartitionMergePlan,
+        out_ptr: *mut i64,
+        capacity: jint,
+    ) -> jint {
+        let env = &mut env;
+        match catch_unwind(AssertUnwindSafe(|| -> ParquetResult<jint> {
+            if plan_ptr.is_null() || capacity < 0 || (capacity > 0 && out_ptr.is_null()) {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "invalid arguments to nativeGetMergePlanPartitionRawBytes"
+                ));
+            }
+            let plan = unsafe { &*plan_ptr };
+            let raw_bytes = plan.partition_raw_bytes();
+            let count = raw_bytes.len().min(capacity as usize);
+            if count > 0 {
+                let out = unsafe { slice::from_raw_parts_mut(out_ptr, count) };
+                for (dst, &bytes) in out.iter_mut().zip(raw_bytes.iter().take(count)) {
+                    *dst = bytes.min(i64::MAX as u64) as i64;
+                }
+            }
+            Ok(count as jint)
+        })) {
+            Ok(Ok(count)) => count,
+            Ok(Err(mut err)) => {
+                err.add_context(
+                    "error in ParquetPartitionSink.nativeGetMergePlanPartitionRawBytes",
+                );
+                err.into_cairo_exception().throw(env)
+            }
+            Err(_) => fmt_err!(
+                InvalidLayout,
+                "panic in ParquetPartitionSink.nativeGetMergePlanPartitionRawBytes"
+            )
+            .into_cairo_exception()
+            .throw(env),
+        }
+    }
+
     #[no_mangle]
     pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeMergePlanMergePartition(
         mut env: JNIEnv,
@@ -8772,6 +9233,51 @@ mod jni_bridge {
             Err(_) => fmt_err!(
                 InvalidLayout,
                 "panic in ParquetPartitionSink.nativeGetSpillRunSetPartitions"
+            )
+            .into_cairo_exception()
+            .throw(env),
+        }
+    }
+
+    /// Writes `count` longs: raw uncompressed bytes per partition in the same ascending
+    /// `partition_ts` order as `nativeGetSpillRunSetPartitions`.
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeGetSpillRunSetPartitionRawBytes(
+        mut env: JNIEnv,
+        _class: JClass,
+        run_set_ptr: *const SpillRunSet,
+        out_ptr: *mut i64,
+        capacity: jint,
+    ) -> jint {
+        let env = &mut env;
+        match catch_unwind(AssertUnwindSafe(|| -> ParquetResult<jint> {
+            if run_set_ptr.is_null() || capacity < 0 || (capacity > 0 && out_ptr.is_null()) {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "invalid arguments to nativeGetSpillRunSetPartitionRawBytes"
+                ));
+            }
+            let run_set = unsafe { &*run_set_ptr };
+            let raw_bytes = run_set.partition_raw_bytes();
+            let count = raw_bytes.len().min(capacity as usize);
+            if count > 0 {
+                let out = unsafe { slice::from_raw_parts_mut(out_ptr, count) };
+                for (dst, &bytes) in out.iter_mut().zip(raw_bytes.iter().take(count)) {
+                    *dst = bytes.min(i64::MAX as u64) as i64;
+                }
+            }
+            Ok(count as jint)
+        })) {
+            Ok(Ok(count)) => count,
+            Ok(Err(mut err)) => {
+                err.add_context(
+                    "error in ParquetPartitionSink.nativeGetSpillRunSetPartitionRawBytes",
+                );
+                err.into_cairo_exception().throw(env)
+            }
+            Err(_) => fmt_err!(
+                InvalidLayout,
+                "panic in ParquetPartitionSink.nativeGetSpillRunSetPartitionRawBytes"
             )
             .into_cairo_exception()
             .throw(env),
@@ -11129,6 +11635,24 @@ mod tests {
         num_workers: usize,
         part_row_counts: &[usize],
     ) -> (Vec<DirectParquetSink>, SpillTestFixture) {
+        build_spilled_workers_with_ram_budget(
+            alloc,
+            spill_dir,
+            spill_threshold_bytes,
+            None,
+            num_workers,
+            part_row_counts,
+        )
+    }
+
+    fn build_spilled_workers_with_ram_budget(
+        alloc: &QdbAllocator,
+        spill_dir: &Path,
+        spill_threshold_bytes: usize,
+        ram_budget_bytes: Option<usize>,
+        num_workers: usize,
+        part_row_counts: &[usize],
+    ) -> (Vec<DirectParquetSink>, SpillTestFixture) {
         let ts_type = make_ts_micro_type();
         let sym_type = ColumnType::new(ColumnTypeTag::Symbol, 0);
         let int_type = ColumnType::new(ColumnTypeTag::Int, 0);
@@ -11234,6 +11758,7 @@ mod tests {
             .map(|p| base_day + (p as i64) * (DAY_MICROS as i64))
             .collect();
 
+        let shared_ram_budget = ram_budget_bytes.map(|b| Arc::new(AtomicUsize::new(b)));
         for w in 0..num_workers {
             let mut sink = DirectParquetSink::new(
                 alloc.clone(),
@@ -11246,7 +11771,12 @@ mod tests {
                 HashSet::new(),
             )
             .unwrap();
-            sink.configure_spill(spill_dir.to_path_buf(), spill_threshold_bytes, w as u32);
+            sink.configure_spill_with_ram_budget(
+                spill_dir.to_path_buf(),
+                spill_threshold_bytes,
+                shared_ram_budget.clone(),
+                w as u32,
+            );
 
             let mut remap = AcVec::new_in(alloc.clone());
             for k in 0..4i32 {
@@ -12176,91 +12706,93 @@ mod tests {
         // 3) Finding #4 + #7 + #9: SpillRunSet worker_id normalization when both sinks have
         //    spill_worker_id == 0, plus open_encode_session-after-spill & premature merger finish!
         {
-            let dir0 = tmp.path().join("sp0");
-            let dir1 = tmp.path().join("sp1");
-            std::fs::create_dir_all(&dir0).unwrap();
-            std::fs::create_dir_all(&dir1).unwrap();
+            let build_two_worker_run_set = |tag: &str| -> SpillRunSet {
+                let dir0 = tmp.path().join(format!("{tag}_sp0"));
+                let dir1 = tmp.path().join(format!("{tag}_sp1"));
+                std::fs::create_dir_all(&dir0).unwrap();
+                std::fs::create_dir_all(&dir1).unwrap();
 
-            let mut w0 = DirectParquetSink::new(
-                allocator.clone(),
-                "sp".into(),
-                make_specs(),
-                0,
-                PARTITION_BY_DAY,
-                false,
-                TS_SCALE_IDENTITY,
-                HashSet::new(),
-            )
-            .unwrap();
-            let mut w1 = DirectParquetSink::new(
-                allocator.clone(),
-                "sp".into(),
-                make_specs(),
-                0,
-                PARTITION_BY_DAY,
-                false,
-                TS_SCALE_IDENTITY,
-                HashSet::new(),
-            )
-            .unwrap();
-            // Deliberately configure BOTH sinks with identical worker_id == 0!
-            w0.configure_spill_with_ram_budget(dir0, 1, None, 0);
-            w1.configure_spill_with_ram_budget(dir1, 1, None, 0);
-
-            let ts0 = [day0_micro + 10, day0_micro + 30];
-            let sym0 = [0i32, 0i32];
-            let b0 = [1u8, 2u8];
-            let d0 = [
-                fixed_desc(make_ts_micro_type(), ts0.as_ptr() as *const u8, 16),
-                fixed_desc(
-                    ColumnType::new(ColumnTypeTag::Symbol, 0),
-                    sym0.as_ptr() as *const u8,
-                    8,
-                ),
-                fixed_desc(ColumnType::new(ColumnTypeTag::Byte, 0), b0.as_ptr(), 2),
-            ];
-            assert_eq!(w0.append_batch(&d0, 2).unwrap(), APPEND_OK);
-            w0.spill_all_buffered_partitions(None).unwrap();
-
-            // Finding #7: open_encode_session on spilled sink must error cleanly!
-            let dummy_pq = tmp.path().join("should_fail.parquet");
-            assert!(w0
-                .open_encode_session(
+                let mut w0 = DirectParquetSink::new(
+                    allocator.clone(),
+                    "sp".into(),
+                    make_specs(),
                     0,
-                    dummy_pq.to_str().unwrap(),
-                    META_FD_CREATE_BESIDE_DATA,
-                    &[],
-                    opts,
-                    1,
+                    PARTITION_BY_DAY,
+                    false,
+                    TS_SCALE_IDENTITY,
+                    HashSet::new(),
                 )
-                .is_err());
+                .unwrap();
+                let mut w1 = DirectParquetSink::new(
+                    allocator.clone(),
+                    "sp".into(),
+                    make_specs(),
+                    0,
+                    PARTITION_BY_DAY,
+                    false,
+                    TS_SCALE_IDENTITY,
+                    HashSet::new(),
+                )
+                .unwrap();
+                // Deliberately configure BOTH sinks with identical worker_id == 0!
+                w0.configure_spill_with_ram_budget(dir0, 1, None, 0);
+                w1.configure_spill_with_ram_budget(dir1, 1, None, 0);
 
-            let ts1 = [day0_micro + 20, day0_micro + 40];
-            let sym1 = [0i32, 0i32];
-            let b1 = [3u8, 4u8];
-            let d1 = [
-                fixed_desc(make_ts_micro_type(), ts1.as_ptr() as *const u8, 16),
-                fixed_desc(
-                    ColumnType::new(ColumnTypeTag::Symbol, 0),
-                    sym1.as_ptr() as *const u8,
-                    8,
-                ),
-                fixed_desc(ColumnType::new(ColumnTypeTag::Byte, 0), b1.as_ptr(), 2),
-            ];
-            assert_eq!(w1.append_batch(&d1, 2).unwrap(), APPEND_OK);
-            w1.spill_all_buffered_partitions(None).unwrap();
+                let ts0 = [day0_micro + 10, day0_micro + 30];
+                let sym0 = [0i32, 0i32];
+                let b0 = [1u8, 2u8];
+                let d0 = [
+                    fixed_desc(make_ts_micro_type(), ts0.as_ptr() as *const u8, 16),
+                    fixed_desc(
+                        ColumnType::new(ColumnTypeTag::Symbol, 0),
+                        sym0.as_ptr() as *const u8,
+                        8,
+                    ),
+                    fixed_desc(ColumnType::new(ColumnTypeTag::Byte, 0), b0.as_ptr(), 2),
+                ];
+                assert_eq!(w0.append_batch(&d0, 2).unwrap(), APPEND_OK);
+                w0.spill_all_buffered_partitions(None).unwrap();
 
-            // Worker 0 maps local 0 -> global 1; Worker 1 maps local 0 -> global 0.
-            let mut r0 = AcVec::new_in(allocator.clone());
-            r0.push(1i32).unwrap();
-            let mut r1 = AcVec::new_in(allocator.clone());
-            r1.push(0i32).unwrap();
-            let remaps = vec![vec![None, Some(r0), None], vec![None, Some(r1), None]];
+                if tag == "full" {
+                    // Finding #7: open_encode_session on spilled sink must error cleanly!
+                    let dummy_pq = tmp.path().join("should_fail.parquet");
+                    assert!(w0
+                        .open_encode_session(
+                            0,
+                            dummy_pq.to_str().unwrap(),
+                            META_FD_CREATE_BESIDE_DATA,
+                            &[],
+                            opts,
+                            1,
+                        )
+                        .is_err());
+                }
 
-            let mut refs = [&mut w0, &mut w1];
-            let run_set = SpillRunSet::from_sink_slices(&mut refs, Some(&remaps), None).unwrap();
-            assert_eq!(run_set.partition_count(), 1);
-            let part_ts = run_set.partition_summaries()[0].0;
+                let ts1 = [day0_micro + 20, day0_micro + 40];
+                let sym1 = [0i32, 0i32];
+                let b1 = [3u8, 4u8];
+                let d1 = [
+                    fixed_desc(make_ts_micro_type(), ts1.as_ptr() as *const u8, 16),
+                    fixed_desc(
+                        ColumnType::new(ColumnTypeTag::Symbol, 0),
+                        sym1.as_ptr() as *const u8,
+                        8,
+                    ),
+                    fixed_desc(ColumnType::new(ColumnTypeTag::Byte, 0), b1.as_ptr(), 2),
+                ];
+                assert_eq!(w1.append_batch(&d1, 2).unwrap(), APPEND_OK);
+                w1.spill_all_buffered_partitions(None).unwrap();
+
+                // Worker 0 maps local 0 -> global 1; Worker 1 maps local 0 -> global 0.
+                let mut r0 = AcVec::new_in(allocator.clone());
+                r0.push(1i32).unwrap();
+                let mut r1 = AcVec::new_in(allocator.clone());
+                r1.push(0i32).unwrap();
+                let remaps = vec![vec![None, Some(r0), None], vec![None, Some(r1), None]];
+
+                let mut refs = [&mut w0, &mut w1];
+                SpillRunSet::from_sink_slices(&mut refs, Some(&remaps), None).unwrap()
+            };
 
             let mut sym_vals = Vec::new();
             let mut sym_offs = Vec::new();
@@ -12285,9 +12817,11 @@ mod tests {
 
             // Finding #9: premature finish before reading rows must return Err!
             {
+                let prem_pq_rs = build_two_worker_run_set("prem_pq");
+                let part_ts = prem_pq_rs.partition_summaries()[0].0;
                 let prem_pq = tmp.path().join("premature.parquet");
                 let m = SpilledParquetPartitionMerger::open(
-                    &run_set,
+                    &prem_pq_rs,
                     part_ts,
                     prem_pq.to_str().unwrap(),
                     META_FD_CREATE_BESIDE_DATA,
@@ -12296,14 +12830,30 @@ mod tests {
                     None,
                 )
                 .unwrap();
+                // Double-opening the same partition on the same SpillRunSet must fail with InvalidLayout!
+                assert!(SpilledParquetPartitionMerger::open(
+                    &prem_pq_rs,
+                    part_ts,
+                    prem_pq.to_str().unwrap(),
+                    META_FD_CREATE_BESIDE_DATA,
+                    &sym_descs,
+                    opts,
+                    None,
+                )
+                .is_err());
                 assert!(m.finish(None).is_err());
 
+                let prem_nat_rs = build_two_worker_run_set("prem_nat");
                 let prem_nat = tmp.path().join("prem_nat");
                 std::fs::create_dir_all(&prem_nat).unwrap();
-                let nm =
-                    SpilledNativePartitionMerger::open(&run_set, part_ts, prem_nat, None).unwrap();
+                let nm = SpilledNativePartitionMerger::open(&prem_nat_rs, part_ts, prem_nat, None)
+                    .unwrap();
                 assert!(nm.finish().is_err());
             }
+
+            let run_set = build_two_worker_run_set("full");
+            assert_eq!(run_set.partition_count(), 1);
+            let part_ts = run_set.partition_summaries()[0].0;
 
             // Full merge verifies worker 0 (ts 10, 30) got global 1 and worker 1 (ts 20, 40) got global 0!
             let out_pq = tmp.path().join("aligned.parquet");
@@ -12347,6 +12897,490 @@ mod tests {
             state.rss_mem_used(),
             0,
             "review fix regression tests must leak 0 bytes"
+        );
+    }
+
+    #[test]
+    fn test_spilled_mergers_consume_once_rss_drop_double_claim_and_cancel_zero_leak() {
+        let state = TestAllocatorState::new();
+        let alloc = state.allocator();
+        let tmp = tempfile::tempdir().unwrap();
+
+        let opts = DirectEncodeOptions {
+            compression_codec: 7,
+            statistics_enabled: true,
+            raw_array_encoding: false,
+            row_group_size: Some(8_192),
+            row_group_max_bytes: None,
+            data_page_size: None,
+            version: 1,
+            bloom_filter_fpp: 0.01,
+            min_compression_ratio: 0.0,
+            seq_txn: 1,
+        };
+
+        // 1. RAM-first SpilledParquetPartitionMerger: verify raw_bytes exposed, double-claim
+        //    rejected, RAM spill blocks freed monotonically in prepare_chunk_encode, and 0 leak.
+        {
+            let spill_dir = tmp.path().join("consume_pq_spill");
+            let out_dir = tmp.path().join("consume_pq_out");
+            std::fs::create_dir_all(&out_dir).unwrap();
+            let (mut workers, fx) = build_spilled_workers_with_ram_budget(
+                &alloc,
+                &spill_dir,
+                256 * 1024,
+                Some(128 * 1024 * 1024),
+                2,
+                &[40_000],
+            );
+            let run_set =
+                SpillRunSet::from_workers(&mut workers, Some(&fx.worker_sym_remaps), None).unwrap();
+            drop(workers);
+
+            assert_eq!(run_set.partition_count(), 1);
+            assert!(
+                run_set.partition_raw_bytes()[0] > 0,
+                "SpillRunSet must expose non-zero partition_raw_bytes"
+            );
+            let total_ram_blocks: usize = run_set.handles.iter().map(|h| h.ram_block_count()).sum();
+            assert!(
+                total_ram_blocks >= 4,
+                "expected multi-block RAM spill, got {total_ram_blocks}"
+            );
+
+            let sym_desc = [SymbolEncodeDesc {
+                col_idx: 1,
+                not_null_hint: 0,
+                values_ptr: fx.sym_vals_bytes.as_ptr() as u64,
+                values_size: fx.sym_vals_bytes.len() as u64,
+                offsets_ptr: fx.sym_offsets.as_ptr() as u64,
+                symbol_count: fx.sym_offsets.len() as u64,
+                remap_ptr: 0,
+                remap_len: 0,
+            }];
+            let dest = out_dir.join("p0.parquet").to_string_lossy().into_owned();
+            let mut merger = SpilledParquetPartitionMerger::open(
+                &run_set,
+                fx.part_ts_order[0],
+                &dest,
+                META_FD_CREATE_BESIDE_DATA,
+                &sym_desc,
+                opts,
+                None,
+            )
+            .unwrap();
+
+            // Second open on same partition must fail cleanly with InvalidLayout.
+            assert!(SpilledParquetPartitionMerger::open(
+                &run_set,
+                fx.part_ts_order[0],
+                &dest,
+                META_FD_CREATE_BESIDE_DATA,
+                &sym_desc,
+                opts,
+                None,
+            )
+            .is_err());
+
+            let num_cols = fx.specs.len();
+            let mut chunks = 0usize;
+            let mut prev_live: usize = run_set
+                .handles
+                .iter()
+                .map(|h| h.live_ram_block_count())
+                .sum();
+            assert!(prev_live < total_ram_blocks);
+            let mut saw_mid_merge_drop = false;
+            let mut reallocs_after_warmup = 0usize;
+            let mut reallocs_mark = 0usize;
+
+            while merger.next_chunk(None).unwrap() > 0 {
+                for c in 0..num_cols {
+                    merger.materialize_column(c, None).unwrap();
+                }
+                let rss_before_prep = state.rss_mem_used();
+                let rgs = merger.prepare_chunk_encode().unwrap();
+                assert!(merger.active_slices.is_empty());
+                let cur_live: usize = run_set
+                    .handles
+                    .iter()
+                    .map(|h| h.live_ram_block_count())
+                    .sum();
+                assert!(cur_live <= prev_live);
+                if cur_live < prev_live {
+                    // Finished RAM blocks dropped before Parquet page encoding starts!
+                    assert!(
+                        state.rss_mem_used() <= rss_before_prep + 128 * 1024,
+                        "prepare_chunk_encode should not bloat RSS before encode"
+                    );
+                    prev_live = cur_live;
+                    saw_mid_merge_drop = true;
+                }
+                for rg in 0..rgs {
+                    for c in 0..num_cols {
+                        merger
+                            .encode_column(rg, c, rg * num_cols + c, None)
+                            .unwrap();
+                    }
+                }
+                merger.write_chunk(None).unwrap();
+                chunks += 1;
+                if chunks == 1 {
+                    reallocs_mark = state.realloc_count();
+                } else {
+                    reallocs_after_warmup = state.realloc_count() - reallocs_mark;
+                }
+            }
+            assert!(chunks >= 4, "expected >= 4 Parquet chunks, got {chunks}");
+            assert!(
+                saw_mid_merge_drop,
+                "expected monotonic RAM block drop across multi-chunk Parquet merge"
+            );
+            let res = merger.finish(None).unwrap();
+            assert_eq!(res.row_count, 40_000);
+            for h in run_set.handles.iter() {
+                assert_eq!(h.live_ram_block_count(), 0);
+            }
+            // Retained chunk_part buffers should keep chunk-2+ reallocs bounded!
+            assert!(
+                reallocs_after_warmup < 200,
+                "expected low Stage-2 Parquet chunk reallocs, got {reallocs_after_warmup}"
+            );
+        }
+
+        // 2. RAM-first SpilledNativePartitionMerger: verify live RAM blocks drop to 0 in
+        //    commit_chunk AND mid-merge cancel leaks 0 bytes.
+        {
+            let spill_dir = tmp.path().join("consume_nat_spill");
+            let out_dir = tmp.path().join("consume_nat_out");
+            std::fs::create_dir_all(&out_dir).unwrap();
+            let (mut workers, fx) = build_spilled_workers_with_ram_budget(
+                &alloc,
+                &spill_dir,
+                256 * 1024,
+                Some(128 * 1024 * 1024),
+                2,
+                &[70_000],
+            );
+            let run_set =
+                SpillRunSet::from_workers(&mut workers, Some(&fx.worker_sym_remaps), None).unwrap();
+            drop(workers);
+
+            let mut merger = SpilledNativePartitionMerger::open(
+                &run_set,
+                fx.part_ts_order[0],
+                out_dir.clone(),
+                None,
+            )
+            .unwrap();
+            assert!(SpilledNativePartitionMerger::open(
+                &run_set,
+                fx.part_ts_order[0],
+                out_dir,
+                None
+            )
+            .is_err());
+
+            let num_cols = fx.specs.len();
+            let mut chunks = 0usize;
+            while merger.next_chunk(None).unwrap() > 0 {
+                for c in 0..num_cols {
+                    merger.materialize_and_write_column(c, None).unwrap();
+                }
+                merger.commit_chunk().unwrap();
+                assert!(merger.active_slices.is_empty());
+                chunks += 1;
+            }
+            assert!(chunks >= 2);
+            assert_eq!(merger.finish().unwrap(), 70_000);
+            for h in run_set.handles.iter() {
+                assert_eq!(h.live_ram_block_count(), 0);
+            }
+        }
+
+        // 3. Mid-merge cancellation on consuming SpilledParquetPartitionMerger leaks 0 bytes.
+        {
+            let spill_dir = tmp.path().join("consume_cancel_spill");
+            let out_dir = tmp.path().join("consume_cancel_out");
+            std::fs::create_dir_all(&out_dir).unwrap();
+            let (mut workers, fx) = build_spilled_workers_with_ram_budget(
+                &alloc,
+                &spill_dir,
+                256 * 1024,
+                Some(128 * 1024 * 1024),
+                2,
+                &[25_000],
+            );
+            let run_set =
+                SpillRunSet::from_workers(&mut workers, Some(&fx.worker_sym_remaps), None).unwrap();
+            drop(workers);
+            let sym_desc = [SymbolEncodeDesc {
+                col_idx: 1,
+                not_null_hint: 0,
+                values_ptr: fx.sym_vals_bytes.as_ptr() as u64,
+                values_size: fx.sym_vals_bytes.len() as u64,
+                offsets_ptr: fx.sym_offsets.as_ptr() as u64,
+                symbol_count: fx.sym_offsets.len() as u64,
+                remap_ptr: 0,
+                remap_len: 0,
+            }];
+            let dest = out_dir
+                .join("cancel.parquet")
+                .to_string_lossy()
+                .into_owned();
+            let mut merger = SpilledParquetPartitionMerger::open(
+                &run_set,
+                fx.part_ts_order[0],
+                &dest,
+                META_FD_CREATE_BESIDE_DATA,
+                &sym_desc,
+                opts,
+                None,
+            )
+            .unwrap();
+            assert!(merger.next_chunk(None).unwrap() > 0);
+            let cancel = AtomicBool::new(true);
+            assert!(merger.materialize_column(1, Some(&cancel)).is_err());
+        }
+
+        assert_eq!(
+            state.rss_mem_used(),
+            0,
+            "consume-once spilled merger tests must leak 0 bytes"
+        );
+    }
+
+    #[test]
+    fn test_direct_sink_spill_retention_realloc_regression_and_idle_partition_eviction() {
+        let state = TestAllocatorState::new();
+        let alloc = state.allocator();
+        let tmp = tempfile::tempdir().unwrap();
+        let day0_micro = test_days_from_civil(2024, 1, 1) * DAY_MICROS as i64;
+
+        let make_specs = || {
+            vec![
+                ColSpec {
+                    name: "ts".into(),
+                    col_id: 0,
+                    col_type: make_ts_micro_type(),
+                    parquet_encoding_config: 0,
+                    is_bloom_filter: false,
+                    is_designated_timestamp: true,
+                    fixed_size: 8,
+                },
+                ColSpec {
+                    name: "val".into(),
+                    col_id: 1,
+                    col_type: ColumnType::new(ColumnTypeTag::Long, 0),
+                    parquet_encoding_config: 0,
+                    is_bloom_filter: false,
+                    is_designated_timestamp: false,
+                    fixed_size: 8,
+                },
+                ColSpec {
+                    name: "vc".into(),
+                    col_id: 2,
+                    col_type: ColumnType::new(ColumnTypeTag::Varchar, 0),
+                    parquet_encoding_config: 0,
+                    is_bloom_filter: false,
+                    is_designated_timestamp: false,
+                    fixed_size: 0,
+                },
+                ColSpec {
+                    name: "st".into(),
+                    col_id: 3,
+                    col_type: ColumnType::new(ColumnTypeTag::String, 0),
+                    parquet_encoding_config: 0,
+                    is_bloom_filter: false,
+                    is_designated_timestamp: false,
+                    fixed_size: 0,
+                },
+            ]
+        };
+
+        // Build one reusable unsorted batch of 4_096 rows (~550 KiB/batch) using
+        // LAYOUT_VARCHAR_SLICE (matching COPY CSV!) and LAYOUT_STRING (non-identity via reversed step
+        // or indexed gather) so pre-sum vec_reserve & ColBuffer retention are thoroughly exercised.
+        let batch_rows = 4_096usize;
+        let ts_base: Vec<i64> = (0..batch_rows as i64)
+            .map(|i| day0_micro + ((batch_rows as i64 - 1 - i) * 100))
+            .collect();
+        let vals: Vec<i64> = (0..batch_rows as i64).map(|i| i * 7).collect();
+
+        // LAYOUT_VARCHAR_SLICE aux entries (16 bytes each: header u32, pad u32, ptr u64)
+        let mut vc_backing = Vec::new();
+        let mut vc_ranges = Vec::with_capacity(batch_rows);
+        for i in 0..batch_rows {
+            let start = vc_backing.len();
+            let s = format!("varchar_slice_row_{i:06}_payload_longer_than_nine_bytes");
+            vc_backing.extend_from_slice(s.as_bytes());
+            vc_ranges.push((start, s.len()));
+        }
+        let mut vc_slice_aux = Vec::with_capacity(batch_rows * 16);
+        let vc_base_ptr = vc_backing.as_ptr() as u64;
+        for (start, len) in vc_ranges {
+            let hdr = ((len as u32) << HEADER_FLAGS_WIDTH) | (HEADER_FLAG_ASCII as u32);
+            vc_slice_aux.extend_from_slice(&hdr.to_le_bytes());
+            vc_slice_aux.extend_from_slice(&0u32.to_le_bytes());
+            vc_slice_aux.extend_from_slice(&(vc_base_ptr + start as u64).to_le_bytes());
+        }
+
+        // LAYOUT_STRING buffers
+        let mut str_aux = Vec::with_capacity(batch_rows + 1);
+        let mut str_data = Vec::new();
+        str_aux.push(0i64);
+        for i in 0..batch_rows {
+            let s = format!("string_row_{i:05}_utf16_test");
+            let u16s: Vec<u16> = s.encode_utf16().collect();
+            str_data.extend_from_slice(&(u16s.len() as i32).to_le_bytes());
+            for ch in u16s {
+                str_data.extend_from_slice(&ch.to_le_bytes());
+            }
+            str_aux.push(str_data.len() as i64);
+        }
+
+        let make_descs = |ts_slice: &[i64]| -> [ColumnDesc; 4] {
+            [
+                fixed_desc(
+                    make_ts_micro_type(),
+                    ts_slice.as_ptr() as *const u8,
+                    ts_slice.len() * 8,
+                ),
+                fixed_desc(
+                    ColumnType::new(ColumnTypeTag::Long, 0),
+                    vals.as_ptr() as *const u8,
+                    vals.len() * 8,
+                ),
+                ColumnDesc {
+                    layout: LAYOUT_VARCHAR_SLICE,
+                    col_type: ColumnType::new(ColumnTypeTag::Varchar, 0).code(),
+                    data_ptr: 0,
+                    data_size: 0,
+                    aux_ptr: vc_slice_aux.as_ptr() as u64,
+                    aux_size: vc_slice_aux.len() as u64,
+                    index_ptr: 0,
+                    identity_start: 0,
+                    identity_step: 1,
+                    errors_ptr: 0,
+                    error_count: 0,
+                    symbols_or_dict: 0,
+                    slice_pages: 0,
+                    slice_pages_count: 0,
+                },
+                ColumnDesc {
+                    layout: LAYOUT_STRING,
+                    col_type: ColumnType::new(ColumnTypeTag::String, 0).code(),
+                    data_ptr: str_data.as_ptr() as u64,
+                    data_size: str_data.len() as u64,
+                    aux_ptr: str_aux.as_ptr() as u64,
+                    aux_size: (str_aux.len() * 8) as u64,
+                    index_ptr: 0,
+                    identity_start: 0,
+                    identity_step: 1,
+                    errors_ptr: 0,
+                    error_count: 0,
+                    symbols_or_dict: 0,
+                    slice_pages: 0,
+                    slice_pages_count: 0,
+                },
+            ]
+        };
+
+        // Part A: 20 maybe_spill cycles on 1 hot partition with threshold = 4 MiB (retention ON).
+        // Verify steady-state reallocs after warm-up are drastically lower than without retention!
+        {
+            let spill_dir = tmp.path().join("ret_realloc");
+            std::fs::create_dir_all(&spill_dir).unwrap();
+            let mut sink = DirectParquetSink::new(
+                alloc.clone(),
+                "ret_realloc".into(),
+                make_specs(),
+                0,
+                PARTITION_BY_DAY,
+                false,
+                TS_SCALE_IDENTITY,
+                HashSet::new(),
+            )
+            .unwrap();
+            let threshold = 4 * 1024 * 1024;
+            sink.configure_spill_with_ram_budget(spill_dir, threshold, None, 0);
+
+            let descs = make_descs(&ts_base);
+            let mut spill_count = 0usize;
+            let mut reallocs_after_warmup = 0usize;
+            while spill_count < 20 {
+                assert_eq!(sink.append_batch(&descs, batch_rows).unwrap(), APPEND_OK);
+                if sink.maybe_spill(None).unwrap() {
+                    spill_count += 1;
+                    if spill_count == 2 {
+                        reallocs_after_warmup = state.realloc_count();
+                    }
+                }
+            }
+            let steady_reallocs = state.realloc_count() - reallocs_after_warmup;
+            // With retention + pre-summed reserve + reusable sort/spill scratch, 18 full spills
+            // (144+ batches) should do far fewer than 400 reallocs (compared to thousands before).
+            assert!(
+                steady_reallocs < 400,
+                "expected bounded steady-state reallocs across 18 maybe_spill cycles, got {steady_reallocs}"
+            );
+
+            // Public spill_all_buffered_partitions + clear_batch_scratch must release ALL retained memory!
+            sink.spill_all_buffered_partitions(None).unwrap();
+            sink.clear_batch_scratch();
+            assert_eq!(sink.retained_idle_cap_bytes, 0);
+            assert_eq!(
+                state.rss_mem_used(),
+                0,
+                "release_buffers=true spill + clear_batch_scratch must release all tracked RSS"
+            );
+        }
+
+        // Part B: 100 time-ordered partitions with threshold = 4 MiB (disk-backed).
+        // Cold partitions MUST be evicted before idle retained capacity accumulates across 100 days!
+        {
+            let spill_dir = tmp.path().join("cold_evict");
+            std::fs::create_dir_all(&spill_dir).unwrap();
+            let mut sink = DirectParquetSink::new(
+                alloc.clone(),
+                "cold_evict".into(),
+                make_specs(),
+                0,
+                PARTITION_BY_DAY,
+                false,
+                TS_SCALE_IDENTITY,
+                HashSet::new(),
+            )
+            .unwrap();
+            let threshold = 4 * 1024 * 1024;
+            sink.configure_spill_with_ram_budget(spill_dir, threshold, None, 0);
+
+            let mut peak_rss = 0usize;
+            for day in 0..100i64 {
+                let day_offset = day * DAY_MICROS as i64;
+                let day_ts: Vec<i64> = ts_base.iter().map(|&t| t + day_offset).collect();
+                let descs = make_descs(&day_ts);
+                // Append 2 batches (~1.1 MiB) per day -> 100 days = ~110 MiB total across 100 partitions.
+                for _ in 0..2 {
+                    assert_eq!(sink.append_batch(&descs, batch_rows).unwrap(), APPEND_OK);
+                    sink.maybe_spill(None).unwrap();
+                    peak_rss = peak_rss.max(state.rss_mem_used());
+                }
+            }
+            assert!(
+                peak_rss < 5 * threshold,
+                "100 time-ordered partitions must evict cold retained buffers (peak_rss={peak_rss}, threshold={threshold})"
+            );
+            sink.spill_all_buffered_partitions(None).unwrap();
+            sink.clear_batch_scratch();
+            assert_eq!(sink.retained_idle_cap_bytes, 0);
+            assert_eq!(state.rss_mem_used(), 0);
+        }
+
+        assert_eq!(
+            state.rss_mem_used(),
+            0,
+            "spill retention & idle eviction tests must leak 0 bytes"
         );
     }
 }

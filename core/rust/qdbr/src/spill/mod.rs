@@ -72,7 +72,7 @@ pub use key::{
 };
 pub use merge::{ActiveBlockSlice, GroupedPicks, MergeColScratch, RowPick, SpillMergeCursor};
 pub use store::{
-    SpillBlockView, SpillFileHandle, SpillRunReader, SpillWriter, SPILL_BLOCK_ROWS,
+    BlockSource, SpillBlockView, SpillFileHandle, SpillRunReader, SpillWriter, SPILL_BLOCK_ROWS,
     SPILL_MAX_BLOCK_RAW_BYTES, SPILL_MIN_BLOCK_RAW_BYTES,
 };
 
