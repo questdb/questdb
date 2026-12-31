@@ -138,9 +138,10 @@ public interface FunctionFactory {
     }
 
     /**
-     * Returns true when {@link #bindCall} explicitly manages {@link ConstantExpression#isInAllFolded()} on any new
-     * constant it returns, rather than having the binder propagate {@code IN ALL} status whenever any argument contains
-     * an {@code IN ALL}-folded constant.
+     * Returns true when {@link #bindCall} explicitly manages
+     * {@link io.questdb.griffin.plan.logical.ConstantExpression#isInAllFolded()} on any new constant it returns, rather
+     * than having the binder propagate {@code IN ALL} status whenever any argument contains an {@code IN ALL}-folded
+     * constant.
      */
     default boolean isInAllFoldedManaged() {
         return false;
