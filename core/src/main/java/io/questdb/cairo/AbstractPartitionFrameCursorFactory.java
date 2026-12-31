@@ -281,6 +281,10 @@ public abstract class AbstractPartitionFrameCursorFactory implements PartitionFr
             Misc.free(reader);
         }
 
+        public synchronized boolean isOpen() {
+            return anchor != null || partitions != null;
+        }
+
         protected boolean bind(SqlExecutionContext context, TableReader reader, int attempt) {
             return true;
         }

@@ -126,7 +126,7 @@ public final class SqlBinder implements Mutable {
     private final ObjList<ExpressionNode> filterAndStack = new ObjList<>();
     private final IntList filterAndTags = new IntList();
     private final ObjList<ExpressionNode> selectScalarNodes = new ObjList<>();
-    private final ObjList<ExpressionNode> selectScalarParents = new ObjList<>();
+    private final IntList selectScalarLogicalParents = new IntList();
     private final ObjList<Subquery> implicitGroupingSubqueries = new ObjList<>();
     private final ObjList<QueryModel> liftedGroupingModels = new ObjList<>();
     private final TemporalJoinBinder temporalJoinBinder;
@@ -328,7 +328,7 @@ public final class SqlBinder implements Mutable {
         filterAndStack.clear();
         filterAndTags.clear();
         selectScalarNodes.clear();
-        selectScalarParents.clear();
+        selectScalarLogicalParents.clear();
         implicitGroupingSubqueries.clear();
         liftedGroupingModels.clear();
     }
@@ -1145,11 +1145,8 @@ public final class SqlBinder implements Mutable {
         }
     }
 
-    private static boolean isNativeBooleanCursorOperand(@Nullable ExpressionNode parent, OutputSchema queryOutput, int valueIndex) {
+    private static boolean isNativeBooleanLogicalParent(@Nullable ExpressionNode parent) {
         if (parent == null || parent.type != ExpressionNode.OPERATION) {
-            return false;
-        }
-        if (ColumnType.tagOf(queryOutput.getColumnType(valueIndex)) != ColumnType.BOOLEAN) {
             return false;
         }
         if (parent.paramCount == 1 && SqlKeywords.isNotKeyword(parent.token)) {
@@ -1157,6 +1154,13 @@ public final class SqlBinder implements Mutable {
         }
         return parent.paramCount == 2
                 && (SqlKeywords.isAndKeyword(parent.token) || SqlKeywords.isOrKeyword(parent.token));
+    }
+
+    private static boolean isNativeBooleanCursorOperand(boolean isLogicalParent, OutputSchema queryOutput, int valueIndex) {
+        return isLogicalParent
+                && queryOutput.getColumnCount() == 1
+                && valueIndex == 0
+                && ColumnType.tagOf(queryOutput.getColumnType(0)) == ColumnType.BOOLEAN;
     }
 
     private void collectSelectScalarSubqueries(
@@ -1169,16 +1173,17 @@ public final class SqlBinder implements Mutable {
             return;
         }
         if (node.type == ExpressionNode.QUERY) {
+            final boolean isLogicalParent = isNativeBooleanLogicalParent(parent);
             for (int i = base, n = selectScalarNodes.size(); i < n; i++) {
                 if (selectScalarNodes.getQuick(i).queryModel == node.queryModel) {
-                    if (selectScalarParents.getQuick(i) != parent) {
-                        selectScalarParents.setQuick(i, null);
+                    if (!isLogicalParent) {
+                        selectScalarLogicalParents.setQuick(i, 0);
                     }
                     return;
                 }
             }
             selectScalarNodes.add(node);
-            selectScalarParents.add(parent);
+            selectScalarLogicalParents.add(isLogicalParent ? 1 : 0);
             return;
         }
         if (isAggregateContext && ctx.isAggregate(node)) {
@@ -1278,7 +1283,7 @@ public final class SqlBinder implements Mutable {
                         final LogicalPlan query = sub.getRoot();
                         final OutputSchema queryOutput = query.getOutput();
                         final int valueIndex = JoinBinder.visibleColumnIndex(queryOutput);
-                        if (isNativeBooleanCursorOperand(selectScalarParents.getQuick(i), queryOutput, valueIndex)) {
+                        if (isNativeBooleanCursorOperand(selectScalarLogicalParents.getQuick(i) != 0, queryOutput, valueIndex)) {
                             continue;
                         }
                         liftedGroupingModels.add(queryNode.queryModel);
@@ -1311,10 +1316,9 @@ public final class SqlBinder implements Mutable {
                     implicitGroupingSubqueries.setPos(subBase);
                     for (int i = selectScalarNodes.size() - 1; i >= base; i--) {
                         selectScalarNodes.setQuick(i, null);
-                        selectScalarParents.setQuick(i, null);
                     }
                     selectScalarNodes.setPos(base);
-                    selectScalarParents.setPos(base);
+                    selectScalarLogicalParents.setPos(base);
                 }
             }
             return join != null ? join : input;
@@ -1329,10 +1333,9 @@ public final class SqlBinder implements Mutable {
             implicitGroupingSubqueries.setPos(subBase);
             for (int i = selectScalarNodes.size() - 1; i >= base; i--) {
                 selectScalarNodes.setQuick(i, null);
-                selectScalarParents.setQuick(i, null);
             }
             selectScalarNodes.setPos(base);
-            selectScalarParents.setPos(base);
+            selectScalarLogicalParents.setPos(base);
         }
     }
 
@@ -1398,7 +1401,7 @@ public final class SqlBinder implements Mutable {
                 if (!subquery.isCorrelated()) {
                     ctx.functionBinder.detachValueSubquery(subquery);
                     if (isSkipUncorrelatedLift
-                            || isNativeBooleanCursorOperand(selectScalarParents.getQuick(i), queryOutput, valueIndex)) {
+                            || isNativeBooleanCursorOperand(selectScalarLogicalParents.getQuick(i) != 0, queryOutput, valueIndex)) {
                         continue;
                     }
                 }
@@ -1432,10 +1435,9 @@ public final class SqlBinder implements Mutable {
         } finally {
             for (int i = selectScalarNodes.size() - 1; i >= base; i--) {
                 selectScalarNodes.setQuick(i, null);
-                selectScalarParents.setQuick(i, null);
             }
             selectScalarNodes.setPos(base);
-            selectScalarParents.setPos(base);
+            selectScalarLogicalParents.setPos(base);
         }
     }
 

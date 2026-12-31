@@ -452,6 +452,8 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
 
     @Override
     public void open(SqlExecutionContext executionContext) throws SqlException {
+        final AbstractPartitionFrameCursorFactory.Snapshot snapshot = frames.getSnapshot();
+        final boolean isFreshSnapshot = snapshot != null && !snapshot.isOpen();
         reader = frames.openReader(executionContext, columnIndexes);
         try {
             // a table that has gained a partition that only frames read plans again
@@ -533,7 +535,13 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
             }
             beginAnalysis(activeAnalysis, activeAnalysis != null && intervals != null ? MorselScan.countPrunedPartitions(reader, intervals) : 0);
         } catch (Throwable th) {
-            release(th);
+            try {
+                release(th);
+            } finally {
+                if (isFreshSnapshot && th instanceof QueryPendingException) {
+                    Misc.free(snapshot);
+                }
+            }
             throw th;
         }
         resetBounds();

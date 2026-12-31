@@ -183,24 +183,20 @@ public class CoveringIndexParallelGroupByReachabilityTest extends AbstractCairoT
                         // on LEGACY, covered frames flow through UnorderedPageFrameSequence (the
                         // path that had no freeze before F1); on BATCH, verify the covering Index Scan
                         // plan and still exercise the LEGACY factory-tree regression check.
-                        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+                        if (previousEngine == QueryEngine.BATCH) {
                             final StringSink plan = new StringSink();
                             TestUtils.printSql(compiler, sqlExecutionContext, "EXPLAIN " + coveredSql, plan);
                             TestUtils.assertContains(plan, "Group By");
                             TestUtils.assertContains(plan, "Index Scan");
                             TestUtils.assertContains(plan, "covering index: sym");
-                            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-                            try (RecordCursorFactory factory = compiler.compile(coveredSql, sqlExecutionContext).getRecordCursorFactory()) {
-                                assertInTree(factory, AsyncGroupByRecordCursorFactory.class);
-                                assertInTree(factory, CoveringIndexRecordCursorFactory.class);
-                            } finally {
-                                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-                            }
-                        } else {
-                            try (RecordCursorFactory factory = compiler.compile(coveredSql, sqlExecutionContext).getRecordCursorFactory()) {
-                                assertInTree(factory, AsyncGroupByRecordCursorFactory.class);
-                                assertInTree(factory, CoveringIndexRecordCursorFactory.class);
-                            }
+                        }
+                        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                        try (RecordCursorFactory factory = compiler.compile(coveredSql, sqlExecutionContext).getRecordCursorFactory()) {
+                            assertInTree(factory, AsyncGroupByRecordCursorFactory.class);
+                            assertInTree(factory, CoveringIndexRecordCursorFactory.class);
+                        } finally {
+                            sqlExecutionContext.setQueryEngine(previousEngine);
                         }
 
                         // 2) ... and executing it matches the non-indexed reference, proving the
@@ -359,30 +355,23 @@ public class CoveringIndexParallelGroupByReachabilityTest extends AbstractCairoT
                         final String coveredSql = "SELECT grp, sum(payload) FROM t2 WHERE sym = null GROUP BY grp ORDER BY grp";
                         final String refSql = "SELECT grp, sum(payload) FROM ref2 WHERE sym = null GROUP BY grp ORDER BY grp";
 
-                        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+                        if (previousEngine == QueryEngine.BATCH) {
                             final StringSink plan = new StringSink();
                             TestUtils.printSql(compiler, sqlExecutionContext, "EXPLAIN " + coveredSql, plan);
                             TestUtils.assertContains(plan, "Group By");
                             TestUtils.assertContains(plan, "Index Scan");
                             TestUtils.assertContains(plan, "covering index: sym");
-                            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-                            try (RecordCursorFactory factory = compiler.compile(coveredSql, sqlExecutionContext).getRecordCursorFactory()) {
-                                RecordCursorFactory covering = assertInTree(factory, CoveringIndexRecordCursorFactory.class);
-                                Assert.assertFalse(
-                                        "a NULL-capable key carries an index-scan backup, so the covering factory must expose no page frames",
-                                        covering.supportsPageFrameCursor()
-                                );
-                            } finally {
-                                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-                            }
-                        } else {
-                            try (RecordCursorFactory factory = compiler.compile(coveredSql, sqlExecutionContext).getRecordCursorFactory()) {
-                                RecordCursorFactory covering = assertInTree(factory, CoveringIndexRecordCursorFactory.class);
-                                Assert.assertFalse(
-                                        "a NULL-capable key carries an index-scan backup, so the covering factory must expose no page frames",
-                                        covering.supportsPageFrameCursor()
-                                );
-                            }
+                        }
+                        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                        try (RecordCursorFactory factory = compiler.compile(coveredSql, sqlExecutionContext).getRecordCursorFactory()) {
+                            RecordCursorFactory covering = assertInTree(factory, CoveringIndexRecordCursorFactory.class);
+                            Assert.assertFalse(
+                                    "a NULL-capable key carries an index-scan backup, so the covering factory must expose no page frames",
+                                    covering.supportsPageFrameCursor()
+                            );
+                        } finally {
+                            sqlExecutionContext.setQueryEngine(previousEngine);
                         }
                         TestUtils.assertSqlCursors(engine, sqlExecutionContext, refSql, coveredSql, LOG);
                     },

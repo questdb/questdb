@@ -5128,31 +5128,42 @@ public class ParallelGroupByFuzzTest extends AbstractCairoTest {
     }
 
     private static void assertCairoException(CairoEngine engine, SqlExecutionContext sqlExecutionContext) throws SqlException {
-        try {
-            try (
-                    RecordCursorFactory factory = engine.select("SELECT key, avg(value) FROM tab WHERE npe();", sqlExecutionContext);
-                    RecordCursor cursor = factory.getCursor(sqlExecutionContext)
-            ) {
+        try (RecordCursorFactory factory = engine.select("SELECT key, avg(value) FROM tab WHERE npe();", sqlExecutionContext)) {
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                 cursor.hasNext();
-            }
-            Assert.fail();
-        } catch (CairoException e) {
-            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
-                final CharSequence msg = e.getFlyweightMessage();
-                Assert.assertTrue(
-                        "expected async query/filter/reduce error, got: " + msg,
-                        Chars.contains(msg, "unexpected async query error")
-                                || Chars.contains(msg, "unexpected filter error")
-                                || Chars.contains(msg, "unexpected reduce error")
-                );
-            } else {
-                TestUtils.assertContains(e.getFlyweightMessage(), "unexpected reduce error");
-            }
-        } catch (NullPointerException e) {
-            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
-                throw e;
+                Assert.fail();
+            } catch (CairoException e) {
+                if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                    final CharSequence msg = e.getFlyweightMessage();
+                    Assert.assertTrue(
+                            "expected async query/filter/reduce error, got: " + msg,
+                            Chars.contains(msg, "unexpected async query error")
+                                    || Chars.contains(msg, "unexpected filter error")
+                                    || Chars.contains(msg, "unexpected reduce error")
+                    );
+                } else {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "unexpected reduce error");
+                }
+            } catch (NullPointerException e) {
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    throw e;
+                }
+                Assert.assertTrue("expected TestNPEFactory NPE, got: " + e, isExpectedTestNpe(e));
             }
         }
+    }
+
+    private static boolean isExpectedTestNpe(Throwable th) {
+        if (!(th instanceof NullPointerException)) {
+            return false;
+        }
+        for (StackTraceElement frame : th.getStackTrace()) {
+            if (frame.getClassName().endsWith("TestNPEFactory$NPEFunction")
+                    && "getBool".equals(frame.getMethodName())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -5436,25 +5447,23 @@ public class ParallelGroupByFuzzTest extends AbstractCairoTest {
                             execute(compiler, "alter table tab convert partition to parquet where ts >= 0", sqlExecutionContext);
                         }
 
-                        try {
-                            try (final RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
-                                try (final RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                                    //noinspection StatementWithEmptyBody
-                                    while (cursor.hasNext()) {
-                                    } // drain cursor until exception
-                                    Assert.fail();
+                        try (final RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
+                            try (final RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                //noinspection StatementWithEmptyBody
+                                while (cursor.hasNext()) {
+                                } // drain cursor until exception
+                                Assert.fail();
+                            } catch (Throwable th) {
+                                if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                                    final boolean isExpected = isExpectedTestNpe(th)
+                                            || (th instanceof CairoException && th.getMessage() != null
+                                            && (th.getMessage().contains("unexpected async query error")
+                                            || th.getMessage().contains("unexpected filter error")
+                                            || th.getMessage().contains("unexpected reduce error")));
+                                    Assert.assertTrue("expected TestNPEFactory NPE or async query/filter/reduce error, got: " + th, isExpected);
+                                } else {
+                                    TestUtils.assertContains(th.getMessage(), "unexpected reduce error");
                                 }
-                            }
-                        } catch (Throwable th) {
-                            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
-                                final boolean isExpected = th instanceof NullPointerException
-                                        || (th instanceof CairoException && th.getMessage() != null
-                                        && (th.getMessage().contains("unexpected async query error")
-                                        || th.getMessage().contains("unexpected filter error")
-                                        || th.getMessage().contains("unexpected reduce error")));
-                                Assert.assertTrue("expected NullPointerException or async query/filter/reduce error, got: " + th, isExpected);
-                            } else {
-                                TestUtils.assertContains(th.getMessage(), "unexpected reduce error");
                             }
                         }
                     }

@@ -385,7 +385,7 @@ public final class BatchExecution implements QuietCloseable {
         try {
             memory.begin(executionContext.getMemoryTracker());
             context.setExecutionMemory(memory);
-            if (walTargets != null) {
+            if (walTargets != null && !context.isCursorRewind()) {
                 for (int i = 0; i < walTargets.size(); i++) {
                     walTargets.getQuick(i).reset();
                 }
@@ -746,7 +746,10 @@ public final class BatchExecution implements QuietCloseable {
         public void toTop() {
             checkOpen();
             try {
-                CairoException.rethrowCleanupFailure(release(false, false));
+                final Throwable cleanup = release(false, false);
+                if (cleanup != null) {
+                    CairoException.rethrowCleanupFailure(releaseSnapshots(cleanup));
+                }
                 final PlanAnalysis metrics = context.getMetrics();
                 if (metrics != null && !metrics.isFullAnalysis()) {
                     metrics.resetMetrics();

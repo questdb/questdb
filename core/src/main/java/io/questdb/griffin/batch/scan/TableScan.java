@@ -232,13 +232,15 @@ public final class TableScan extends AbstractTableScan {
         assert !isUpdate || !isBackward;
         this.liveView = liveView;
         this.partitionFrames = partitionFrames;
-        if (partitionFrames instanceof AbstractPartitionFrameCursorFactory factory && !factory.getTableToken().isLiveView()) {
-            factory.setSnapshotColumns(columnIndexes, index == null && !isUpdate && !isPrivateReaderRequired);
+        if (partitionFrames instanceof AbstractPartitionFrameCursorFactory factory) {
             if (!isUpdate) {
                 factory.requireSnapshot();
             }
-            if (isDeferBaseColumns) {
-                factory.setDeferBaseColumns(true);
+            if (!factory.getTableToken().isLiveView()) {
+                factory.setSnapshotColumns(columnIndexes, index == null && !isUpdate && !isPrivateReaderRequired);
+                if (isDeferBaseColumns) {
+                    factory.setDeferBaseColumns(true);
+                }
             }
         }
         this.columnSizeShifts = columnSizeShifts;
@@ -575,27 +577,42 @@ public final class TableScan extends AbstractTableScan {
             }
             pageFrameCursor.setDynamicPushdownConditions(null, null);
             pageFrameCursor.setDynamicPageFilters(null, null, null, null);
-            final TablePageFrameCursor tableCursor = openTableCursor(executionContext);
+            final AbstractPartitionFrameCursorFactory.Snapshot snapshot =
+                    partitionFrames instanceof AbstractPartitionFrameCursorFactory factory ? factory.getSnapshot() : null;
+            final boolean isFreshSnapshot = snapshot != null && !snapshot.isOpen();
+            final TablePageFrameCursor tableCursor;
+            try {
+                tableCursor = openTableCursor(executionContext);
+            } catch (QueryPendingException e) {
+                // runtime intervals wait for WAL: keep their pending wait alive, but release any
+                // freshly opened pre-wait snapshot so the retry reads post-wait data
+                if (isFreshSnapshot) {
+                    Misc.free(snapshot);
+                }
+                throw e;
+            }
             openCursor = liveView != null ? routeLiveView(tableCursor, executionContext) : tableCursor;
             if (index != null) {
                 if (hasRuntimeFilters() && !index.isLatest() && !isOpenWaiting && !isSamplingIndex) {
                     isIndexOpen = false;
-                } else if (isCountOnly && !index.isLatest() && !isSamplingIndex) {
-                    try {
-                        index.openKeysOnly(tableCursor, executionContext);
-                        isIndexOpen = true;
-                    } catch (QueryPendingException e) {
-                        // the open of the key sub-query waits: the scan opens again once the wait ends
-                        releaseScan();
-                        throw e;
-                    }
                 } else {
                     try {
-                        index.open(tableCursor, executionContext);
+                        if (isCountOnly && !index.isLatest() && !isSamplingIndex) {
+                            index.openKeysOnly(tableCursor, executionContext);
+                        } else {
+                            index.open(tableCursor, executionContext);
+                        }
                         isIndexOpen = true;
                     } catch (QueryPendingException e) {
-                        // the open of the key sub-query waits: the scan opens again once the wait ends
-                        releaseScan();
+                        // the open of the key sub-query waits: release the scan and any freshly
+                        // opened pre-wait snapshot so the retry reads post-wait data
+                        try {
+                            releaseScan();
+                        } finally {
+                            if (isFreshSnapshot) {
+                                Misc.free(snapshot);
+                            }
+                        }
                         throw e;
                     }
                 }
