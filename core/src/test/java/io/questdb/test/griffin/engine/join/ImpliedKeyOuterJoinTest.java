@@ -7725,12 +7725,15 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 final String nativeBindSql = "SELECT a.v, b.id FROM lk_a a RIGHT JOIN lk_b b ON a.v > b.u + $1"
                         + " JOIN lk_c c ON a.k = c.k AND b.k = c.k AND b.tag = c.tag ORDER BY b.id";
                 bindVariableService.clear();
-                bindVariableService.setInt(0, -95);
-                assertQuery(nativeBindSql).noLeakCheck().returns("v\tid\n");
-                bindVariableService.setInt(0, Numbers.INT_NULL);
-                assertQuery(nativeBindSql).noLeakCheck().returns("v\tid\nnull\t1\nnull\t2\nnull\t3\nnull\t4\nnull\t5\n");
                 bindVariableService.setInt(0, 0);
-                assertQuery(nativeBindSql).noLeakCheck().returns("v\tid\nnull\t5\n");
+                try (RecordCursorFactory factory = compile(nativeBindSql, false)) {
+                    bindVariableService.setInt(0, -95);
+                    assertFactory(factory).withContext(sqlExecutionContext).returns("v\tid\n");
+                    bindVariableService.setInt(0, Numbers.INT_NULL);
+                    assertFactory(factory).withContext(sqlExecutionContext).returns("v\tid\nnull\t1\nnull\t2\nnull\t3\nnull\t4\nnull\t5\n");
+                    bindVariableService.setInt(0, 0);
+                    assertFactory(factory).withContext(sqlExecutionContext).returns("v\tid\nnull\t5\n");
+                }
                 bindVariableService.clear();
 
                 execute("CREATE TABLE lk_b_small AS (SELECT * FROM lk_b WHERE id <= 200)");

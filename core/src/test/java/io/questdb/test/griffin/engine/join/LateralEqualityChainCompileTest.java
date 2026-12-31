@@ -150,8 +150,9 @@ public class LateralEqualityChainCompileTest extends AbstractCairoTest {
                             3\t12\t1
                             """);
 
-            // Mixed INT = DOUBLE outer equality, multi-table DOUBLE lateral join, and nested
-            // DOUBLE lateral alias: both legacy and batch must agree on rows and avoid extra outer scans.
+            // Mixed INT = DOUBLE outer equality, multi-table DOUBLE lateral joins, and nested
+            // DOUBLE lateral alias: both legacy and batch must agree on rows and avoid extra outer
+            // scans whenever all DOUBLE equalities are in WHERE/post-join filters.
             assertQuery("""
                     SELECT o.id, l.tid
                     FROM o
@@ -180,6 +181,7 @@ public class LateralEqualityChainCompileTest extends AbstractCairoTest {
                     ) l
                     ORDER BY 1, 2, 3
                     """;
+            // CorrelationKeyProjection rewrites WHERE/post-join filters, not LEFT JOIN ON residuals, so batch keeps a domain scan here.
             if (!isBatchEngine()) {
                 assertOuterTableScanCount(multiTableDoubleSql, "o", 1);
             }

@@ -7985,6 +7985,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .withBatchPlanContaining("Hash Join")
+                    .withBatchPlanNotContaining("Group By")
                     .withPlanContaining("keys: [a]")
                     .returns("""
                             id\tx\ty\ta
@@ -8045,7 +8046,8 @@ public class LateralJoinTest extends AbstractCairoTest {
 
             // Single lifted projection (L = 1 <= E + C) must not silently shift ordinal 3 from t.a onto t.b. The hash
             // table of LEGACY returns the rows of a key in the reverse of the order it took them in, so its first() reads
-            // the last row of the body; the batch engine joins them in the order of the body
+            // the last row of the body; the batch engine drops the unordered inner sort on the keyed hash join slave
+            // and emits rows in scan order.
             for (String key : new String[]{"t.a", "3"}) {
                 final String first = """
                         SELECT o.id, first(lat.a) fa
@@ -8146,6 +8148,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .withBatchPlanContaining("Hash Join")
+                    .withBatchPlanNotContaining("Group By")
                     .withPlanContaining("keys: [y desc]")
                     .returns("""
                             id\tx\ty
@@ -8170,6 +8173,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .withBatchPlanContaining("Hash Join")
+                    .withBatchPlanNotContaining("Group By")
                     .withPlanContaining("keys: [y desc]")
                     .returns("""
                             id\tx\ty
@@ -8218,6 +8222,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .withBatchPlanContaining("Hash Join")
+                    .withBatchPlanNotContaining("Group By")
                     .withPlanContaining("keys: [3 desc]")
                     .returns("""
                             id\tx\ty
