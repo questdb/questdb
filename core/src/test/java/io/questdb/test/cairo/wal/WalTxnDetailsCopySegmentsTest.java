@@ -41,7 +41,7 @@ import org.junit.Test;
 public class WalTxnDetailsCopySegmentsTest extends AbstractCairoTest {
 
     @Test
-    public void testLastSegmentUsageSetForZeroRowNonReplaceRangeCommit() throws Exception {
+    public void testLastSegmentUsageSetForZeroRowCommit() throws Exception {
         assertMemoryLeak(() -> {
             TableToken tableToken = createWalTable();
             final long replaceLo = io.questdb.std.datetime.microtime.MicrosFormatUtils.parseTimestamp("2024-05-02T00:00:00.000000Z");
@@ -62,9 +62,9 @@ public class WalTxnDetailsCopySegmentsTest extends AbstractCairoTest {
                 }
                 final WalTxnDetails walTxnDetails = writer.getWalTnxDetails();
                 Assert.assertFalse("earlier 0-row commit in wal1/0 is not last segment usage", walTxnDetails.isLastSegmentUsage(1));
-                Assert.assertTrue("last 0-row non-REPLACE_RANGE commit in wal1/0 must mark last segment usage", walTxnDetails.isLastSegmentUsage(2));
-                Assert.assertTrue("last row-bearing commit in wal2/0 must mark last segment usage despite trailing 0-row REPLACE_RANGE", walTxnDetails.isLastSegmentUsage(3));
-                Assert.assertFalse("0-row REPLACE_RANGE commit must not steal last segment usage", walTxnDetails.isLastSegmentUsage(4));
+                Assert.assertTrue("last 0-row commit in wal1/0 must mark last segment usage", walTxnDetails.isLastSegmentUsage(2));
+                Assert.assertFalse("row-bearing commit before the 0-row REPLACE_RANGE in wal2/0 is not last segment usage", walTxnDetails.isLastSegmentUsage(3));
+                Assert.assertTrue("0-row REPLACE_RANGE commit must mark last segment usage, as the writer closes the segment's files on it", walTxnDetails.isLastSegmentUsage(4));
             }
         });
     }
