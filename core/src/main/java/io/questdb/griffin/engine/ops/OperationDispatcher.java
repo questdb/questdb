@@ -118,6 +118,9 @@ public abstract class OperationDispatcher<T extends AbstractOperation> {
                 && engine.isWalApplySuspended(tableToken));
         try {
             operation.validate();
+            if (forceWalBypass && tableToken.isWal() && engine.isDeltaTable(tableToken)) {
+                throw CairoException.nonCritical().put("force WAL bypass is not supported for Delta tables");
+            }
             try (TableWriterAPI writer = !forceWalBypass ? engine.getTableWriterAPI(tableToken, lockReason) : engine.getWriter(tableToken, FORCE_OPERATION_APPLY_REASON)) {
                 // Both-trees pre-externalization fire-point: fire the role-switch mint observer here, before
                 // applyFenced acquires the role-switch read lock. The post-fence preApplyObserver below
