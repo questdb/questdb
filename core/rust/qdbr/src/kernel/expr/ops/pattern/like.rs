@@ -785,7 +785,12 @@ impl PreparedKernel for MultiContainsMatch {
         impl TextPred<u8> for NeedlesPred<'_> {
             #[inline(always)]
             fn test<S: Isa>(self, simd: S, text: &[u8], _: bool) -> bool {
-                self.0.iter().any(|n| n.find_with(simd, text, 0).is_some())
+                for n in self.0 {
+                    if n.find_with(simd, text, 0).is_some() {
+                        return true;
+                    }
+                }
+                false
             }
         }
         let head = PatternHead::new(self.min_len, usize::MAX, 0, false, 0, 0);
@@ -1719,9 +1724,14 @@ impl PageTextMatcher {
                 }
                 self.matches_segments(simd, segments, *is_by_units, row_bytes, page_is_ascii)
             }
-            PageTextKind::MultiContains { needles, .. } => needles
-                .iter()
-                .any(|n| n.find_with(simd, row_bytes, 0).is_some()),
+            PageTextKind::MultiContains { needles, .. } => {
+                for n in needles.as_slice() {
+                    if n.find_with(simd, row_bytes, 0).is_some() {
+                        return true;
+                    }
+                }
+                false
+            }
         }
     }
 
@@ -1739,9 +1749,14 @@ impl PageTextMatcher {
             PageTextKind::Segments { segments, is_by_units, .. } => {
                 self.matches_segments(simd, segments, *is_by_units, row_bytes, page_is_ascii)
             }
-            PageTextKind::MultiContains { needles, .. } => needles
-                .iter()
-                .any(|n| n.find_with(simd, row_bytes, 0).is_some()),
+            PageTextKind::MultiContains { needles, .. } => {
+                for n in needles.as_slice() {
+                    if n.find_with(simd, row_bytes, 0).is_some() {
+                        return true;
+                    }
+                }
+                false
+            }
         }
     }
 

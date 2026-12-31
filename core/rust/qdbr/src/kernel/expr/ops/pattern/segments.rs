@@ -166,6 +166,14 @@ pub enum Shape {
     General,
 }
 
+/// Location of a preselected mandatory literal inside [`Segments`].
+#[derive(Copy, Clone)]
+enum LiteralLoc {
+    First(usize),
+    Middle(usize, usize),
+    Last(usize),
+}
+
 /// A compiled pattern.
 pub struct Segments<E: Encoding> {
     shape: Shape,
@@ -178,6 +186,8 @@ pub struct Segments<E: Encoding> {
     min_len: usize,
     /// The literal of a shape that has one.
     nothing: Needle<E>,
+    /// Precomputed location of the highest-scoring mandatory non-empty literal.
+    best_literal: Option<LiteralLoc>,
 }
 
 impl<E: SearchEncoding> Segment<E> {
@@ -365,11 +375,7 @@ impl<E: SearchEncoding> Segments<E> {
                 if is_dup {
                     continue;
                 }
-                let score = (
-                    needle.len().min(4),
-                    u8::MAX - needle.rarest_frequency(),
-                    needle.len(),
-                );
+                let score = Self::literal_score(needle);
                 let mut insert_at = count;
                 while insert_at > 0 && score > scores[insert_at - 1] {
                     insert_at -= 1;
@@ -391,14 +397,77 @@ impl<E: SearchEncoding> Segments<E> {
         (out, count)
     }
 
+    #[inline]
+    fn literal_score(needle: &Needle<E>) -> (usize, u8, usize) {
+        (
+            needle.len().min(4),
+            u8::MAX - needle.rarest_frequency(),
+            needle.len(),
+        )
+    }
+
+    fn find_best_literal(&self) -> Option<LiteralLoc> {
+        match self.shape {
+            Shape::Never | Shape::Always => return None,
+            Shape::Contains => {
+                let (segment, is_middle) = match self.middle.first() {
+                    Some(seg) => (seg, true),
+                    None => (&self.first, false),
+                };
+                return match segment.pieces.first() {
+                    Some(Piece::Literal { needle, .. }) if !needle.is_empty() => {
+                        Some(if is_middle {
+                            LiteralLoc::Middle(0, 0)
+                        } else {
+                            LiteralLoc::First(0)
+                        })
+                    }
+                    _ => None,
+                };
+            }
+            _ => {}
+        }
+        let mut best: Option<(LiteralLoc, (usize, u8, usize))> = None;
+        let mut consider = |loc: LiteralLoc, piece: &Piece<E>| {
+            let Piece::Literal { needle, .. } = piece else {
+                return;
+            };
+            if needle.is_empty() {
+                return;
+            }
+            let score = Self::literal_score(needle);
+            if best.is_none_or(|(_, best_score)| score > best_score) {
+                best = Some((loc, score));
+            }
+        };
+        for (p, piece) in self.first.pieces.iter().enumerate() {
+            consider(LiteralLoc::First(p), piece);
+        }
+        for (m, segment) in self.middle.iter().enumerate() {
+            for (p, piece) in segment.pieces.iter().enumerate() {
+                consider(LiteralLoc::Middle(m, p), piece);
+            }
+        }
+        if let Some(last) = &self.last {
+            for (p, piece) in last.pieces.iter().enumerate() {
+                consider(LiteralLoc::Last(p), piece);
+            }
+        }
+        best.map(|(loc, _)| loc)
+    }
+
     /// The highest-scoring non-empty literal that every matching text must contain, or `None`
     /// when the pattern has no mandatory non-empty literal.
+    #[inline(always)]
     pub fn best_required_literal(&self) -> Option<&Needle<E>> {
-        let (lits, count) = self.required_literals();
-        if count > 0 {
-            lits[0]
-        } else {
-            None
+        let piece = match self.best_literal? {
+            LiteralLoc::First(p) => self.first.pieces.get(p),
+            LiteralLoc::Middle(m, p) => self.middle.get(m).and_then(|s| s.pieces.get(p)),
+            LiteralLoc::Last(p) => self.last.as_ref().and_then(|s| s.pieces.get(p)),
+        };
+        match piece {
+            Some(Piece::Literal { needle, .. }) => Some(needle),
+            _ => None,
         }
     }
 
@@ -585,9 +654,11 @@ impl<E: SearchEncoding> Builder<E> {
             last,
             min_len: self.min_len,
             nothing: Needle::new::<false>(&[], &self.allocator)?,
+            best_literal: None,
         };
         if !self.is_never {
             segments.shape = segments.find_shape();
+            segments.best_literal = segments.find_best_literal();
         }
         Ok(segments)
     }
@@ -763,7 +834,42 @@ mod tests {
         }
         let mut builder = Builder::<Utf8>::new(false, &tas.allocator());
         builder.never();
-        assert_eq!(builder.finish().unwrap().shape(), Shape::Never);
+        let never_segments = builder.finish().unwrap();
+        assert_eq!(never_segments.shape(), Shape::Never);
+        assert!(never_segments.best_required_literal().is_none());
+    }
+
+    #[test]
+    fn best_required_literal_matches_required_literals_first() {
+        let tas = TestAllocatorState::new();
+        for pattern in [
+            "",
+            "abc",
+            "%",
+            "%%%",
+            "abc%",
+            "%abc",
+            "%abc%",
+            "a%b",
+            "%a%b%",
+            "%aa%zzzz%bb%",
+            "%ee%qq%",
+            "%qq%ee%",
+            "%abcd%abcd%wxyz%",
+            "pre_mid%suf",
+            "_%_",
+            "#%",
+        ] {
+            let segments = compile::<Utf8>(pattern, utf8, &tas);
+            let (lits, count) = segments.required_literals();
+            let expected = if count > 0 {
+                lits[0].map(Needle::units)
+            } else {
+                None
+            };
+            let actual = segments.best_required_literal().map(Needle::units);
+            assert_eq!(actual, expected, "{pattern}");
+        }
     }
 
     #[test]

@@ -41,6 +41,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Vect;
 import org.jetbrains.annotations.Nullable;
@@ -63,6 +64,7 @@ final class BatchIndexFetch implements BatchOperator {
     private final TableScan scan;
     // the rows of the input that the fetch has
     private int inputRow;
+    private boolean isRevisiting;
     private int pendingPos;
     private SymbolTableSource symbols;
 
@@ -80,13 +82,22 @@ final class BatchIndexFetch implements BatchOperator {
     public void beginOpen(SymbolTableSource input, long inputSize, BatchOpen open) throws SqlException {
         symbols = input;
         inputRow = pendingPos = 0;
+        isRevisiting = false;
         pendingIds.clear();
         if (rows.isIndexRowsDeferred()) {
             final SqlExecutionContext context = open.getExecutionContext();
             rows.open(context);
-            pendingIds.setMemoryTracker(context.getMemoryTracker());
+            final MemoryTracker tracker = context.getMemoryTracker();
+            final long configuredCache = context.getCairoEngine().getConfiguration().getSqlParquetCacheMemorySize();
+            final long available = tracker != null ? tracker.getBudget().availableAheadBytes() : Long.MAX_VALUE;
+            final long maxCachedBytes = Math.min(configuredCache, available == Long.MAX_VALUE ? Long.MAX_VALUE : Math.max(available, 0L) / 2);
+            if (maxCachedBytes > 0) {
+                rows.revisit(maxCachedBytes);
+                isRevisiting = true;
+            }
+            pendingIds.setMemoryTracker(tracker);
             pendingIds.reopen();
-            emission.open(context.getMemoryTracker(), BatchCopier.forExecution(scan.getMetadata()).fixedRowBytes(), fetch, PlanAnalysis.metricsOf(context));
+            emission.open(tracker, BatchCopier.forExecution(scan.getMetadata()).fixedRowBytes(), fetch, PlanAnalysis.metricsOf(context));
         }
     }
 
@@ -103,7 +114,7 @@ final class BatchIndexFetch implements BatchOperator {
             return Progress.NEED_INPUT;
         }
         final int buffered = (int) (pendingIds.size() - pendingPos);
-        if (!rows.isIndexRowsDeferred() || rows.isNativeFrame(input.getRowId(0) + RetainedRows.LOCATOR_OFFSET)) {
+        if (!rows.isIndexRowsDeferred() || !rows.isAllIndexRowsDeferred() && rows.isNativeFrame(input.getRowId(0) + RetainedRows.LOCATOR_OFFSET)) {
             if (buffered > 0) {
                 publish(output);
                 return Progress.HAVE_MORE_OUTPUT;
@@ -172,6 +183,7 @@ final class BatchIndexFetch implements BatchOperator {
     @Override
     public @Nullable Throwable release(@Nullable Throwable failure) {
         symbols = null;
+        isRevisiting = false;
         pendingPos = 0;
         pendingView.ofAbsent();
         failure = Misc.freeBestEffort(failure, pendingIds);
@@ -217,11 +229,19 @@ final class BatchIndexFetch implements BatchOperator {
                     cleanup = th;
                     Misc.foldCleanupFailure(e, th);
                 }
-                if (cleanup != null || !e.isOutOfMemory() || count <= 1) {
-                    throw e;
+                if (cleanup == null && e.isOutOfMemory()) {
+                    if (isRevisiting) {
+                        isRevisiting = false;
+                        rows.revisit(0);
+                        continue;
+                    }
+                    if (count > 1) {
+                        count = count >>> 1;
+                        emission.capRows(count);
+                        continue;
+                    }
                 }
-                count = count >>> 1;
-                emission.capRows(count);
+                throw e;
             }
         }
         for (int i = 0, n = getColumnCount(); i < n; i++) {

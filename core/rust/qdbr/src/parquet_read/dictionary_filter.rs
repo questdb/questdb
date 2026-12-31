@@ -429,21 +429,31 @@ impl PageTextPred {
         row_bytes: &[u8],
         page_is_ascii: bool,
     ) -> bool {
-        self.primary
+        if !self
+            .primary
             .matches_after_hit(simd, row_bytes, page_is_ascii)
-            && self
-                .extra
-                .iter()
-                .all(|m| m.matches_row(simd, row_bytes, page_is_ascii))
+        {
+            return false;
+        }
+        for m in self.extra.as_slice() {
+            if !m.matches_row(simd, row_bytes, page_is_ascii) {
+                return false;
+            }
+        }
+        true
     }
 
     #[inline(always)]
     fn matches_full_row<S: Simd>(&self, simd: S, row_bytes: &[u8], page_is_ascii: bool) -> bool {
-        self.primary.matches_row(simd, row_bytes, page_is_ascii)
-            && self
-                .extra
-                .iter()
-                .all(|m| m.matches_row(simd, row_bytes, page_is_ascii))
+        if !self.primary.matches_row(simd, row_bytes, page_is_ascii) {
+            return false;
+        }
+        for m in self.extra.as_slice() {
+            if !m.matches_row(simd, row_bytes, page_is_ascii) {
+                return false;
+            }
+        }
+        true
     }
 }
 

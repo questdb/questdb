@@ -603,6 +603,14 @@ public final class IndexScan implements QuietCloseable {
         return isUsingHeapLatest ? heapKeyCount : keys.size();
     }
 
+    DirectIntList getKeys() {
+        return keys;
+    }
+
+    IndexReader indexReaderForFrame(PageFrame frame) {
+        return indexReader(frame);
+    }
+
     /**
      * Whether a frame newer than the one of {@code serial} found the key at {@code position} of a latest read.
      */

@@ -107,8 +107,10 @@ public final class MorselSource extends MorselReaderBase {
     boolean isDecoded;
     RowSelection selection;
     MemoryTracker tracker;
+    private static final int COAL_DEFERRED_INDEX_ROWS = 2;
     private static final int COAL_DEFERRED_PARTITIONS = 1;
     private static final int COAL_NONE = 0;
+    private int deferredIndexPos;
     private boolean isCoalBackward;
     private @Nullable IntList coalColumnIndexes;
     private @Nullable IntList coalColumnSizeShifts;
@@ -281,11 +283,15 @@ public final class MorselSource extends MorselReaderBase {
         range.finishNativeLate();
         final boolean isWindowed = windows.end();
         CairoException.rethrowCleanupFailure(releaseCandidates(windows.releasePayload(null)));
-        if (isStoragesOpen && (isDecoded || selection != range)) {
+        final boolean isDeferredIndex = coalMode == COAL_DEFERRED_INDEX_ROWS;
+        if (isStoragesOpen && (isDecoded || selection != range || isDeferredIndex)) {
             storages.finish(
-                    isWindowed || selection instanceof StreamedRowsSelection || selection instanceof CoveredSelection,
+                    isWindowed || isDeferredIndex || selection instanceof StreamedRowsSelection || selection instanceof CoveredSelection,
                     windows.getProgress()
             );
+        }
+        if (isDeferredIndex) {
+            clearCoalesced();
         }
     }
 
@@ -309,7 +315,7 @@ public final class MorselSource extends MorselReaderBase {
 
     @Override
     public boolean isHeld() {
-        return selection.isHeld();
+        return coalMode == COAL_DEFERRED_INDEX_ROWS || selection.isHeld();
     }
 
     @Override
@@ -354,6 +360,27 @@ public final class MorselSource extends MorselReaderBase {
                 return null;
             }
             isSingleFrameRead = true;
+            return batch;
+        }
+        if (coalMode == COAL_DEFERRED_INDEX_ROWS) {
+            final FrameStorages.FrameStorage storage = storages.storage();
+            final DirectLongList rowIds = storage.deferredRowIds;
+            assert rowIds != null;
+            final int total = (int) rowIds.size();
+            final int remaining = total - deferredIndexPos;
+            if (remaining <= 0) {
+                return null;
+            }
+            final int count = Math.min(remaining, batchRowCount);
+            for (int i = 0, n = batch.getColumnCount(); i < n; i++) {
+                batch.getColumn(i).ofAbsent();
+            }
+            final ColumnView ids = batch.setRowIds(0, -1);
+            ids.of(ColumnView.LAYOUT_FIXED, rowIds.getAddress(), (long) total * Long.BYTES, 0, 0, null);
+            ids.setDataOwner(storage);
+            ids.mapIdentity(deferredIndexPos);
+            batch.setRowCount(count);
+            deferredIndexPos += count;
             return batch;
         }
         BatchView view = selection.next();
@@ -463,6 +490,10 @@ public final class MorselSource extends MorselReaderBase {
     @Override
     public void openMorsel(int ordinal) {
         if (!isSingleFrame) {
+            if (coalMode == COAL_DEFERRED_INDEX_ROWS) {
+                deferredIndexPos = 0;
+                return;
+            }
             if (coalMode == COAL_DEFERRED_PARTITIONS) {
                 coalIndex = 0;
                 coalSubLo = coalSubHi = 0;
@@ -484,7 +515,7 @@ public final class MorselSource extends MorselReaderBase {
      */
     @Override
     public long pendingDictionaryPageBytes() {
-        return selection.pendingDictionaryPageBytes();
+        return coalMode == COAL_DEFERRED_INDEX_ROWS ? 0 : selection.pendingDictionaryPageBytes();
     }
 
     @Override
@@ -498,7 +529,7 @@ public final class MorselSource extends MorselReaderBase {
      */
     @Override
     public int pendingWindowRows() {
-        return selection.pendingWindowRows();
+        return coalMode == COAL_DEFERRED_INDEX_ROWS ? 0 : selection.pendingWindowRows();
     }
 
     /**
@@ -744,6 +775,46 @@ public final class MorselSource extends MorselReaderBase {
         morselFrame.of(frame, serial, skipNativeAddresses);
         morselFrame.setPrefetchCoordinator(prefetchCoordinator);
         claimed(serial, isDecoded, rowLo, rowHi, frameScanOffset);
+    }
+
+    DirectLongList beginDeferredIndexRows() {
+        assert addressCache == null;
+        clearCoalesced();
+        ensureStoragesOpen();
+        storages.ensureWritable();
+        final DirectLongList rowIds = storages.storage().deferredRowIds();
+        rowIds.clear();
+        coalMode = COAL_DEFERRED_INDEX_ROWS;
+        deferredIndexPos = 0;
+        return rowIds;
+    }
+
+    void abortDeferredIndexRows() {
+        assert coalMode == COAL_DEFERRED_INDEX_ROWS;
+        if (isStoragesOpen && storages.storage() != null && storages.storage().deferredRowIds != null) {
+            storages.storage().deferredRowIds.clear();
+        }
+        clearCoalesced();
+    }
+
+    void finishDeferredIndexRows() {
+        assert coalMode == COAL_DEFERRED_INDEX_ROWS;
+        final DirectLongList rowIds = storages.storage().deferredRowIds;
+        assert rowIds != null;
+        final int count = (int) rowIds.size();
+        assert count > 0;
+        isMorsel = true;
+        isDecoded = false;
+        frameScanOffset = -1;
+        claimedSerial = 0;
+        claimedRowLo = 0;
+        claimedRowHi = count;
+        coalTotalRows = count;
+        deferredIndexPos = 0;
+        selection = range;
+        range.claim();
+        windows.claim();
+        morselFrame.forget();
     }
 
     /**
@@ -1381,6 +1452,7 @@ public final class MorselSource extends MorselReaderBase {
     private void clearCoalesced() {
         if (coalMode != COAL_NONE) {
             coalMode = COAL_NONE;
+            deferredIndexPos = 0;
             coalCount = 0;
             coalIndex = 0;
             coalTotalRows = 0;

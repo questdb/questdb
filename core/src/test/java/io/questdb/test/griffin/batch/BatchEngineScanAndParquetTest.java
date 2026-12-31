@@ -3069,18 +3069,24 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try {
                 try (
-                        RecordCursorFactory factory = select("SELECT x FROM t WHERE x % 3 = 0");
-                        RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+                        RecordCursorFactory factory = select("SELECT x FROM t WHERE x % 3 = 0")
                 ) {
-                    for (int i = 1; i <= 5; i++) {
-                        Assert.assertTrue(cursor.hasNext());
-                        Assert.assertEquals(3L * i, cursor.getRecord().getLong(0));
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        for (int i = 1; i <= 5; i++) {
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertEquals(3L * i, cursor.getRecord().getLong(0));
+                        }
+                        cursor.toTop();
+                        Assert.assertEquals(3_333, assertMultiplesOfThree(cursor));
+                        execute("INSERT INTO t SELECT x + 10_000, timestamp_sequence('2024-01-08', 60_000_000) FROM long_sequence(9)");
+                        // toTop() rewinds within the cursor's pinned transaction snapshot.
+                        cursor.toTop();
+                        Assert.assertEquals(3_333, assertMultiplesOfThree(cursor));
                     }
-                    cursor.toTop();
-                    Assert.assertEquals(3_333, assertMultiplesOfThree(cursor));
-                    execute("INSERT INTO t SELECT x + 10_000, timestamp_sequence('2024-01-08', 60_000_000) FROM long_sequence(9)");
-                    cursor.toTop();
-                    Assert.assertEquals(3_336, assertMultiplesOfThree(cursor));
+                    // A fresh cursor observes the commit that happened after the previous snapshot was pinned.
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertEquals(3_336, assertMultiplesOfThree(cursor));
+                    }
                 }
                 try (
                         RecordCursorFactory factory = select("SELECT rnd_int() r FROM long_sequence(2_100, 7, 11)");
@@ -3109,14 +3115,19 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                     }
                 }
                 try (
-                        RecordCursorFactory factory = select("SELECT x FROM t");
-                        RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+                        RecordCursorFactory factory = select("SELECT x FROM t")
                 ) {
-                    Assert.assertTrue(cursor.hasNext());
-                    execute("ALTER TABLE t ADD COLUMN y INT");
-                    try {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertTrue(cursor.hasNext());
+                        execute("ALTER TABLE t ADD COLUMN y INT");
+                        // Pinned snapshot stays readable across toTop() even after a schema change.
                         cursor.toTop();
-                        Assert.fail("expected the schema change to fail the second execution");
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals(1L, cursor.getRecord().getLong(0));
+                    }
+                    // Opening a fresh cursor on the cached factory rejects the stale schema.
+                    try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
+                        Assert.fail("expected the schema change to fail a fresh cursor");
                     } catch (TableReferenceOutOfDateException ignored) {
                     }
                 }

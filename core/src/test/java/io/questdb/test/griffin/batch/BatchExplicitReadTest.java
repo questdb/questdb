@@ -5462,11 +5462,11 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
     @Test
     public void testPartitionConvertedToParquetBetweenExecutions() throws Exception {
         // a plan that reads a table explicitly, its own, that of its sub-query or that of a join, goes on after a partition
-        // of that table turned to Parquet: toTop of a cursor that read rows, the next opens, and the poll that resumes an
-        // open whose wait deferred the scan's open past the change. The scan of a filter that the plan would push down to
-        // Parquet row groups fails each of these cleanly instead, with the signal that makes the caller compile it again;
-        // one that opened before the change reads its snapshot. Nothing leaks, and the plan compiled again reads the
-        // converted partition explicitly
+        // of that table turned to Parquet: toTop of a cursor that read rows (which rewinds its pinned snapshot), the next
+        // opens, and the poll that resumes an open whose wait deferred the scan's open past the change. The scan of a filter
+        // that the plan would push down to Parquet row groups still reads its pinned snapshot on toTop (since it opened
+        // before the change), while the next cursor open fails cleanly with the signal that makes the caller compile it
+        // again. Nothing leaks, and the plan compiled again reads the converted partition explicitly
         record Case(String sql, String table, boolean isPushedDown, int scans, String expected) {
         }
         final String joinRows = """
@@ -5497,14 +5497,9 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                             Assert.assertTrue(cursor.hasNext());
                             execute(convert);
                             drainWalQueue();
-                            if (c.isPushedDown()) {
-                                TestUtils.assertEquals(stale, Assert.assertThrows(TableReferenceOutOfDateException.class, cursor::toTop).getFlyweightMessage());
-                                TestUtils.assertEquals(stale, Assert.assertThrows(TableReferenceOutOfDateException.class, cursor::hasNext).getFlyweightMessage());
-                                TestUtils.assertEquals(stale, Assert.assertThrows(TableReferenceOutOfDateException.class, cursor::toTop).getFlyweightMessage());
-                            } else {
-                                cursor.toTop();
-                                TestUtils.assertCursor(c.expected(), cursor, factory.getMetadata(), true, new StringSink());
-                            }
+                            // The cursor opened before the conversion; toTop() rewinds its pinned snapshot.
+                            cursor.toTop();
+                            TestUtils.assertCursor(c.expected(), cursor, factory.getMetadata(), true, new StringSink());
                         }
                         for (int i = 0; i < 2; i++) {
                             if (c.isPushedDown()) {

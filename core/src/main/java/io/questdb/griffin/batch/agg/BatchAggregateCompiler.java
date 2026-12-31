@@ -507,13 +507,21 @@ public final class BatchAggregateCompiler {
     }
 
     /**
+     * Whether the sum of {@code arg} over {@code input} never overflows 256 bits on any row order:
+     * its values have at most {@link #EXACT_WIDE_SUM_DIGITS} digits and a group has fewer than 2^63 rows.
+     */
+    public static boolean isExactWideSum(BoundExpression arg, @Nullable LogicalPlan input) {
+        final int digits = DecimalDigits.of(input, arg);
+        return digits >= 0 && digits <= EXACT_WIDE_SUM_DIGITS;
+    }
+
+    /**
      * Whether the sum that {@code call}, a sum or an average of a DECIMAL256 over the output of {@code input}, keeps
      * never passes the 256 bits where it fails at a row that depends on the rows' order: its argument's values have at
      * most {@link #EXACT_WIDE_SUM_DIGITS} digits, see {@link DecimalDigits#of}, and a group has fewer than 2^63 rows.
      */
     private static boolean isExactWideSum(FunctionExpression call, @Nullable LogicalPlan input) {
-        final int digits = DecimalDigits.of(input, call.argumentAt(0));
-        return digits >= 0 && digits <= EXACT_WIDE_SUM_DIGITS;
+        return isExactWideSum(call.argumentAt(0), input);
     }
 
     /**

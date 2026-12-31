@@ -33,7 +33,9 @@ import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.DistinctPlan;
+import io.questdb.griffin.plan.logical.DomainReadPlan;
 import io.questdb.griffin.plan.logical.Fallibility;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
@@ -50,9 +52,11 @@ import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ReadPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
+import io.questdb.griffin.plan.logical.SourceReadPlan;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.TypeExpression;
 import io.questdb.std.IntHashSet;
+import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
@@ -61,6 +65,8 @@ import org.jetbrains.annotations.Nullable;
  * {@link WidePayloadJoinDeferral}, and {@link AggregateInputOrder}.
  */
 final class OptimiserPlanChecks {
+    private static final int DROPPABLE_LIFTED_SOURCE_REQUIREMENTS =
+            SqlExecutionRequirements.REQUIRES_ENTERPRISE_SECURITY_CONTEXT;
     private static final PlanVisitor SAFE_COUNT_LIMIT_SUBTREE = plan -> checkSafeSubtreeNode(plan, true, null);
     private static final PlanVisitor SAFE_DROPPABLE_SUBTREE = plan -> checkSafeSubtreeNode(plan, false, null);
 
@@ -188,16 +194,84 @@ final class OptimiserPlanChecks {
     }
 
     /**
-     * Checks one node of an unread lifted uncorrelated scalar subquery subtree: enforces the full
-     * {@link #isSafeDroppableSubtree} checks and additionally permits deterministic, unobserved,
-     * infallible, constant-argument {@link FunctionSourcePlan} leaves.
+     * Checks whether an unread lifted uncorrelated scalar subquery subtree {@code root} can be dropped safely:
+     * enforces the full {@link #isSafeDroppableSubtree} checks and additionally permits deterministic, unobserved,
+     * infallible {@link FunctionSourcePlan} leaves (including SHOW statements, administrative metadata sources
+     * deferred to codegen, and cursor arguments whose inner plan is also safe), as well as internal
+     * {@link SourceReadPlan} / {@link DomainReadPlan} nodes whose target belongs to {@code root} (never external
+     * {@link io.questdb.griffin.plan.logical.SharedReadPlan} CTE reads).
      */
-    static TreeWalk checkSafeLiftedScalarNode(LogicalPlan node, TableFunctionSources functionSources) {
-        return checkSafeSubtreeNode(node, false, functionSources);
+    static boolean isSafeDroppableLiftedScalarSubtree(
+            LogicalPlan root,
+            TableFunctionSources functionSources,
+            @Nullable ObjHashSet<Object> scratchTargets
+    ) {
+        final ObjHashSet<Object> ownedTargets = scratchTargets != null ? scratchTargets : new ObjHashSet<>();
+        ownedTargets.clear();
+        try {
+            collectOwnedTargets(root, ownedTargets);
+            return checkSafeLiftedSubtree(root, functionSources, ownedTargets);
+        } finally {
+            ownedTargets.clear();
+        }
+    }
+
+    private static void collectOwnedTargets(LogicalPlan node, ObjHashSet<Object> ownedTargets) {
+        if (node instanceof JoinPlan join) {
+            final ObjList<JoinInput> inputs = join.getInputs();
+            for (int i = 0, n = inputs.size(); i < n; i++) {
+                ownedTargets.add(inputs.getQuick(i));
+            }
+        } else if (node instanceof AggregatePlan agg) {
+            ownedTargets.add(agg);
+        }
+        for (int i = 0, n = node.inputCount(); i < n; i++) {
+            final LogicalPlan child = node.inputAt(i);
+            if (child != null) {
+                collectOwnedTargets(child, ownedTargets);
+            }
+        }
+    }
+
+    private static boolean checkSafeLiftedSubtree(
+            LogicalPlan node,
+            TableFunctionSources functionSources,
+            ObjHashSet<Object> ownedTargets
+    ) {
+        if (checkSafeSubtreeNode(node, false, functionSources, ownedTargets) == TreeWalk.STOP) {
+            return false;
+        }
+        for (int i = 0, n = node.inputCount(); i < n; i++) {
+            final LogicalPlan child = node.inputAt(i);
+            if (child != null && !checkSafeLiftedSubtree(child, functionSources, ownedTargets)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static TreeWalk checkSafeSubtreeNode(LogicalPlan node, boolean isCountLimitMode, @Nullable TableFunctionSources functionSources) {
-        if (node.isMaterialized() || node.isSharedProducer() || node instanceof ReadPlan) {
+        return checkSafeSubtreeNode(node, isCountLimitMode, functionSources, null);
+    }
+
+    private static TreeWalk checkSafeSubtreeNode(
+            LogicalPlan node,
+            boolean isCountLimitMode,
+            @Nullable TableFunctionSources functionSources,
+            @Nullable ObjHashSet<Object> ownedTargets
+    ) {
+        if (node.isMaterialized() || node.isSharedProducer()) {
+            return TreeWalk.STOP;
+        }
+        if (node instanceof ReadPlan) {
+            if (ownedTargets != null) {
+                if (node instanceof SourceReadPlan sourceRead && ownedTargets.contains(sourceRead.getSource())) {
+                    return TreeWalk.CONTINUE;
+                }
+                if (node instanceof DomainReadPlan domainRead && ownedTargets.contains(domainRead.getProducer())) {
+                    return TreeWalk.CONTINUE;
+                }
+            }
             return TreeWalk.STOP;
         }
         return switch (node) {
@@ -275,14 +349,17 @@ final class OptimiserPlanChecks {
     }
 
     private static boolean isSafeDroppableFunctionSource(FunctionSourcePlan source, TableFunctionSources functionSources) {
-        if (source.getNonDeterministicFact() != null || source.getAdministrativeFact() != null) {
+        if (source.getNonDeterministicFact() != null || source.hasExternalDataSource()) {
             return false;
+        }
+        if (functionSources.isShow(source)) {
+            return true;
         }
         final FunctionExpression call = functionSources.getCall(source);
         if (call == null
                 || call.isVolatile()
                 || call.getOverload().getFactory().isNonDeterministic()
-                || call.getOverload().getFactory().getExecutionRequirements() != SqlExecutionRequirements.NONE
+                || (call.getOverload().getFactory().getExecutionRequirements() & ~DROPPABLE_LIFTED_SOURCE_REQUIREMENTS) != 0
                 || SqlExecutionRequirements.isObservedCall(call)
                 || call.getOverload().getFactory().isFallible(call.getArguments())
                 || !Fallibility.areArgumentsInfallible(call)
@@ -291,7 +368,13 @@ final class OptimiserPlanChecks {
         }
         for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
             final BoundExpression arg = call.argumentAt(i);
-            if ((!(arg instanceof ConstantExpression) && !(arg instanceof TypeExpression)) || isUnsafeExpr(arg)) {
+            if (arg instanceof CursorExpression cursor) {
+                if (cursor.getDataType() != ColumnType.CURSOR
+                        || cursor.getPlan() == null
+                        || !isSafeDroppableLiftedScalarSubtree(cursor.getPlan(), functionSources, null)) {
+                    return false;
+                }
+            } else if ((!(arg instanceof ConstantExpression) && !(arg instanceof TypeExpression)) || isUnsafeExpr(arg)) {
                 return false;
             }
         }

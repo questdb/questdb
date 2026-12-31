@@ -32,6 +32,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.ColumnMapping;
 import io.questdb.griffin.engine.table.parquet.ParquetDecodeProgress;
 import io.questdb.std.DirectIntList;
+import io.questdb.std.DirectLongList;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
@@ -224,6 +225,7 @@ final class FrameStorages {
         // see getSharedPages
         private final LongList sharedPages = new LongList();
         ConvertedColumns convertedColumns;
+        @Nullable DirectLongList deferredRowIds;
         DirectIntList rows;
         // the values the storage holds apart from its decode: the covered values of an index read, or the copies of the
         // candidate columns of a packed window of a latest read; null for a source that holds none
@@ -263,6 +265,18 @@ final class FrameStorages {
         @Override
         public @Nullable BufferOwner getPages() {
             return pages;
+        }
+
+        /**
+         * Lazily allocates the per-morsel deferred row-id buffer used by key-ordered index scans over Parquet tables.
+         */
+        DirectLongList deferredRowIds() {
+            if (deferredRowIds == null) {
+                deferredRowIds = new DirectLongList(64, MemoryTag.NATIVE_DEFAULT, true);
+            }
+            deferredRowIds.setMemoryTracker(tracker);
+            deferredRowIds.reopen();
+            return deferredRowIds;
         }
 
         /**
@@ -335,6 +349,7 @@ final class FrameStorages {
                 }
             }
             failure = releasePages(forgetOwned(failure));
+            failure = Misc.freeBestEffort(failure, deferredRowIds);
             return Misc.freeBestEffort(failure, rows);
         }
 
@@ -356,6 +371,10 @@ final class FrameStorages {
             convertedColumns.close();
             if (values != null) {
                 failure = values.release(failure);
+            }
+            failure = Misc.freeBestEffort(failure, deferredRowIds);
+            if (deferredRowIds != null) {
+                deferredRowIds.setMemoryTracker(null);
             }
             failure = releasePages(Misc.freeBestEffort(failure, rows));
             tracker = null;
@@ -389,6 +408,9 @@ final class FrameStorages {
                 failure = Misc.foldCleanupFailure(failure, th);
             }
             rows.clear();
+            if (deferredRowIds != null) {
+                deferredRowIds.clear();
+            }
             failure = releasePages(forgetOwned(failure));
             keptBytes += getOwnedCapacity();
             return failure;
@@ -410,7 +432,10 @@ final class FrameStorages {
         }
 
         private long getOwnedCapacity() {
-            return convertedColumns.getCapacity() + (values != null ? values.getOwnedSize() : 0) + rows.getCapacity() * Integer.BYTES;
+            return convertedColumns.getCapacity()
+                    + (values != null ? values.getOwnedSize() : 0)
+                    + rows.getCapacity() * Integer.BYTES
+                    + (deferredRowIds != null ? deferredRowIds.getCapacity() * Long.BYTES : 0);
         }
 
         private void open(MemoryTracker tracker) {
@@ -431,6 +456,9 @@ final class FrameStorages {
                 }
                 convertedColumns.of(home.columnCount, tracker);
                 rows.setMemoryTracker(tracker);
+                if (deferredRowIds != null) {
+                    deferredRowIds.setMemoryTracker(tracker);
+                }
                 if (values != null) {
                     values.open(tracker);
                 }

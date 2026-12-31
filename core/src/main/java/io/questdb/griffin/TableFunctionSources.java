@@ -350,6 +350,11 @@ public final class TableFunctionSources implements Closeable, Mutable {
                 && Objects.equals(views.getQuick(index), views.getQuick(otherIndex));
     }
 
+    public boolean isShow(FunctionSourcePlan plan) {
+        final int index = prepared.indexOf(plan);
+        return index >= 0 && showModel(index) != null;
+    }
+
     public RecordCursorFactory takeFactory(FunctionSourcePlan plan, SqlExecutionContext executionContext) throws SqlException {
         final RecordCursorFactory factory = takeSourceFactory(plan, executionContext);
         if (plan.getRecordName() == null) {

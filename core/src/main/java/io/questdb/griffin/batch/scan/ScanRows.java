@@ -127,6 +127,8 @@ final class ScanRows implements RetainedRows {
     private CairoConfiguration configuration;
     // the frames of the open execution, or null
     private @Nullable PageFrameCursor cursor;
+    // the open scan defers all frames (including native frames in mixed tables) through key-ordered row ids
+    private boolean isAllIndexRowsDeferred;
     // the consumer copies the narrow columns of the open scan, see copiesNarrow()
     private boolean isNarrowCopied;
     // the open scan reads native partitions alone
@@ -282,8 +284,8 @@ final class ScanRows implements RetainedRows {
     @Override
     public void revisit(long maxCachedBytes) {
         assert !isScanOrder : "rows in scan order return to no frame";
-        isRevisiting = true;
-        this.maxCachedBytes = maxCachedBytes;
+        isRevisiting = maxCachedBytes > 0;
+        this.maxCachedBytes = Math.max(maxCachedBytes, 0L);
     }
 
     /**
@@ -303,6 +305,9 @@ final class ScanRows implements RetainedRows {
      */
     void bind(PageFrameCursor cursor, RecordMetadata metadata, SqlExecutionContext executionContext) {
         final MemoryTracker tracker = executionContext.getMemoryTracker();
+        isAllIndexRowsDeferred = false;
+        isRevisiting = false;
+        maxCachedBytes = 0;
         isNative = cursor instanceof TablePageFrameCursor table && !table.getTableReader().hasParquetPartitions();
         final int n = columnCount();
         final int scanColCount = scanColumnCount(n);
@@ -352,12 +357,20 @@ final class ScanRows implements RetainedRows {
         }
     }
 
+    boolean isAllIndexRowsDeferred() {
+        return isAllIndexRowsDeferred;
+    }
+
     /**
      * Whether the open scan is an index read whose rows of decoded frames carry their frame row ids rather than their
      * values, for a fetch that reads them in key order: a read of a table with Parquet partitions.
      */
     boolean isIndexRowsDeferred() {
         return isIndexRows && isRecording;
+    }
+
+    void markAllIndexRowsDeferred() {
+        isAllIndexRowsDeferred = true;
     }
 
     /**
@@ -381,6 +394,9 @@ final class ScanRows implements RetainedRows {
      * Drops the frames of the scan's execution once the scan releases it.
      */
     void unbind() {
+        isAllIndexRowsDeferred = false;
+        isRevisiting = false;
+        maxCachedBytes = 0;
         frameLists.release();
     }
 

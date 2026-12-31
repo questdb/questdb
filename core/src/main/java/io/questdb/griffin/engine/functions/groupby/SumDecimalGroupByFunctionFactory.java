@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.ResultTypes;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.agg.BatchAggregateCompiler;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
@@ -75,7 +76,9 @@ public class SumDecimalGroupByFunctionFactory implements SumAggregate {
 
     @Override
     public boolean isFallible(@Transient ObjList<BoundExpression> args) {
-        return ColumnType.tagOf(args.getQuick(0).getDataType()) == ColumnType.DECIMAL256;
+        final BoundExpression arg = args.getQuick(0);
+        return ColumnType.tagOf(arg.getDataType()) == ColumnType.DECIMAL256
+                && !BatchAggregateCompiler.isExactWideSum(arg, null);
     }
 
     @Override

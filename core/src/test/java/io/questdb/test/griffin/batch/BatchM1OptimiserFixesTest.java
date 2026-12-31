@@ -1487,6 +1487,55 @@ public class BatchM1OptimiserFixesTest extends AbstractCairoTest {
         }
     }
 
+    @Test
+    public void testUnreadLiftedScalarFunctionSourceSafety() throws Exception {
+        final boolean prevParanoia = ParanoiaState.PLAN_PARANOIA_MODE;
+        ParanoiaState.PLAN_PARANOIA_MODE = true;
+        try {
+            assertMemoryLeak(() -> {
+                // Runtime-fallible generate_series with step=0 via bind variable must NOT be dropped when unread.
+                bindVariableService.clear();
+                try {
+                    bindVariableService.setLong(0, 0L);
+                    final String zeroStepBindSql = "SELECT x FROM (SELECT 1 x, CASE WHEN (SELECT count() FROM generate_series(1L, 10L, $1)) >= 0 THEN 1 ELSE 0 END y FROM long_sequence(1))";
+                    assertQuery(zeroStepBindSql).withQueryEngine(QueryEngine.BATCH).noLeakCheck().failsWith("step cannot be zero");
+
+                    // Runtime-fallible long_sequence with non-integral VARCHAR bind variable must NOT be dropped when unread.
+                    bindVariableService.clear();
+                    bindVariableService.setStr(0, "not_a_number");
+                    final String badStrSeqSql = "SELECT x FROM (SELECT 1 x, CASE WHEN (SELECT count() FROM long_sequence($1)) >= 0 THEN 1 ELSE 0 END y FROM long_sequence(1))";
+                    assertQuery(badStrSeqSql).withQueryEngine(QueryEngine.BATCH).noLeakCheck().failsWith("inconvertible value");
+                } finally {
+                    bindVariableService.clear();
+                }
+
+                // External data source (read_parquet) must NOT be dropped when unread.
+                final String savedInputRoot = inputRoot;
+                inputRoot = root;
+                try {
+                    writeParquetTable("pq_src", "SELECT x FROM long_sequence(3)", "lifted_pq.parquet");
+                    final String extSql = "SELECT x FROM (SELECT 1 x, CASE WHEN (SELECT count() FROM read_parquet('lifted_pq.parquet')) >= 0 THEN 1 ELSE 0 END y FROM long_sequence(1))";
+                    TestUtils.assertContains(explain(QueryEngine.BATCH, extSql), "read_parquet");
+                    assertBatch(extSql, "x\n1\n");
+                } finally {
+                    inputRoot = savedInputRoot;
+                }
+
+                // Runtime-authorizing DISCLOSES_OBJECTS catalogue source must NOT be dropped when unread.
+                final String catalogueSql = "SELECT x FROM (SELECT 1 x, CASE WHEN (SELECT count() FROM reader_pool()) >= 0 THEN 1 ELSE 0 END y FROM long_sequence(1))";
+                TestUtils.assertContains(explain(QueryEngine.BATCH, catalogueSql), "reader_pool");
+                assertBatch(catalogueSql, "x\n1\n");
+
+                // Safe constant 1-arg long_sequence can still be pruned cleanly.
+                final String safeSeqSql = "SELECT x FROM (SELECT 1 x, CASE WHEN (SELECT count() FROM long_sequence(2)) >= 0 THEN 1 ELSE 0 END y FROM long_sequence(1))";
+                Assert.assertEquals(1, countOccurrences(explain(QueryEngine.BATCH, safeSeqSql), "Function Scan"));
+                assertBatch(safeSeqSql, "x\n1\n");
+            });
+        } finally {
+            ParanoiaState.PLAN_PARANOIA_MODE = prevParanoia;
+        }
+    }
+
     private static void assertBatch(String sql, CharSequence expected) throws SqlException {
         TestUtils.assertEquals(sql, expected, rows(QueryEngine.BATCH, sql));
     }

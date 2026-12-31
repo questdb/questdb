@@ -583,11 +583,15 @@ final class FilterPushdown implements OptimiserPass {
         return !expression.walk(FilterPushdown::nullLiteral);
     }
 
-    private static boolean hasBarrierOrReducedStep(JoinPlan join, int lastInput) {
+    private static boolean hasBarrierOrReducedStep(JoinPlan join, int lastInput, boolean isPostJoinFilter) {
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
         for (int i = 1; i <= lastInput; i++) {
             final JoinInput step = ordered.getQuick(i);
-            if (step.getJoinType().isBarrier() || step.getReducedJoinType() != null) {
+            if (step.getReducedJoinType() != null) {
+                return true;
+            }
+            final JoinKind kind = step.getJoinType();
+            if (kind.isBarrier() && (!isPostJoinFilter || (kind != JoinKind.LEFT_OUTER && kind != JoinKind.RIGHT_OUTER))) {
                 return true;
             }
         }
@@ -2701,7 +2705,7 @@ final class FilterPushdown implements OptimiserPass {
         }
         final boolean hasUnstableStep = hasUnstableStepFilter(join);
         final BoundExpression residual = pushKeySubstitutedConjuncts(join, keySteps(join,
-                pushSingleSourceJoinFilter(join, filter.getPredicate(), lastInput, hasUnstableStep, obsPos), lastInput, obsPos), lastInput, obsPos);
+                pushSingleSourceJoinFilter(join, filter.getPredicate(), lastInput, hasUnstableStep, obsPos, false), lastInput, obsPos), lastInput, obsPos);
         deriveTransitiveFiltersFromPushedPredicate(join, filter.getPredicate(), LogicalPlans.lastMasterNullingStep(join) >= 0, obsPos);
         deriveEquivalentPushedFilters(join, filter.getPredicate(), obsPos);
         return spliceResidual(result, parent, filter, join, hoistEarlierJoinConjuncts(join, residual, lastInput + 1, hasUnstableStep, obsPos));
@@ -2934,11 +2938,13 @@ final class FilterPushdown implements OptimiserPass {
      * Pushes each conjunct of the predicate, which filters the rows of the step at ordered position {@code lastInput},
      * that reads one input of the join into that input when {@link #joinConjunctTarget} lets it, and returns the
      * conjuncts that stay. A conjunct that may fail on a column value stays when {@code isFallibleKept}, behind an
-     * unstable conjunct that stays or any kept conjunct when the join has a barrier or reduced outer step, behind a
-     * filtering (SEMI/ANTI) step, and when it reads a side that a step a filter reduced NULL-extended as written, see
-     * {@link #reducedDropPosition}.
+     * unstable conjunct that stays, behind any kept conjunct on a filtering (SEMI/ANTI) or reduced outer step or a
+     * barrier step (except that in a single-block {@code postJoinFilter}, unreduced {@code LEFT_OUTER} and
+     * {@code RIGHT_OUTER} steps match {@link JoinOrdering}'s preserved-side placement so {@code a RIGHT JOIN b}
+     * behaves identically to {@code b LEFT JOIN a}), behind a filtering step, and when it reads a side that a step a
+     * filter reduced NULL-extended as written, see {@link #reducedDropPosition}.
      */
-    private BoundExpression pushSingleSourceJoinFilter(JoinPlan join, BoundExpression predicate, int lastInput, boolean isFallibleKept, int minBarrier) throws SqlException {
+    private BoundExpression pushSingleSourceJoinFilter(JoinPlan join, BoundExpression predicate, int lastInput, boolean isFallibleKept, int minBarrier, boolean isPostJoinFilter) throws SqlException {
         if (predicate == null) {
             return null;
         }
@@ -2952,7 +2958,7 @@ final class FilterPushdown implements OptimiserPass {
             splitJoin = null;
             splitMinBarrier = -1;
         }
-        final boolean hasBarrierOrReduced = hasBarrierOrReducedStep(join, lastInput);
+        final boolean hasBarrierOrReduced = hasBarrierOrReducedStep(join, lastInput, isPostJoinFilter);
         final int base = joinConjunctTargets.size();
         tmpExpressions.clear();
         LogicalPlans.collectConjuncts(predicate, tmpExpressions);
@@ -3011,12 +3017,12 @@ final class FilterPushdown implements OptimiserPass {
             final boolean isStepUnstable = hasUnstableStep || step.getOnResidual() != null && isUnstable(step.getOnResidual());
             if (!hasObservedOn) {
                 // WHERE conjuncts go to their sources before inner ON conjuncts.
-                step.setPostJoinFilter(pushSingleSourceJoinFilter(join, step.getPostJoinFilter(), i, isStepUnstable, observedBarrier));
+                step.setPostJoinFilter(pushSingleSourceJoinFilter(join, step.getPostJoinFilter(), i, isStepUnstable, observedBarrier, true));
             }
             if (!step.getJoinType().isBarrier()) {
                 final boolean isReduced = step.getReducedJoinType() != null;
                 final boolean isOnFallibleKept = isReduced || hasUnstableStep;
-                step.setOnResidual(hoistEarlierJoinConjuncts(join, pushSingleSourceJoinFilter(join, step.getOnResidual(), i, isOnFallibleKept, observedBarrier), i, isOnFallibleKept, observedBarrier));
+                step.setOnResidual(hoistEarlierJoinConjuncts(join, pushSingleSourceJoinFilter(join, step.getOnResidual(), i, isOnFallibleKept, observedBarrier, false), i, isOnFallibleKept, observedBarrier));
                 if (!hasObservedOn) {
                     step.setPostJoinFilter(hoistEarlierJoinConjuncts(join, step.getPostJoinFilter(), i, isStepUnstable, observedBarrier));
                 }

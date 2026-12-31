@@ -49,7 +49,11 @@ import io.questdb.cairo.TableReaderSnapshot;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.TxReader;
+import io.questdb.cairo.idx.AbstractBitmapIndexReader;
 import io.questdb.cairo.idx.AbstractPostingIndexReader;
+import io.questdb.cairo.idx.IndexBwdNullReader;
+import io.questdb.cairo.idx.IndexFwdNullReader;
+import io.questdb.cairo.idx.IndexReader;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.sql.ColumnMapping;
 import io.questdb.cairo.sql.MmapPrefetchCoordinator;
@@ -60,6 +64,7 @@ import io.questdb.cairo.sql.PartitionFrameCursor;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.RowCursor;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
@@ -209,6 +214,21 @@ public final class TableScan extends AbstractTableScan {
     private volatile boolean isBriefDemand;
     private boolean isIndexOpen;
     private boolean isSamplingIndex;
+    private static final byte KEY_ORDER_ACTIVE = 1;
+    private static final byte KEY_ORDER_DISABLED = 2;
+    private static final byte KEY_ORDER_UNINIT = 0;
+    private final IntList keyOrderRunFrameRanges = new IntList();
+    private final IntList keyOrderRunNullFlags = new IntList();
+    private final ObjList<IndexReader> keyOrderRunReaders = new ObjList<>();
+    private final LongList keyOrderRunRowBounds = new LongList();
+    private @Nullable DirectLongList keyOrderFrameBounds;
+    private int keyOrderFrameHint;
+    private int keyOrderKeyIdx;
+    private int keyOrderNullFrameIdx = -1;
+    private int keyOrderNullRow;
+    private @Nullable RowCursor keyOrderRowCursor;
+    private int keyOrderRunIdx;
+    private byte keyOrderState;
     private int lastTopKSkippedPartition = -1;
     private int lastTopKSkippedRowGroup = -1;
     private @Nullable DirectLongList topKBoundScratch;
@@ -367,6 +387,8 @@ public final class TableScan extends AbstractTableScan {
         Misc.free(frames);
         Misc.free(index);
         retainer = Misc.free(retainer);
+        keyOrderRowCursor = Misc.free(keyOrderRowCursor);
+        keyOrderFrameBounds = Misc.free(keyOrderFrameBounds);
         topKBoundScratch = Misc.free(topKBoundScratch);
         topKFilterList = Misc.free(topKFilterList);
         prefetchColumnsScratch = Misc.free(prefetchColumnsScratch);
@@ -921,6 +943,7 @@ public final class TableScan extends AbstractTableScan {
         admittingClaimedRows = 0;
         clearTopKPruner();
         resetPrefetchState();
+        resetKeyOrderState(true);
         Throwable failure = null;
         if (origPartitionFrameCursor != null && pageFrameCursor != null) {
             pageFrameCursor.swapPartitionFrameCursor(origPartitionFrameCursor);
@@ -1209,6 +1232,12 @@ public final class TableScan extends AbstractTableScan {
         }
         if (rowsLeft == 0 || index != null && index.isComplete()) {
             return false;
+        }
+        if (keyOrderState == KEY_ORDER_UNINIT && isKeyOrderDeferredEligible()) {
+            initKeyOrderFrames((TablePageFrameCursor) openCursor);
+        }
+        if (keyOrderState == KEY_ORDER_ACTIVE) {
+            return claimKeyOrderDeferredRows(target, maxRows);
         }
         final boolean isSmallNativeFastPath = frameRow == frameRowHi
                 && canDeferSmallNativePartitions(target)
@@ -2113,6 +2142,383 @@ public final class TableScan extends AbstractTableScan {
         lastTopKSkippedPartition = -1;
         lastTopKSkippedRowGroup = -1;
         resetPrefetchState();
+        resetKeyOrderState(false);
+    }
+
+    private boolean isKeyOrderDeferredEligible() {
+        return index != null
+                && index.isKeyOrder()
+                && index.isIndexRead()
+                && !index.isEmpty()
+                && isIndexRowsDeferred()
+                && index.getKeyCount() > 1
+                && index.getCoveringMapping() == null
+                && isBackward == index.isRowBackward()
+                && tailCursor == null
+                && skipLeft == 0
+                && topKOrderBy == 0
+                && peekedFrame == null
+                && !isPeekedEmpty
+                && openCursor instanceof TablePageFrameCursor;
+    }
+
+    private void initKeyOrderFrames(TablePageFrameCursor tableCursor) {
+        final SqlExecutionCircuitBreaker circuitBreaker = openContext != null ? openContext.getCircuitBreaker() : null;
+        final MemoryTracker tracker = openContext != null ? openContext.getMemoryTracker() : null;
+        if (keyOrderFrameBounds == null) {
+            keyOrderFrameBounds = new DirectLongList(16, MemoryTag.NATIVE_DEFAULT, true);
+        }
+        keyOrderFrameBounds.setMemoryTracker(tracker);
+        keyOrderFrameBounds.reopen();
+        keyOrderFrameBounds.clear();
+        keyOrderRunReaders.clear();
+        keyOrderRunFrameRanges.clear();
+        keyOrderRunRowBounds.clear();
+        keyOrderRunNullFlags.clear();
+        int currentPartition = -1;
+        int runFrameStart = 0;
+        long runMinRow = Long.MAX_VALUE;
+        long runMaxRow = Long.MIN_VALUE;
+        long prevLo = 0;
+        long prevHi = 0;
+        int serial = 0;
+        final boolean isDesc = index.isRowBackward();
+        boolean isAborted = false;
+        boolean seenParquet = false;
+        boolean seenNative = false;
+        while (true) {
+            if ((serial & 255) == 0 && circuitBreaker != null) {
+                circuitBreaker.statefulThrowExceptionIfTripped();
+            }
+            final PageFrame next = openCursor.next();
+            if (next == null) {
+                break;
+            }
+            final long frameLo = next.getIndexRowLo();
+            final long frameHi = next.getIndexRowHi();
+            if (frameLo >= frameHi) {
+                continue;
+            }
+            if (next.getPartitionFrameState() != 0 || !next.isExactRowCount() || next.isSkipSkeleton()) {
+                isAborted = true;
+                break;
+            }
+            final int partition = next.getPartitionIndex();
+            if (partition != currentPartition) {
+                if (currentPartition != -1) {
+                    keyOrderRunFrameRanges.add(runFrameStart);
+                    keyOrderRunFrameRanges.add(serial);
+                    keyOrderRunRowBounds.add(runMinRow);
+                    keyOrderRunRowBounds.add(runMaxRow);
+                }
+                final IndexReader reader = index.indexReaderForFrame(next);
+                final boolean isNullReader = reader instanceof IndexFwdNullReader || reader instanceof IndexBwdNullReader;
+                final boolean isDirectReader = isNullReader
+                        || reader instanceof AbstractBitmapIndexReader
+                        || reader.unwrapBasePostingReader() != null;
+                if (!isDirectReader) {
+                    isAborted = true;
+                    break;
+                }
+                keyOrderRunReaders.add(reader);
+                keyOrderRunNullFlags.add(isNullReader ? 1 : 0);
+                currentPartition = partition;
+                runFrameStart = serial;
+                runMinRow = frameLo;
+                runMaxRow = frameHi - 1;
+            } else {
+                if ((!isDesc && frameLo < prevHi) || (isDesc && frameHi > prevLo)) {
+                    isAborted = true;
+                    break;
+                }
+                if (frameLo < runMinRow) {
+                    runMinRow = frameLo;
+                }
+                if (frameHi - 1 > runMaxRow) {
+                    runMaxRow = frameHi - 1;
+                }
+            }
+            prevLo = frameLo;
+            prevHi = frameHi;
+            if (next.getFormat() == PartitionFormat.NATIVE) {
+                tableCursor.ensureNativeColumnAddresses();
+            }
+            keyOrderFrameBounds.add(frameLo);
+            keyOrderFrameBounds.add(frameHi);
+            assert retainer != null;
+            retainer.add(serial, next);
+            if (analysis != null) {
+                if (next.getFormat() == PartitionFormat.PARQUET) {
+                    seenParquet = true;
+                } else {
+                    seenNative = true;
+                }
+            }
+            serial++;
+        }
+        if (isAborted) {
+            keyOrderRunReaders.clear();
+            keyOrderRunFrameRanges.clear();
+            keyOrderRunRowBounds.clear();
+            keyOrderRunNullFlags.clear();
+            keyOrderFrameBounds.close();
+            openCursor.toTop();
+            frameSerial = 0;
+            keyOrderState = KEY_ORDER_DISABLED;
+            return;
+        }
+        if (analysis != null) {
+            hasAnalyzedParquet |= seenParquet;
+            hasAnalyzedNative |= seenNative;
+        }
+        if (currentPartition != -1) {
+            keyOrderRunFrameRanges.add(runFrameStart);
+            keyOrderRunFrameRanges.add(serial);
+            keyOrderRunRowBounds.add(runMinRow);
+            keyOrderRunRowBounds.add(runMaxRow);
+        }
+        assert retainer != null;
+        retainer.markAllIndexRowsDeferred();
+        frameSerial = serial;
+        keyOrderState = KEY_ORDER_ACTIVE;
+        keyOrderKeyIdx = 0;
+        keyOrderRunIdx = 0;
+        keyOrderFrameHint = 0;
+        keyOrderNullFrameIdx = -1;
+        keyOrderNullRow = 0;
+    }
+
+    private boolean claimKeyOrderDeferredRows(MorselSource target, int maxRows) {
+        final DirectIntList keys = index.getKeys();
+        final int keyCount = (int) keys.size();
+        final int runCount = keyOrderRunReaders.size();
+        if (keyOrderKeyIdx >= keyCount || runCount == 0 || rowsLeft <= 0) {
+            return false;
+        }
+        final int limit = (int) Math.min(Math.min(Math.max(maxRows, 1), (long) BatchRuntime.BATCH_ROW_COUNT * 4L), rowsLeft);
+        final boolean isDesc = index.isRowBackward();
+        final SqlExecutionCircuitBreaker circuitBreaker = openContext != null ? openContext.getCircuitBreaker() : null;
+        final DirectLongList out = target.beginDeferredIndexRows();
+        int probes = 0;
+        try {
+            while (out.size() < limit && keyOrderKeyIdx < keyCount) {
+                if (keyOrderRunIdx >= runCount) {
+                    keyOrderKeyIdx++;
+                    keyOrderRunIdx = 0;
+                    if (keyOrderKeyIdx >= keyCount) {
+                        break;
+                    }
+                }
+                if ((++probes & 255) == 0 && circuitBreaker != null) {
+                    circuitBreaker.statefulThrowExceptionIfTripped();
+                }
+                final int key = keys.get(keyOrderKeyIdx);
+                final int runRangeIdx = keyOrderRunIdx * 2;
+                final int runFrameLo = keyOrderRunFrameRanges.getQuick(runRangeIdx);
+                final int runFrameHi = keyOrderRunFrameRanges.getQuick(runRangeIdx + 1);
+                if (keyOrderRunNullFlags.getQuick(keyOrderRunIdx) != 0) {
+                    if (key != 0) {
+                        keyOrderRunIdx++;
+                        continue;
+                    }
+                    if (keyOrderNullFrameIdx < 0) {
+                        keyOrderNullFrameIdx = runFrameLo;
+                        final long fLo = keyOrderFrameBounds.get((long) runFrameLo * 2L);
+                        final long fHi = keyOrderFrameBounds.get((long) runFrameLo * 2L + 1L);
+                        keyOrderNullRow = isDesc ? (int) (fHi - fLo) - 1 : 0;
+                    }
+                    while (out.size() < limit && keyOrderNullFrameIdx < runFrameHi) {
+                        final long fLo = keyOrderFrameBounds.get((long) keyOrderNullFrameIdx * 2L);
+                        final int len = (int) (keyOrderFrameBounds.get((long) keyOrderNullFrameIdx * 2L + 1L) - fLo);
+                        final long rowIdBase = Rows.toRowID(keyOrderNullFrameIdx + 1, 0);
+                        if (!isDesc) {
+                            final int take = Math.min(len - keyOrderNullRow, limit - (int) out.size());
+                            for (int i = 0; i < take; i++) {
+                                out.add(rowIdBase + (keyOrderNullRow + i));
+                            }
+                            keyOrderNullRow += take;
+                            if (keyOrderNullRow >= len) {
+                                keyOrderNullFrameIdx++;
+                                keyOrderNullRow = 0;
+                            }
+                        } else {
+                            final int take = Math.min(keyOrderNullRow + 1, limit - (int) out.size());
+                            for (int i = 0; i < take; i++) {
+                                out.add(rowIdBase + (keyOrderNullRow - i));
+                            }
+                            keyOrderNullRow -= take;
+                            if (keyOrderNullRow < 0) {
+                                keyOrderNullFrameIdx++;
+                                if (keyOrderNullFrameIdx < runFrameHi) {
+                                    final long nextLo = keyOrderFrameBounds.get((long) keyOrderNullFrameIdx * 2L);
+                                    final long nextHi = keyOrderFrameBounds.get((long) keyOrderNullFrameIdx * 2L + 1L);
+                                    keyOrderNullRow = (int) (nextHi - nextLo) - 1;
+                                }
+                            }
+                        }
+                    }
+                    if (keyOrderNullFrameIdx >= runFrameHi) {
+                        keyOrderNullFrameIdx = -1;
+                        keyOrderNullRow = 0;
+                        keyOrderRunIdx++;
+                    }
+                    continue;
+                }
+                final long runMinRow = keyOrderRunRowBounds.getQuick(runRangeIdx);
+                final long runMaxRow = keyOrderRunRowBounds.getQuick(runRangeIdx + 1);
+                if (keyOrderRowCursor == null) {
+                    keyOrderRowCursor = keyOrderRunReaders.getQuick(keyOrderRunIdx).getCursor(key, runMinRow, runMaxRow);
+                    keyOrderFrameHint = runFrameLo;
+                }
+                boolean isRunExhausted = false;
+                while (out.size() < limit) {
+                    if (!keyOrderRowCursor.hasNext()) {
+                        isRunExhausted = true;
+                        break;
+                    }
+                    final long absRow = runMinRow + keyOrderRowCursor.next();
+                    final int frameIdx = findKeyOrderFrame(absRow, keyOrderFrameHint, runFrameHi, isDesc);
+                    if (frameIdx == -2) {
+                        isRunExhausted = true;
+                        break;
+                    }
+                    if (frameIdx >= 0) {
+                        final long frameLo = keyOrderFrameBounds.get((long) frameIdx * 2L);
+                        out.add(Rows.toRowID(frameIdx + 1, (int) (absRow - frameLo)));
+                    } else if ((++probes & 255) == 0 && circuitBreaker != null) {
+                        circuitBreaker.statefulThrowExceptionIfTripped();
+                    }
+                }
+                if (isRunExhausted) {
+                    keyOrderRowCursor = Misc.free(keyOrderRowCursor);
+                    keyOrderRunIdx++;
+                }
+            }
+        } catch (Throwable th) {
+            keyOrderRowCursor = Misc.free(keyOrderRowCursor);
+            target.abortDeferredIndexRows();
+            throw th;
+        }
+        final long emitted = out.size();
+        if (emitted == 0) {
+            target.abortDeferredIndexRows();
+            return false;
+        }
+        if (analysis != null) {
+            hasAnalyzedClaim = true;
+        }
+        rowsLeft -= emitted;
+        target.finishDeferredIndexRows();
+        return true;
+    }
+
+    /**
+     * Locates the frame index in {@code [lo, hi)} containing {@code absRow}, updating {@link #keyOrderFrameHint}.
+     * Returns the matching frame index, {@code -1} if {@code absRow} falls in a gap between non-contiguous frames,
+     * or {@code -2} if {@code absRow} lies strictly past all remaining frames in the run.
+     */
+    private int findKeyOrderFrame(long absRow, int lo, int hi, boolean isDesc) {
+        final DirectLongList bounds = keyOrderFrameBounds;
+        assert bounds != null && lo < hi;
+        if (!isDesc) {
+            final long lo0 = bounds.get((long) lo * 2L);
+            final long hi0 = bounds.get((long) lo * 2L + 1L);
+            if (absRow < lo0) {
+                return -1;
+            }
+            if (absRow < hi0) {
+                return lo;
+            }
+            final int next = lo + 1;
+            if (next >= hi) {
+                return -2;
+            }
+            final long lo1 = bounds.get((long) next * 2L);
+            final long hi1 = bounds.get((long) next * 2L + 1L);
+            if (absRow < lo1) {
+                keyOrderFrameHint = next;
+                return -1;
+            }
+            if (absRow < hi1) {
+                keyOrderFrameHint = next;
+                return next;
+            }
+            if (absRow >= bounds.get((long) (hi - 1) * 2L + 1L)) {
+                return -2;
+            }
+            int l = next + 1;
+            int r = hi - 1;
+            while (l < r) {
+                final int mid = (l + r) >>> 1;
+                if (bounds.get((long) mid * 2L + 1L) <= absRow) {
+                    l = mid + 1;
+                } else {
+                    r = mid;
+                }
+            }
+            keyOrderFrameHint = l;
+            return absRow >= bounds.get((long) l * 2L) ? l : -1;
+        } else {
+            final long lo0 = bounds.get((long) lo * 2L);
+            final long hi0 = bounds.get((long) lo * 2L + 1L);
+            if (absRow >= hi0) {
+                return -1;
+            }
+            if (absRow >= lo0) {
+                return lo;
+            }
+            final int next = lo + 1;
+            if (next >= hi) {
+                return -2;
+            }
+            final long lo1 = bounds.get((long) next * 2L);
+            final long hi1 = bounds.get((long) next * 2L + 1L);
+            if (absRow >= hi1) {
+                keyOrderFrameHint = next;
+                return -1;
+            }
+            if (absRow >= lo1) {
+                keyOrderFrameHint = next;
+                return next;
+            }
+            if (absRow < bounds.get((long) (hi - 1) * 2L)) {
+                return -2;
+            }
+            int l = next + 1;
+            int r = hi - 1;
+            while (l < r) {
+                final int mid = (l + r) >>> 1;
+                if (bounds.get((long) mid * 2L) > absRow) {
+                    l = mid + 1;
+                } else {
+                    r = mid;
+                }
+            }
+            keyOrderFrameHint = l;
+            return absRow < bounds.get((long) l * 2L + 1L) ? l : -1;
+        }
+    }
+
+    private void resetKeyOrderState(boolean releaseMemory) {
+        keyOrderRowCursor = Misc.free(keyOrderRowCursor);
+        keyOrderState = KEY_ORDER_UNINIT;
+        keyOrderKeyIdx = 0;
+        keyOrderRunIdx = 0;
+        keyOrderFrameHint = 0;
+        keyOrderNullFrameIdx = -1;
+        keyOrderNullRow = 0;
+        keyOrderRunReaders.clear();
+        keyOrderRunFrameRanges.clear();
+        keyOrderRunRowBounds.clear();
+        keyOrderRunNullFlags.clear();
+        if (keyOrderFrameBounds != null) {
+            if (releaseMemory) {
+                keyOrderFrameBounds.close();
+                keyOrderFrameBounds.setMemoryTracker(null);
+            } else {
+                keyOrderFrameBounds.clear();
+            }
+        }
     }
 
     private MmapPrefetchCoordinator allocatePrefetchCoordinator() {

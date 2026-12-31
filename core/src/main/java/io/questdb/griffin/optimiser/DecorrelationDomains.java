@@ -47,6 +47,7 @@ import io.questdb.griffin.plan.logical.UnnestSpec;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
+import io.questdb.std.ObjIntHashMap;
 import io.questdb.std.ObjList;
 
 /**
@@ -70,6 +71,7 @@ final class DecorrelationDomains implements Mutable {
     private final ObjList<JoinInput> readInputs = new ObjList<>();
     // the slave column of each key of a step on a column of a crossed domain to that column, see keyCrossedDomain()
     private final IntIntHashMap slaveDomainColumns = new IntIntHashMap();
+    private final ObjIntHashMap<LogicalPlan> stabilityMemo = new ObjIntHashMap<>(16, 0.5, -1);
     private final PlanVisitor nestedLaterals = plan -> plan instanceof JoinPlan join && holdsDecorrelatedStep(join) ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private JoinInput domainStep;
     private int operationOuterBase;
@@ -101,6 +103,7 @@ final class DecorrelationDomains implements Mutable {
         operationOuterBase = 0;
         domainStep = null;
         slaveDomainColumns.clear();
+        stabilityMemo.clear();
         beginStep();
     }
 
@@ -631,7 +634,7 @@ final class DecorrelationDomains implements Mutable {
             }
             isUnstable |= !LogicalPlans.hasStableConditions(input)
                     || hasTemporal && (i == 0 || input.getJoinType().isTemporal())
-                    && input.getInput() != null && !LogicalPlans.isPrefixCopyStable(input.getInput(), context.isParallelGroupByEnabled());
+                    && input.getInput() != null && !LogicalPlans.isPrefixCopyStable(input.getInput(), context.isParallelGroupByEnabled(), stabilityMemo);
         }
         if (!isUnstable) {
             return index;

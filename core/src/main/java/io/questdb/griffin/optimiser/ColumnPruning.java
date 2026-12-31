@@ -68,6 +68,7 @@ import io.questdb.std.BitSet;
 import io.questdb.std.Chars;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
+import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
 import org.jetbrains.annotations.Nullable;
@@ -100,13 +101,13 @@ final class ColumnPruning implements OptimiserPass {
     private final ObjList<SourceReadPlan> sourceReads = new ObjList<>();
     private final ObjList<BoundExpression> tmpExpressions;
     private final OutputSchema tmpSchema;
+    private final ObjHashSet<Object> liftedScalarTargets = new ObjHashSet<>();
     private final IntHashSet uniqueKeyIds = new IntHashSet();
     private final IntHashSet uniqueNextKeyIds = new IntHashSet();
     private boolean isPruningDroppedSubqueries;
     private LogicalPlan joinInputPlan;
     private LogicalPlan prunedRoot;
     private OutputSchema walkedOutput;
-    private final PlanVisitor safeLiftedScalar;
     private final PlanVisitor sharedReadSearch = plan -> {
         if (plan instanceof SharedReadPlan read) {
             sharedReads.add(read);
@@ -160,7 +161,6 @@ final class ColumnPruning implements OptimiserPass {
         this.pruneAncestors = pruneAncestors;
         this.alignedPath = alignedPath;
         this.tmpSchema = tmpSchema;
-        this.safeLiftedScalar = plan -> OptimiserPlanChecks.checkSafeLiftedScalarNode(plan, context.getFunctionSources());
     }
 
     /**
@@ -190,6 +190,7 @@ final class ColumnPruning implements OptimiserPass {
         droppedExpressionSubqueries.clear();
         sharedReads.clear();
         sourceReads.clear();
+        liftedScalarTargets.clear();
         uniqueKeyIds.clear();
         uniqueNextKeyIds.clear();
         if (sharedReadIds.size() > 0) {
@@ -463,7 +464,8 @@ final class ColumnPruning implements OptimiserPass {
             return false;
         }
         if (isLiftedScalar) {
-            return !isStepReferencedBySourceRead(step) && step.getInput().walkTopDown(safeLiftedScalar);
+            return !isStepReferencedBySourceRead(step)
+                    && OptimiserPlanChecks.isSafeDroppableLiftedScalarSubtree(step.getInput(), context.getFunctionSources(), liftedScalarTargets);
         }
         return !isStepReferencedBySourceRead(step) && OptimiserPlanChecks.isSafeDroppableSubtree(step.getInput());
     }
