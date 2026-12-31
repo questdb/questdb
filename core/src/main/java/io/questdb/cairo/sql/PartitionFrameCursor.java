@@ -136,6 +136,17 @@ public interface PartitionFrameCursor extends QuietCloseable, SymbolTableSource 
     }
 
     /**
+     * Returns the next non-empty candidate partition index this cursor may visit after the current
+     * partition without mutating cursor state or performing I/O, or {@code -1} when exhausted or
+     * unknown. Unlike {@link #peekNextWholePartitionIndex()}, interval cursors may return a
+     * partition that only partially overlaps an interval, while still skipping empty and
+     * interval-pruned partitions.
+     */
+    default int peekNextCandidatePartitionIndex() {
+        return -1;
+    }
+
+    /**
      * Returns the next non-empty partition index whose entire row range {@code [0, partRows)} is included by
      * this cursor without mutating cursor state or opening partition files, or {@code -1} when exhausted or when
      * the next partition requires boundary timestamp search.

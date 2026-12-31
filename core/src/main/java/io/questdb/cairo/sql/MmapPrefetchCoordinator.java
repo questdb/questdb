@@ -26,6 +26,7 @@ package io.questdb.cairo.sql;
 
 import io.questdb.griffin.engine.table.parquet.ParquetDecoder;
 import io.questdb.std.DirectIntList;
+import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.TestOnly;
@@ -66,18 +67,24 @@ public final class MmapPrefetchCoordinator {
     private static final AtomicLong GLOBAL_PREFETCHED_RGS = new AtomicLong();
     private static final AtomicInteger GLOBAL_MAX_LOOKAHEAD_OBSERVED = new AtomicInteger();
 
+    private final IntList denseSparseColumnIds = new IntList();
+    private final LongList prunedRgMask = new LongList();
     private final LongList slotHashes = new LongList(MAX_TRACKED_COLUMN_SETS);
     private final ObjList<LongList> slotMasks = new ObjList<>(MAX_TRACKED_COLUMN_SETS);
     private final int[] sparseFirstRg = new int[MAX_TRACKED_COLUMN_SETS];
     private final int[] sparseHitCounts = new int[MAX_TRACKED_COLUMN_SETS];
     private final ObjList<LongList> sparseHitMasks = new ObjList<>(MAX_TRACKED_COLUMN_SETS);
     private final int[] sparseLastRg = new int[MAX_TRACKED_COLUMN_SETS];
+    private long denseSparseSlotHash;
+    private boolean hasPrimarySlot;
+    private boolean hasPrunedRgs;
     private volatile boolean hasTriggeredSparseLookahead;
     private boolean isBackward;
     private boolean isWarmSparseStart;
     private volatile long lookaheadBudgetBytes = DEFAULT_LOOKAHEAD_BUDGET_BYTES;
     private volatile int lookaheadRgs = DEFAULT_MAX_LOOKAHEAD_RGS;
     private int nextEvictSlot;
+    private long primarySlotHash;
     private int rgCount;
     private int slotCount;
 
@@ -117,6 +124,13 @@ public final class MmapPrefetchCoordinator {
         return bytes > 0 ? bytes : FALLBACK_RG_BYTES;
     }
 
+    private static void clearBit(LongList mask, int rg) {
+        final int word = rg >>> 6;
+        if (word < mask.size()) {
+            mask.setQuick(word, mask.getQuick(word) & ~(1L << (rg & 63)));
+        }
+    }
+
     private static void clearMask(LongList mask) {
         for (int i = 0, n = mask.size(); i < n; i++) {
             mask.setQuick(i, 0L);
@@ -142,6 +156,15 @@ public final class MmapPrefetchCoordinator {
         }
     }
 
+    public synchronized void copyDenseSparseColumnIds(IntList out) {
+        out.clear();
+        out.addAll(denseSparseColumnIds);
+    }
+
+    public synchronized void enableWarmSparseStart() {
+        this.isWarmSparseStart = true;
+    }
+
     public long getLookaheadBudgetBytes() {
         return lookaheadBudgetBytes;
     }
@@ -154,6 +177,17 @@ public final class MmapPrefetchCoordinator {
         return hasTriggeredSparseLookahead;
     }
 
+    /**
+     * Marks row group {@code rg} as statically/interval pruned so subsequent lookahead scans skip
+     * it without issuing {@code MADV_WILLNEED} on pruned chunks.
+     */
+    public synchronized void markPrunedRowGroup(int rg) {
+        if (rg >= 0 && (rgCount <= 0 || rg < rgCount)) {
+            markPrefetchedRange(prunedRgMask, rg, rg + 1);
+            hasPrunedRgs = true;
+        }
+    }
+
     public synchronized void reset(int rowGroupCount, boolean isBackward) {
         reset(rowGroupCount, isBackward, false);
     }
@@ -163,6 +197,12 @@ public final class MmapPrefetchCoordinator {
         this.isBackward = isBackward;
         this.isWarmSparseStart = isWarmSparseStart;
         this.hasTriggeredSparseLookahead = false;
+        this.hasPrimarySlot = false;
+        this.primarySlotHash = 0L;
+        this.hasPrunedRgs = false;
+        this.denseSparseSlotHash = 0L;
+        this.denseSparseColumnIds.clear();
+        clearMask(this.prunedRgMask);
         this.lookaheadRgs = DEFAULT_MAX_LOOKAHEAD_RGS;
         this.lookaheadBudgetBytes = DEFAULT_LOOKAHEAD_BUDGET_BYTES;
         this.slotCount = 0;
@@ -177,6 +217,17 @@ public final class MmapPrefetchCoordinator {
             sparseHitCounts[i] = 0;
             sparseFirstRg[i] = Integer.MAX_VALUE;
             sparseLastRg[i] = -1;
+        }
+    }
+
+    /**
+     * Records the Phase-1 column set so subsequent dense full-window decodes of a distinct
+     * Phase-2 column set on the same partition are detected for cross-partition Phase-2 prefetch.
+     */
+    public synchronized void setPrimaryColumnSet(DirectIntList parquetColumns) {
+        if (parquetColumns.size() > 0) {
+            this.primarySlotHash = hashColumns(parquetColumns);
+            this.hasPrimarySlot = true;
         }
     }
 
@@ -293,9 +344,115 @@ public final class MmapPrefetchCoordinator {
             } else {
                 adaptiveLookahead = maxLookahead;
             }
+            if (!hasTriggeredSparseLookahead || denseSparseSlotHash != hash) {
+                recordDenseSparseColumns(decoder, parquetColumns, hash);
+            }
             hasTriggeredSparseLookahead = true;
         }
         return prefetchForDecode0(decoder, parquetColumns, rg, false, adaptiveLookahead, budget);
+    }
+
+    /**
+     * Prefetches up to {@code maxRgs} explicit surviving row-group indices in scan order from
+     * {@code rowGroups} within {@code lookaheadBudgetBytes}, coalescing contiguous runs into
+     * single {@code MADV_WILLNEED} batches and recording exact per-RG coverage in this
+     * coordinator's bitmask.
+     *
+     * @return the number of newly prefetched row groups
+     */
+    public int prefetchRowGroups(
+            ParquetDecoder decoder,
+            DirectIntList parquetColumns,
+            IntList rowGroups,
+            int maxRgs,
+            long lookaheadBudgetBytes
+    ) {
+        if (!decoder.isMmapBacked() || parquetColumns.size() == 0 || rowGroups.size() == 0 || maxRgs <= 0 || lookaheadBudgetBytes <= 0L) {
+            return 0;
+        }
+        final long hash = hashColumns(parquetColumns);
+        final long effectiveCap = Math.min(lookaheadBudgetBytes, DEFAULT_LOOKAHEAD_BUDGET_BYTES);
+        final int limit = Math.min(rowGroups.size(), Math.min(maxRgs, DEFAULT_MAX_LOOKAHEAD_RGS));
+        long plannedBytes = 0L;
+        int totalPrefetched = 0;
+        int idx = 0;
+        while (idx < limit && (totalPrefetched == 0 || plannedBytes < effectiveCap)) {
+            int claimLo = 0;
+            int claimHi = 0;
+            boolean isBackward;
+            int observedLookahead;
+            final long remainingCapForRun = Math.max(0L, effectiveCap - plannedBytes);
+            synchronized (this) {
+                final int totalRgs = this.rgCount > 0 ? this.rgCount : decoder.getRowGroupCount();
+                if (totalRgs <= 0) {
+                    return totalPrefetched;
+                }
+                if (this.rgCount <= 0) {
+                    this.rgCount = totalRgs;
+                }
+                observedLookahead = Math.max(0, Math.min(this.lookaheadRgs, DEFAULT_MAX_LOOKAHEAD_RGS));
+                isBackward = this.isBackward;
+                final LongList mask = resolveMask(hash);
+                while (idx < limit) {
+                    final int rg = rowGroups.getQuick(idx);
+                    if (rg >= 0 && rg < totalRgs && !isPrefetched(mask, rg)) {
+                        break;
+                    }
+                    idx++;
+                }
+                if (idx >= limit) {
+                    break;
+                }
+                final int firstRg = rowGroups.getQuick(idx);
+                final long firstSz = estimateRgBytes(decoder, firstRg, parquetColumns);
+                if (totalPrefetched > 0 && firstSz > effectiveCap - plannedBytes) {
+                    break;
+                }
+                claimLo = firstRg;
+                claimHi = firstRg + 1;
+                plannedBytes = firstSz > effectiveCap - plannedBytes ? effectiveCap : plannedBytes + firstSz;
+                idx++;
+                while (idx < limit && plannedBytes < effectiveCap) {
+                    final int nextRg = rowGroups.getQuick(idx);
+                    final int expectedNext = isBackward ? claimLo - 1 : claimHi;
+                    if (nextRg != expectedNext || nextRg < 0 || nextRg >= totalRgs || isPrefetched(mask, nextRg)) {
+                        break;
+                    }
+                    final long sz = estimateRgBytes(decoder, nextRg, parquetColumns);
+                    if (sz > effectiveCap - plannedBytes) {
+                        break;
+                    }
+                    if (isBackward) {
+                        claimLo = nextRg;
+                    } else {
+                        claimHi = nextRg + 1;
+                    }
+                    plannedBytes += sz;
+                    idx++;
+                }
+                markPrefetchedRange(mask, claimLo, claimHi);
+            }
+            final int count = claimHi - claimLo;
+            if (count <= 0) {
+                break;
+            }
+            GLOBAL_PREFETCH_CALLS.incrementAndGet();
+            GLOBAL_PREFETCHED_RGS.addAndGet(count);
+            updateMaxLookahead(observedLookahead);
+            final long maxBytes = count == 1 ? DEFAULT_LOOKAHEAD_BUDGET_BYTES : remainingCapForRun;
+            decoder.prefetchRowGroupRange(parquetColumns, claimLo, claimHi, maxBytes, isBackward);
+            totalPrefetched += count;
+        }
+        return totalPrefetched;
+    }
+
+    public int prefetchRowGroups(
+            ParquetDecoder decoder,
+            DirectIntList parquetColumns,
+            IntList rowGroups,
+            long lookaheadBudgetBytes
+    ) {
+        return prefetchRowGroups(decoder, parquetColumns, rowGroups, rowGroups.size(), lookaheadBudgetBytes);
     }
 
     /**
@@ -358,14 +515,24 @@ public final class MmapPrefetchCoordinator {
                 this.rgCount = totalRgs;
             }
             backward = this.isBackward;
+            if (hasPrimarySlot && hash != primarySlotHash && clampedLookahead > 0) {
+                if (!hasTriggeredSparseLookahead || denseSparseSlotHash != hash) {
+                    recordDenseSparseColumns(decoder, parquetColumns, hash);
+                }
+                hasTriggeredSparseLookahead = true;
+            }
             final LongList mask = resolveMask(hash);
+            if (hasPrunedRgs) {
+                clearBit(prunedRgMask, rg);
+            }
             if (!backward) {
-                final int maxTargetHi = Math.min(totalRgs, rg + 1 + clampedLookahead);
                 if (!isPrefetched(mask, rg)) {
+                    final int maxTargetHi = Math.min(totalRgs, rg + 1 + clampedLookahead);
                     claimLo = rg;
                     int hi = rg + 1;
                     long plannedBytes = estimateRgBytes(decoder, rg, parquetColumns);
-                    while (hi < maxTargetHi && plannedBytes < effectiveCap && !isPrefetched(mask, hi)) {
+                    while (hi < maxTargetHi && plannedBytes < effectiveCap
+                            && !isPrefetched(mask, hi) && !isPruned(hi)) {
                         final long sz = estimateRgBytes(decoder, hi, parquetColumns);
                         if (sz > effectiveCap - plannedBytes) {
                             break;
@@ -377,30 +544,42 @@ public final class MmapPrefetchCoordinator {
                 } else {
                     long coveredBytes = 0L;
                     int cursor = rg + 1;
-                    while (cursor < maxTargetHi && coveredBytes < effectiveCap && isPrefetched(mask, cursor)) {
+                    int lookaheadSpan = 0;
+                    while (cursor < totalRgs && lookaheadSpan < clampedLookahead && coveredBytes < effectiveCap) {
+                        if (isPruned(cursor)) {
+                            cursor++;
+                            continue;
+                        }
+                        if (!isPrefetched(mask, cursor)) {
+                            break;
+                        }
                         final long sz = estimateRgBytes(decoder, cursor, parquetColumns);
                         coveredBytes = sz > effectiveCap - coveredBytes ? effectiveCap : coveredBytes + sz;
                         cursor++;
+                        lookaheadSpan++;
                     }
                     claimLo = cursor;
                     int hi = cursor;
-                    while (hi < maxTargetHi && coveredBytes < effectiveCap && !isPrefetched(mask, hi)) {
+                    while (hi < totalRgs && lookaheadSpan < clampedLookahead && coveredBytes < effectiveCap
+                            && !isPrefetched(mask, hi) && !isPruned(hi)) {
                         final long sz = estimateRgBytes(decoder, hi, parquetColumns);
                         if (sz > effectiveCap - coveredBytes) {
                             break;
                         }
                         coveredBytes += sz;
                         hi++;
+                        lookaheadSpan++;
                     }
                     claimHi = hi;
                 }
             } else {
-                final int minTargetLo = Math.max(0, rg - clampedLookahead);
                 if (!isPrefetched(mask, rg)) {
+                    final int minTargetLo = Math.max(0, rg - clampedLookahead);
                     claimHi = rg + 1;
                     int lo = rg;
                     long plannedBytes = estimateRgBytes(decoder, rg, parquetColumns);
-                    while (lo > minTargetLo && plannedBytes < effectiveCap && !isPrefetched(mask, lo - 1)) {
+                    while (lo > minTargetLo && plannedBytes < effectiveCap
+                            && !isPrefetched(mask, lo - 1) && !isPruned(lo - 1)) {
                         final long sz = estimateRgBytes(decoder, lo - 1, parquetColumns);
                         if (sz > effectiveCap - plannedBytes) {
                             break;
@@ -412,20 +591,31 @@ public final class MmapPrefetchCoordinator {
                 } else {
                     long coveredBytes = 0L;
                     int cursor = rg - 1;
-                    while (cursor >= minTargetLo && coveredBytes < effectiveCap && isPrefetched(mask, cursor)) {
+                    int lookaheadSpan = 0;
+                    while (cursor >= 0 && lookaheadSpan < clampedLookahead && coveredBytes < effectiveCap) {
+                        if (isPruned(cursor)) {
+                            cursor--;
+                            continue;
+                        }
+                        if (!isPrefetched(mask, cursor)) {
+                            break;
+                        }
                         final long sz = estimateRgBytes(decoder, cursor, parquetColumns);
                         coveredBytes = sz > effectiveCap - coveredBytes ? effectiveCap : coveredBytes + sz;
                         cursor--;
+                        lookaheadSpan++;
                     }
                     claimHi = cursor + 1;
                     int lo = claimHi;
-                    while (lo > minTargetLo && coveredBytes < effectiveCap && !isPrefetched(mask, lo - 1)) {
+                    while (lo > 0 && lookaheadSpan < clampedLookahead && coveredBytes < effectiveCap
+                            && !isPrefetched(mask, lo - 1) && !isPruned(lo - 1)) {
                         final long sz = estimateRgBytes(decoder, lo - 1, parquetColumns);
                         if (sz > effectiveCap - coveredBytes) {
                             break;
                         }
                         lo--;
                         coveredBytes += sz;
+                        lookaheadSpan++;
                     }
                     claimLo = lo;
                 }
@@ -443,6 +633,21 @@ public final class MmapPrefetchCoordinator {
         final long maxBytes = count == 1 ? DEFAULT_LOOKAHEAD_BUDGET_BYTES : effectiveCap;
         decoder.prefetchRowGroupRange(parquetColumns, claimLo, claimHi, maxBytes, backward);
         return count;
+    }
+
+    private boolean isPruned(int rg) {
+        return hasPrunedRgs && isPrefetched(prunedRgMask, rg);
+    }
+
+    private void recordDenseSparseColumns(ParquetDecoder decoder, DirectIntList parquetColumns, long hash) {
+        denseSparseColumnIds.clear();
+        for (long i = 0, n = parquetColumns.size(); i < n; i += 2) {
+            final int colId = decoder.getColumnId(parquetColumns.get(i));
+            if (colId >= 0) {
+                denseSparseColumnIds.add(colId);
+            }
+        }
+        denseSparseSlotHash = hash;
     }
 
     private static void updateMaxLookahead(int value) {

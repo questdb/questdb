@@ -78,6 +78,10 @@ public final class ParquetFilterState implements QuietCloseable {
     private @Nullable TableReaderMetadata pendingProjectedTableMeta;
     private int pendingSliceCursor;
     private @Nullable DirectLongList pendingSlices;
+    private @Nullable IntList prefetchConditionIndexes;
+    private @Nullable DirectLongList prefetchFilterList;
+    private @Nullable MemoryCARWImpl prefetchFilterValues;
+    private @Nullable DirectLongList prefetchRfFilters;
     private @Nullable DirectIntList projectedParquetCols;
     private @Nullable IntList rfPageColumnTypes;
     private @Nullable DirectLongList rfPageFilterStubs;
@@ -183,6 +187,194 @@ public final class ParquetFilterState implements QuietCloseable {
             return true;
         }
         return false;
+    }
+
+    /**
+     * Statelessly collects up to {@code maxRgs} surviving row-group indices in scan order from
+     * {@code nextMeta} for cross-partition prefetch, applying active pushdown filters, dynamic
+     * runtime-filter descriptors, and optional designated-timestamp {@code intervals} without
+     * mutating this state's current-partition buffers, skip counters, or listeners.
+     *
+     * @return the number of surviving row groups appended to {@code outRgs}
+     */
+    public int collectPrefetchRowGroups(
+            ParquetMetaFileReader nextMeta,
+            boolean isBackward,
+            int maxRgs,
+            @Nullable LongList intervals,
+            int expectedTimestampType,
+            IntList outRgs
+    ) {
+        final int rgCount = nextMeta.getRowGroupCount();
+        final int startRg = isBackward ? rgCount - 1 : 0;
+        return collectPrefetchRowGroups(nextMeta, isBackward, startRg, maxRgs, intervals, expectedTimestampType, outRgs);
+    }
+
+    /**
+     * Statelessly collects up to {@code maxRgs} surviving row-group indices in scan order starting
+     * from {@code startRg} in {@code nextMeta}, without mutating current-partition filter state,
+     * skip counters, or listeners.
+     *
+     * @return the number of surviving row groups appended to {@code outRgs}
+     */
+    public int collectPrefetchRowGroups(
+            ParquetMetaFileReader nextMeta,
+            boolean isBackward,
+            int startRg,
+            int maxRgs,
+            @Nullable LongList intervals,
+            int expectedTimestampType,
+            IntList outRgs
+    ) {
+        outRgs.clear();
+        final int rgCount = nextMeta.getRowGroupCount();
+        if (rgCount <= 0 || maxRgs <= 0 || startRg < 0 || startRg >= rgCount) {
+            return 0;
+        }
+        if (intervals != null && intervals.size() == 0) {
+            return 0;
+        }
+        final int expectedTs = ColumnType.setDesignatedTimestampBit(expectedTimestampType, false);
+        final int tsCol = intervals != null && ColumnType.isTimestamp(expectedTs)
+                ? nextMeta.getDesignatedTimestampColumnIndex()
+                : -1;
+        final boolean hasTsIntervalFilter = tsCol >= 0
+                && ColumnType.setDesignatedTimestampBit(nextMeta.getColumnType(tsCol), false) == expectedTs;
+        final boolean hasPushdown = hasActiveFilter();
+        final int start = startRg;
+        final int end = isBackward ? -1 : rgCount;
+        final int step = isBackward ? -1 : 1;
+        if (!hasPushdown && !hasTsIntervalFilter) {
+            for (int rg = start; rg != end && outRgs.size() < maxRgs; rg += step) {
+                outRgs.add(rg);
+            }
+            return outRgs.size();
+        }
+
+        long scratchFilterBufEnd = -1;
+        int scratchStaticEntryCount = 0;
+        int matchedRfCount = 0;
+        boolean hasScratchRf = false;
+        final boolean hasDynamic = dynamicConditions != null && dynamicConditions.size() > 0;
+        if (hasPushdown) {
+            try {
+                final int staticCount = staticConditions != null ? staticConditions.size() : 0;
+                final ObjList<PushdownFilterCondition> activeConditions = hasDynamic
+                        ? (staticCount > 0 ? combinedConditions : dynamicConditions)
+                        : staticConditions;
+                if (activeConditions != null && activeConditions.size() > 0) {
+                    ensurePrefetchFilterBuffers(activeConditions.size());
+                    final IntList condIndexes;
+                    if (hasDynamic && staticCount > 0) {
+                        if (prefetchConditionIndexes == null) {
+                            prefetchConditionIndexes = new IntList(activeConditions.size());
+                        }
+                        condIndexes = prefetchConditionIndexes;
+                    } else {
+                        condIndexes = null;
+                    }
+                    if (ParquetRowGroupFilter.prepareFilterList(nextMeta, activeConditions, prefetchFilterList, prefetchFilterValues, true, condIndexes)) {
+                        scratchFilterBufEnd = prefetchFilterValues.getAddress() + prefetchFilterValues.getAppendOffset();
+                        if (condIndexes != null) {
+                            for (int idx = 0, n = condIndexes.size(); idx < n; idx++) {
+                                if (condIndexes.getQuick(idx) < staticCount) {
+                                    scratchStaticEntryCount++;
+                                } else {
+                                    break;
+                                }
+                            }
+                        } else if (!hasDynamic) {
+                            scratchStaticEntryCount = (int) (prefetchFilterList.size() / ParquetRowGroupFilter.LONGS_PER_FILTER);
+                        }
+                    }
+                }
+                if (rfPageWriterIndexes != null && rfPageWriterIndexes.size() > 0 && rfPageColumnTypes != null && rfPageHandles != null) {
+                    final int rfCount = rfPageWriterIndexes.size();
+                    if (prefetchRfFilters == null) {
+                        prefetchRfFilters = new DirectLongList(2L * rfCount, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
+                    }
+                    reopenTracked(prefetchRfFilters);
+                    prefetchRfFilters.clear();
+                    for (int idx = 0; idx < rfCount; idx++) {
+                        final int parquetColIdx = nextMeta.getColumnIndexById(rfPageWriterIndexes.getQuick(idx));
+                        if (parquetColIdx < 0) {
+                            continue;
+                        }
+                        final int colType = ColumnType.setDesignatedTimestampBit(rfPageColumnTypes.getQuick(idx), false);
+                        final int parquetColType = ColumnType.setDesignatedTimestampBit(nextMeta.getColumnType(parquetColIdx), false);
+                        if (!isRfStatsTypeCompatible(parquetColType, colType)) {
+                            continue;
+                        }
+                        prefetchRfFilters.add((parquetColIdx & 0xFFFF_FFFFL) | ((long) parquetColType << 32));
+                        prefetchRfFilters.add(rfPageHandles.getQuick(idx));
+                        matchedRfCount++;
+                    }
+                    hasScratchRf = prefetchRfFilters.size() > 0;
+                }
+            } catch (CairoException e) {
+                if (e.isOutOfMemory()) {
+                    // Speculative prefetch is optional under memory pressure.
+                    return 0;
+                }
+                throw e;
+            }
+        }
+
+        final boolean hasUnmatchedDynamic = scratchFilterBufEnd != -1
+                && hasDynamic
+                && rfPageWriterIndexes != null
+                && matchedRfCount < rfPageWriterIndexes.size();
+        for (int rg = start; rg != end && outRgs.size() < maxRgs; rg += step) {
+            if (hasTsIntervalFilter
+                    && nextMeta.hasInlinedMinStat(rg, tsCol)
+                    && nextMeta.hasInlinedMaxStat(rg, tsCol)
+                    && !overlapsIntervals(intervals, nextMeta.getRowGroupMinTimestamp(rg, tsCol), nextMeta.getRowGroupMaxTimestamp(rg, tsCol))) {
+                continue;
+            }
+            if (canSkipPrefetchRowGroup(nextMeta, rg, scratchFilterBufEnd, scratchStaticEntryCount, hasScratchRf, hasUnmatchedDynamic)) {
+                continue;
+            }
+            outRgs.add(rg);
+        }
+        return outRgs.size();
+    }
+
+    private boolean canSkipPrefetchRowGroup(
+            ParquetMetaFileReader nextMeta,
+            int rowGroup,
+            long scratchFilterBufEnd,
+            int scratchStaticEntryCount,
+            boolean hasScratchRf,
+            boolean hasUnmatchedDynamic
+    ) {
+        try {
+            if (hasScratchRf) {
+                final boolean hasStatic = scratchFilterBufEnd != -1 && prefetchFilterList != null && scratchStaticEntryCount > 0;
+                final long savedPos = prefetchFilterList != null ? prefetchFilterList.size() : 0;
+                if (hasStatic) {
+                    prefetchFilterList.setPos((long) scratchStaticEntryCount * ParquetRowGroupFilter.LONGS_PER_FILTER);
+                }
+                final int code;
+                try {
+                    final DirectLongList staticList = hasStatic ? prefetchFilterList : null;
+                    final long staticEnd = hasStatic ? scratchFilterBufEnd : 0;
+                    code = nextMeta.canSkipRowGroupWithRf(rowGroup, staticList, staticEnd, prefetchRfFilters);
+                } finally {
+                    if (hasStatic) {
+                        prefetchFilterList.setPos(savedPos);
+                    }
+                }
+                if (code != -2) {
+                    return true;
+                }
+                return hasUnmatchedDynamic && nextMeta.canSkipRowGroup(rowGroup, prefetchFilterList, scratchFilterBufEnd);
+            }
+            return scratchFilterBufEnd != -1
+                    && prefetchFilterList != null
+                    && nextMeta.canSkipRowGroup(rowGroup, prefetchFilterList, scratchFilterBufEnd);
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
     public boolean canSkipRowGroupStateless(int rowGroup, ParquetMetaFileReader metadata) {
@@ -306,6 +498,9 @@ public final class ParquetFilterState implements QuietCloseable {
         this.dynamicRowGroupListener = null;
         if (combinedConditions != null) {
             combinedConditions.clear();
+        }
+        if (prefetchConditionIndexes != null) {
+            prefetchConditionIndexes.clear();
         }
         clearRfPageInputs();
         clearPendingSlices();
@@ -615,6 +810,9 @@ public final class ParquetFilterState implements QuietCloseable {
         failure = Misc.freeBestEffort(failure, rfPageFilterStubs);
         failure = Misc.freeBestEffort(failure, rfPageStatsBuf);
         failure = Misc.freeBestEffort(failure, pendingSlices);
+        failure = Misc.freeBestEffort(failure, prefetchFilterList);
+        failure = Misc.freeBestEffort(failure, prefetchFilterValues);
+        failure = Misc.freeBestEffort(failure, prefetchRfFilters);
         failure = Misc.freeBestEffort(failure, projectedParquetCols);
         failure = Misc.freeBestEffort(failure, tmpPruneRanges);
         failure = Misc.freeBestEffort(failure, tmpSliceRanges);
@@ -627,6 +825,9 @@ public final class ParquetFilterState implements QuietCloseable {
         dynamicRowGroupListener = null;
         if (combinedConditions != null) {
             combinedConditions.clear();
+        }
+        if (prefetchConditionIndexes != null) {
+            prefetchConditionIndexes.clear();
         }
         clearRfPageInputs();
         pendingSliceCursor = 0;
@@ -1068,6 +1269,11 @@ public final class ParquetFilterState implements QuietCloseable {
         setTracker(rfPageFilterStubs, memTracker);
         setTracker(rfPageStatsBuf, memTracker);
         setTracker(pendingSlices, memTracker);
+        setTracker(prefetchFilterList, memTracker);
+        if (prefetchFilterValues != null) {
+            prefetchFilterValues.setMemoryTracker(memTracker);
+        }
+        setTracker(prefetchRfFilters, memTracker);
         if (projectedParquetCols != null) {
             projectedParquetCols.setMemoryTracker(memTracker);
         }
@@ -1124,6 +1330,19 @@ public final class ParquetFilterState implements QuietCloseable {
         }
         filterList.setMemoryTracker(tracker);
         filterValues.setMemoryTracker(tracker);
+    }
+
+    private void ensurePrefetchFilterBuffers(int conditionCount) {
+        if (prefetchFilterList == null) {
+            prefetchFilterList = new DirectLongList((long) Math.max(4, conditionCount) * ParquetRowGroupFilter.LONGS_PER_FILTER,
+                    MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
+        }
+        if (prefetchFilterValues == null) {
+            prefetchFilterValues = new MemoryCARWImpl(ParquetRowGroupFilter.FILTER_BUFFER_PAGE_SIZE,
+                    ParquetRowGroupFilter.FILTER_BUFFER_MAX_PAGES, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+        }
+        prefetchFilterList.setMemoryTracker(tracker);
+        prefetchFilterValues.setMemoryTracker(tracker);
     }
 
     private void ensureSliceBuffers() {

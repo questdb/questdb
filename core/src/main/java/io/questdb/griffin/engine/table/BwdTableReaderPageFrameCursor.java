@@ -292,6 +292,25 @@ public class BwdTableReaderPageFrameCursor implements TablePageFrameCursor {
     }
 
     @Override
+    public int collectPrefetchRowGroups(ParquetMetaFileReader nextMeta, boolean isBackward, int maxRgs, IntList outRgs) {
+        final LongList intervals = hasIntervalFilter() ? getIntervals() : null;
+        final int tsType = reader != null ? reader.getMetadata().getTimestampType() : ColumnType.UNDEFINED;
+        return filterState.collectPrefetchRowGroups(nextMeta, isBackward, maxRgs, intervals, tsType, outRgs);
+    }
+
+    @Override
+    public int collectPrefetchRowGroups(ParquetMetaFileReader nextMeta, boolean isBackward, int startRg, int maxRgs, IntList outRgs) {
+        final LongList intervals = hasIntervalFilter() ? getIntervals() : null;
+        final int tsType = reader != null ? reader.getMetadata().getTimestampType() : ColumnType.UNDEFINED;
+        return filterState.collectPrefetchRowGroups(nextMeta, isBackward, startRg, maxRgs, intervals, tsType, outRgs);
+    }
+
+    @Override
+    public int peekNextCandidatePartitionIndex() {
+        return partitionFrameCursor != null ? partitionFrameCursor.peekNextCandidatePartitionIndex() : -1;
+    }
+
+    @Override
     public @Nullable PartitionFrameCursor getWholePartitionCursorAtBoundary() {
         return !reenterPartitionFrame && !hasActivePushdownFilter()
                 && (partitionFrameCursor instanceof AbstractFullPartitionFrameCursor

@@ -825,6 +825,33 @@ public class TableReader implements Closeable, SymbolTableSource {
     }
 
     /**
+     * Returns the open, fully initialized, currently mapped Parquet partition decoder for
+     * {@code partitionIndex}, opening the partition and initializing its decoder if not yet open.
+     * Returns {@code null} when the partition is out of bounds, empty, non-Parquet, remote, or
+     * delta-active. Thread-safe when {@link #hasSharedPartitions()} is true.
+     */
+    public @Nullable ParquetPartitionDecoder openAndGetReadyParquetPartitionDecoder(int partitionIndex) {
+        if (partitionIndex < 0 || partitionIndex >= getPartitionCount()) {
+            return null;
+        }
+        if (txFile.getPartitionHasDelta(partitionIndex)
+                || txFile.isPartitionRemote(partitionIndex)
+                || !txFile.isPartitionParquet(partitionIndex)
+                || txFile.getPartitionSize(partitionIndex) <= 0) {
+            return null;
+        }
+        final ParquetPartitionDecoder ready = getReadyParquetPartitionDecoder(partitionIndex);
+        if (ready != null) {
+            return ready;
+        }
+        openPartition(partitionIndex);
+        if (sharedPartitions == null && getPartitionFormat(partitionIndex) == PartitionFormat.PARQUET) {
+            initParquetPartitionDecoder(partitionIndex);
+        }
+        return getReadyParquetPartitionDecoder(partitionIndex);
+    }
+
+    /**
      * Returns previously open Parquet partition's mmapped address or 0 in case of a native partition.
      */
     public long getParquetAddr(int partitionIndex) {

@@ -153,6 +153,14 @@ public class CompositeAwarePartitionFrameCursor implements PartitionFrameCursor 
         return delegate.newSymbolTable(columnIndex);
     }
 
+    @Override
+    public int peekNextCandidatePartitionIndex() {
+        if (pendingPartitionIndex >= 0 || delegate == null) {
+            return -1;
+        }
+        return delegate.peekNextCandidatePartitionIndex();
+    }
+
     /**
      * Binds this cursor to {@code delegate}, whose {@link #next(long)} results this cursor will piece-split as needed.
      */

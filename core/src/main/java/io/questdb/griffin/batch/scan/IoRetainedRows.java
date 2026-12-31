@@ -521,7 +521,7 @@ final class IoRetainedRows implements RetainedRows {
                     TableUtils.setPathForNativePartition(path, tableReader.getMetadata().getTimestampType(), tableReader.getPartitionedBy(),
                             tableReader.getPartitionTimestampByIndex(partitionIndex), nameTxn);
                     if (kind == PartitionFrameSource.PARQUET) {
-                        sampleParquetFile(tableReader, pqFileSize, metadataSlot);
+                        sampleParquetFile(tableReader, partitionIndex, pqFileSize, metadataSlot, true);
                     } else {
                         sampleColumnFiles(tableReader, partitionIndex, baseRows);
                     }
@@ -534,7 +534,7 @@ final class IoRetainedRows implements RetainedRows {
                 TableUtils.setPathForNativePartition(path, tableReader.getMetadata().getTimestampType(), tableReader.getPartitionedBy(),
                         tableReader.getPartitionTimestampByIndex(partitionIndex), tableReader.getTxFile().getPartitionNameTxn(partitionIndex));
                 if (tableReader.getTxFile().isPartitionParquet(partitionIndex)) {
-                    sampleParquetFile(tableReader, tableReader.getTxFile().getPartitionParquetFileSize(partitionIndex), 0);
+                    sampleParquetFile(tableReader, partitionIndex, tableReader.getTxFile().getPartitionParquetFileSize(partitionIndex), 0, false);
                 } else {
                     sampleColumnFiles(tableReader, partitionIndex, tableReader.getFileRowCount(partitionIndex, rowCount));
                 }
@@ -587,7 +587,8 @@ final class IoRetainedRows implements RetainedRows {
      * Adds the values of a Parquet partition, whose directory is {@link #path}, to the measure, as wide as the chunks of
      * their column are. A chunk of NULL values alone, as rows before the top of a column are, does not count.
      */
-    private void sampleParquetFile(TableReader tableReader, long committedSize, int metadataSlot) {
+    private void sampleParquetFile(TableReader tableReader, int partitionIndex, long committedSize, int metadataSlot, boolean isDelta) {
+        final int partitionPathLen = path.size();
         try {
             final FileReadQueue q = scan.getQueue();
             final IoFdCache rawFdCache = q != null ? q.getFdCache() : null;
@@ -595,7 +596,23 @@ final class IoRetainedRows implements RetainedRows {
             if (fdCache != null && statBuf == 0) {
                 statBuf = Unsafe.malloc(ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_TABLE_READER);
             }
-            sampledFile.readMetadata(path, committedSize, metadataSlot, fdCache, tableReader.getTableToken().getDirName(), statBuf);
+            try {
+                sampledFile.readMetadata(path, committedSize, metadataSlot, fdCache, tableReader.getTableToken().getDirName(), statBuf);
+            } catch (CairoException e) {
+                if (isDelta) {
+                    throw e;
+                }
+                throw IoTableReader.missingPartitionOrRethrow(
+                        ff,
+                        path,
+                        partitionPathLen,
+                        tableReader.getTableToken().getTableName(),
+                        tableReader.getMetadata().getTimestampType(),
+                        tableReader.getPartitionedBy(),
+                        tableReader.getPartitionTimestampByIndex(partitionIndex),
+                        e
+                );
+            }
             final ParquetMetaFileReader file = sampledFile.getMetadata();
             final TableReaderMetadata tableMetadata = tableReader.getMetadata();
             for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {

@@ -121,6 +121,22 @@ public class FullFwdPartitionFrameCursor extends AbstractFullPartitionFrameCurso
     }
 
     @Override
+    public int peekNextCandidatePartitionIndex() {
+        if (reader == null) {
+            return -1;
+        }
+        final TxReader txFile = reader.getTxFile();
+        int p = partitionIndex;
+        while (p < partitionScanHi) {
+            if (txFile.getPartitionSize(p) >= 1 || txFile.getPartitionHasDelta(p)) {
+                return p;
+            }
+            p++;
+        }
+        return -1;
+    }
+
+    @Override
     public int peekNextPartitionIndex() {
         return partitionIndex < partitionScanHi ? partitionIndex : -1;
     }

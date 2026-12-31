@@ -94,6 +94,7 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
     private @Nullable LongList handedLocalResources;
     private @Nullable ObjList<MemoryTracker> handedLocalTrackers;
     private boolean isDecodeContextStale;
+    private volatile boolean isFooterPrefetched;
     private boolean isLocalDirectIo;
     private @Nullable DirectLongList localChunks;
     private @Nullable LongList localExtentAddrs;
@@ -754,6 +755,34 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
     }
 
     /**
+     * Issues a non-blocking {@code MADV_WILLNEED} hint for the Parquet Thrift footer region
+     * without parsing Thrift so a subsequent {@link #ensureMmapPageIndex()} hits warm OS page
+     * cache without duplicating the footer {@code madvise()} call.
+     *
+     * @return {@code true} if a new footer prefetch hint was issued
+     */
+    public boolean prefetchMmapFooterOnly() {
+        if (isFooterPrefetched || parquetMetaReader.hasAttemptedPageIndex()
+                || !isMmapBacked() || parquetSize <= 0 || !parquetMetaReader.isOpen()) {
+            return false;
+        }
+        synchronized (parquetMetaReader) {
+            if (isFooterPrefetched || parquetMetaReader.hasAttemptedPageIndex()
+                    || !isMmapBacked() || parquetSize <= 0 || !parquetMetaReader.isOpen()) {
+                return false;
+            }
+            final long footerOff = parquetMetaReader.getParquetFooterOffset();
+            final long footerLen = parquetMetaReader.getParquetFooterLength();
+            if (footerOff < 0 || footerLen <= 0 || footerOff > parquetSize - footerLen) {
+                return false;
+            }
+            isFooterPrefetched = true;
+            prefetchMmapFooter(parquetAddr + footerOff, Math.min(footerLen, MAX_PAGE_INDEX_TAIL_PREFETCH_BYTES));
+            return true;
+        }
+    }
+
+    /**
      * Lazily parses the Parquet Thrift footer from the mmapped {@code data.parquet} region once
      * per partition decoder and attaches the shared {@code FilePageIndex} directory to
      * {@link #parquetMetaReader}. Returns the native pointer, or {@code 0} when absent/invalid.
@@ -778,7 +807,10 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
                 parquetMetaReader.markPageIndexAttempted();
                 return 0;
             }
-            prefetchMmapFooter(parquetAddr + footerOff, Math.min(footerLen, MAX_PAGE_INDEX_TAIL_PREFETCH_BYTES));
+            if (!isFooterPrefetched) {
+                isFooterPrefetched = true;
+                prefetchMmapFooter(parquetAddr + footerOff, Math.min(footerLen, MAX_PAGE_INDEX_TAIL_PREFETCH_BYTES));
+            }
             // TableReader owns this mmap decoder and caches the parsed FilePageIndex across queries until the reader
             // closes, so charge it under NATIVE_TABLE_READER rather than query-scoped NATIVE_PARQUET_PARTITION_DECODER.
             final long ptr = parquetMetaReader.createPageIndexFromFooter(
@@ -954,6 +986,7 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
             this.extentsAddr = other.extentsAddr;
             this.fileId = other.fileId;
             this.allocator = other.allocator;
+            this.isFooterPrefetched = other.isFooterPrefetched;
             this.parquetMetaReader.of(other.parquetMetaReader);
             if (other.localFilesFacade != null && other.localPath != null) {
                 this.localFilesFacade = other.localFilesFacade;
@@ -1638,6 +1671,7 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
             }
         }
         boundPageIndexPtr = 0;
+        isFooterPrefetched = false;
         parquetMetaReader.clear();
         parquetMetaAddr = 0;
         parquetMetaSize = 0;

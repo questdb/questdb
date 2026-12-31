@@ -270,8 +270,8 @@ public class ParquetMmapColdReadOptimizationTest extends AbstractBatchEngineTest
             final String prevMode = configuration.getBatchReadMode().getName();
             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
             try {
-                // 1. Full forward dictionary-filtered scan across 80 RGs (2 partitions x 40 RGs > 32 lookahead):
-                //    DictionaryConjuncts must coordinate MADV_WILLNEED and advance frontier past initial 32 RGs.
+                // 1a. Selective dictionary-filtered scan ('needle_mid' survives in only 4 of 80 RGs):
+                //     stateless RG pruning skips all ~76 pruned RGs on both initial claim and cross-partition prefetch!
                 MmapPrefetchCoordinator.resetGlobalCounters();
                 DictionaryConjuncts.resetGlobalPrefetchCounters();
                 assertBatch(
@@ -279,6 +279,39 @@ public class ParquetMmapColdReadOptimizationTest extends AbstractBatchEngineTest
                         context,
                         "SELECT count(), sum(id) FROM dict_prefetch_pq WHERE sym_tag = 'needle_mid'",
                         expectedNeedleMidCountSum
+                );
+                Assert.assertTrue(
+                        "expected DictionaryConjuncts mmap prefetch calls > 0",
+                        DictionaryConjuncts.getGlobalMmapPrefetchCalls() > 0
+                );
+                Assert.assertTrue(
+                        "pruned RGs must not be prefetched for selective dictionary filter, prefetched="
+                                + MmapPrefetchCoordinator.getGlobalPrefetchedRgs(),
+                        MmapPrefetchCoordinator.getGlobalPrefetchedRgs() <= 5
+                );
+
+                // 1b. Full forward dictionary-filtered scan where ALL 80 RGs survive (2 partitions x 40 RGs > 32 lookahead):
+                //     DictionaryConjuncts must coordinate MADV_WILLNEED and advance frontier past initial 32 RGs.
+                long common0Count = 0;
+                long common0Sum = 0;
+                for (long x = 1; x <= 20_000; x++) {
+                    if (x > 250 && !(x >= 19_750 && x <= 19_950) && x < 19_990 && (x % 16) == 0) {
+                        common0Count++;
+                        common0Sum += x;
+                    }
+                    if (!(x >= 10_000 && x <= 10_200) && x < 19_980 && (x % 16) == 0) {
+                        common0Count++;
+                        common0Sum += 20_000 + x;
+                    }
+                }
+                final String expectedCommon0CountSum = "count\tsum\n" + common0Count + '\t' + common0Sum + '\n';
+                MmapPrefetchCoordinator.resetGlobalCounters();
+                DictionaryConjuncts.resetGlobalPrefetchCounters();
+                assertBatch(
+                        compiler,
+                        context,
+                        "SELECT count(), sum(id) FROM dict_prefetch_pq WHERE sym_tag = 'common_0'",
+                        expectedCommon0CountSum
                 );
                 Assert.assertTrue(
                         "expected DictionaryConjuncts mmap prefetch calls > 0",
@@ -293,7 +326,7 @@ public class ParquetMmapColdReadOptimizationTest extends AbstractBatchEngineTest
                         MmapPrefetchCoordinator.getGlobalMaxLookaheadObserved()
                 );
 
-                // 2. Full backward dictionary-filtered scan (ORDER BY ts DESC):
+                // 2a. Selective backward dictionary-filtered scan (ORDER BY ts DESC):
                 MmapPrefetchCoordinator.resetGlobalCounters();
                 DictionaryConjuncts.resetGlobalPrefetchCounters();
                 assertBatch(
@@ -307,7 +340,26 @@ public class ParquetMmapColdReadOptimizationTest extends AbstractBatchEngineTest
                         DictionaryConjuncts.getGlobalMmapPrefetchCalls() > 0
                 );
                 Assert.assertTrue(
-                        "backward dictionary scan must prefetch RGs across 40-RG partitions",
+                        "pruned RGs must not be prefetched on backward selective dictionary filter, prefetched="
+                                + MmapPrefetchCoordinator.getGlobalPrefetchedRgs(),
+                        MmapPrefetchCoordinator.getGlobalPrefetchedRgs() <= 5
+                );
+
+                // 2b. Full backward dictionary-filtered scan across all 80 surviving RGs (ORDER BY ts DESC):
+                MmapPrefetchCoordinator.resetGlobalCounters();
+                DictionaryConjuncts.resetGlobalPrefetchCounters();
+                assertBatch(
+                        compiler,
+                        context,
+                        "SELECT count(), sum(id) FROM (SELECT id FROM dict_prefetch_pq WHERE sym_tag = 'common_0' ORDER BY ts DESC)",
+                        expectedCommon0CountSum
+                );
+                Assert.assertTrue(
+                        "backward 80-RG dictionary scan must invoke mmap prefetch",
+                        DictionaryConjuncts.getGlobalMmapPrefetchCalls() > 0
+                );
+                Assert.assertTrue(
+                        "backward 80-RG dictionary scan must prefetch RGs past 32-RG window",
                         DictionaryConjuncts.getGlobalMmapPrefetchedRgs() > 0
                 );
 
@@ -1174,7 +1226,8 @@ public class ParquetMmapColdReadOptimizationTest extends AbstractBatchEngineTest
                         Assert.assertEquals(0, MmapPrefetchCoordinator.getGlobalMaxLookaheadObserved());
 
                         // 2. Full parallel scan across all 4 Parquet partitions (40 RGs):
-                        //    initial claim prefetches each partition's 10 RGs immediately, with 0 duplicate decode prefetches.
+                        //    partition 0 prefetches at initial claim, partitions 1..3 prefetch cross-partition
+                        //    and adopt their pending coordinator on claim, with 0 duplicate MADV_WILLNEED calls.
                         assertBatchWithColdReset(
                                 engine,
                                 compiler,
@@ -1185,17 +1238,27 @@ public class ParquetMmapColdReadOptimizationTest extends AbstractBatchEngineTest
                         );
                         Assert.assertEquals(4, trackingFf.openedParquetDirs.size());
                         Assert.assertEquals(
-                                "expected 1 initial partition-claim prefetch per Parquet partition",
-                                4L,
+                                "expected 1 initial partition-claim prefetch on partition 0",
+                                1L,
                                 TableScan.getGlobalInitialPartitionPrefetchCalls()
                         );
                         Assert.assertEquals(
-                                "expected all 40 RGs (4 partitions x 10 RGs) prefetched immediately on partition claim",
-                                40L,
-                                TableScan.getGlobalInitialPartitionPrefetchedRgs()
+                                "expected 3 cross-partition prefetches for partitions 1..3",
+                                3L,
+                                TableScan.getGlobalCrossPartitionPrefetchCalls()
                         );
                         Assert.assertEquals(
-                                "workers entering decode() must issue 0 duplicate MADV_WILLNEED calls after claim-time prefetch",
+                                "expected 3 adopted pending coordinators for partitions 1..3",
+                                3L,
+                                TableScan.getGlobalCrossPartitionAdoptedCoordinators()
+                        );
+                        Assert.assertEquals(
+                                "expected all 40 RGs (4 partitions x 10 RGs) prefetched with zero duplicates",
+                                40L,
+                                TableScan.getGlobalInitialPartitionPrefetchedRgs() + TableScan.getGlobalCrossPartitionPrefetchedRgs()
+                        );
+                        Assert.assertEquals(
+                                "workers entering decode() must issue 0 duplicate MADV_WILLNEED calls across initial + cross-partition prefetch",
                                 4L,
                                 MmapPrefetchCoordinator.getGlobalPrefetchCalls()
                         );
@@ -1242,7 +1305,9 @@ public class ParquetMmapColdReadOptimizationTest extends AbstractBatchEngineTest
                                         }
                                     }
                                     TestUtils.assertEquals("count\tsum\n40000\t800020000\n", out);
-                                    Assert.assertEquals(4L, TableScan.getGlobalInitialPartitionPrefetchCalls());
+                                    Assert.assertEquals(1L, TableScan.getGlobalInitialPartitionPrefetchCalls());
+                                    Assert.assertEquals(3L, TableScan.getGlobalCrossPartitionPrefetchCalls());
+                                    Assert.assertEquals(3L, TableScan.getGlobalCrossPartitionAdoptedCoordinators());
                                 }
                             }
                         } finally {

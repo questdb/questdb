@@ -857,10 +857,11 @@ public class BatchExplicitIoTimestampEndpointsTest extends AbstractCairoTest {
                 assertMissingPartitionError(compiler, context, "SELECT v FROM miss_native WHERE ts BETWEEN '2024-01-01T00:00:05' AND '2024-01-01T00:00:10'", expectedNativeMsg);
                 assertMissingPartitionError(compiler, context, "SELECT sum(v) FROM miss_native", expectedNativeMsg);
 
-                // 2. Parquet partitioned table: missing partition directory across Parquet endpoint and scan paths.
+                // 2. Parquet partitioned table: missing partition directory across Parquet endpoint, scan, and late-materialized ORDER BY LIMIT paths.
                 engine.execute(
                         "CREATE TABLE miss_pq AS ("
-                                + "SELECT ('2024-02-01'::TIMESTAMP + ((x - 1) / 100) * 86_400_000_000L + ((x - 1) % 100) * 1_000_000L)::TIMESTAMP ts, x v "
+                                + "SELECT ('2024-02-01'::TIMESTAMP + ((x - 1) / 100) * 86_400_000_000L + ((x - 1) % 100) * 1_000_000L)::TIMESTAMP ts, "
+                                + "x v, rpad('payload_' || x::VARCHAR, 128, 'p') payload "
                                 + "FROM long_sequence(200)"
                                 + ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
                         context
@@ -883,6 +884,7 @@ public class BatchExplicitIoTimestampEndpointsTest extends AbstractCairoTest {
                 assertMissingPartitionError(compiler, context, "SELECT min(ts), max(ts), count(*) FROM miss_pq", expectedPqMsg);
                 assertMissingPartitionError(compiler, context, "SELECT min(v), max(v), count(*) FROM miss_pq", expectedPqMsg);
                 assertMissingPartitionError(compiler, context, "SELECT sum(v) FROM miss_pq", expectedPqMsg);
+                assertMissingPartitionError(compiler, context, "SELECT v, payload FROM miss_pq ORDER BY v DESC LIMIT 5", expectedPqMsg);
 
                 // 3. Unpartitioned table: missing default data directory reports table data directory error.
                 engine.execute(
@@ -940,7 +942,8 @@ public class BatchExplicitIoTimestampEndpointsTest extends AbstractCairoTest {
                 // 2. Parquet partition: delete only _pm while partition directory still exists.
                 engine.execute(
                         "CREATE TABLE single_pq AS ("
-                                + "SELECT ('2024-02-01'::TIMESTAMP + ((x - 1) / 100) * 86_400_000_000L + ((x - 1) % 100) * 1_000_000L)::TIMESTAMP ts, x v "
+                                + "SELECT ('2024-02-01'::TIMESTAMP + ((x - 1) / 100) * 86_400_000_000L + ((x - 1) % 100) * 1_000_000L)::TIMESTAMP ts, "
+                                + "x v, rpad('payload_' || x::VARCHAR, 128, 'p') payload "
                                 + "FROM long_sequence(200)"
                                 + ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
                         context
@@ -965,7 +968,8 @@ public class BatchExplicitIoTimestampEndpointsTest extends AbstractCairoTest {
                 for (String sql : new String[]{
                         "SELECT min(ts), max(ts), count(*) FROM single_pq",
                         "SELECT min(v), max(v), count(*) FROM single_pq",
-                        "SELECT sum(v) FROM single_pq"
+                        "SELECT sum(v) FROM single_pq",
+                        "SELECT v, payload FROM single_pq ORDER BY v DESC LIMIT 5"
                 }) {
                     assertOriginalFileErrorNotMissingPartition(compiler, context, sql);
                 }

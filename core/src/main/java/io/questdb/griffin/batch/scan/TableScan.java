@@ -122,6 +122,14 @@ public final class TableScan extends AbstractTableScan {
     private static final int COALESCE_TARGET_MORSELS = 64;
     // Maximum rows claimed in small slices on a mapped Parquet frame while a terminal sink is admitting.
     private static final int ADMITTING_PARQUET_SLICE_LIMIT = 65_536;
+    private static final long CROSS_PARTITION_PHASE2_BUDGET_BYTES = 16L << 20;
+    private static final int CROSS_PARTITION_PHASE2_MAX_RGS = 8;
+    private static final long CROSS_PARTITION_PREFETCH_BUDGET_BYTES = 32L << 20;
+    private static final AtomicLong GLOBAL_CROSS_PARTITION_ADOPTED_COORDINATORS = new AtomicLong();
+    private static final AtomicLong GLOBAL_CROSS_PARTITION_PHASE2_PREFETCH_CALLS = new AtomicLong();
+    private static final AtomicLong GLOBAL_CROSS_PARTITION_PHASE2_PREFETCHED_RGS = new AtomicLong();
+    private static final AtomicLong GLOBAL_CROSS_PARTITION_PREFETCH_CALLS = new AtomicLong();
+    private static final AtomicLong GLOBAL_CROSS_PARTITION_PREFETCHED_RGS = new AtomicLong();
     private static final AtomicLong GLOBAL_INITIAL_PARTITION_PREFETCH_CALLS = new AtomicLong();
     private static final AtomicLong GLOBAL_INITIAL_PARTITION_PREFETCHED_RGS = new AtomicLong();
     private int admittingClaimedRows;
@@ -177,6 +185,9 @@ public final class TableScan extends AbstractTableScan {
     private @Nullable PartitionFrameCursor origPartitionFrameCursor;
     private boolean isAllLocalOpen;
     private final ObjList<MmapPrefetchCoordinator> prefetchCoordinators = new ObjList<>(0);
+    private final IntList denseSparseColumnIds = new IntList();
+    private final IntList initialPrefetchRgsScratch = new IntList();
+    private final IntList pendingPrefetchRgsScratch = new IntList();
     private final IntHashSet prefetchScanColsScratch = new IntHashSet();
     private final IntHashSet prefetchSeenPqColsScratch = new IntHashSet();
     private @Nullable DirectIntList prefetchColumnsScratch;
@@ -184,8 +195,14 @@ public final class TableScan extends AbstractTableScan {
     private int activePrefetchCoordIdx = -1;
     private long activePrefetchFileAddr;
     private int activePrefetchPartition = -1;
+    private int activePrefetchPartitionRgCount;
     private boolean hasDenseSparsePrefetch;
+    private boolean isPendingPrefetchPhase2Done;
     private int lastCrossPartitionPrefetched = -1;
+    private @Nullable MmapPrefetchCoordinator pendingPrefetchCoord;
+    private @Nullable ParquetPartitionDecoder pendingPrefetchDecoder;
+    private long pendingPrefetchFileAddr;
+    private int pendingPrefetchPartition = -1;
     private volatile int claimedParquetRgs;
     private int lastClaimedPrefetchPartition = -1;
     private int lastClaimedPrefetchRg = -1;
@@ -271,6 +288,31 @@ public final class TableScan extends AbstractTableScan {
     }
 
     @TestOnly
+    public static long getGlobalCrossPartitionAdoptedCoordinators() {
+        return GLOBAL_CROSS_PARTITION_ADOPTED_COORDINATORS.get();
+    }
+
+    @TestOnly
+    public static long getGlobalCrossPartitionPhase2PrefetchCalls() {
+        return GLOBAL_CROSS_PARTITION_PHASE2_PREFETCH_CALLS.get();
+    }
+
+    @TestOnly
+    public static long getGlobalCrossPartitionPhase2PrefetchedRgs() {
+        return GLOBAL_CROSS_PARTITION_PHASE2_PREFETCHED_RGS.get();
+    }
+
+    @TestOnly
+    public static long getGlobalCrossPartitionPrefetchCalls() {
+        return GLOBAL_CROSS_PARTITION_PREFETCH_CALLS.get();
+    }
+
+    @TestOnly
+    public static long getGlobalCrossPartitionPrefetchedRgs() {
+        return GLOBAL_CROSS_PARTITION_PREFETCHED_RGS.get();
+    }
+
+    @TestOnly
     public static long getGlobalInitialPartitionPrefetchCalls() {
         return GLOBAL_INITIAL_PARTITION_PREFETCH_CALLS.get();
     }
@@ -284,6 +326,11 @@ public final class TableScan extends AbstractTableScan {
     public static void resetGlobalInitialPrefetchCounters() {
         GLOBAL_INITIAL_PARTITION_PREFETCH_CALLS.set(0);
         GLOBAL_INITIAL_PARTITION_PREFETCHED_RGS.set(0);
+        GLOBAL_CROSS_PARTITION_PREFETCH_CALLS.set(0);
+        GLOBAL_CROSS_PARTITION_PREFETCHED_RGS.set(0);
+        GLOBAL_CROSS_PARTITION_PHASE2_PREFETCH_CALLS.set(0);
+        GLOBAL_CROSS_PARTITION_PHASE2_PREFETCHED_RGS.set(0);
+        GLOBAL_CROSS_PARTITION_ADOPTED_COORDINATORS.set(0);
     }
 
     /**
@@ -325,6 +372,7 @@ public final class TableScan extends AbstractTableScan {
         prefetchColumnsScratch = Misc.free(prefetchColumnsScratch);
         prefetchCoordinators.clear();
         activePrefetchCoordinator = null;
+        clearPendingPrefetch();
     }
 
     @Override
@@ -872,21 +920,7 @@ public final class TableScan extends AbstractTableScan {
         resetScanPrefilter();
         admittingClaimedRows = 0;
         clearTopKPruner();
-        activePrefetchCoordinator = null;
-        activePrefetchCoordIdx = -1;
-        activePrefetchFileAddr = 0;
-        activePrefetchPartition = -1;
-        hasDenseSparsePrefetch = false;
-        lastCrossPartitionPrefetched = -1;
-        if (prefetchCoordinators.size() > 64) {
-            prefetchCoordinators.clear();
-        }
-        if (prefetchColumnsScratch != null) {
-            prefetchColumnsScratch.close();
-        }
-        claimedParquetRgs = 0;
-        lastClaimedPrefetchPartition = -1;
-        lastClaimedPrefetchRg = -1;
+        resetPrefetchState();
         Throwable failure = null;
         if (origPartitionFrameCursor != null && pageFrameCursor != null) {
             pageFrameCursor.swapPartitionFrameCursor(origPartitionFrameCursor);
@@ -1179,10 +1213,12 @@ public final class TableScan extends AbstractTableScan {
         if (frameRow == frameRowHi && !isSinkAdmitting && canDeferSmallNativePartitions(target) && tryClaimDeferredNativePartitions(target, maxRows)) {
             return true;
         }
+        boolean isFreshFrame = false;
         while (frameRow == frameRowHi) {
             if (!nextFrame()) {
                 return false;
             }
+            isFreshFrame = true;
         }
         final boolean isDeltaCovered = index != null && index.isDeltaCoveredFrame();
         final boolean isCoveredFrame = coveredReader != null || isDeltaCovered;
@@ -1207,7 +1243,9 @@ public final class TableScan extends AbstractTableScan {
             hi = (int) Math.min(isWholeFrame ? frameRowHi : Math.min(frameRowHi, (long) frameRow + rowLimit), frameRow + rowsLeft);
         }
         assert lo < hi;
-        final @Nullable MmapPrefetchCoordinator prefetchCoord = isFrameDecoded && !isCoveredFrame ? resolveMmapPrefetchCoordinator(frame, target) : null;
+        final @Nullable MmapPrefetchCoordinator prefetchCoord = isFrameDecoded && !isCoveredFrame
+                ? resolveMmapPrefetchCoordinator(frame, target, isFreshFrame && !isAllLocalOpen)
+                : null;
         target.claim(frame, frameSerial, isFrameDecoded, lo, hi, !isTail && requestedRowIds == RowIds.ORDINAL ? claimedScanRows() - lo : -1, prefetchCoord, isCoveredFrame);
         final boolean hasMoreKeyUnits = index != null
                 && index.claim(frame, target, coveredReader, rowIds() == RowIds.FRAME && (coveredReader != null || !isFrameDecoded), maxRows);
@@ -2070,12 +2108,39 @@ public final class TableScan extends AbstractTableScan {
         analyzedLastFrameSerial = -1;
         lastTopKSkippedPartition = -1;
         lastTopKSkippedRowGroup = -1;
+        resetPrefetchState();
+    }
+
+    private MmapPrefetchCoordinator allocatePrefetchCoordinator() {
+        activePrefetchCoordIdx++;
+        if (activePrefetchCoordIdx < prefetchCoordinators.size()) {
+            return prefetchCoordinators.getQuick(activePrefetchCoordIdx);
+        }
+        final MmapPrefetchCoordinator coord = new MmapPrefetchCoordinator();
+        prefetchCoordinators.add(coord);
+        return coord;
+    }
+
+    private void clearPendingPrefetch() {
+        pendingPrefetchCoord = null;
+        pendingPrefetchDecoder = null;
+        pendingPrefetchFileAddr = 0;
+        pendingPrefetchPartition = -1;
+        isPendingPrefetchPhase2Done = false;
+        pendingPrefetchRgsScratch.clear();
+    }
+
+    private void resetPrefetchState() {
         activePrefetchCoordinator = null;
         activePrefetchCoordIdx = -1;
         activePrefetchFileAddr = 0;
         activePrefetchPartition = -1;
+        activePrefetchPartitionRgCount = 0;
         hasDenseSparsePrefetch = false;
+        denseSparseColumnIds.clear();
+        initialPrefetchRgsScratch.clear();
         lastCrossPartitionPrefetched = -1;
+        clearPendingPrefetch();
         if (prefetchCoordinators.size() > 64) {
             prefetchCoordinators.clear();
         }
@@ -2087,7 +2152,11 @@ public final class TableScan extends AbstractTableScan {
         lastClaimedPrefetchRg = -1;
     }
 
-    private @Nullable MmapPrefetchCoordinator resolveMmapPrefetchCoordinator(PageFrame parquetFrame, MorselSource target) {
+    private @Nullable MmapPrefetchCoordinator resolveMmapPrefetchCoordinator(
+            PageFrame parquetFrame,
+            MorselSource target,
+            boolean isAllowColdOpen
+    ) {
         final int rg = parquetFrame.getParquetRowGroup();
         final ParquetDecoder decoder = parquetFrame.getParquetDecoder();
         if (rg < 0 || decoder == null || !decoder.isMmapBacked()) {
@@ -2104,29 +2173,49 @@ public final class TableScan extends AbstractTableScan {
         final long budgetBytes = prefetchLookaheadBudgetBytes();
         final boolean isBackward = isRowBackward() != (tailCursor != null);
         boolean isNewCoordinator = false;
+        boolean isAdoptedCoordinator = false;
         if (activePrefetchCoordinator == null || partIdx != activePrefetchPartition || fileAddr != activePrefetchFileAddr) {
-            if (activePrefetchCoordinator != null && activePrefetchCoordinator.hasTriggeredSparseLookahead()) {
-                hasDenseSparsePrefetch = true;
+            if (activePrefetchCoordinator != null) {
+                if (activePrefetchCoordinator.hasTriggeredSparseLookahead()) {
+                    hasDenseSparsePrefetch = true;
+                    activePrefetchCoordinator.copyDenseSparseColumnIds(denseSparseColumnIds);
+                } else if (activePrefetchPartitionRgCount >= 3) {
+                    hasDenseSparsePrefetch = false;
+                    denseSparseColumnIds.clear();
+                }
             }
-            activePrefetchCoordIdx++;
-            final MmapPrefetchCoordinator coord;
-            if (activePrefetchCoordIdx < prefetchCoordinators.size()) {
-                coord = prefetchCoordinators.getQuick(activePrefetchCoordIdx);
+            if (pendingPrefetchCoord != null
+                    && partIdx == pendingPrefetchPartition
+                    && fileAddr == pendingPrefetchFileAddr) {
+                activePrefetchCoordinator = pendingPrefetchCoord;
+                clearPendingPrefetch();
+                if (hasDenseSparsePrefetch) {
+                    activePrefetchCoordinator.enableWarmSparseStart();
+                }
+                GLOBAL_CROSS_PARTITION_ADOPTED_COORDINATORS.incrementAndGet();
+                isAdoptedCoordinator = true;
             } else {
-                coord = new MmapPrefetchCoordinator();
-                prefetchCoordinators.add(coord);
+                final MmapPrefetchCoordinator coord;
+                if (pendingPrefetchCoord != null) {
+                    // Unused speculative coordinator whose partition was skipped: safe to reuse since no worker saw it.
+                    coord = pendingPrefetchCoord;
+                    clearPendingPrefetch();
+                } else {
+                    coord = allocatePrefetchCoordinator();
+                }
+                coord.reset(decoder.getRowGroupCount(), isBackward, hasDenseSparsePrefetch);
+                activePrefetchCoordinator = coord;
             }
-            coord.reset(decoder.getRowGroupCount(), isBackward, hasDenseSparsePrefetch);
-            activePrefetchCoordinator = coord;
             activePrefetchPartition = partIdx;
             activePrefetchFileAddr = fileAddr;
+            activePrefetchPartitionRgCount = decoder.getRowGroupCount();
             isNewCoordinator = true;
         }
         activePrefetchCoordinator.setLookahead(lookaheadRgs, budgetBytes);
         if (isNewCoordinator) {
-            prefetchInitialPartitionColumns(decoder, target, activePrefetchCoordinator, rg, lookaheadRgs, budgetBytes);
+            prefetchInitialPartitionColumns(decoder, target, activePrefetchCoordinator, rg, lookaheadRgs, budgetBytes, isBackward, isAdoptedCoordinator);
         }
-        maybePrefetchNextPartition(partIdx, rg, decoder.getRowGroupCount(), isBackward, target, lookaheadRgs, budgetBytes);
+        maybePrefetchNextPartition(partIdx, rg, decoder.getRowGroupCount(), isBackward, target, lookaheadRgs, budgetBytes, isAllowColdOpen);
         return activePrefetchCoordinator;
     }
 
@@ -2137,54 +2226,147 @@ public final class TableScan extends AbstractTableScan {
             boolean isBackward,
             MorselSource target,
             int lookaheadRgs,
-            long budgetBytes
+            long budgetBytes,
+            boolean isAllowColdOpen
     ) {
         if (lookaheadRgs <= 0 || budgetBytes <= 0L || rgCount <= 0
                 || coveredReader != null || isIndexRowsDeferred() || target.chunks != null
                 || index != null || tailCursor != null || topKOrderBy != 0
-                || rowHi != Long.MAX_VALUE || skipLeft > 0 || isBriefScan()) {
+                || rowHi != Long.MAX_VALUE || skipLeft > 0 || isBriefScan() || isSinkAdmitting) {
             return;
         }
-        final int remainingRgs = isBackward ? rg : (rgCount - 1 - rg);
-        if (remainingRgs >= lookaheadRgs) {
-            return;
-        }
-        if (!(openCursor instanceof TablePageFrameCursor table)
-                || table.isExternal()
-                || table.hasIntervalFilter()
-                || table.hasActivePushdownFilter()) {
+        if (!(openCursor instanceof TablePageFrameCursor table) || table.isExternal()) {
             return;
         }
         final TableReader reader = table.getTableReader();
         if (reader == null) {
             return;
         }
-        final int nextPart = isBackward ? partIdx - 1 : partIdx + 1;
-        if (nextPart < 0 || nextPart >= reader.getPartitionCount() || nextPart == lastCrossPartitionPrefetched) {
+        if (activePrefetchCoordinator != null && activePrefetchCoordinator.hasTriggeredSparseLookahead()) {
+            hasDenseSparsePrefetch = true;
+            activePrefetchCoordinator.copyDenseSparseColumnIds(denseSparseColumnIds);
+        }
+        final int workerCount = Math.max(1, table.getSharedQueryWorkerCount());
+        final int triggerRgs = Math.min(lookaheadRgs, Math.max(4, workerCount));
+        final int remainingRgs = isBackward ? rg : (rgCount - 1 - rg);
+        if (remainingRgs >= triggerRgs) {
             return;
         }
-        final ParquetPartitionDecoder nextDecoder = reader.getReadyParquetPartitionDecoder(nextPart);
+        final int nextPart = table.peekNextCandidatePartitionIndex();
+        if (nextPart < 0 || nextPart == partIdx || nextPart >= reader.getPartitionCount()) {
+            return;
+        }
+        if (nextPart == lastCrossPartitionPrefetched) {
+            if (nextPart == pendingPrefetchPartition
+                    && !isPendingPrefetchPhase2Done
+                    && pendingPrefetchCoord != null
+                    && pendingPrefetchDecoder != null
+                    && hasDenseSparsePrefetch
+                    && denseSparseColumnIds.size() > 0) {
+                prefetchPendingPhase2Columns(pendingPrefetchDecoder, lookaheadRgs, budgetBytes);
+            }
+            return;
+        }
+        final TxReader txFile = reader.getTxFile();
+        if (txFile.getPartitionHasDelta(nextPart)
+                || txFile.isPartitionRemote(nextPart)
+                || !txFile.isPartitionParquet(nextPart)
+                || txFile.getPartitionSize(nextPart) <= 0) {
+            lastCrossPartitionPrefetched = nextPart;
+            return;
+        }
+        final ParquetPartitionDecoder nextDecoder;
+        try {
+            nextDecoder = isAllowColdOpen
+                    ? reader.openAndGetReadyParquetPartitionDecoder(nextPart)
+                    : reader.getReadyParquetPartitionDecoder(nextPart);
+        } catch (CairoException e) {
+            if (e.isInterruption()) {
+                throw e;
+            }
+            // Speculative open failed (e.g. fault injection or corrupt next partition): skip prefetch
+            // so nextFrame() surfaces the exact error if and when execution actually reaches nextPart.
+            lastCrossPartitionPrefetched = nextPart;
+            return;
+        }
         if (nextDecoder == null || !nextDecoder.isMmapBacked()) {
+            if (isAllowColdOpen) {
+                lastCrossPartitionPrefetched = nextPart;
+            }
             return;
         }
         final int nextRgCount = nextDecoder.getRowGroupCount();
         if (nextRgCount <= 0) {
+            lastCrossPartitionPrefetched = nextPart;
             return;
         }
         lastCrossPartitionPrefetched = nextPart;
+
+        final ParquetMetaFileReader nextMeta = nextDecoder.metadata();
+        final int crossLookaheadRgs = Math.min(lookaheadRgs, nextRgCount);
+        final int survivingCount = table.collectPrefetchRowGroups(nextMeta, isBackward, crossLookaheadRgs, pendingPrefetchRgsScratch);
+        if (survivingCount <= 0) {
+            // All row groups in nextPart are pruned: issue zero MADV_WILLNEED and do not cascade-open nextPart + 1.
+            pendingPrefetchRgsScratch.clear();
+            return;
+        }
+
+        if (table.hasActivePushdownFilter()
+                || ParquetFilterState.shouldSliceRowGroup(nextMeta, reader, nextPart, table.getIntervals(), table.hasIntervalFilter(), workerCount)) {
+            nextDecoder.prefetchMmapFooterOnly();
+        }
+
         final ColumnMapping mapping = openCursor.getColumnMapping();
         final int scanColCount = mapping.getColumnCount();
-        if (scanColCount <= 0) {
+        if (scanColCount <= 0 || nextDecoder.getColumnCount() <= 0) {
+            pendingPrefetchRgsScratch.clear();
             return;
         }
         final @Nullable IntHashSet targetScanCols = selectInitialPrefetchScanColumns(nextDecoder, target, scanColCount);
         if (targetScanCols != null && targetScanCols.size() == 0) {
+            pendingPrefetchRgsScratch.clear();
             return;
         }
-        final int parquetColCount = nextDecoder.getColumnCount();
-        if (parquetColCount <= 0) {
+        if (!collectParquetPrefetchColumns(nextDecoder, nextMeta, mapping, scanColCount, targetScanCols)) {
+            pendingPrefetchRgsScratch.clear();
             return;
         }
+
+        final MmapPrefetchCoordinator coord = pendingPrefetchCoord != null ? pendingPrefetchCoord : allocatePrefetchCoordinator();
+        final boolean isDenseSparseActive = hasDenseSparsePrefetch;
+        coord.reset(nextRgCount, isBackward, isDenseSparseActive);
+        coord.setLookahead(lookaheadRgs, budgetBytes);
+        if (targetScanCols != null) {
+            coord.setPrimaryColumnSet(prefetchColumnsScratch);
+        }
+        markPrunedRowGroups(coord, nextRgCount, isBackward, isBackward ? nextRgCount - 1 : 0, crossLookaheadRgs, pendingPrefetchRgsScratch);
+
+        final long crossBudgetBytes = Math.min(budgetBytes, CROSS_PARTITION_PREFETCH_BUDGET_BYTES);
+        final int prefetched = coord.prefetchRowGroups(nextDecoder, prefetchColumnsScratch, pendingPrefetchRgsScratch, crossBudgetBytes);
+        if (prefetched > 0) {
+            GLOBAL_CROSS_PARTITION_PREFETCH_CALLS.incrementAndGet();
+            GLOBAL_CROSS_PARTITION_PREFETCHED_RGS.addAndGet(prefetched);
+        }
+
+        pendingPrefetchCoord = coord;
+        pendingPrefetchPartition = nextPart;
+        pendingPrefetchFileAddr = nextDecoder.getFileAddr();
+        pendingPrefetchDecoder = nextDecoder;
+        isPendingPrefetchPhase2Done = targetScanCols == null;
+
+        if (isDenseSparseActive && targetScanCols != null && denseSparseColumnIds.size() > 0) {
+            prefetchPendingPhase2Columns(nextDecoder, lookaheadRgs, budgetBytes);
+        }
+    }
+
+    private boolean collectParquetPrefetchColumns(
+            ParquetPartitionDecoder decoder,
+            ParquetMetaFileReader meta,
+            ColumnMapping mapping,
+            int scanColCount,
+            @Nullable IntHashSet targetScanCols
+    ) {
+        final int parquetColCount = decoder.getColumnCount();
         try {
             if (prefetchColumnsScratch == null) {
                 prefetchColumnsScratch = new DirectIntList(Math.max(4L, (long) scanColCount * 2L), MemoryTag.NATIVE_DEFAULT, true);
@@ -2192,16 +2374,68 @@ public final class TableScan extends AbstractTableScan {
             prefetchColumnsScratch.reopen();
             prefetchColumnsScratch.clear();
             prefetchSeenPqColsScratch.clear();
-            final ParquetMetaFileReader nextMeta = nextDecoder.metadata();
             for (int i = 0; i < scanColCount; i++) {
                 if (targetScanCols != null && !targetScanCols.contains(i)) {
                     continue;
                 }
-                int pqCol = nextMeta.getColumnIndexById(mapping.getWriterIndex(i));
+                int pqCol = meta.getColumnIndexById(mapping.getWriterIndex(i));
                 if (pqCol < 0) {
                     final int origIdx = mapping.getOriginalWriterIndex(i);
                     if (origIdx >= 0) {
-                        pqCol = nextMeta.getColumnIndexById(origIdx);
+                        pqCol = meta.getColumnIndexById(origIdx);
+                    }
+                }
+                if (pqCol < 0 || pqCol >= parquetColCount) {
+                    continue;
+                }
+                if (prefetchSeenPqColsScratch.add(pqCol)) {
+                    prefetchColumnsScratch.add(pqCol);
+                    prefetchColumnsScratch.add(decoder.getColumnType(pqCol));
+                }
+            }
+        } catch (CairoException e) {
+            if (e.isOutOfMemory()) {
+                return false;
+            }
+            throw e;
+        }
+        return prefetchColumnsScratch.size() > 0;
+    }
+
+    private void prefetchPendingPhase2Columns(ParquetPartitionDecoder nextDecoder, int lookaheadRgs, long budgetBytes) {
+        isPendingPrefetchPhase2Done = true;
+        if (pendingPrefetchCoord == null || pendingPrefetchRgsScratch.size() == 0 || openCursor == null) {
+            return;
+        }
+        final ColumnMapping mapping = openCursor.getColumnMapping();
+        final int scanColCount = mapping.getColumnCount();
+        final int parquetColCount = nextDecoder.getColumnCount();
+        if (scanColCount <= 0 || parquetColCount <= 0) {
+            return;
+        }
+        final ParquetMetaFileReader nextMeta = nextDecoder.metadata();
+        try {
+            if (prefetchColumnsScratch == null) {
+                prefetchColumnsScratch = new DirectIntList(Math.max(4L, (long) denseSparseColumnIds.size() * 2L), MemoryTag.NATIVE_DEFAULT, true);
+            }
+            prefetchColumnsScratch.reopen();
+            prefetchColumnsScratch.clear();
+            prefetchSeenPqColsScratch.clear();
+            for (int i = 0, n = denseSparseColumnIds.size(); i < n; i++) {
+                final int colId = denseSparseColumnIds.getQuick(i);
+                int pqCol = nextMeta.getColumnIndexById(colId);
+                if (pqCol < 0) {
+                    for (int s = 0; s < scanColCount; s++) {
+                        if (mapping.getWriterIndex(s) == colId || mapping.getOriginalWriterIndex(s) == colId) {
+                            pqCol = nextMeta.getColumnIndexById(mapping.getWriterIndex(s));
+                            if (pqCol < 0) {
+                                final int origIdx = mapping.getOriginalWriterIndex(s);
+                                if (origIdx >= 0) {
+                                    pqCol = nextMeta.getColumnIndexById(origIdx);
+                                }
+                            }
+                            break;
+                        }
                     }
                 }
                 if (pqCol < 0 || pqCol >= parquetColCount) {
@@ -2221,10 +2455,48 @@ public final class TableScan extends AbstractTableScan {
         if (prefetchColumnsScratch.size() == 0) {
             return;
         }
-        final int rgsToPrefetch = Math.min(4, Math.min(lookaheadRgs, nextRgCount));
-        final int lo = isBackward ? nextRgCount - rgsToPrefetch : 0;
-        final int hi = isBackward ? nextRgCount : rgsToPrefetch;
-        nextDecoder.prefetchRowGroupRange(prefetchColumnsScratch, lo, hi, Math.min(budgetBytes, 16L << 20), isBackward);
+        final int phase2MaxRgs = Math.min(CROSS_PARTITION_PHASE2_MAX_RGS, Math.min(lookaheadRgs, pendingPrefetchRgsScratch.size()));
+        final long phase2Budget = Math.min(budgetBytes, CROSS_PARTITION_PHASE2_BUDGET_BYTES);
+        final int prefetched = pendingPrefetchCoord.prefetchRowGroups(nextDecoder, prefetchColumnsScratch, pendingPrefetchRgsScratch, phase2MaxRgs, phase2Budget);
+        if (prefetched > 0) {
+            GLOBAL_CROSS_PARTITION_PHASE2_PREFETCH_CALLS.incrementAndGet();
+            GLOBAL_CROSS_PARTITION_PHASE2_PREFETCHED_RGS.addAndGet(prefetched);
+        }
+    }
+
+    private static void markPrunedRowGroups(
+            MmapPrefetchCoordinator coord,
+            int rgCount,
+            boolean isBackward,
+            int startRg,
+            int maxRequestedRgs,
+            IntList survivingRgs
+    ) {
+        final int survivingCount = survivingRgs.size();
+        if (survivingCount <= 0) {
+            return;
+        }
+        if (!isBackward) {
+            final int scanHi = survivingCount < maxRequestedRgs ? rgCount : survivingRgs.getQuick(survivingCount - 1) + 1;
+            int idx = 0;
+            for (int r = startRg; r < scanHi; r++) {
+                if (idx < survivingCount && survivingRgs.getQuick(idx) == r) {
+                    idx++;
+                } else {
+                    coord.markPrunedRowGroup(r);
+                }
+            }
+        } else {
+            final int scanLo = survivingCount < maxRequestedRgs ? 0 : survivingRgs.getQuick(survivingCount - 1);
+            int idx = 0;
+            for (int r = startRg; r >= scanLo; r--) {
+                if (idx < survivingCount && survivingRgs.getQuick(idx) == r) {
+                    idx++;
+                } else {
+                    coord.markPrunedRowGroup(r);
+                }
+            }
+        }
     }
 
     private void prefetchInitialPartitionColumns(
@@ -2233,7 +2505,9 @@ public final class TableScan extends AbstractTableScan {
             MmapPrefetchCoordinator coord,
             int rg,
             int lookaheadRgs,
-            long budgetBytes
+            long budgetBytes,
+            boolean isBackward,
+            boolean isAdoptedCoordinator
     ) {
         if (coveredReader != null || isIndexRowsDeferred() || target.chunks != null || openCursor == null) {
             return;
@@ -2294,9 +2568,30 @@ public final class TableScan extends AbstractTableScan {
         if (prefetchColumnsScratch.size() == 0) {
             return;
         }
+        if (targetScanCols != null) {
+            coord.setPrimaryColumnSet(prefetchColumnsScratch);
+        }
         final int effectiveLookahead = index != null ? 0 : lookaheadRgs;
         final long effectiveBudget = index != null ? 0L : budgetBytes;
-        final int prefetched = coord.prefetchForDecode(decoder, prefetchColumnsScratch, rg, effectiveLookahead, effectiveBudget);
+        final int prefetched;
+        if (!isAdoptedCoordinator
+                && effectiveLookahead > 0
+                && effectiveBudget > 0L
+                && openCursor instanceof TablePageFrameCursor table
+                && !table.isExternal()
+                && (table.hasActivePushdownFilter() || table.hasIntervalFilter())
+                && decoder instanceof ParquetPartitionDecoder partDecoder) {
+            final int maxRequested = Math.min(effectiveLookahead + 1, partDecoder.getRowGroupCount());
+            final int survivingCount = table.collectPrefetchRowGroups(partDecoder.metadata(), isBackward, rg, maxRequested, initialPrefetchRgsScratch);
+            if (survivingCount > 0) {
+                markPrunedRowGroups(coord, partDecoder.getRowGroupCount(), isBackward, rg, maxRequested, initialPrefetchRgsScratch);
+                prefetched = coord.prefetchRowGroups(decoder, prefetchColumnsScratch, initialPrefetchRgsScratch, effectiveBudget);
+            } else {
+                prefetched = coord.prefetchForDecode(decoder, prefetchColumnsScratch, rg, 0, 0L);
+            }
+        } else {
+            prefetched = coord.prefetchForDecode(decoder, prefetchColumnsScratch, rg, effectiveLookahead, effectiveBudget);
+        }
         if (prefetched > 0) {
             GLOBAL_INITIAL_PARTITION_PREFETCH_CALLS.incrementAndGet();
             GLOBAL_INITIAL_PARTITION_PREFETCHED_RGS.addAndGet(prefetched);

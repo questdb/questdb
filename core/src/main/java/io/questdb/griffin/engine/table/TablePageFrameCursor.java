@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.table;
 
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ParquetMetaFileReader;
 import io.questdb.cairo.ReaderScanProfile;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
@@ -155,6 +156,28 @@ public interface TablePageFrameCursor extends PageFrameCursor {
     }
 
     TablePageFrameCursor of(SqlExecutionContext executionContext, PartitionFrameCursor partitionFrameCursor) throws SqlException;
+
+    /**
+     * Statelessly collects up to {@code maxRgs} surviving row-group indices in scan order from
+     * {@code nextMeta} for cross-partition prefetch, without mutating cursor or filter state.
+     * Returns {@code -1} when unsupported by this cursor.
+     */
+    default int collectPrefetchRowGroups(ParquetMetaFileReader nextMeta, boolean isBackward, int maxRgs, IntList outRgs) {
+        return -1;
+    }
+
+    default int collectPrefetchRowGroups(ParquetMetaFileReader nextMeta, boolean isBackward, int startRg, int maxRgs, IntList outRgs) {
+        return -1;
+    }
+
+    /**
+     * Returns the next non-empty candidate partition index this cursor may visit after the current
+     * partition without mutating cursor state or performing I/O, or {@code -1} when exhausted or
+     * unknown.
+     */
+    default int peekNextCandidatePartitionIndex() {
+        return -1;
+    }
 
     /**
      * Positions the next read at a cached Parquet page frame within the remaining current partition interval.

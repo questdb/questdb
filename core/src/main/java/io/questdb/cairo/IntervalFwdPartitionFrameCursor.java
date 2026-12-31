@@ -235,6 +235,44 @@ public class IntervalFwdPartitionFrameCursor extends AbstractIntervalPartitionFr
     }
 
     @Override
+    public int peekNextCandidatePartitionIndex() {
+        if (reader == null || intervals == null || hasAnyDelta() || !PartitionBy.isPartitioned(reader.getPartitionedBy())) {
+            return -1;
+        }
+        int iLo = this.intervalsLo;
+        final int iHi = this.intervalsHi;
+        int pLo = this.partitionLo;
+        final int pHi = this.partitionHi;
+        final TxReader txFile = reader.getTxFile();
+        while (iLo < iHi && pLo < pHi) {
+            if (txFile.getPartitionSize(pLo) < 1) {
+                pLo++;
+                continue;
+            }
+            final long intervalLo = intervals.getQuick(iLo * 2);
+            final long intervalHi = intervals.getQuick(iLo * 2 + 1);
+            final long partMin = reader.getPartitionMinTimestampFromMetadata(pLo);
+            final long partMax = reader.getPartitionMaxTimestampFromMetadata(pLo);
+            if (partMin > partMax) {
+                return -1;
+            }
+            if (partMin > intervalHi) {
+                iLo++;
+                continue;
+            }
+            if (partMax < intervalLo) {
+                pLo++;
+                continue;
+            }
+            if (searchPartitionIndex == pLo) {
+                return -1;
+            }
+            return pLo;
+        }
+        return -1;
+    }
+
+    @Override
     public int peekNextWholePartitionIndex() {
         if (reader == null || intervals == null || hasAnyDelta() || !PartitionBy.isPartitioned(reader.getPartitionedBy())) {
             return -1;
