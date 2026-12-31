@@ -459,6 +459,10 @@ public final class BatchExecution implements QuietCloseable {
     }
 
     private @Nullable Throwable release(boolean isFailed) {
+        return release(isFailed, true);
+    }
+
+    private @Nullable Throwable release(boolean isFailed, boolean isReleaseSnapshots) {
         final BatchOpen open = pendingOpen;
         pendingOpen = null;
         context.setRewinding(false);
@@ -478,7 +482,9 @@ public final class BatchExecution implements QuietCloseable {
             hasCleanupFailure = true;
         }
         cleanup = memory.end(isFailed || hasFailed(), cleanup);
-        cleanup = releaseSnapshots(cleanup);
+        if (isReleaseSnapshots) {
+            cleanup = releaseSnapshots(cleanup);
+        }
         if (cleanup != null) {
             hasCleanupFailure = true;
         }
@@ -734,14 +740,13 @@ public final class BatchExecution implements QuietCloseable {
         }
 
         /**
-         * Executes the query again: no operator rereads its input, so a second pass is a second execution, over a new
-         * snapshot of the tables, which draws the random values of the first.
+         * Executes the query again over the cursor's pinned table snapshots, drawing the random values of the first pass.
          */
         @Override
         public void toTop() {
             checkOpen();
             try {
-                CairoException.rethrowCleanupFailure(release(false));
+                CairoException.rethrowCleanupFailure(release(false, false));
                 final PlanAnalysis metrics = context.getMetrics();
                 if (metrics != null && !metrics.isFullAnalysis()) {
                     metrics.resetMetrics();

@@ -207,7 +207,7 @@ public class CoveringIndexFilterCompilationLeakTest extends AbstractCairoTest {
                 assertQuery(query)
                         .withContext(ctx)
                         .noLeakCheck()
-                        .withBatchPlanContaining("Index Scan", "keys: sym LIKE 'A%'", "covering index: sym", "filter:")
+                        .withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'A%'", "covering index: sym", "filter:")
                         .assertsPlanContaining("Async Filter", "AdaptiveSymbolPattern", "CoveringIndex");
 
                 // Confirm the query compiles to AsyncFilter wrapping AdaptiveSymbolPattern with CoveringIndex

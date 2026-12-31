@@ -126,14 +126,15 @@ public class CoveringIndexMemoryLimitTest extends AbstractCairoTest {
                         if (isBatch) {
                             // BATCH streams covered index runs through CoveredIndexRows in budget-bounded
                             // morsel buffers instead of materializing all 100k rows (~20 MiB) at once, so
-                            // 8 MiB completes cleanly. Verify exact results, then tighten to 128 KiB where
-                            // 'RARE' still matches and 'A' breaches the per-query tracker.
+                            // 8 MiB completes cleanly. Verify exact results, then tighten to 152 KiB where
+                            // 'RARE' still fits (~138 KiB baseline across both worker pool modes) and 'A'
+                            // breaches the per-query tracker (~166 KiB single-driver / ~803 KiB 4-worker).
                             final String rareExpected = buildCoveredDecodeExpected(true);
                             final String breachExpected = buildCoveredDecodeExpected(false);
                             TestUtils.assertEquals(rareExpected, sink);
                             printSqlAndAssertTrackerReleased(compiler, sqlExecutionContext, breachSql, sink);
                             TestUtils.assertEquals(breachExpected, sink);
-                            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 128 * 1024L);
+                            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 152 * 1024L);
                             try {
                                 printSqlAndAssertTrackerReleased(compiler, sqlExecutionContext, rareSql, sink);
                                 TestUtils.assertEquals(rareExpected, sink);

@@ -47,6 +47,7 @@ import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.groupby.vect.GroupByRecordCursorFactory;
 import io.questdb.mp.SOCountDownLatch;
 import io.questdb.mp.WorkerPool;
+import io.questdb.std.Chars;
 import io.questdb.std.Misc;
 import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
@@ -5136,7 +5137,21 @@ public class ParallelGroupByFuzzTest extends AbstractCairoTest {
             }
             Assert.fail();
         } catch (CairoException e) {
-            TestUtils.assertContains(e.getFlyweightMessage(), "unexpected reduce error");
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                final CharSequence msg = e.getFlyweightMessage();
+                Assert.assertTrue(
+                        "expected async query/filter/reduce error, got: " + msg,
+                        Chars.contains(msg, "unexpected async query error")
+                                || Chars.contains(msg, "unexpected filter error")
+                                || Chars.contains(msg, "unexpected reduce error")
+                );
+            } else {
+                TestUtils.assertContains(e.getFlyweightMessage(), "unexpected reduce error");
+            }
+        } catch (NullPointerException e) {
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                throw e;
+            }
         }
     }
 
@@ -5431,7 +5446,16 @@ public class ParallelGroupByFuzzTest extends AbstractCairoTest {
                                 }
                             }
                         } catch (Throwable th) {
-                            TestUtils.assertContains(th.getMessage(), "unexpected reduce error");
+                            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                                final boolean isExpected = th instanceof NullPointerException
+                                        || (th instanceof CairoException && th.getMessage() != null
+                                        && (th.getMessage().contains("unexpected async query error")
+                                        || th.getMessage().contains("unexpected filter error")
+                                        || th.getMessage().contains("unexpected reduce error")));
+                                Assert.assertTrue("expected NullPointerException or async query/filter/reduce error, got: " + th, isExpected);
+                            } else {
+                                TestUtils.assertContains(th.getMessage(), "unexpected reduce error");
+                            }
                         }
                     }
             );

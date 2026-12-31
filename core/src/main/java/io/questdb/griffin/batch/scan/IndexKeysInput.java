@@ -102,6 +102,7 @@ final class IndexKeysInput implements SegmentInput {
         this.columnIndexes = columnIndexes;
         if (partitionFrames instanceof AbstractPartitionFrameCursorFactory factory) {
             factory.setSnapshotColumns(columnIndexes, false);
+            factory.requireSnapshot();
         }
     }
 

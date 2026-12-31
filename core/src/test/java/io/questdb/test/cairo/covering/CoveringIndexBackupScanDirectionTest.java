@@ -24,11 +24,14 @@
 
 package io.questdb.test.cairo.covering;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.engine.table.CoveringIndexRecordCursorFactory;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 /**
@@ -43,6 +46,14 @@ import org.junit.Test;
  * whenever the backup ran.
  */
 public class CoveringIndexBackupScanDirectionTest extends AbstractCairoTest {
+
+    @Override
+    @Before
+    public void setUp() {
+        // Exercises LEGACY CoveringIndexRecordCursorFactory.getScanDirection() with its backup delegate.
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
+        super.setUp();
+    }
 
     @Test
     public void testBackupKeepingForwardOrderIsStillForward() throws Exception {

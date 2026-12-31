@@ -234,7 +234,7 @@ public final class TableScan extends AbstractTableScan {
         this.partitionFrames = partitionFrames;
         if (partitionFrames instanceof AbstractPartitionFrameCursorFactory factory && !factory.getTableToken().isLiveView()) {
             factory.setSnapshotColumns(columnIndexes, index == null && !isUpdate && !isPrivateReaderRequired);
-            if (index != null && !isUpdate && isTailSnapshotRequired) {
+            if (!isUpdate) {
                 factory.requireSnapshot();
             }
             if (isDeferBaseColumns) {
@@ -1404,7 +1404,7 @@ public final class TableScan extends AbstractTableScan {
             return false;
         }
         if (index != null) {
-            if (!isIndexOpen || !index.canOpenTail(isBackward)) {
+            if (!isTailSnapshotRequired || !isIndexOpen || !index.canOpenTail(isBackward)) {
                 return false;
             }
             final TableReader r = pageFrameCursor != null ? pageFrameCursor.getTableReader() : null;

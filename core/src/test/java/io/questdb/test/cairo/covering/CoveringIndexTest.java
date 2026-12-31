@@ -10156,8 +10156,11 @@ public class CoveringIndexTest extends AbstractCairoTest {
                 // kind is the last column (index 27)
                 assertEquals("k1", r.getSymA(27).toString());
                 assertEquals("k1", r.getSymB(27).toString());
-                // getRowId returns the file row id stored on the record
-                assertTrue(r.getRowId() >= 0);
+                // getRowId returns the file row id stored on the record (LEGACY CoveringIndexRecordCursor only;
+                // BATCH returns a NoRandomAccessRecordCursor whose Record does not expose row ids).
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    assertTrue(r.getRowId() >= 0);
+                }
             }
 
             // Page-frame cursor pass: exercises LEGACY CoveringIndexRecordCursorFactory writeCoveredRow's full type

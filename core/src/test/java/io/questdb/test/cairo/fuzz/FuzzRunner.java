@@ -70,6 +70,7 @@ import io.questdb.cairo.wal.WalPurgeJob;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.cairo.wal.seq.TableSequencerAPI;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -2106,12 +2107,16 @@ public class FuzzRunner {
         final StringSink plan = new StringSink();
         TestUtils.printSql(compiler, sqlExecutionContext, "explain " + covered, plan);
 
+        final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
         // The node name and the key attribute are checked separately: a covering factory that
         // carries a backup plan prints "backup: true" between them.
         final String expectedKey = "on: " + symbolColumnName + " with:";
+        final boolean isCoveringChosen = isBatch
+                ? Chars.contains(plan, "Index Scan") && Chars.contains(plan, "covering index: " + symbolColumnName)
+                : Chars.contains(plan, "CoveringIndex") && Chars.contains(plan, expectedKey);
         Assert.assertTrue(
                 "covering plan not chosen for " + covered + ", plan was:\n" + plan,
-                Chars.contains(plan, "CoveringIndex") && Chars.contains(plan, expectedKey)
+                isCoveringChosen
         );
         LOG.info().$("checking covered values: ").$safe(covered).I$();
         TestUtils.assertSqlCursors(compiler, sqlExecutionContext, uncovered, covered, LOG);
@@ -2297,9 +2302,16 @@ public class FuzzRunner {
             final String indexed = "select * from " + tableName + whereClause;
             plan.clear();
             TestUtils.printSql(compiler, sqlExecutionContext, "explain " + indexed, plan);
+            final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
+            final boolean isIndexChosen = isBatch
+                    ? (Chars.contains(plan, "Index Scan") && Chars.contains(plan, "keys: " + symbolColumnName + " ="))
+                    || (Chars.contains(plan, "Frame Scan") && Chars.contains(plan, "selectivity:")
+                    && (Chars.contains(plan, "filter: " + symbolColumnName + " =")
+                    || Chars.contains(plan, "key filter: " + symbolColumnName + " =")))
+                    : Chars.contains(plan, "on: " + symbolColumnName);
             Assert.assertTrue(
                     "index not chosen for " + indexed + ", plan was:\n" + plan,
-                    Chars.contains(plan, "on: " + symbolColumnName)
+                    isIndexChosen
             );
             LOG.info().$("checking index against scan: ").$safe(indexed).I$();
             TestUtils.assertSqlCursors(compiler, sqlExecutionContext, "select /*+ no_index */ * from " + tableName + whereClause, indexed, LOG);
