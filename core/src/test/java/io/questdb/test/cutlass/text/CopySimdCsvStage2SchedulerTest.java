@@ -25,6 +25,8 @@
 package io.questdb.test.cutlass.text;
 
 import io.questdb.Metrics;
+import io.questdb.cairo.BulkParallelRunner;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ParquetWindowEncodeScheduler;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableToken;
@@ -97,14 +99,16 @@ public class CopySimdCsvStage2SchedulerTest extends AbstractCairoTest {
     public void testEndToEndReallocRegressionGuardAndZeroNativeParallelImportLeak() throws Exception {
         final File dir = temp.newFolder("stage2_realloc_guard_" + System.nanoTime());
         final File csv = new File(dir, "multi_spill_realloc.csv");
-        // ~6 MiB unsorted CSV across 4 days with out-of-line VARCHAR, STRING, and SYMBOL to
-        // exercise Stage-1 spill retention (>= 4 MiB threshold), consume-once RAM blocks, and
+        // ~20 MiB unsorted CSV (120_000 rows) across 4 days with out-of-line VARCHAR, STRING, and
+        // SYMBOL so 2 workers with 8 MiB total spill budget (4 MiB per worker >= 4 MiB threshold!)
+        // genuinely trigger multi-cycle Stage-1 buffer retention, consume-once RAM blocks, and
         // Stage-2 chunk buffer retention.
+        final int totalRows = 120_000;
         try (BufferedWriter bw = new BufferedWriter(new OutputStreamWriter(new FileOutputStream(csv), StandardCharsets.UTF_8))) {
             bw.write("id,ts,sym,vc,st,val\n");
-            for (int i = 0; i < 42_000; i++) {
+            for (int i = 0; i < totalRows; i++) {
                 final int day = 1 + ((i * 3) % 4);
-                final int sec = ((42_000 - i) * 2) % 86_400;
+                final int sec = ((totalRows - i) * 2) % 86_400;
                 bw.write(Integer.toString(i));
                 bw.write(String.format(",2024-06-%02dT%02d:%02d:%02d.%06dZ,", day, sec / 3600, (sec % 3600) / 60, sec % 60, (i * 19) % 1_000_000));
                 bw.write(i % 23 == 0 ? "," : "sym_" + (i % 127) + ",");
@@ -126,7 +130,7 @@ public class CopySimdCsvStage2SchedulerTest extends AbstractCairoTest {
                 bw.write('\n');
             }
         }
-        Assert.assertTrue("CSV must exceed 4 MiB", csv.length() > 4L * MIB);
+        Assert.assertTrue("CSV must exceed 12 MiB so 2 workers spill multiple 4 MiB cycles", csv.length() > 12L * MIB);
 
         final String oldInputRoot = inputRoot;
         inputRoot = dir.getAbsolutePath();
@@ -135,31 +139,31 @@ public class CopySimdCsvStage2SchedulerTest extends AbstractCairoTest {
                 execute("CREATE TABLE rg_pq (id INT, ts TIMESTAMP, sym SYMBOL, vc VARCHAR, st STRING, val DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
                 execute("CREATE TABLE rg_nat (id INT, ts TIMESTAMP, sym SYMBOL, vc VARCHAR, st STRING, val DOUBLE) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
 
-                // 4 MiB raw spill threshold triggers spill retention (threshold >= 4 MiB) + RAM-first spill.
+                // 8 MiB total across 2 workers => 4 MiB/worker >= 4 MiB retention threshold!
                 CopySimdCsvImporter.setForceRustFileStreamForTesting(true);
-                CopySimdCsvImporter.setSpillBudgetBytesForTesting(4L * MIB);
-                CopySimdCsvImporter.setRamSpillBudgetBytesForTesting(64L * MIB);
+                CopySimdCsvImporter.setSpillBudgetBytesForTesting(8L * MIB);
+                CopySimdCsvImporter.setRamSpillBudgetBytesForTesting(128L * MIB);
                 try {
-                    runWithCopyWorkerPool(4, () -> {
+                    runWithCopyWorkerPool(2, () -> {
                         final long spillsBeforePq = CopySimdCsvImporter.getSpilledCopyCountForTesting();
                         final long reallocsBeforePq = Unsafe.getReallocCount();
-                        runCopy("COPY rg_pq FROM 'multi_spill_realloc.csv' WITH HEADER true TIMESTAMP 'ts' ON ERROR ABORT", 4);
+                        runCopy("COPY rg_pq FROM 'multi_spill_realloc.csv' WITH HEADER true TIMESTAMP 'ts' ON ERROR ABORT", 2);
                         final long pqReallocDelta = Unsafe.getReallocCount() - reallocsBeforePq;
                         Assert.assertTrue("expected rg_pq to spill", CopySimdCsvImporter.getSpilledCopyCountForTesting() > spillsBeforePq);
                         Assert.assertTrue(
-                                "expected bounded reallocs on spilled Parquet COPY, got " + pqReallocDelta,
-                                pqReallocDelta < 30_000L
+                                "expected tightly bounded reallocs with Stage-1/Stage-2 retention on Parquet COPY, got " + pqReallocDelta,
+                                pqReallocDelta < 12_000L
                         );
                         Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_PARALLEL_IMPORT));
 
                         final long spillsBeforeNat = CopySimdCsvImporter.getSpilledCopyCountForTesting();
                         final long reallocsBeforeNat = Unsafe.getReallocCount();
-                        runCopy("COPY rg_nat FROM 'multi_spill_realloc.csv' WITH HEADER true TIMESTAMP 'ts' ON ERROR ABORT", 4);
+                        runCopy("COPY rg_nat FROM 'multi_spill_realloc.csv' WITH HEADER true TIMESTAMP 'ts' ON ERROR ABORT", 2);
                         final long natReallocDelta = Unsafe.getReallocCount() - reallocsBeforeNat;
                         Assert.assertTrue("expected rg_nat to spill", CopySimdCsvImporter.getSpilledCopyCountForTesting() > spillsBeforeNat);
                         Assert.assertTrue(
-                                "expected bounded reallocs on spilled Native COPY, got " + natReallocDelta,
-                                natReallocDelta < 30_000L
+                                "expected tightly bounded reallocs with Stage-1/Stage-2 retention on Native COPY, got " + natReallocDelta,
+                                natReallocDelta < 12_000L
                         );
                         Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_PARALLEL_IMPORT));
                     });
@@ -169,8 +173,8 @@ public class CopySimdCsvStage2SchedulerTest extends AbstractCairoTest {
                     CopySimdCsvImporter.setForceRustFileStreamForTesting(false);
                 }
 
-                assertAscendingTimestamps("rg_pq", 42_000);
-                assertAscendingTimestamps("rg_nat", 42_000);
+                assertAscendingTimestamps("rg_pq", totalRows);
+                assertAscendingTimestamps("rg_nat", totalRows);
                 assertQueryEnginesParity(
                         "SELECT count(), sum(id), round(sum(val), 2), count_distinct(sym), count_distinct(vc), count_distinct(st) FROM rg_pq",
                         "SELECT count(), sum(id), round(sum(val), 2), count_distinct(sym), count_distinct(vc), count_distinct(st) FROM rg_nat"
@@ -276,6 +280,7 @@ public class CopySimdCsvStage2SchedulerTest extends AbstractCairoTest {
             assertMemoryLeak(faultFf, () -> {
                 execute(createIndexedSchemaDdl("f_pq_sp", "FORMAT PARQUET WAL"));
                 execute(createIndexedSchemaDdl("f_nat_sp", "BYPASS WAL"));
+                execute(createIndexedSchemaDdl("f_pq_ram", "FORMAT PARQUET WAL"));
                 execute(createIndexedSchemaDdl("f_nat_ram", "BYPASS WAL"));
 
                 runWithCopyWorkerPool(4, () -> {
@@ -317,12 +322,30 @@ public class CopySimdCsvStage2SchedulerTest extends AbstractCairoTest {
                         CopySimdCsvImporter.setForceRustFileStreamForTesting(false);
                     }
 
+                    // In-RAM Parquet fault -> clean failure, 0 leaks, 0 staging dirs, retry succeeds!
+                    seenIndexOpens.set(0);
+                    isFaultArmed.set(true);
+                    runCopy("COPY f_pq_ram FROM 'multi_part_cancel.csv' WITH HEADER true TIMESTAMP 'ts' ON ERROR ABORT", 4);
+                    Assert.assertEquals(3, injectedFaults.get());
+                    Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_PARALLEL_IMPORT));
+                    assertQuery("SELECT status FROM " + configuration.getSystemTableNamePrefix() + "text_import_log WHERE table_name = 'f_pq_ram' LIMIT -1")
+                            .noLeakCheck().expectSize().returns("status\nfailed\n");
+                    assertQuery("SELECT count() FROM f_pq_ram").noLeakCheck().noRandomAccess().expectSize().returns("count\n0\n");
+                    assertNoDirectStagingDirs("f_pq_ram");
+
+                    runCopy("COPY f_pq_ram FROM 'multi_part_cancel.csv' WITH HEADER true TIMESTAMP 'ts' ON ERROR ABORT", 4);
+                    Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_PARALLEL_IMPORT));
+                    assertAscendingTimestamps("f_pq_ram", 16_000);
+                    assertNoDirectStagingDirs("f_pq_ram");
+
                     // In-RAM Native fault -> clean failure, 0 leaks, retry succeeds!
                     seenIndexOpens.set(0);
                     isFaultArmed.set(true);
                     runCopy("COPY f_nat_ram FROM 'multi_part_cancel.csv' WITH HEADER true TIMESTAMP 'ts' ON ERROR ABORT", 4);
-                    Assert.assertEquals(3, injectedFaults.get());
+                    Assert.assertEquals(4, injectedFaults.get());
                     Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_PARALLEL_IMPORT));
+                    assertQuery("SELECT status FROM " + configuration.getSystemTableNamePrefix() + "text_import_log WHERE table_name = 'f_nat_ram' LIMIT -1")
+                            .noLeakCheck().expectSize().returns("status\nfailed\n");
                     assertQuery("SELECT count() FROM f_nat_ram").noLeakCheck().noRandomAccess().expectSize().returns("count\n0\n");
 
                     runCopy("COPY f_nat_ram FROM 'multi_part_cancel.csv' WITH HEADER true TIMESTAMP 'ts' ON ERROR ABORT", 4);
@@ -579,6 +602,165 @@ public class CopySimdCsvStage2SchedulerTest extends AbstractCairoTest {
                 "61 GiB unbounded profile should leave >= 16 GiB headroom and budget >= 38 GiB, got " + (budget61GUnbounded / MIB) + " MiB",
                 budget61GUnbounded >= 38L * GIB && (61L * GIB - budget61GUnbounded) >= 16L * GIB
         );
+
+        // 5. Overflow-safety edge cases (B1): Long.MAX_VALUE budgets/RSS, negative rssUsed, Integer.MAX_VALUE workers.
+        final long budgetMaxRss = CopySimdCsvImporter.computeRamSpillBudgetBytes(
+                512L * MIB, Long.MAX_VALUE, 0L, 0L, 0L, 14, 105, 100_000L, 0L, true
+        );
+        Assert.assertTrue("Long.MAX_VALUE rssLimit must stay positive without overflow, got " + budgetMaxRss, budgetMaxRss > 0L);
+        Assert.assertEquals(
+                0L,
+                CopySimdCsvImporter.computeRamSpillBudgetBytes(
+                        Long.MAX_VALUE, 64L * GIB, 0L, 0L, 0L, 8, 105, 100_000L, 0L, true
+                )
+        );
+        Assert.assertEquals(
+                budget61GBounded,
+                CopySimdCsvImporter.computeRamSpillBudgetBytes(
+                        512L * MIB, 61L * GIB, -128L * MIB, 0L, 0L, 14, 105, 100_000L, 0L, true
+                )
+        );
+        final long budgetNegRssMaxLimit = CopySimdCsvImporter.computeRamSpillBudgetBytes(
+                512L * MIB, Long.MAX_VALUE, -1L, 0L, 0L, 14, 105, 100_000L, 0L, true
+        );
+        Assert.assertEquals(budgetMaxRss, budgetNegRssMaxLimit);
+        Assert.assertTrue(
+                "Integer.MAX_VALUE workers must not overflow computeActivePartCap",
+                ParquetWindowEncodeScheduler.computeActivePartCap(100, Integer.MAX_VALUE, 4, 64L * GIB, estNarrowPq) >= 1
+        );
+        Assert.assertTrue(
+                "Integer.MAX_VALUE workers must not overflow computeRamSpillBudgetBytes",
+                CopySimdCsvImporter.computeRamSpillBudgetBytes(
+                        512L * MIB, Long.MAX_VALUE, 0L, 0L, 0L, Integer.MAX_VALUE, 4, 100_000L, 0L, true
+                ) >= 0L
+        );
+
+        // 6. FlatSlot.publishPhase runtime validation (B3): must throw CairoException under both -ea and -da.
+        final ParquetWindowEncodeScheduler.FlatSlot invalidSlot = new ParquetWindowEncodeScheduler.FlatSlot();
+        for (int badCount : new int[]{0, -1, Integer.MIN_VALUE}) {
+            try {
+                invalidSlot.publishPhase(1, badCount);
+                Assert.fail("expected CairoException for publishPhase taskCount=" + badCount);
+            } catch (CairoException expected) {
+                TestUtils.assertContains(expected.getFlyweightMessage(), "taskCount > 0");
+            }
+        }
+
+        // 7. Flat scheduler abort check (B2): when cancelFlagAddr is tripped on a non-caller worker
+        //    without throwing from the runner, runFlatPartitionScheduler MUST throw CairoException
+        //    (never silently return success) and clean up all allocated slots.
+        final long cancelFlagAddr = Unsafe.malloc(1L, MemoryTag.NATIVE_PARALLEL_IMPORT);
+        try {
+            Unsafe.getUnsafe().putByteVolatile(null, cancelFlagAddr, (byte) 1);
+            final AtomicInteger cleanedSlots = new AtomicInteger(0);
+            final AtomicInteger openedParts = new AtomicInteger(0);
+            final BulkParallelRunner nonCallerRunner = new BulkParallelRunner() {
+                @Override
+                public int getMaxWorkers() {
+                    return 2;
+                }
+
+                @Override
+                public void run(
+                        int itemCount,
+                        int maxWorkers,
+                        IndexedWork work,
+                        ExecutionCircuitBreaker breaker,
+                        long cancelAddr
+                ) {
+                    // Run workerSlot=0 on a separate non-caller thread so workerLoop observes
+                    // cancelFlagAddr != 0, sets isAborted=true, and breaks cleanly without throwing.
+                    final Thread worker = new Thread(() -> work.run(0));
+                    worker.start();
+                    try {
+                        worker.join();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(e);
+                    }
+                }
+            };
+            try {
+                ParquetWindowEncodeScheduler.runFlatPartitionScheduler(
+                        2,
+                        new long[]{10_000L, 10_000L},
+                        new long[]{4L * MIB, 4L * MIB},
+                        4,
+                        Long.MAX_VALUE,
+                        Long.MAX_VALUE,
+                        nonCallerRunner,
+                        2,
+                        null,
+                        cancelFlagAddr,
+                        new ParquetWindowEncodeScheduler.FlatPartitionDriver<ParquetWindowEncodeScheduler.FlatSlot, Object>() {
+                            @Override
+                            public void cleanupSlot(ParquetWindowEncodeScheduler.FlatSlot slot) {
+                                cleanedSlots.incrementAndGet();
+                            }
+
+                            @Override
+                            public void closeWorkerLocal(Object workerLocal) {
+                            }
+
+                            @Override
+                            public ParquetWindowEncodeScheduler.FlatSlot createSlot(int slotIdx, int activePartCap, int workerCount) {
+                                return new ParquetWindowEncodeScheduler.FlatSlot();
+                            }
+
+                            @Override
+                            public Object createWorkerLocal(int workerSlot) {
+                                return null;
+                            }
+
+                            @Override
+                            public boolean onPhaseComplete(
+                                    ParquetWindowEncodeScheduler.FlatSlot slot,
+                                    int completedPhase,
+                                    Object workerLocal,
+                                    ExecutionCircuitBreaker workerBreaker
+                            ) {
+                                return false;
+                            }
+
+                            @Override
+                            public boolean openPartitionInSlot(
+                                    ParquetWindowEncodeScheduler.FlatSlot slot,
+                                    int partIdx,
+                                    Object workerLocal,
+                                    ExecutionCircuitBreaker workerBreaker
+                            ) {
+                                openedParts.incrementAndGet();
+                                return false;
+                            }
+
+                            @Override
+                            public void runSmallPartitionInline(
+                                    int partIdx,
+                                    Object workerLocal,
+                                    ExecutionCircuitBreaker workerBreaker
+                            ) {
+                            }
+
+                            @Override
+                            public void runTask(
+                                    ParquetWindowEncodeScheduler.FlatSlot slot,
+                                    int phase,
+                                    int taskIdx,
+                                    Object workerLocal,
+                                    ExecutionCircuitBreaker workerBreaker
+                            ) {
+                            }
+                        }
+                );
+                Assert.fail("expected runFlatPartitionScheduler to throw CairoException when aborted via cancelFlagAddr");
+            } catch (CairoException expected) {
+                Assert.assertTrue("expected queryCancelled exception", expected.isCancellation());
+            }
+            Assert.assertEquals("aborted scheduler must not open partitions", 0, openedParts.get());
+            Assert.assertEquals("aborted scheduler must clean up all slots in finally", 1, cleanedSlots.get());
+        } finally {
+            Unsafe.free(cancelFlagAddr, 1L, MemoryTag.NATIVE_PARALLEL_IMPORT);
+        }
     }
 
     @Test

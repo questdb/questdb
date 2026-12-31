@@ -1786,23 +1786,24 @@ public final class CopySimdCsvImporter {
             long rowGroupMaxBytes,
             boolean isParquetTarget
     ) {
+        final long safeRssUsed = Math.max(0L, rssUsed);
         final long effectiveAvail;
         final boolean isBounded = rssLimit > 0L;
         if (isBounded) {
-            effectiveAvail = rssLimit - rssUsed;
+            effectiveAvail = rssLimit - safeRssUsed;
         } else {
             if (totalPhys <= 0L) {
                 return 0L;
             }
             final long jvmReserve = (jvmMax > 0L && jvmMax < totalPhys) ? jvmMax : 0L;
-            effectiveAvail = totalPhys - jvmReserve - rssUsed;
+            effectiveAvail = totalPhys - jvmReserve - safeRssUsed;
         }
         if (effectiveAvail <= 0L) {
             return 0L;
         }
 
         final int safeWorkers = Math.max(1, effectiveWorkers);
-        final long stage2CapBudget = (effectiveAvail * 30L) / 100L;
+        final long stage2CapBudget = percentOf(effectiveAvail, 30L);
         final long estPerPartBytes = estimateStage2PerPartitionBytes(
                 colCount,
                 rowGroupSize,
@@ -1817,10 +1818,17 @@ public final class CopySimdCsvImporter {
                 estPerPartBytes
         );
 
-        final long stage1Reserve = Math.max(0L, rawSpillBudgetBytes)
-                + (long) safeWorkers * 32L * 1024L * 1024L;
-        final long stage2Reserve = (long) plannedActiveParts * estPerPartBytes
-                + (long) safeWorkers * 16L * 1024L * 1024L;
+        final long stage1Reserve = saturatingAdd(
+                Math.max(0L, rawSpillBudgetBytes),
+                (long) safeWorkers * 32L * 1024L * 1024L
+        );
+        final long activePartsMem = estPerPartBytes > 0L && plannedActiveParts > Long.MAX_VALUE / estPerPartBytes
+                ? Long.MAX_VALUE
+                : (long) plannedActiveParts * estPerPartBytes;
+        final long stage2Reserve = saturatingAdd(
+                activePartsMem,
+                (long) safeWorkers * 16L * 1024L * 1024L
+        );
         final long minSafetyFloor = 256L * 1024L * 1024L;
         final long peakWorkReserve = Math.max(minSafetyFloor, Math.max(stage1Reserve, stage2Reserve));
         final long headroom = effectiveAvail - peakWorkReserve;
@@ -1828,7 +1836,15 @@ public final class CopySimdCsvImporter {
             return 0L;
         }
         final long pct = isBounded ? 75L : 70L;
-        return (headroom * pct) / 100L;
+        return percentOf(headroom, pct);
+    }
+
+    private static long percentOf(long value, long pct) {
+        return (value / 100L) * pct + ((value % 100L) * pct) / 100L;
+    }
+
+    private static long saturatingAdd(long a, long b) {
+        return a > Long.MAX_VALUE - b ? Long.MAX_VALUE : a + b;
     }
 
     private static long resolveRamSpillBudgetBytes(
@@ -1868,10 +1884,10 @@ public final class CopySimdCsvImporter {
 
     private static long resolveStage2WorkBudgetBytes() {
         final long rssLimit = Unsafe.getRssMemLimit();
-        final long rssUsed = Unsafe.getRssMemUsed();
+        final long safeRssUsed = Math.max(0L, Unsafe.getRssMemUsed());
         final long effectiveAvail;
         if (rssLimit > 0L) {
-            effectiveAvail = rssLimit - rssUsed;
+            effectiveAvail = rssLimit - safeRssUsed;
         } else {
             final long totalPhys = Os.getMemorySizeFromMXBean();
             if (totalPhys <= 0L) {
@@ -1879,9 +1895,9 @@ public final class CopySimdCsvImporter {
             }
             final long jvmMax = Runtime.getRuntime().maxMemory();
             final long jvmReserve = (jvmMax > 0L && jvmMax < totalPhys) ? jvmMax : 0L;
-            effectiveAvail = totalPhys - jvmReserve - rssUsed;
+            effectiveAvail = totalPhys - jvmReserve - safeRssUsed;
         }
-        return effectiveAvail > 0L ? (effectiveAvail * 30L) / 100L : 0L;
+        return effectiveAvail > 0L ? percentOf(effectiveAvail, 30L) : 0L;
     }
 
     private static long[] readPartitionRows(long partsAddr, int partCount) {

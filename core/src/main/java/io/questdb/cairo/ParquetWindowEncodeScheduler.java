@@ -29,6 +29,7 @@ import io.questdb.cairo.sql.ExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.batch.ParquetPartitionSink;
 import io.questdb.griffin.engine.table.csv.CsvNativeDecoder;
+import io.questdb.mp.continuation.Fiber;
 import io.questdb.std.Chars;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.MemoryTag;
@@ -122,7 +123,7 @@ public final class ParquetWindowEncodeScheduler {
             return 1;
         }
         final int safeCols = Math.max(1, colCount);
-        final int minForCols = (2 * effectiveWorkers + safeCols - 1) / safeCols;
+        final int minForCols = (int) Math.min(effectiveWorkers, (2L * effectiveWorkers + safeCols - 1L) / safeCols);
         final int desired;
         if (safeCols >= effectiveWorkers) {
             // Wide table: 2 active slots for <= 11 workers, 3 for 12..19, 4 for 20+ workers.
@@ -239,7 +240,7 @@ public final class ParquetWindowEncodeScheduler {
             long colDescAddr,
             @Nullable PartitionIndexStreamBuilder.Factory indexFactory,
             boolean isInlineWorker,
-            BulkParallelRunner runner,
+            @Nullable BulkParallelRunner runner,
             int maxWorkers,
             @Nullable ExecutionCircuitBreaker breaker,
             long cancelFlagAddr,
@@ -383,7 +384,7 @@ public final class ParquetWindowEncodeScheduler {
             @Nullable LPSZ partDir,
             @Nullable PartitionIndexStreamBuilder.Factory indexFactory,
             boolean isInlineWorker,
-            BulkParallelRunner runner,
+            @Nullable BulkParallelRunner runner,
             int maxWorkers,
             @Nullable ExecutionCircuitBreaker breaker,
             long cancelFlagAddr,
@@ -615,7 +616,10 @@ public final class ParquetWindowEncodeScheduler {
             if (activePartCap == 0) {
                 maxInlineWhileHeavy = maxInlineTotal;
             } else {
-                final long heavyReserve = (long) activePartCap * Math.max(1L, estPerPartBytes);
+                final long safeEst = Math.max(1L, estPerPartBytes);
+                final long heavyReserve = activePartCap > Long.MAX_VALUE / safeEst
+                        ? Long.MAX_VALUE
+                        : (long) activePartCap * safeEst;
                 final long slack = stage2WorkBudgetBytes - heavyReserve;
                 maxInlineWhileHeavy = slack >= SMALL_INLINE_EST_BYTES
                         ? (int) Math.min(maxInlineTotal, slack / SMALL_INLINE_EST_BYTES)
@@ -629,6 +633,7 @@ public final class ParquetWindowEncodeScheduler {
         final AtomicInteger doneSlots = new AtomicInteger(0);
         final AtomicInteger activeInlineWorkers = new AtomicInteger(0);
         final AtomicBoolean isAborted = new AtomicBoolean(false);
+        final Fiber callerFiber = Fiber.current();
         final Thread callerThread = Thread.currentThread();
         final int finalHeavyCount = heavyCount;
         final int finalSmallCount = smallCount;
@@ -639,7 +644,12 @@ public final class ParquetWindowEncodeScheduler {
             }
 
             final BulkParallelRunner.IndexedWork workerLoop = workerSlot -> {
-                final boolean isCaller = Thread.currentThread() == callerThread;
+                if (isAborted.get() || (doneSlots.get() >= activePartCap && nextSmallPart.get() >= finalSmallCount)) {
+                    return;
+                }
+                final boolean isCaller = callerFiber != null
+                        ? Fiber.current() == callerFiber
+                        : (Fiber.current() == null && Thread.currentThread() == callerThread);
                 final ExecutionCircuitBreaker workerBreaker = isCaller ? breaker : null;
                 final int startSlot = activePartCap > 0 ? (workerSlot % activePartCap) : 0;
                 W workerLocal = null;
@@ -789,6 +799,10 @@ public final class ParquetWindowEncodeScheduler {
                 workerLoop.run(0);
             } else {
                 runner.run(workerCount, workerCount, workerLoop, breaker, cancelFlagAddr);
+            }
+            if (isAborted.get()) {
+                checkBreaker(breaker, cancelFlagAddr);
+                throw CairoException.queryCancelled();
             }
         } finally {
             for (int i = 0, n = slots.size(); i < n; i++) {
@@ -984,7 +998,7 @@ public final class ParquetWindowEncodeScheduler {
                             local.colDescAddr,
                             indexFactory,
                             true,
-                            runner,
+                            null,
                             1,
                             workerBreaker,
                             cancelFlagAddr,
@@ -1373,7 +1387,7 @@ public final class ParquetWindowEncodeScheduler {
                             partDirLpsz,
                             indexFactory,
                             true,
-                            runner,
+                            null,
                             1,
                             workerBreaker,
                             cancelFlagAddr,
@@ -1632,7 +1646,10 @@ public final class ParquetWindowEncodeScheduler {
         volatile int phaseTaskCount;
 
         public void publishPhase(int phase, int taskCount) {
-            assert taskCount > 0;
+            if (taskCount <= 0) {
+                throw CairoException.critical(0)
+                        .put("FlatSlot.publishPhase requires taskCount > 0 [taskCount=").put(taskCount).put(']');
+            }
             this.phase = phase;
             this.phaseTaskCount = taskCount;
             this.epochRemaining.set(taskCount);

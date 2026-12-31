@@ -1207,6 +1207,25 @@ fn append_col_range(
                 if out_of_line_bytes > 0 {
                     vec_reserve(data, out_of_line_bytes)?;
                 }
+            } else if desc.layout == LAYOUT_VARCHAR && desc.aux_ptr != 0 {
+                let mut out_of_line_bytes = 0usize;
+                let aux_base = desc.aux_ptr as *const u8;
+                for r in lo..hi {
+                    // SAFETY: caller guarantees valid descriptors for rows in [lo..hi).
+                    let raw = unsafe {
+                        let phys = mapped_row(desc, r);
+                        ptr::read_unaligned(aux_base.add(phys * 16) as *const u32)
+                    };
+                    if (raw & ((HEADER_FLAG_NULL | HEADER_FLAG_INLINED) as u32)) == 0 {
+                        let len = ((raw >> HEADER_FLAGS_WIDTH) & 0x0FFF_FFFF) as usize;
+                        if len > VARCHAR_MAX_BYTES_FULLY_INLINED && len < LENGTH_LIMIT_BYTES {
+                            out_of_line_bytes = out_of_line_bytes.saturating_add(len);
+                        }
+                    }
+                }
+                if out_of_line_bytes > 0 {
+                    vec_reserve(data, out_of_line_bytes)?;
+                }
             }
             for r in lo..hi {
                 // SAFETY: caller guarantees valid descriptors for rows in [lo..hi).
@@ -2897,11 +2916,19 @@ impl DirectParquetSink {
                 // Release all column AcVec allocations immediately back to QdbAllocator.
                 part.cols = Vec::new();
                 part.idle_retained_cap_bytes = 0;
-            } else {
-                part.clear_cols_for_reuse_capped(allocator, col_retain_cap)?;
+            } else if part
+                .clear_cols_for_reuse_capped(allocator, col_retain_cap)
+                .is_ok()
+            {
                 let cap = part.capacity_bytes();
                 part.idle_retained_cap_bytes = cap;
                 *retained_idle_cap_bytes = retained_idle_cap_bytes.saturating_add(cap);
+            } else {
+                // Retention is strictly best-effort: if re-seeding String/Binary aux sentinel
+                // hits OOM under tight RSS, release all column buffers and keep the spill valid.
+                let _ = crate::allocator::take_last_alloc_error();
+                part.cols = Vec::new();
+                part.idle_retained_cap_bytes = 0;
             }
         }
         if release_buffers {
@@ -13381,6 +13408,160 @@ mod tests {
             state.rss_mem_used(),
             0,
             "spill retention & idle eviction tests must leak 0 bytes"
+        );
+    }
+
+    #[test]
+    fn test_direct_sink_maybe_spill_retention_oom_falls_back_to_release() {
+        let state = TestAllocatorState::new();
+        let alloc = state.allocator();
+        let tmp = tempfile::tempdir().unwrap();
+        let spill_dir = tmp.path().join("ret_oom_fallback");
+        std::fs::create_dir_all(&spill_dir).unwrap();
+        let day0_micro = test_days_from_civil(2024, 1, 1) * DAY_MICROS as i64;
+
+        let specs = vec![
+            ColSpec {
+                name: "ts".into(),
+                col_id: 0,
+                col_type: make_ts_micro_type(),
+                parquet_encoding_config: 0,
+                is_bloom_filter: false,
+                is_designated_timestamp: true,
+                fixed_size: 8,
+            },
+            ColSpec {
+                name: "s".into(),
+                col_id: 1,
+                col_type: ColumnType::new(ColumnTypeTag::String, 0),
+                parquet_encoding_config: 0,
+                is_bloom_filter: false,
+                is_designated_timestamp: false,
+                fixed_size: 0,
+            },
+        ];
+
+        let mut sink = DirectParquetSink::new(
+            alloc.clone(),
+            "ret_oom".into(),
+            specs,
+            0,
+            PARTITION_BY_DAY,
+            false,
+            TS_SCALE_IDENTITY,
+            HashSet::new(),
+        )
+        .unwrap();
+        // threshold = 4 MiB => col_retain_cap = (4 MiB / 16) = 256 KiB.
+        // 40_000 rows => String aux is 40_001 * 8 = ~320 KiB > 256 KiB, forcing
+        // clear_cols_for_reuse_capped to drop aux and re-allocate the 8-byte sentinel.
+        let threshold = 4 * 1024 * 1024;
+        sink.configure_spill_with_ram_budget(spill_dir, threshold, None, 0);
+
+        let batch_rows = 40_000usize;
+        let mut s_data = Vec::<u8>::with_capacity(batch_rows * 116);
+        let mut s_aux = Vec::<i64>::with_capacity(batch_rows + 1);
+        s_aux.push(0);
+        // 56 UTF-16 chars (112 bytes + 4-byte length = 116 B/row) => 40k rows ~ 4.64 MiB > 4 MiB.
+        let payload_utf16: Vec<u16> = "a".repeat(56).encode_utf16().collect();
+        for _ in 0..batch_rows {
+            s_data.extend_from_slice(&(payload_utf16.len() as i32).to_le_bytes());
+            for &ch in &payload_utf16 {
+                s_data.extend_from_slice(&ch.to_le_bytes());
+            }
+            s_aux.push(s_data.len() as i64);
+        }
+
+        let make_batch = |base_seq: i64| -> Vec<i64> {
+            (0..batch_rows)
+                .map(|i| day0_micro + (base_seq + i as i64) * 10)
+                .collect()
+        };
+
+        // Spill #1: warm SpillWriter staging buffers so spill #2 performs 0 QdbAllocator
+        // allocations during spill_run (timestamps are ascending => no sort allocation).
+        let ts1 = make_batch(0);
+        let descs1 = [
+            fixed_desc(
+                make_ts_micro_type(),
+                ts1.as_ptr() as *const u8,
+                ts1.len() * 8,
+            ),
+            ColumnDesc {
+                layout: LAYOUT_STRING,
+                col_type: ColumnType::new(ColumnTypeTag::String, 0).code(),
+                data_ptr: s_data.as_ptr() as u64,
+                data_size: s_data.len() as u64,
+                aux_ptr: s_aux.as_ptr() as u64,
+                aux_size: (s_aux.len() * 8) as u64,
+                index_ptr: 0,
+                identity_start: 0,
+                identity_step: 1,
+                errors_ptr: 0,
+                error_count: 0,
+                symbols_or_dict: 0,
+                slice_pages: 0,
+                slice_pages_count: 0,
+            },
+        ];
+        assert_eq!(sink.append_batch(&descs1, batch_rows).unwrap(), APPEND_OK);
+        assert!(sink.maybe_spill(None).unwrap());
+
+        // Append batch #2 with > 256 KiB String aux so clear_cols_for_reuse_capped must re-seed.
+        let ts2 = make_batch(batch_rows as i64);
+        let descs2 = [
+            fixed_desc(
+                make_ts_micro_type(),
+                ts2.as_ptr() as *const u8,
+                ts2.len() * 8,
+            ),
+            descs1[1],
+        ];
+        assert_eq!(sink.append_batch(&descs2, batch_rows).unwrap(), APPEND_OK);
+
+        // Set RSS limit = 1 byte right before maybe_spill #2: spill_run uses already-warm
+        // staging buffers and succeeds, then clear_cols_for_reuse_capped deterministically hits
+        // OOM trying to re-seed String::aux sentinel and must fall back cleanly to releasing cols!
+        state.set_mem_rss_limit(1);
+        let spilled = sink.maybe_spill(None);
+        state.set_mem_rss_limit(0);
+        assert!(
+            spilled.unwrap(),
+            "maybe_spill must succeed by falling back to releasing cols on retention OOM"
+        );
+        assert!(
+            crate::allocator::take_last_alloc_error().is_none(),
+            "retention OOM fallback must clear thread-local alloc error"
+        );
+        assert_eq!(sink.retained_idle_cap_bytes, 0);
+        let p0 = sink.partitions[0].get_mut();
+        assert!(
+            p0.cols.is_empty(),
+            "partition cols must be released on retention OOM"
+        );
+        assert_eq!(p0.idle_retained_cap_bytes, 0);
+        assert_eq!(p0.spilled_rows, 2 * batch_rows);
+
+        // Subsequent append + final spill must re-initialize cols cleanly and preserve all rows.
+        let ts3 = make_batch((2 * batch_rows) as i64);
+        let descs3 = [
+            fixed_desc(
+                make_ts_micro_type(),
+                ts3.as_ptr() as *const u8,
+                ts3.len() * 8,
+            ),
+            descs1[1],
+        ];
+        assert_eq!(sink.append_batch(&descs3, batch_rows).unwrap(), APPEND_OK);
+        sink.spill_all_buffered_partitions(None).unwrap();
+        sink.clear_batch_scratch();
+        assert_eq!(sink.total_rows(), 3 * batch_rows);
+        assert_eq!(sink.retained_idle_cap_bytes, 0);
+        drop(sink);
+        assert_eq!(
+            state.rss_mem_used(),
+            0,
+            "retention OOM fallback test must leak 0 bytes"
         );
     }
 }
