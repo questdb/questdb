@@ -4887,7 +4887,13 @@ public class CairoEngine implements Closeable, WriterSource {
         return true;
     }
 
+    /**
+     * Leases an already-detached reader a second time when {@code detachedRefCount == 1} belongs
+     * solely to {@link AbstractPartitionFrameCursorFactory.Snapshot}'s anchor under its serialized
+     * open lifecycle, avoiding a duplicate pooled reader copy.
+     */
     boolean tryLeaseDetachedAnchor(TableReader reader) {
+        assert reader.isOpen() && reader.isActive();
         if (readerPool.isDetached(reader) && readerPool.getDetachedRefCount(reader) == 1 && !reader.hasAnyDelta()) {
             readerPool.incDetachedRefCount(reader);
             return true;

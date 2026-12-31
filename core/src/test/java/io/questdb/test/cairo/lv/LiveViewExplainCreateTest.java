@@ -155,8 +155,8 @@ public class LiveViewExplainCreateTest extends AbstractLiveViewTest {
         assertMemoryLeak(() -> {
             createBase();
             final String select = "SELECT ts, sym, px * 2 p2, px - " + W + " d FROM base WHERE px > 0 ORDER BY ts";
-            TestUtils.printSql(engine, sqlExecutionContext, "EXPLAIN " + PREFIX + select, sink);
             if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                TestUtils.printSql(engine, sqlExecutionContext, "EXPLAIN " + PREFIX + select, sink);
                 TestUtils.assertEquals("""
                         QUERY PLAN
                         Create live view

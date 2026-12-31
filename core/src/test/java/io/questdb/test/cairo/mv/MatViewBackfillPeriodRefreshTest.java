@@ -28,14 +28,19 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.mv.MatViewBackfillValidator;
 import io.questdb.cairo.mv.MatViewRefreshJob;
+import io.questdb.cairo.mv.MatViewRefreshSqlExecutionContext;
 import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.mv.MatViewTimerJob;
 import io.questdb.cairo.pool.PoolListener;
 import io.questdb.cairo.sql.InsertOperation;
+import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
@@ -592,6 +597,85 @@ public class MatViewBackfillPeriodRefreshTest extends AbstractCairoTest {
                     a\t4.0\t2024-03-31T21:00:00.000000Z
                     """);
             assertPeriodMatchesBase("2024-03-30T23:00:00", "2024-03-31T22:00:00");
+        });
+    }
+
+    @Test
+    public void testDetachedBaseReaderReusedOnceAndHandlesSelfJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            createBase("('a', 1.0, '2024-09-09T12:00'), ('a', 2.0, '2024-09-10T03:00'), ('a', 3.0, '2024-09-10T09:59')");
+            final TableToken baseToken = engine.verifyTableName("base_price");
+            final AtomicInteger extraGets = new AtomicInteger();
+            try (
+                    TableReader baseReader = engine.getReader(baseToken);
+                    MatViewRefreshSqlExecutionContext refreshCtx = new MatViewRefreshSqlExecutionContext(engine, 1)
+            ) {
+                engine.detachReader(baseReader);
+                boolean isAttached = false;
+                try {
+                    refreshCtx.of(baseReader);
+                    refreshCtx.setRange(ts("2024-09-09T00:00:00"), ts("2024-09-11T00:00:00"), timestampType.getTimestampType());
+                    Assert.assertEquals(1, engine.getBusyReaderCount());
+
+                    engine.setPoolListener((factoryType, thread, tableToken, event, segment, position) -> {
+                        if (factoryType == PoolListener.SRC_READER && event == PoolListener.EV_GET && baseToken.equals(tableToken)) {
+                            extraGets.incrementAndGet();
+                        }
+                    });
+                    try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                        // Single scan reuses the detached anchor without borrowing an extra pooled reader.
+                        try (
+                                RecordCursorFactory factory = compiler.compile("SELECT sym, price FROM base_price ORDER BY ts", refreshCtx).getRecordCursorFactory();
+                                RecordCursor cursor = factory.getCursor(refreshCtx)
+                        ) {
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertEquals(1, engine.getBusyReaderCount());
+                            Assert.assertEquals(0, extraGets.get());
+                            final Record record = cursor.getRecord();
+                            Assert.assertEquals(1.0, record.getDouble(1), 0.0);
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertEquals(2.0, record.getDouble(1), 0.0);
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertEquals(3.0, record.getDouble(1), 0.0);
+                            Assert.assertFalse(cursor.hasNext());
+                        }
+                        Assert.assertEquals(1, engine.getBusyReaderCount());
+                        Assert.assertEquals(0, extraGets.get());
+
+                        // Self-join opens two concurrent scans on the same detached anchor; the second
+                        // scan cleanly borrows a copy while releasing both without leaking detachedRefCount.
+                        try (
+                                RecordCursorFactory factory = compiler.compile(
+                                        "SELECT a.sym, a.price + b.price AS total FROM base_price a JOIN base_price b ON a.ts = b.ts ORDER BY a.ts",
+                                        refreshCtx
+                                ).getRecordCursorFactory();
+                                RecordCursor cursor = factory.getCursor(refreshCtx)
+                        ) {
+                            final Record record = cursor.getRecord();
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertEquals(2.0, record.getDouble(1), 0.0);
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertEquals(4.0, record.getDouble(1), 0.0);
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertEquals(6.0, record.getDouble(1), 0.0);
+                            Assert.assertFalse(cursor.hasNext());
+                        }
+                        Assert.assertEquals(1, engine.getBusyReaderCount());
+                    } finally {
+                        engine.setPoolListener(null);
+                    }
+                    refreshCtx.clearReader();
+                    // attachReader asserts detachedRefCount == 0 under -ea.
+                    engine.attachReader(baseReader);
+                    isAttached = true;
+                } finally {
+                    refreshCtx.clearReader();
+                    if (!isAttached) {
+                        engine.attachReader(baseReader);
+                    }
+                }
+            }
+            Assert.assertEquals(0, engine.getBusyReaderCount());
         });
     }
 

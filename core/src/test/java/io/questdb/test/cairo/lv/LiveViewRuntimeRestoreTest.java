@@ -64,7 +64,6 @@ import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.engine.lv.LiveViewRecordCursor;
 import io.questdb.griffin.engine.lv.LiveViewRecordCursorFactory;
 import io.questdb.log.LogLevel;
 import io.questdb.std.Files;
@@ -1887,7 +1886,6 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     acct-5\t1
                     acct-6\t1
                     """;
-            final StringSink pinnedSink = new StringSink();
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 // acct-3 drains on a turn of its own into the un-flushed lead, at the first id
                 // past the two committed accounts. The clock stays on the last flush, so nothing
@@ -2176,7 +2174,6 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             final String acctSevenRow = "2026-01-02T10:00:00.000000Z\tacct-7\t256.0\t1\n";
             final String acctSevenJoin = "2026-01-02T10:00:00.000000Z\tacct-7\t256.0\n";
             final ObjList<TableReader> baseReaders = new ObjList<>();
-            final StringSink pinnedSink = new StringSink();
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 // acct-3 drains on a turn of its own into the un-flushed lead, at the first id
                 // past the two committed accounts. The clock stays on the last flush, so nothing
@@ -2335,7 +2332,6 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     "2026-01-02T10:10:00.000000Z\tacct-8\t512.0\n"
             };
             final ObjList<TableReader> baseReaders = new ObjList<>();
-            final StringSink pinnedSink = new StringSink();
             final StringSink expectedRows = new StringSink();
             final StringSink expectedJoin = new StringSink();
             final TableToken lvToken = instance.getLiveViewToken();
@@ -2484,7 +2480,6 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     2026-01-02T10:10:00.000000Z\tacct-6\t512.0\t1
                     2026-01-02T10:20:00.000000Z\tacct-7\t1024.0\t1
                     """;
-            final StringSink pinnedSink = new StringSink();
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 // The four rows coalesce into leads the one-second cadence has yet to flush in
                 // full, so a pass one interval later flushes what is left.
@@ -2673,7 +2668,6 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             final int intervals = 3;
             final int commitCount = 8 + 2 * intervals;
             final long[] laterTxns = new long[commitCount];
-            final StringSink pinnedSink = new StringSink();
             final StringSink expectedRows = new StringSink();
             expectedRows.put("""
                     created_at\taccount_id\tcumulative_sum\tcumulative_count
@@ -2881,7 +2875,6 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     """;
             final int commitCount = 8 + intervals * commitsPerInterval;
             final long[] laterTxns = new long[commitCount];
-            final StringSink pinnedSink = new StringSink();
             final StringSink expectedRows = new StringSink();
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 // acct-3 drains on a turn of its own into the un-flushed lead, at the first id past
@@ -3029,7 +3022,6 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     """;
             final String sevenCommitRows = fourRowsThenAlternatingAccountRows(7);
             final long[] laterTxns = new long[12];
-            final StringSink pinnedSink = new StringSink();
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 // acct-3 and three more commits drain into one un-flushed lead.
                 setCurrentMicros(instance.getLastFlushTimeUs());
@@ -3205,7 +3197,6 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     """;
             final String fiveCommitRows = fourRowsThenAlternatingAccountRows(5);
             final long[] laterTxns = new long[9];
-            final StringSink pinnedSink = new StringSink();
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 // The four rows coalesce into leads the one-second cadence has yet to flush in
                 // full, so a pass one interval later flushes what is left.
@@ -3362,7 +3353,6 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     2026-01-02T09:50:00.000000Z\tacct-6\t128.0\t1
                     2026-01-02T10:00:00.000000Z\tacct-7\t256.0\t1
                     """;
-            final StringSink pinnedSink = new StringSink();
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 // The four rows coalesce into leads the one-second cadence has yet to flush in
                 // full, so a pass one interval later flushes what is left.
@@ -3914,7 +3904,6 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     acct-6\t1
                     """;
             final String acctSevenRow = "2026-01-02T10:00:00.000000Z\tacct-7\t256.0\t1\n";
-            final StringSink pinnedSink = new StringSink();
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 // A lead drain whose rewind the pin refuses sends its rows straight to disk, so
                 // no lead goes over the stranded ids (see
@@ -4360,7 +4349,6 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     acct-4\t1
                     acct-5\t1
                     """;
-            final StringSink pinnedSink = new StringSink();
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 try (PinnedReader pinned = new PinnedReader("SELECT created_at, account_id FROM lv", 2)) {
                     pinned.assertRows(pinnedRows);
@@ -4464,7 +4452,6 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     acct-X\t1
                     acct-Y\t1
                     """;
-            final StringSink pinnedSink = new StringSink();
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 try (PinnedReader pinned = new PinnedReader("SELECT created_at, account_id FROM lv", 2)) {
                     pinned.assertRows(pinnedRows);
