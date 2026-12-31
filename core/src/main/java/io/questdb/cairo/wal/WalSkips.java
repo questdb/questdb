@@ -176,8 +176,17 @@ public class WalSkips {
      * Returns whether a SKIP record names {@code seqTxn}.
      */
     public boolean isSkipRecorded(long seqTxn) {
+        return isSkipRecorded(seqTxn, Long.MAX_VALUE);
+    }
+
+    /**
+     * Returns whether a SKIP record at or below {@code maxRecordTxn} names {@code seqTxn}.
+     */
+    public boolean isSkipRecorded(long seqTxn, long maxRecordTxn) {
         for (int i = 0, n = recorded.size(); i < n; i += RANGE_LONGS) {
-            if (recorded.getQuick(i + RANGE_FROM_OFFSET) <= seqTxn && recorded.getQuick(i + RANGE_TO_OFFSET) >= seqTxn) {
+            if (recorded.getQuick(i + RANGE_FROM_OFFSET) <= seqTxn
+                    && recorded.getQuick(i + RANGE_TO_OFFSET) >= seqTxn
+                    && recorded.getQuick(i + RANGE_RECORD_TXN_OFFSET) <= maxRecordTxn) {
                 return true;
             }
         }

@@ -872,14 +872,14 @@ public class TableSequencerAPI implements QuietCloseable {
     // The record goes first: when the node stops before the table skips, WAL apply finds the record and skips.
     private long recordSkip(TableSequencerImpl sequencer, TableWriter writer, long skipTo) {
         final long appliedSeqTxn = writer.getAppliedSeqTxn();
+        try (TransactionLogCursor cursor = sequencer.getTransactionLogCursor(appliedSeqTxn)) {
+            writer.readWalSkips(cursor);
+        }
         if (engine.isReadOnlyMode()) {
             // The log of a replica is the primary's: the skip stays local, as the resume does.
             return skipTo;
         }
         // Do not record again what a call that stopped halfway, or failed to skip, has recorded.
-        try (TransactionLogCursor cursor = sequencer.getTransactionLogCursor(appliedSeqTxn)) {
-            writer.readWalSkips(cursor);
-        }
         final long recordedTo = writer.getWalSkipEnd(appliedSeqTxn + 1);
         if (recordedTo >= skipTo) {
             return writer.getWalSkipStop(appliedSeqTxn + 1, recordedTo);

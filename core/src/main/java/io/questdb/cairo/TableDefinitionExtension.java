@@ -24,6 +24,7 @@
 
 package io.questdb.cairo;
 
+import io.questdb.cairo.wal.WalSkips;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.ObjList;
@@ -213,13 +214,17 @@ public interface TableDefinitionExtension {
     }
 
     /**
-     * Rewinds any uncommitted tentative remote definition write ahead of {@code committedSeqTxn} before
-     * WAL transactions are skipped past {@code committedSeqTxn}.
+     * Rewinds any uncommitted tentative definition write ahead of {@code committedSeqTxn} before WAL transactions
+     * are skipped past {@code committedSeqTxn}. Also takes back a change that the table applied and a SKIP record
+     * up to {@code skipEndSeqTxn} names: the table passes the record without the change that the primary skipped.
+     *
+     * @param walSkips the SKIP records of the table's log past {@code committedSeqTxn}
      */
     default void onBeforeSkipWalTransactions(
             TableToken tableToken,
             long committedSeqTxn,
             long skipEndSeqTxn,
+            WalSkips walSkips,
             int commitMode
     ) {
     }

@@ -6521,6 +6521,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     tableToken,
                     txWriter.getCommittedSeqTxn(),
                     seqTxn,
+                    walSkips,
                     resolvePreTxnCommitMode(effectiveCommitMode)
             );
             commitSeqTxn(seqTxn);
@@ -7074,6 +7075,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     tableToken,
                     txWriter.getCommittedSeqTxn(),
                     skipEndSeqTxn,
+                    walSkips,
                     resolvePreTxnCommitMode(effectiveCommitMode)
             );
             commitSeqTxn(skipEndSeqTxn);
