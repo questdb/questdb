@@ -898,14 +898,7 @@ public class PartitionCompactionScanJob extends SynchronizedJob implements Close
             }
             TableUtils.createDirsOrFail(ff, other, configuration.getMkDirMode());
             // The latest version among the folders it replaces (the squash rule), else the table's.
-            final PartitionGeometry readerGeometry = reader.getGeometry();
-            long seqTxn = -1;
-            for (int partitionIndex = lo; partitionIndex < hi; partitionIndex++) {
-                final long folderSeqTxn = txFile.isPartitionComposite(partitionIndex)
-                        ? readerGeometry.getSeqTxn(partitionIndex)
-                        : txFile.getNativePartitionSeqTxn(partitionIndex);
-                seqTxn = Math.max(seqTxn, folderSeqTxn);
-            }
+            long seqTxn = TableWriter.mergeSeqTxns(txFile, reader.getGeometry(), lo, hi, reader.getSeqTxn());
             if (seqTxn <= 0) {
                 seqTxn = reader.getSeqTxn();
             }
