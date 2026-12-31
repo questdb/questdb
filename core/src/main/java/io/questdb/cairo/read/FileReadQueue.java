@@ -177,7 +177,7 @@ public final class FileReadQueue implements QuietCloseable {
         }
     }
 
-    @Nullable IoFdCache getFdCache() {
+    public @Nullable IoFdCache getFdCache() {
         return pool.getFdCache();
     }
 

@@ -140,14 +140,35 @@ final class ChunkStorage extends ReadStorage<ChunkWindow> {
     @Override
     @Nullable Throwable park(@Nullable Throwable failure) {
         try {
-            activeDecoder = null;
-            failure = Misc.freeBestEffort(failure, partitionDecoder);
-            failure = Misc.freeBestEffort(failure, fileDecoder);
+            failure = detachDecoders(failure);
             window.detachPartition();
             return super.park(failure);
         } finally {
             releaseHeldScanBytes();
         }
+    }
+
+    /**
+     * Detaches metadata bindings from this storage's decoders while preserving their warm native
+     * {@code DecodeContext}s for reuse across row groups in the same execution.
+     */
+    @Nullable Throwable detachDecoders(@Nullable Throwable failure) {
+        activeDecoder = null;
+        if (partitionDecoder != null) {
+            try {
+                partitionDecoder.detachForReuse();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailure(failure, th);
+            }
+        }
+        if (fileDecoder != null) {
+            try {
+                fileDecoder.detachForReuse();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailure(failure, th);
+            }
+        }
+        return failure;
     }
 
     /**

@@ -763,6 +763,11 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
     }
 
     @TestOnly
+    public long getNativeReaderPtrForTest() {
+        return nativeReaderPtr;
+    }
+
+    @TestOnly
     public boolean hasNativeReader() {
         return nativeReaderPtr != 0;
     }

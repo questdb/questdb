@@ -42,6 +42,7 @@ import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.DirectString;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 
 public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkipper, QuietCloseable {
@@ -1078,6 +1079,20 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
     }
 
     /**
+     * Releases the current file metadata binding while preserving the warm native
+     * {@code DecodeContext} for reuse on the next {@code of*} / {@link #ofExtents} call.
+     * Callers must still invoke {@link #close()} to free the native {@code DecodeContext}.
+     */
+    public void detachForReuse() {
+        resetForRebind();
+    }
+
+    @TestOnly
+    public long getDecodeContextPtr() {
+        return decodeContextPtr;
+    }
+
+    /**
      * Creates a non-owning shallow copy that shares native metadata with the source decoder.
      * <p>
      * This instance will reference the same native {@code ParquetDecoder} (via {@code ptr}) as
@@ -1415,6 +1430,10 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
         ptr = 0;
         columnsPtr = 0;
         rowGroupSizesPtr = 0;
+        fileAddr = 0;
+        fileSize = 0;
+        extentsAddr = 0;
+        fileId = 0;
         owned = false;
         isDecodeContextStale = decodeContextPtr != 0;
     }

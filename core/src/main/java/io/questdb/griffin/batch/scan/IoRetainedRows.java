@@ -40,6 +40,7 @@ import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.read.FileReadQueue;
 import io.questdb.cairo.read.FileWindow;
+import io.questdb.cairo.read.IoFdCache;
 import io.questdb.cairo.read.IoParquetFile;
 import io.questdb.cairo.read.IoPartition;
 import io.questdb.cairo.read.IoTableReader;
@@ -52,6 +53,7 @@ import io.questdb.cairo.sql.PartitionFrameState;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.table.ParquetFooterCache;
 import io.questdb.griffin.engine.table.TablePageFrameCursor;
 import io.questdb.griffin.engine.table.parquet.ParquetDecodeProgress;
 import io.questdb.griffin.engine.table.parquet.ParquetFileDecoder;
@@ -67,6 +69,7 @@ import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
+import io.questdb.std.Unsafe;
 import io.questdb.std.str.Path;
 import org.jetbrains.annotations.Nullable;
 
@@ -146,6 +149,8 @@ final class IoRetainedRows implements RetainedRows {
     private long maxCachedBytes;
     // the bytes a row of the columns the scan reads takes in the bound execution, see getReadRowBytes()
     private long readRowBytes = -1;
+    // scratch buffer for file-identity stat calls when sampling Parquet partitions through IoFdCache
+    private long statBuf;
 
     /**
      * The rows of {@code scan} whose published columns read the scan columns {@code columns}, every column of the scan
@@ -189,6 +194,9 @@ final class IoRetainedRows implements RetainedRows {
         }
         fetches.clear();
         failure = Misc.freeBestEffort(failure, reader);
+        if (statBuf != 0) {
+            statBuf = Unsafe.free(statBuf, ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_TABLE_READER);
+        }
         CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, path));
     }
 
@@ -581,10 +589,13 @@ final class IoRetainedRows implements RetainedRows {
      */
     private void sampleParquetFile(TableReader tableReader, long committedSize, int metadataSlot) {
         try {
-            final CharSequence metaFile = metadataSlot == 0
-                    ? TableUtils.PARQUET_METADATA_FILE_NAME
-                    : TableUtils.PARQUET_METADATA_B_FILE_NAME;
-            sampledFile.readMetadata(path.concat(metaFile).$(), committedSize);
+            final FileReadQueue q = scan.getQueue();
+            final IoFdCache rawFdCache = q != null ? q.getFdCache() : null;
+            final IoFdCache fdCache = rawFdCache != null && rawFdCache.isEnabled(ff) ? rawFdCache : null;
+            if (fdCache != null && statBuf == 0) {
+                statBuf = Unsafe.malloc(ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_TABLE_READER);
+            }
+            sampledFile.readMetadata(path, committedSize, metadataSlot, fdCache, tableReader.getTableToken().getDirName(), statBuf);
             final ParquetMetaFileReader file = sampledFile.getMetadata();
             final TableReaderMetadata tableMetadata = tableReader.getMetadata();
             for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {

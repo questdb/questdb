@@ -923,13 +923,18 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
      * @param memoryTag   memory tag for native allocations
      */
     public void of(ParquetMetaFileReader reader, long parquetAddr, long parquetSize, int memoryTag) {
-        destroy();
-        this.parquetMetaAddr = reader.getAddr();
-        this.parquetMetaSize = reader.getFileSize();
-        this.parquetAddr = parquetAddr;
-        this.parquetSize = parquetSize;
-        this.allocator = Unsafe.getNativeAllocator(memoryTag);
-        this.parquetMetaReader.of(reader);
+        resetForRebind();
+        try {
+            this.parquetMetaAddr = reader.getAddr();
+            this.parquetMetaSize = reader.getFileSize();
+            this.parquetAddr = parquetAddr;
+            this.parquetSize = parquetSize;
+            this.allocator = Unsafe.getNativeAllocator(memoryTag);
+            this.parquetMetaReader.of(reader);
+        } catch (Throwable t) {
+            destroy();
+            throw t;
+        }
     }
 
     /**
@@ -1065,9 +1070,36 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
      * @param memoryTag   memory tag for native allocations
      */
     public void ofExtents(ParquetMetaFileReader reader, long parquetSize, long extentsAddr, long fileId, int memoryTag) {
-        of(reader, 0, parquetSize, memoryTag);
-        this.extentsAddr = extentsAddr;
-        this.fileId = fileId;
+        resetForRebind();
+        try {
+            this.parquetMetaAddr = reader.getAddr();
+            this.parquetMetaSize = reader.getFileSize();
+            this.parquetAddr = 0;
+            this.parquetSize = parquetSize;
+            this.extentsAddr = extentsAddr;
+            this.fileId = fileId;
+            this.allocator = Unsafe.getNativeAllocator(memoryTag);
+            this.prefetchLookaheadRgs = 0;
+            this.parquetMetaReader.of(reader);
+        } catch (Throwable t) {
+            destroy();
+            throw t;
+        }
+    }
+
+    /**
+     * Releases the current metadata and file bindings while preserving the warm native
+     * {@code DecodeContext} (decompression scratch buffers and ZSTD context) for reuse on the
+     * next {@code of*} / {@link #ofExtents} call. Callers must still invoke {@link #close()} to
+     * free the native {@code DecodeContext}.
+     */
+    public void detachForReuse() {
+        resetForRebind();
+    }
+
+    @TestOnly
+    public long getDecodeContextPtr() {
+        return decodeContextPtr;
     }
 
     public long rowGroupMaxTimestamp(int rowGroupIndex, int timestampColumnIndex) {

@@ -188,6 +188,7 @@ final class ChunkReads implements FileWindow.Listener {
                 final boolean allRead = storage.listFullyReadColumns(fullyReadColumns);
                 scan.recordFullyReadColumns(fileIndex, allRead, fullyReadColumns);
             }
+            failure = storage.detachDecoders(failure);
             if (!storage.window.isSettled() || isMemoryTight() || (heldBytes > 0 && storage.isShared())) {
                 if (heldBytes > 0 && storage.transferHeldScanBytes(heldBytes, scan.getExecutionGeneration())) {
                     heldBytes = 0;

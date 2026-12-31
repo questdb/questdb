@@ -397,8 +397,8 @@ public class ParquetFileTest extends AbstractCairoTest {
                     singleMetaBytes = fdCache.getParquetMetaBytes();
                     Assert.assertTrue("cached _pm bytes must be positive", singleMetaBytes > 0);
 
-                    // Cached prototype must release its native JniParquetMetaReader handle while cached
-                    // and still resolve metadata cleanly.
+                    // Cached prototype retains its shared Arc<JniParquetMetaReader> handle so warm
+                    // explicit-IO partition opens and row-group decodes avoid reparsing _pm metadata.
                     final java.nio.file.Path firstData = firstPm.getParent().resolve(PARQUET_PARTITION_NAME);
                     final long statBuf = Unsafe.malloc(ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_DEFAULT);
                     try (Path dataPath = new Path(); Path metaPath = new Path()) {
@@ -415,7 +415,7 @@ public class ParquetFileTest extends AbstractCairoTest {
                         );
                         Assert.assertNotNull("expected cached Parquet metadata entry", metaHit);
                         try {
-                            Assert.assertFalse("cached prototype must not retain nativeReaderPtr", metaHit.getPrototype().hasNativeReader());
+                            Assert.assertTrue("cached prototype must retain shared Arc nativeReaderPtr", metaHit.getPrototype().hasNativeReader());
                             Assert.assertEquals(300L, metaHit.getPrototype().getPartitionRowCount());
                         } finally {
                             metaHit.release();

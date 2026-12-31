@@ -1041,8 +1041,9 @@ public final class IoFdCache implements QuietCloseable {
 
     /**
      * Reference-counted immutable Parquet partition metadata ({@code _pm} native buffer,
-     * resolved {@link ParquetMetaFileReader} prototype, lazily attached shared {@code Arc<FilePageIndex>},
-     * and optional single-read file tail buffer) shared across explicit-IO readers.
+     * resolved {@link ParquetMetaFileReader} prototype with its shared {@code Arc<JniParquetMetaReader>}
+     * and lazily attached shared {@code Arc<FilePageIndex>}, and optional single-read file tail buffer)
+     * shared across explicit-IO readers.
      */
     public static final class CachedParquetMeta {
         private final long metadataAddress;

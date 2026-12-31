@@ -692,6 +692,87 @@ public final class ParquetFile {
     }
 
     /**
+     * Reads the metadata file for partition directory {@code partitionPath} as of the snapshot in
+     * which {@code data.parquet} (which stays closed) has {@code committedSize} bytes, reusing and
+     * populating {@link IoFdCache} when enabled.
+     */
+    public void readMetadata(
+            Path partitionPath,
+            long committedSize,
+            int metadataSlot,
+            @Nullable IoFdCache fdCache,
+            @Nullable String tableDirName,
+            long statBuf
+    ) {
+        final int partitionPathLen = partitionPath.size();
+        final CharSequence metadataFile = metadataSlot == 0
+                ? TableUtils.PARQUET_METADATA_FILE_NAME
+                : TableUtils.PARQUET_METADATA_B_FILE_NAME;
+        try {
+            if (fdCache == null || !fdCache.isEnabled(ff) || statBuf == 0) {
+                readMetadata(partitionPath.concat(metadataFile).$(), committedSize);
+                return;
+            }
+            assert metadataAddress == 0 && cachedMeta == null : "metadata already read";
+            final LPSZ dataPath = partitionPath.concat(TableUtils.PARQUET_PARTITION_NAME).$();
+            if (ParquetFooterCache.statFileIdentity(dataPath.ptr(), statBuf) != 0) {
+                readMetadata(partitionPath.trimTo(partitionPathLen).concat(metadataFile).$(), committedSize);
+                return;
+            }
+            final long dataDev = Unsafe.getLong(statBuf);
+            final long dataIno = Unsafe.getLong(statBuf + Long.BYTES);
+            final LPSZ metaPath = partitionPath.trimTo(partitionPathLen).concat(metadataFile).$();
+            IoFdCache.CachedParquetMeta meta = fdCache.tryAcquireParquetMeta(ff, metaPath, committedSize, dataDev, dataIno, statBuf);
+            if (meta == null) {
+                meta = readMetadataCached(metaPath, committedSize, statBuf);
+                try {
+                    final boolean hasMetaIdentity = Unsafe.getLong(statBuf + 2L * Long.BYTES) >= 0;
+                    if (hasMetaIdentity) {
+                        final long metaDev = Unsafe.getLong(statBuf);
+                        final long metaIno = Unsafe.getLong(statBuf + Long.BYTES);
+                        final long metaFileSize = Unsafe.getLong(statBuf + 2L * Long.BYTES);
+                        final long metaMtimeSec = Unsafe.getLong(statBuf + 3L * Long.BYTES);
+                        final long metaMtimeNsec = Unsafe.getLong(statBuf + 4L * Long.BYTES);
+                        final long metaCtimeSec = Unsafe.getLong(statBuf + 5L * Long.BYTES);
+                        final long metaCtimeNsec = Unsafe.getLong(statBuf + 6L * Long.BYTES);
+                        fdCache.putParquetMeta(
+                                metaPath,
+                                tableDirName,
+                                committedSize,
+                                dataDev,
+                                dataIno,
+                                metaDev,
+                                metaIno,
+                                metaFileSize,
+                                metaMtimeSec,
+                                metaMtimeNsec,
+                                metaCtimeSec,
+                                metaCtimeNsec,
+                                meta
+                        );
+                    }
+                } catch (Throwable th) {
+                    meta.release();
+                    throw th;
+                }
+            }
+            try {
+                metadata.of(meta.getPrototype());
+                cachedMeta = meta;
+                metaOwnerCache = fdCache;
+                metadataAddress = 0;
+                metadataSize = meta.getMetadataSize();
+            } catch (Throwable th) {
+                metadata.clear();
+                meta.release();
+                throw th;
+            }
+        } finally {
+            partitionPath.trimTo(partitionPathLen);
+        }
+    }
+
+    /**
      * Reads the metadata file {@code file} as of the snapshot in which the Parquet file beside it, which stays closed, has
      * {@code committedSize} bytes.
      */
@@ -1168,7 +1249,6 @@ public final class ParquetFile {
             if (!proto.resolveFooter(committedSize)) {
                 throw CairoException.critical(0).put("invalid _pm file: failed to resolve footer [path=").put(file).put(']');
             }
-            proto.releaseNativeReader();
             return new IoFdCache.CachedParquetMeta(proto, bufAddr, bufSize);
         } catch (Throwable th) {
             proto.clear();
