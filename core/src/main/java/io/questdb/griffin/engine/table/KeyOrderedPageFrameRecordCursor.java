@@ -57,6 +57,7 @@ import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.table.parquet.RowGroupBuffers;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.IntList;
@@ -103,6 +104,8 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
     private final DirectLongList collectedRuns;
     private final RecordCursor.Counter countCounter = new RecordCursor.Counter();
     private final int decodedRowSize;
+    // The native bytes a decoded Parquet frame's column-chunk descriptors retain at minimum.
+    private final long frameDescriptorBytes;
     // The model of the decode cache and of the windows of a gather that the choice of a direct read runs, see
     // isDirectModelCheaper(int, long, long).
     private final KeyOrderedDecodeModel decodeModel = new KeyOrderedDecodeModel();
@@ -241,6 +244,9 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
         super(configuration, metadata, rowCursorFactory, entityCursor, filter);
         this.keyOrderedFactory = rowCursorFactory;
         this.decodedRowSize = getDecodedRowSize(metadata);
+        final int columnCount = metadata.getColumnCount();
+        // Rust's RawVec allocates a minimum capacity of 4 for ColumnChunkBuffers (size_of <= 1024).
+        this.frameDescriptorBytes = columnCount > 0 ? Math.max(columnCount, 4) * RowGroupBuffers.CHUNK_STRUCT_SIZE : 0;
         this.chainRowSize = getChainRowSize(metadata);
         this.windowRecord = new WindowRecord(recordA, metadata.getColumnCount());
         this.windowRecordB = new WindowRecord(recordB, metadata.getColumnCount());
@@ -488,6 +494,8 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
                 } else {
                     startGatherOrPasses();
                 }
+            } else if (getMemoryCap() < Long.MAX_VALUE) {
+                frameMemoryPool.setParquetDecodeHint(frameMemoryPool.getDecodeHint(), getMemoryCap());
             }
         } catch (Throwable th) {
             Misc.free(this, th);
@@ -1615,14 +1623,22 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
         return scanRuns.get(5L * run + 1);
     }
 
+    private long getParquetDescriptorBytes() {
+        return (long) parquetFrameCount * frameDescriptorBytes;
+    }
+
     /**
      * The Parquet page frames the decode cache keeps under SCATTERED within {@link #getMemoryCap()}, at least one.
      */
     private int getScatteredFrameCapacity() {
         final long decodedBytes = getDecodedBytes();
         final long frameBytes = Math.max(decodedBytes / parquetFrameCount, 1);
-        final long cacheBytes = Math.min(frameMemoryPool.getCacheableBytes(ParquetDecodeHint.SCATTERED, parquetFrameCount, decodedBytes), getMemoryCap());
-        return Math.clamp(cacheBytes / frameBytes, 1, parquetFrameCount);
+        final long budgetFrames = frameMemoryPool.getCacheableBytes(ParquetDecodeHint.SCATTERED, parquetFrameCount, decodedBytes) / frameBytes;
+        final long memoryCap = getMemoryCap();
+        final long cappedFrames = memoryCap < Long.MAX_VALUE
+                ? memoryCap / Math.max(frameBytes + frameDescriptorBytes, 1)
+                : parquetFrameCount;
+        return Math.clamp(Math.min(budgetFrames, cappedFrames), 1, parquetFrameCount);
     }
 
     /**
@@ -1801,7 +1817,15 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
      * {@link #getMemoryCap()}, so that a tight query memory limit leaves the read to the windows of the gather.
      */
     private boolean isDirectReadAllowed() {
-        return frameMemoryPool.getCacheableBytes(ParquetDecodeHint.SCATTERED, parquetFrameCount, getDecodedBytes()) <= getMemoryCap();
+        final long memoryCap = getMemoryCap();
+        if (memoryCap == Long.MAX_VALUE) {
+            return true;
+        }
+        final long decodedBytes = getDecodedBytes();
+        final long cacheableBytes = frameMemoryPool.getCacheableBytes(ParquetDecodeHint.SCATTERED, parquetFrameCount, decodedBytes);
+        final long frameBytes = Math.max(decodedBytes / parquetFrameCount, 1);
+        final long cachedFrames = Math.min(parquetFrameCount, cacheableBytes / frameBytes);
+        return cacheableBytes <= memoryCap && cachedFrames * frameDescriptorBytes <= memoryCap - cacheableBytes;
     }
 
     /**
@@ -1844,7 +1868,10 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
                     parquetRowCount += frame.getPartitionHi() - frame.getPartitionLo();
                 }
             }
-            isParquetCached = frameMemoryPool.isCachingFrames(parquetFrameCount, parquetRowCount * decodedRowSize);
+            final long decodedBytes = parquetRowCount * decodedRowSize;
+            final long memoryCap = getMemoryCap();
+            isParquetCached = frameMemoryPool.isCachingFrames(parquetFrameCount, decodedBytes)
+                    && (memoryCap == Long.MAX_VALUE || decodedBytes <= memoryCap && getParquetDescriptorBytes() <= memoryCap - decodedBytes);
             return !isParquetCached
                     || parquetFrameCount > 0 && keyCount > getDenseScanCost(parquetRowCount / parquetFrameCount) && isDenseScanAllowed(0, keyCount);
         } finally {
@@ -1978,7 +2005,9 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
      */
     private boolean isParquetCachedAt(double rowBytes) {
         final long decodedBytes = getDecodedBytes(rowBytes);
-        return frameMemoryPool.isCachingFrames(walkHint, parquetFrameCount, decodedBytes) && decodedBytes <= getMemoryCap();
+        final long memoryCap = getMemoryCap();
+        return frameMemoryPool.isCachingFrames(walkHint, parquetFrameCount, decodedBytes)
+                && (memoryCap == Long.MAX_VALUE || decodedBytes <= memoryCap && getParquetDescriptorBytes() <= memoryCap - decodedBytes);
     }
 
     /**

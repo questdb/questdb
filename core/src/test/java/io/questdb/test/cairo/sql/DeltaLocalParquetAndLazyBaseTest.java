@@ -48,6 +48,7 @@ import io.questdb.cairo.sql.PartitionFrameDecoder;
 import io.questdb.cairo.sql.PartitionFrameSource;
 import io.questdb.cairo.sql.PartitionFrameStateFactory;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -499,6 +500,8 @@ public class DeltaLocalParquetAndLazyBaseTest extends AbstractCairoTest {
                         new int[]{dkColId}, new int[]{ColumnType.LONG}, windows
                 ));
                 markDeltaPartition(deltaEng, table, 0, DAY_TS);
+                // Direct PageFrameCursor / PageFrameMemoryPool inspection requires a legacy scan factory.
+                deltaCtx.setQueryEngine(QueryEngine.LEGACY);
 
                 try (RecordCursorFactory factory = deltaCompiler.compile("SELECT dk, f, k, vc, ts FROM " + table, deltaCtx).getRecordCursorFactory();
                      PageFrameCursor frameCursor = factory.getPageFrameCursor(deltaCtx, PartitionFrameCursorFactory.ORDER_ASC);
@@ -637,6 +640,8 @@ public class DeltaLocalParquetAndLazyBaseTest extends AbstractCairoTest {
                         new int[0], new int[0], windows
                 ));
                 markDeltaPartition(deltaEng, table, 0, DAY_TS);
+                // Direct PageFrameCursor / PageFrameMemoryPool inspection requires a legacy scan factory.
+                deltaCtx.setQueryEngine(QueryEngine.LEGACY);
 
                 try (RecordCursorFactory factory = deltaCompiler.compile("SELECT k, f, d, vc, ts FROM " + table, deltaCtx).getRecordCursorFactory();
                      PageFrameCursor frameCursor = factory.getPageFrameCursor(deltaCtx, PartitionFrameCursorFactory.ORDER_ASC);

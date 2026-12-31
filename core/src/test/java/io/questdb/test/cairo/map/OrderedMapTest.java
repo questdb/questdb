@@ -51,6 +51,7 @@ import io.questdb.cairo.map.MapValueMergeFunction;
 import io.questdb.cairo.map.OrderedMap;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.engine.CompressedOffsets;
 import io.questdb.griffin.engine.LimitOverflowException;
 import io.questdb.griffin.engine.functions.columns.LongColumn;
@@ -3278,7 +3279,11 @@ public class OrderedMapTest extends AbstractCairoTest {
             sink.put(" FROM testUsefulErrorMessageWhenPageSizeExceeded");
 
             try {
-                assertException(sink, 0, "page size is too small to fit a single key, consider increasing `cairo.sql.small.map.page.size` [expected=38408, actual=32768]");
+                // This test verifies the legacy OrderedMap page-size error message.
+                withQueryEngine(
+                        QueryEngine.LEGACY,
+                        () -> assertException(sink, 0, "page size is too small to fit a single key, consider increasing `cairo.sql.small.map.page.size` [expected=38408, actual=32768]")
+                );
             } finally {
                 sink.clear();
             }

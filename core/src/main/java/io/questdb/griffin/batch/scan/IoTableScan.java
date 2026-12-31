@@ -679,6 +679,10 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
             return false;
         }
         circuitBreaker.statefulThrowExceptionIfTripped();
+        final long readerRows = reader.size();
+        if (readerRows < 0) {
+            return false;
+        }
         final int partCount = ioReader.getPartitionCount();
         long totalExpectedRows = 0;
         for (int p = 0; p < partCount; p++) {
@@ -699,6 +703,9 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
                 }
                 totalExpectedRows = next;
             }
+        }
+        if (totalExpectedRows != readerRows) {
+            return false;
         }
         if (!request.verifyTableColumns(reader.getMetadata(), columnIndexes)) {
             return false;
@@ -796,8 +803,22 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
         path.of(configuration.getDbRoot()).concat(reader.getTableToken().getDirName());
         TableUtils.setPathForNativePartition(path, reader.getMetadata().getTimestampType(), reader.getPartitionedBy(),
                 partTs, reader.getTxFile().getPartitionNameTxn(partitionIndex));
+        final int partitionPathLen = path.size();
         TableUtils.dFile(path, reader.getMetadata().getColumnName(tableTsIdx), reader.getColumnFileTxn(partTs, tableTsIdx));
-        return IoTableReader.open(ff, path.$(), isDirectIo);
+        try {
+            return IoTableReader.open(ff, path.$(), isDirectIo);
+        } catch (CairoException e) {
+            throw IoTableReader.missingPartitionOrRethrow(
+                    ff,
+                    path,
+                    partitionPathLen,
+                    reader.getTableToken().getTableName(),
+                    reader.getMetadata().getTimestampType(),
+                    reader.getPartitionedBy(),
+                    partTs,
+                    e
+            );
+        }
     }
 
     private void recordEndpointRead(long readBytes, long neededBytes, boolean isParquet) {
@@ -848,8 +869,22 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
         path.of(configuration.getDbRoot()).concat(reader.getTableToken().getDirName());
         TableUtils.setPathForNativePartition(path, reader.getMetadata().getTimestampType(), reader.getPartitionedBy(),
                 partTs, reader.getTxFile().getPartitionNameTxn(partitionIndex));
+        final int partitionPathLen = path.size();
         path.concat(TableUtils.PARQUET_METADATA_FILE_NAME);
-        pq.readMetadata(path.$(), reader.getTxFile().getPartitionParquetFileSize(partitionIndex));
+        try {
+            pq.readMetadata(path.$(), reader.getTxFile().getPartitionParquetFileSize(partitionIndex));
+        } catch (CairoException e) {
+            throw IoTableReader.missingPartitionOrRethrow(
+                    configuration.getFilesFacade(),
+                    path,
+                    partitionPathLen,
+                    reader.getTableToken().getTableName(),
+                    reader.getMetadata().getTimestampType(),
+                    reader.getPartitionedBy(),
+                    partTs,
+                    e
+            );
+        }
         final long metaBytes = pq.getMetadataSize();
         if (metaBytes > 0) {
             recordEndpointRead(metaBytes, metaBytes, true);
@@ -882,6 +917,10 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
             SqlExecutionCircuitBreaker circuitBreaker,
             @Nullable MemoryTracker tracker
     ) {
+        final long readerRows = reader.size();
+        if (readerRows < 0) {
+            return false;
+        }
         final int partCount = ioReader.getPartitionCount();
         long totalRows = 0;
         int pFirst = -1;
@@ -903,8 +942,17 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
                 }
                 pLast = p;
                 pLastRows = partRows;
-                totalRows += partRows;
+                final long next = totalRows + partRows;
+                if (next < totalRows) {
+                    return false;
+                }
+                totalRows = next;
             }
+        }
+        // Fall back to scanning all partitions when _txn rowCount disagrees with attached partition
+        // sizes (for example after TableWriter.repairDataGaps detects a missing interior partition).
+        if (totalRows != readerRows) {
+            return false;
         }
         if (totalRows == 0) {
             out[0] = 0;

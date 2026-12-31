@@ -1112,7 +1112,8 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
                 try (SqlCompiler compiler = engine.getSqlCompiler()) {
                     try (RecordCursorFactory factory = compiler.compile(sink, sqlExecutionContext).getRecordCursorFactory()) {
                         engine.getConfiguration().getFilesFacade().remove(path.$());
-                        try (RecordCursor ignore = factory.getCursor(sqlExecutionContext)) {
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            cursor.hasNext();
                             Assert.fail();
                         } catch (CairoException e) {
                             TestUtils.assertContains(e.getMessage(), "could not open, file does not exist");
@@ -1227,7 +1228,8 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
 
                         // Query the data once again - this time the Parquet schema is different.
                         try {
-                            try (RecordCursor ignore = factory.getCursor(sqlExecutionContext)) {
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                cursor.hasNext();
                                 Assert.fail();
                             }
                         } catch (TableReferenceOutOfDateException e) {

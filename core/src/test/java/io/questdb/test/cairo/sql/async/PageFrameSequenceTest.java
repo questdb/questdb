@@ -39,6 +39,7 @@ import io.questdb.cairo.sql.async.PageFrameReduceJob;
 import io.questdb.cairo.sql.async.PageFrameReduceTask;
 import io.questdb.cairo.sql.async.PageFrameSequence;
 import io.questdb.cairo.sql.async.WorkStealingStrategy;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
 import io.questdb.mp.MCSequence;
 import io.questdb.mp.RingQueue;
@@ -50,6 +51,7 @@ import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 import java.util.concurrent.CountDownLatch;
@@ -59,6 +61,14 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 public class PageFrameSequenceTest extends AbstractCairoTest {
+
+    @Override
+    @Before
+    public void setUp() {
+        // Exercises legacy PageFrameSequence and AsyncFilteredRecordCursorFactory directly.
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
+        super.setUp();
+    }
 
     @Test
     public void testCompletionTrackedOwnerStealsBesideIdleWorkersAtOnce() throws Exception {

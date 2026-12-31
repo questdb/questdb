@@ -28,6 +28,7 @@ package io.questdb.cairo.read;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.PartitionGeometry;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
@@ -47,6 +48,7 @@ import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
+import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -361,6 +363,36 @@ public final class IoTableReader implements QuietCloseable {
         return search;
     }
 
+    public static CairoException missingPartitionOrRethrow(
+            FilesFacade ff,
+            Path path,
+            int partitionPathLen,
+            String tableName,
+            int timestampType,
+            int partitionBy,
+            long partitionTimestamp,
+            CairoException original
+    ) {
+        if (ff.exists(path.trimTo(partitionPathLen).$())) {
+            return original;
+        }
+        if (PartitionBy.isPartitioned(partitionBy)) {
+            final StringSink partName = new StringSink();
+            TableUtils.setSinkForNativePartition(partName, timestampType, partitionBy, partitionTimestamp, -1);
+            return CairoException.critical(0)
+                    .put("Partition '").put(partName)
+                    .put("' does not exist in table '").put(tableName)
+                    .put("' directory. Run [ALTER TABLE ").put(tableName)
+                    .put(" FORCE DROP PARTITION LIST '").put(partName)
+                    .put("'] to repair the table or the database from the backup.");
+        }
+        return CairoException.critical(0)
+                .put("Table '").put(tableName)
+                .put("' data directory does not exist on the disk at ")
+                .put(path)
+                .put(". Restore data on disk or drop the table.");
+    }
+
     /**
      * Opens {@code file} for reads through the page cache or, when {@code isDirect}, past it, outside the descriptor
      * cache in either case: the reads share no mapping with other readers of the file, and the cache would copy the
@@ -426,8 +458,9 @@ public final class IoTableReader implements QuietCloseable {
                 final boolean isPartDirect = r.isPartitionFrameStateExplicitIo(state)
                         ? r.isPartitionFrameStateDirectIo(state)
                         : partition.isDirect();
-                partition.of(partitionIndex, baseRowCount, baseRowCount, null, r.getTableToken().getDirName(),
-                        metadata.getTimestampType(), r.getPartitionedBy(), timestamp, nameTxn, isPartDirect);
+                partition.of(partitionIndex, baseRowCount, baseRowCount, null, r.getTableToken().getTableName(),
+                        r.getTableToken().getDirName(), metadata.getTimestampType(), r.getPartitionedBy(), timestamp,
+                        nameTxn, isPartDirect);
                 partition.setDeltaState(state, baseRowCount == 0);
                 if (baseRowCount > 0) {
                     if (isParquet) {
@@ -471,8 +504,9 @@ public final class IoTableReader implements QuietCloseable {
         final @Nullable PartitionGeometry geometry = r.getTxFile().isPartitionComposite(partitionIndex)
                 ? r.getGeometry(partitionIndex) : null;
         final long fileRowCount = r.getFileRowCount(partitionIndex, rowCount);
-        partition.of(partitionIndex, rowCount, fileRowCount, geometry, r.getTableToken().getDirName(), metadata.getTimestampType(),
-                r.getPartitionedBy(), timestamp, r.getTxFile().getPartitionNameTxn(partitionIndex), isPartDirect);
+        partition.of(partitionIndex, rowCount, fileRowCount, geometry, r.getTableToken().getTableName(),
+                r.getTableToken().getDirName(), metadata.getTimestampType(), r.getPartitionedBy(), timestamp,
+                r.getTxFile().getPartitionNameTxn(partitionIndex), isPartDirect);
         if (r.getTxFile().isPartitionParquet(partitionIndex)) {
             partition.setParquet(r.getTxFile().getPartitionParquetFileSize(partitionIndex));
             return;
@@ -591,50 +625,66 @@ public final class IoTableReader implements QuietCloseable {
             path.of(dbRoot).concat(dirName);
             TableUtils.setPathForNativePartition(path, partition.getTimestampType(), partition.getPartitionBy(), partition.getPartitionTimestamp(),
                     partition.getNameTxn());
-            if (partition.isParquet()) {
-                partition.openParquetFile(path, isCacheEnabled ? cache : null, isCacheEnabled ? slot.ensureStatBuf() : 0);
-                return;
-            }
             final int partitionPathLen = path.size();
-            final long fileRowCount = partition.getFileRowCount();
-            final long statBuf = isCacheEnabled ? slot.ensureStatBuf() : 0;
-            final boolean isPartDirect = partition.isDirect();
-            for (int i = 0, n = partition.getColumnIndexes().size(); i < n; i++) {
-                if (!partition.isRead(i) || partition.getTop(i) >= fileRowCount) {
-                    continue;
+            try {
+                if (partition.isParquet()) {
+                    partition.openParquetFile(path, isCacheEnabled ? cache : null, isCacheEnabled ? slot.ensureStatBuf() : 0);
+                    return;
                 }
-                final String name = partition.getColumnName(i);
-                final long txn = partition.getColumnTxn(i);
-                if (!partition.isAuxOnly(i) && partition.getDataFd(i) == -1) {
-                    if (isCacheEnabled) {
-                        final IoFdCache.CachedFd dataCached = cache.openOrAcquire(
-                                ff,
-                                TableUtils.dFile(path.trimTo(partitionPathLen), name, txn),
-                                isPartDirect,
-                                dirName,
-                                statBuf
-                        );
-                        partition.setDataFile(i, dataCached.getFd(), dataCached);
-                    } else {
-                        final long dataFd = open(ff, TableUtils.dFile(path.trimTo(partitionPathLen), name, txn), isPartDirect);
-                        partition.setDataFile(i, dataFd, null);
+                final long fileRowCount = partition.getFileRowCount();
+                final long statBuf = isCacheEnabled ? slot.ensureStatBuf() : 0;
+                final boolean isPartDirect = partition.isDirect();
+                for (int i = 0, n = partition.getColumnIndexes().size(); i < n; i++) {
+                    if (!partition.isRead(i) || partition.getTop(i) >= fileRowCount) {
+                        continue;
+                    }
+                    final String name = partition.getColumnName(i);
+                    final long txn = partition.getColumnTxn(i);
+                    if (!partition.isAuxOnly(i) && partition.getDataFd(i) == -1) {
+                        if (isCacheEnabled) {
+                            final IoFdCache.CachedFd dataCached = cache.openOrAcquire(
+                                    ff,
+                                    TableUtils.dFile(path.trimTo(partitionPathLen), name, txn),
+                                    isPartDirect,
+                                    dirName,
+                                    statBuf
+                            );
+                            partition.setDataFile(i, dataCached.getFd(), dataCached);
+                        } else {
+                            final long dataFd = open(ff, TableUtils.dFile(path.trimTo(partitionPathLen), name, txn), isPartDirect);
+                            partition.setDataFile(i, dataFd, null);
+                        }
+                    }
+                    if (ColumnType.isVarSize(partition.getColumnType(i)) && partition.getAuxFd(i) == -1) {
+                        if (isCacheEnabled) {
+                            final IoFdCache.CachedFd auxCached = cache.openOrAcquire(
+                                    ff,
+                                    TableUtils.iFile(path.trimTo(partitionPathLen), name, txn),
+                                    isPartDirect,
+                                    dirName,
+                                    statBuf
+                            );
+                            partition.setAuxFile(i, auxCached.getFd(), auxCached);
+                        } else {
+                            final long auxFd = open(ff, TableUtils.iFile(path.trimTo(partitionPathLen), name, txn), isPartDirect);
+                            partition.setAuxFile(i, auxFd, null);
+                        }
                     }
                 }
-                if (ColumnType.isVarSize(partition.getColumnType(i)) && partition.getAuxFd(i) == -1) {
-                    if (isCacheEnabled) {
-                        final IoFdCache.CachedFd auxCached = cache.openOrAcquire(
-                                ff,
-                                TableUtils.iFile(path.trimTo(partitionPathLen), name, txn),
-                                isPartDirect,
-                                dirName,
-                                statBuf
-                        );
-                        partition.setAuxFile(i, auxCached.getFd(), auxCached);
-                    } else {
-                        final long auxFd = open(ff, TableUtils.iFile(path.trimTo(partitionPathLen), name, txn), isPartDirect);
-                        partition.setAuxFile(i, auxFd, null);
-                    }
+            } catch (CairoException e) {
+                if (partition.isDelta()) {
+                    throw e;
                 }
+                throw missingPartitionOrRethrow(
+                        ff,
+                        path,
+                        partitionPathLen,
+                        partition.getTableName(),
+                        partition.getTimestampType(),
+                        partition.getPartitionBy(),
+                        partition.getPartitionTimestamp(),
+                        e
+                );
             }
         } finally {
             returnPath(slot);
@@ -675,6 +725,10 @@ public final class IoTableReader implements QuietCloseable {
             path.of(dbRoot).concat(reader.getTableToken().getDirName());
             TableUtils.setPathForNativePartition(path, reader.getMetadata().getTimestampType(), reader.getPartitionedBy(), timestamp,
                     reader.getTxFile().getPartitionNameTxn(partitionIndex));
+            prepared.partitionPathLen = path.size();
+            prepared.timestampType = reader.getMetadata().getTimestampType();
+            prepared.partitionBy = reader.getPartitionedBy();
+            prepared.partitionTimestamp = timestamp;
             TableUtils.dFile(path, reader.getMetadata().getColumnName(timestampIndex), reader.getColumnFileTxn(timestamp, timestampIndex));
         }
         return prepared;
@@ -747,7 +801,10 @@ public final class IoTableReader implements QuietCloseable {
         private boolean isDirect;
         // whether a release let go of the search while it ran, which closes the file and frees the search as it completes
         private boolean isHandedOff;
+        private int partitionBy;
         private int partitionIndex;
+        private int partitionPathLen;
+        private long partitionTimestamp;
         // the queue the search runs from, null when idle
         private @Nullable FileReadQueue queue;
         private long rowCount;
@@ -757,6 +814,7 @@ public final class IoTableReader implements QuietCloseable {
         private String tableName;
         private long timestampHi;
         private long timestampLo;
+        private int timestampType;
         // the file rows before the first row of the designated timestamp file
         private long top;
 
@@ -835,14 +893,27 @@ public final class IoTableReader implements QuietCloseable {
             if (fdPartitionIndex != partitionIndex) {
                 closeFile();
                 final IoFdCache cache = fdCache;
-                if (cache != null && cache.isEnabled(ff)) {
-                    if (statBuf == 0) {
-                        statBuf = Unsafe.malloc(ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_TABLE_READER);
+                try {
+                    if (cache != null && cache.isEnabled(ff)) {
+                        if (statBuf == 0) {
+                            statBuf = Unsafe.malloc(ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_TABLE_READER);
+                        }
+                        cachedFd = cache.openOrAcquire(ff, path.$(), isDirect, dirName, statBuf);
+                        fd = cachedFd.getFd();
+                    } else {
+                        fd = open(ff, path.$(), isDirect);
                     }
-                    cachedFd = cache.openOrAcquire(ff, path.$(), isDirect, dirName, statBuf);
-                    fd = cachedFd.getFd();
-                } else {
-                    fd = open(ff, path.$(), isDirect);
+                } catch (CairoException e) {
+                    throw missingPartitionOrRethrow(
+                            ff,
+                            path,
+                            partitionPathLen,
+                            tableName,
+                            timestampType,
+                            partitionBy,
+                            partitionTimestamp,
+                            e
+                    );
                 }
                 fdPartitionIndex = partitionIndex;
             }

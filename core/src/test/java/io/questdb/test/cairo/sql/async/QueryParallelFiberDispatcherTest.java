@@ -49,6 +49,7 @@ import io.questdb.cairo.sql.async.AsyncQueryErrorState;
 import io.questdb.cairo.sql.async.AsyncQueryProgressState;
 import io.questdb.cairo.sql.async.QueryParallelFiberDispatcher;
 import io.questdb.cairo.sql.async.QueryParallelOwnerLoop;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -116,7 +117,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
     @Test
     public void testAllParallelConsumersRunAsFibers() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
+            final CairoConfiguration configuration = new LegacyCairoConfiguration(root) {
                 @Override
                 public long getGroupByParallelTopKThreshold() {
                     return 0;
@@ -211,7 +212,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
     public void testCooperateFiberOwnerPreservesIntervalAcrossPreemption() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final AtomicLong clockTicks = new AtomicLong();
-            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root);
+            final CairoConfiguration configuration = new LegacyCairoConfiguration(root);
             try (CairoEngine engine = new CairoEngine(configuration)) {
                 final RecordingFiberDispatchController controller = new RecordingFiberDispatchController();
                 final FiberRuntime runtime = controller.createRuntime(2);
@@ -280,7 +281,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
     public void testCooperateFiberOwnerRetainsMasterInterval() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final AtomicLong clockTicks = new AtomicLong();
-            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root);
+            final CairoConfiguration configuration = new LegacyCairoConfiguration(root);
             try (CairoEngine engine = new CairoEngine(configuration)) {
                 final FiberRuntime runtime = new FiberRuntime(2);
                 final QueryParallelFiberDispatcher dispatcher = new QueryParallelFiberDispatcher(
@@ -332,7 +333,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
     @Test
     public void testForeignVectorStealWakesParkedOwner() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
+            final CairoConfiguration configuration = new LegacyCairoConfiguration(root) {
                 @Override
                 public long getQueryContinuationWakeIntervalMillis() {
                     return TimeUnit.HOURS.toMillis(1);
@@ -490,7 +491,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
     @Test
     public void testLatestByConsumerBatchesQueuedTasks() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
+            final CairoConfiguration configuration = new LegacyCairoConfiguration(root) {
                 @Override
                 public int getLatestByQueueCapacity() {
                     return 8;
@@ -645,7 +646,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
     @Test
     public void testLatestByConsumerStopsAtBatchLimit() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
+            final CairoConfiguration configuration = new LegacyCairoConfiguration(root) {
                 @Override
                 public int getLatestByQueueCapacity() {
                     return 128;
@@ -712,7 +713,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
     public void testLatestByJobAcknowledgesQueueSlotAfterTaskFailure() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final String injectedError = "injected frame decode failure";
-            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
+            final CairoConfiguration configuration = new LegacyCairoConfiguration(root) {
                 @Override
                 public int getLatestByQueueCapacity() {
                     return 1;
@@ -785,7 +786,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
     @Test
     public void testLatestByOwnerCancelledMidDrainReleasesNativeMemory() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
+            final CairoConfiguration configuration = new LegacyCairoConfiguration(root) {
                 @Override
                 public int getLatestByQueueCapacity() {
                     return 2;
@@ -963,7 +964,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
     @Test
     public void testLatestByOwnerHelpsWithoutConsumers() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
+            final CairoConfiguration configuration = new LegacyCairoConfiguration(root) {
                 @Override
                 public int getLatestByQueueCapacity() {
                     return 1;
@@ -1100,7 +1101,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
     public void testLatestByTaskCancelsSharedBreakerBeforeReleasingOwner() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final String injectedError = "injected frame decode failure";
-            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root);
+            final CairoConfiguration configuration = new LegacyCairoConfiguration(root);
             try (CairoEngine engine = new CairoEngine(configuration)) {
                 final AtomicBooleanCircuitBreaker circuitBreaker = new AtomicBooleanCircuitBreaker(engine) {
                     @Override
@@ -1154,7 +1155,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
     @Test
     public void testLimitedStreamGroupByOwnerLeavesForeignMergeShards() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
+            final CairoConfiguration configuration = new LegacyCairoConfiguration(root) {
                 @Override
                 public int getGroupByMergeShardQueueCapacity() {
                     // Room for the foreign shard and all the owner's shards: the owner publishes them without waiting.
@@ -1355,7 +1356,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
     @Test
     public void testLongTopKOwnerHelpsWithoutConsumers() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
+            final CairoConfiguration configuration = new LegacyCairoConfiguration(root) {
                 @Override
                 public int getGroupByMergeShardQueueCapacity() {
                     return 1;
@@ -1564,7 +1565,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
     @Test
     public void testMergeShardOwnerHelpsWithoutConsumers() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
+            final CairoConfiguration configuration = new LegacyCairoConfiguration(root) {
                 @Override
                 public int getGroupByMergeShardQueueCapacity() {
                     return 1;
@@ -1712,7 +1713,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
     public void testOwnerCooperationRetainsMasterIntervalWithoutQueuedWork() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final AtomicLong clockTicks = new AtomicLong();
-            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root);
+            final CairoConfiguration configuration = new LegacyCairoConfiguration(root);
             try (CairoEngine engine = new CairoEngine(configuration)) {
                 final FiberRuntime runtime = new FiberRuntime(1);
                 final QueryParallelFiberDispatcher dispatcher = new QueryParallelFiberDispatcher(
@@ -1774,7 +1775,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
     public void testProgressSignalWakesOnlyItsOwner() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             // Push the timer fallback out of reach so progress signals are the only way out.
-            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
+            final CairoConfiguration configuration = new LegacyCairoConfiguration(root) {
                 @Override
                 public long getQueryContinuationWakeIntervalMillis() {
                     return TimeUnit.HOURS.toMillis(1);
@@ -1878,7 +1879,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
     @Test
     public void testProgressWaitChecksVersionAfterArming() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
+            final CairoConfiguration configuration = new LegacyCairoConfiguration(root) {
                 @Override
                 public long getQueryContinuationWakeIntervalMillis() {
                     return TimeUnit.HOURS.toMillis(1);
@@ -2000,7 +2001,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
     @Test
     public void testQuiesceDrainFailsParkedLatestByOwner() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root);
+            final CairoConfiguration configuration = new LegacyCairoConfiguration(root);
             try (
                     CairoEngine engine = new CairoEngine(configuration);
                     SqlCompiler compiler = engine.getSqlCompiler();
@@ -2028,7 +2029,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
     @Test
     public void testQuiesceDrainFailsParkedVectorAggregateOwner() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root);
+            final CairoConfiguration configuration = new LegacyCairoConfiguration(root);
             try (
                     CairoEngine engine = new CairoEngine(configuration);
                     SqlCompiler compiler = engine.getSqlCompiler();
@@ -2053,7 +2054,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
     @Test
     public void testQuiesceDrainsPublishedTaskWithActivePublisher() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root);
+            final CairoConfiguration configuration = new LegacyCairoConfiguration(root);
             try (CairoEngine engine = new CairoEngine(configuration)) {
                 final FiberRuntime runtime = new FiberRuntime(1);
                 final QueryParallelFiberDispatcher dispatcher = new QueryParallelFiberDispatcher(
@@ -2125,7 +2126,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
     @Test
     public void testVectorAggregateBatchRebindsOwnerAndCancellation() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
+            final CairoConfiguration configuration = new LegacyCairoConfiguration(root) {
                 @Override
                 public int getSqlPageFrameMaxRows() {
                     return 128;
@@ -2216,7 +2217,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
     @Test
     public void testVectorAggregateBatchStopsAtRowBudget() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
+            final CairoConfiguration configuration = new LegacyCairoConfiguration(root) {
                 @Override
                 public int getSqlPageFrameMaxRows() {
                     return 10;
@@ -2287,7 +2288,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
     @Test
     public void testVectorAggregateBatchSwitchesDispatchContextBetweenOwners() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
+            final CairoConfiguration configuration = new LegacyCairoConfiguration(root) {
                 @Override
                 public int getSqlPageFrameMaxRows() {
                     return 128;
@@ -2383,7 +2384,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
     @Test
     public void testVectorAggregateConsumerBatchesQueuedTasks() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
+            final CairoConfiguration configuration = new LegacyCairoConfiguration(root) {
                 @Override
                 public int getSqlPageFrameMaxRows() {
                     return 128;
@@ -2598,7 +2599,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
     @Test
     public void testStreamGroupByFiberOwnerMergesShardsWithoutConsumers() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
+            final CairoConfiguration configuration = new LegacyCairoConfiguration(root) {
                 @Override
                 public int getGroupByShardingThreshold() {
                     return 1;
@@ -2778,7 +2779,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
 
     private static void assertCountedAdapterCreationFailureCompletesOwnership(boolean isLongTopK) throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
+            final CairoConfiguration configuration = new LegacyCairoConfiguration(root) {
                 @Override
                 public int getGroupByMergeShardQueueCapacity() {
                     return 1;
@@ -2937,7 +2938,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
 
     private static void assertCountedConsumerBatchesQueuedTasks(boolean isLongTopK) throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
+            final CairoConfiguration configuration = new LegacyCairoConfiguration(root) {
                 @Override
                 public int getGroupByMergeShardQueueCapacity() {
                     return 8;
@@ -3085,7 +3086,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
     private static void assertCountedOwnerStealReleasesSlotBeforeTerminalCompletion(boolean isLongTopK)
             throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
+            final CairoConfiguration configuration = new LegacyCairoConfiguration(root) {
                 @Override
                 public int getGroupByMergeShardQueueCapacity() {
                     return 1;
@@ -3213,7 +3214,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
             boolean isLongTopK
     ) throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
+            final CairoConfiguration configuration = new LegacyCairoConfiguration(root) {
                 @Override
                 public int getGroupByMergeShardQueueCapacity() {
                     return 1;
@@ -3359,7 +3360,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
 
     private static void assertForeignGroupByStealWakesParkedOwner(boolean longTopK) throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
+            final CairoConfiguration configuration = new LegacyCairoConfiguration(root) {
                 @Override
                 public int getGroupByMergeShardQueueCapacity() {
                     return 2;
@@ -3565,7 +3566,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
 
     private static void assertForeignLatestByStealWakesParkedOwner(boolean cleanupPath) throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
+            final CairoConfiguration configuration = new LegacyCairoConfiguration(root) {
                 @Override
                 public int getLatestByQueueCapacity() {
                     return 2;
@@ -3735,7 +3736,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
 
     private static void assertLatestByAdapterCreationFailureCompletesOwnership() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
+            final CairoConfiguration configuration = new LegacyCairoConfiguration(root) {
                 @Override
                 public int getLatestByQueueCapacity() {
                     return 1;
@@ -4181,7 +4182,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
 
     private static void assertParallelOwnerCancelledMidDrain(DrainTaskType taskType) throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
+            final CairoConfiguration configuration = new LegacyCairoConfiguration(root) {
                 @Override
                 public int getGroupByMergeShardQueueCapacity() {
                     return taskType == DrainTaskType.LONG_TOP_K ? 128 : 2;
@@ -4470,7 +4471,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
 
     private static void assertProgressWaitTimerChecksBreakerWithoutReturning(boolean isDraining) throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
+            final CairoConfiguration configuration = new LegacyCairoConfiguration(root) {
                 @Override
                 public long getQueryContinuationWakeIntervalMillis() {
                     return 10;
@@ -4602,7 +4603,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
 
     private static void assertVectorAggregateAdapterCreationFailureCompletesOwnership() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
+            final CairoConfiguration configuration = new LegacyCairoConfiguration(root) {
                 @Override
                 public int getVectorAggregateQueueCapacity() {
                     return 1;
@@ -4696,7 +4697,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
         TestUtils.assertMemoryLeak(() -> {
             final AtomicLong clockTicks = new AtomicLong();
             final AtomicLong wallClockTicks = new AtomicLong(TimeUnit.SECONDS.toNanos(10));
-            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
+            final CairoConfiguration configuration = new LegacyCairoConfiguration(root) {
                 @Override
                 public NanosecondClock getNanosecondClock() {
                     return wallClockTicks::get;
@@ -4786,7 +4787,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
     private static void assertVectorEntry(VectorEntryRunMode mode, VectorEntryTestBody body) throws Exception {
         try {
             TestUtils.assertMemoryLeak(() -> {
-                final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root);
+                final CairoConfiguration configuration = new LegacyCairoConfiguration(root);
                 try (CairoEngine engine = new CairoEngine(configuration)) {
                     body.run(engine, mode);
                 }
@@ -4812,7 +4813,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
 
     private static void assertVectorOwnerParksOnlyWhileOwnTasksRun(int stealingThreshold) throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
+            final CairoConfiguration configuration = new LegacyCairoConfiguration(root) {
                 @Override
                 public long getQueryContinuationWakeIntervalMillis() {
                     return TimeUnit.HOURS.toMillis(1);
@@ -4988,7 +4989,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
 
     private static void assertVectorOwnerStealReleasesSlotBeforeDetachedCompletion() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
+            final CairoConfiguration configuration = new LegacyCairoConfiguration(root) {
                 @Override
                 public int getVectorAggregateQueueCapacity() {
                     return 1;
@@ -5204,7 +5205,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
 
     // Gives every query-parallel queue a single slot, and the queries of createParallelQuery() more tasks than that.
     private static CairoConfiguration newSingleSlotConfiguration() {
-        return new DefaultTestCairoConfiguration(root) {
+        return new LegacyCairoConfiguration(root) {
             @Override
             public int getGroupByMergeShardQueueCapacity() {
                 return 1;
@@ -5757,6 +5758,18 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
                 lastYieldNanos = dispatcher.cooperateFiberOwner(lastYieldNanos);
             }
             return true;
+        }
+    }
+
+    private static class LegacyCairoConfiguration extends DefaultTestCairoConfiguration {
+        private LegacyCairoConfiguration(CharSequence root) {
+            super(root);
+        }
+
+        @Override
+        public QueryEngine getSqlQueryEngine() {
+            // Exercises legacy parallel consumers (VectorAggregate, LatestBy, AsyncGroupBy, LongTopK) on fibers.
+            return QueryEngine.LEGACY;
         }
     }
 

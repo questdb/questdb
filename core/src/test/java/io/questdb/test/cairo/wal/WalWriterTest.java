@@ -3033,7 +3033,7 @@ public class WalWriterTest extends AbstractCairoTest {
             assertQuery("SELECT count() FROM pidx WHERE new_col IN ('K1','K2','K3')")
                     .noLeakCheck().noRandomAccess().expectSize()
                     .withPlanContaining("Index forward scan on: new_col")
-                    .withBatchPlanContaining("Group By", "Frame Scan", "filter: new_col IN ('K1', 'K2', 'K3')")
+                    .withBatchPlanContaining("Group By", "Index Scan", "keys: new_col IN ('K1', 'K2', 'K3')")
                     .returns("count\n68\n");
         });
     }

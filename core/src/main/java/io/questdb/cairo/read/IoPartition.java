@@ -101,6 +101,7 @@ public final class IoPartition implements ChunkSource {
     private int readReferences;
     private int references;
     private long rowCount;
+    private String tableName;
     private int timestampType;
 
     /**
@@ -426,6 +427,10 @@ public final class IoPartition implements ChunkSource {
         return partitionTimestamp;
     }
 
+    String getTableName() {
+        return tableName;
+    }
+
     int getTimestampType() {
         return timestampType;
     }
@@ -490,13 +495,14 @@ public final class IoPartition implements ChunkSource {
      * Binds the closed partition to partition {@code partitionIndex} of table directory {@code dirName}. The caller then
      * adds the columns of a native partition, see {@link #addColumn}, or the file of a Parquet one, see {@link #setParquet}.
      */
-    void of(int partitionIndex, long rowCount, long fileRowCount, @Nullable PartitionGeometry geometry, String dirName, int timestampType,
-            int partitionBy, long partitionTimestamp, long nameTxn, boolean isDirect) {
+    void of(int partitionIndex, long rowCount, long fileRowCount, @Nullable PartitionGeometry geometry, String tableName,
+            String dirName, int timestampType, int partitionBy, long partitionTimestamp, long nameTxn, boolean isDirect) {
         assert dataFds.size() == 0;
         this.partitionIndex = partitionIndex;
         this.rowCount = rowCount;
         this.fileRowCount = fileRowCount;
         this.geometry = geometry;
+        this.tableName = tableName;
         this.dirName = dirName;
         this.timestampType = timestampType;
         this.partitionBy = partitionBy;

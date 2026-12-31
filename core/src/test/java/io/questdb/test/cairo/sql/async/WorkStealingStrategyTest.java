@@ -95,7 +95,7 @@ public class WorkStealingStrategyTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .withContext(context)
                         .withPlanContaining("Long Top K lo: 3", "Async Group By workers: " + WORKER_COUNT)
-                        .withBatchPlanContaining("Top K", "Group By", "Table Scan")
+                        .withBatchPlanContaining("Top K", "fuses partition merge into top-N", "Table Scan")
                         .expectSize()
                         .returns("""
                                 k\tc

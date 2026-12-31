@@ -182,10 +182,10 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
     private DecodedFrameBuffers boundForRecordA;
     private DecodedFrameBuffers boundForRecordB;
     private long cachedBytes;
+    // The native bytes that the cached Parquet buffers retain, see getCachedNativeBytes().
+    private long cachedNativeBytes;
     // The most native bytes the cached Parquet buffers retained at once since takeCachedNativePeak() or their release.
     private long cachedNativePeak;
-    // The column chunk descriptors that the cached Parquet buffers retain, see getCachedNativeBytes().
-    private long cachedSlotCount;
     private SqlExecutionCircuitBreaker circuitBreaker = SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
     // Lazily allocated shell for keys-only inexact frame counting; never cached in byFrameIndex.
     private RowGroupBuffers countRowGroupBuffers;
@@ -549,13 +549,11 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
     }
 
     /**
-     * The native bytes that the cached Parquet buffers retain: the peak of the bytes of their decoded columns, see
-     * {@link #getCachedBytes()}, and a descriptor for each column they decoded, see
-     * {@link RowGroupBuffers#CHUNK_STRUCT_SIZE}. The figure leaves out the spare capacity that the native vectors of the
-     * buffers grow by.
+     * The native bytes that the cached Parquet buffers retain: the retained capacity of their decoded columns,
+     * column-chunk descriptors, and page buffers, see {@link RowGroupBuffers#getRetainedCapacity(boolean)}.
      */
     public long getCachedNativeBytes() {
-        return cachedBytes + cachedSlotCount * RowGroupBuffers.CHUNK_STRUCT_SIZE;
+        return cachedNativeBytes;
     }
 
     @TestOnly
@@ -1350,8 +1348,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         boundForFrameMemory = null;
         bindGeneration++;
         cachedBytes = 0;
+        cachedNativeBytes = 0;
         cachedNativePeak = 0;
-        cachedSlotCount = 0;
         if (frameMemory != null) {
             frameMemory.clear();
         }
@@ -1621,12 +1619,11 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
             cachedBytes += parquetBuffers.decodedBytes - parquetBuffers.retainedBytes;
             parquetBuffers.retainedBytes = parquetBuffers.decodedBytes;
         }
-        if (parquetBuffers.slotCount > parquetBuffers.retainedSlotCount) {
-            cachedSlotCount += parquetBuffers.slotCount - parquetBuffers.retainedSlotCount;
-            parquetBuffers.retainedSlotCount = parquetBuffers.slotCount;
-        }
+        final long nativeBytes = parquetBuffers.rowGroupBuffers.getRetainedCapacity(true);
+        cachedNativeBytes += nativeBytes - parquetBuffers.retainedNativeBytes;
+        parquetBuffers.retainedNativeBytes = nativeBytes;
         // a decode retains its buffer beside the others before the trim lets go of those past the budget
-        cachedNativePeak = Math.max(cachedNativePeak, getCachedNativeBytes());
+        cachedNativePeak = Math.max(cachedNativePeak, cachedNativeBytes);
         if (recordKnownBytes && parquetBuffers.isFullProjection && isRecordingKnownDecodedBytes() && isFullWindowDecoded(parquetBuffers.frameIndex, parquetBuffers)) {
             recordKnownFrameDecodedBytes(parquetBuffers.frameIndex, parquetBuffers.decodedBytes);
         }
@@ -1635,17 +1632,31 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
 
     private DecodedFrameBuffers acquireBuffer(int frameIndex, byte usageBit) {
         assert getBound(usageBit) == null : "acquireBuffer requires the prior pin to have been cleared by tryHit";
-        final boolean isFull = cachedBytes >= effectiveBudgetBytes || getCachedNativeBytes() >= maxNativeBytes || byFrameIndex.size() >= maxCachedBuffers(decodeHint);
-        for (DecodedFrameBuffers victim = firstVictim(); victim != null; victim = nextVictim(victim)) {
+        DecodedFrameBuffers victim = firstVictim();
+        while (victim != null) {
+            final DecodedFrameBuffers next = nextVictim(victim);
             if (victim.usageFlags != 0) {
+                victim = next;
                 continue;
             }
+            // An entry that alone exceeds the configured budget or native cap stayed cached only while pinned.
+            // Free it rather than reusing its oversized native buffers for narrower frames.
+            final boolean isOversized = (effectiveBudgetBytes > 0 && victim.retainedBytes > effectiveBudgetBytes)
+                    || (maxNativeBytes > 0 && victim.getNativeBytes() > maxNativeBytes);
+            if (isOversized) {
+                evictAndClose(victim);
+                victim = next;
+                continue;
+            }
+            final boolean isFull = cachedBytes >= effectiveBudgetBytes
+                    || cachedNativeBytes >= maxNativeBytes
+                    || byFrameIndex.size() >= maxCachedBuffers(decodeHint);
             // A decode the size of the victim's takes the cache past its budget, and the trim after it evicts this
             // victim first, so the decode reuses the victim's memory rather than a buffer that the trim frees. A walk that
             // revisits its frames frees the victim instead: its memory stays at the peak of what it decoded, which would
             // keep narrower frames out of the cache for the rest of the walk.
             final boolean isOverBudget = cachedBytes + victim.retainedBytes > effectiveBudgetBytes
-                    || getCachedNativeBytes() + victim.getNativeBytes() > maxNativeBytes;
+                    || cachedNativeBytes + victim.getNativeBytes() > maxNativeBytes;
             if (isOverBudget && !isFull && decodeHint == ParquetDecodeHint.SCATTERED) {
                 evictAndClose(victim);
                 break;
@@ -2146,7 +2157,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         // A record may alias the buffer without pinning it, see acquireBuffer().
         bindGeneration++;
         cachedBytes -= buffers.retainedBytes;
-        cachedSlotCount -= buffers.retainedSlotCount;
+        cachedNativeBytes -= buffers.retainedNativeBytes;
         if (buffers.frameIndex >= 0) {
             byFrameIndex.remove(buffers.frameIndex);
         }
@@ -2249,8 +2260,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
     private boolean isOverBudget() {
         return cachedBytes > effectiveBudgetBytes
                 // a budget of zero accounts no bytes, see isAccountingEnabled()
-                || (isReleasingUnreadFrames && effectiveBudgetBytes == 0 && cachedSlotCount > 0)
-                || getCachedNativeBytes() > maxNativeBytes
+                || (isReleasingUnreadFrames && effectiveBudgetBytes == 0 && byFrameIndex.size() > 0)
+                || cachedNativeBytes > maxNativeBytes
                 || byFrameIndex.size() > maxCachedBuffers(decodeHint);
     }
 
@@ -3309,8 +3320,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         // reuse keeps the Rust Vec capacities at this watermark, so the budget
         // accounts it rather than the current chunk's logical size.
         private long retainedBytes;
-        // Peak number of column chunk descriptors kept until the buffers are freed.
-        private int retainedSlotCount;
+        // Retained native capacity of rowGroupBuffers (columns, descriptors, page buffers).
+        private long retainedNativeBytes;
         // Exact row count of the decoded frame (PageFrameMemory#getRowCount): the declared
         // span for an exact frame, otherwise what the decoder reported. -1 until decoded.
         private long rowCount = -1;
@@ -3394,7 +3405,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
             decodedRowHi = -1;
             decodedRowLo = -1;
             retainedBytes = 0;
-            retainedSlotCount = 0;
+            retainedNativeBytes = 0;
             rowCount = -1;
             rowIdOffset = -1L;
             isFullProjection = false;
@@ -4013,7 +4024,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         }
 
         private long getNativeBytes() {
-            return retainedBytes + retainedSlotCount * RowGroupBuffers.CHUNK_STRUCT_SIZE;
+            return retainedNativeBytes;
         }
 
         private boolean hasSourceRows() {

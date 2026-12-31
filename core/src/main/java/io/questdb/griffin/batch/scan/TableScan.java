@@ -1608,6 +1608,7 @@ public final class TableScan extends AbstractTableScan {
             return false;
         }
         final int partCount = reader.getPartitionCount();
+        long partitionRowsSum = 0;
         for (int p = 0; p < partCount; p++) {
             if ((p & 1023) == 0) {
                 circuitBreaker.statefulThrowExceptionIfTripped();
@@ -1616,9 +1617,19 @@ public final class TableScan extends AbstractTableScan {
             if (partRows < 0) {
                 return false;
             }
-            if (partRows > 0 && reader.getPartitionFormatFromMetadata(p) != PartitionFormat.PARQUET) {
-                return false;
+            if (partRows > 0) {
+                if (reader.getPartitionFormatFromMetadata(p) != PartitionFormat.PARQUET) {
+                    return false;
+                }
+                final long next = partitionRowsSum + partRows;
+                if (next < partitionRowsSum) {
+                    return false;
+                }
+                partitionRowsSum = next;
             }
+        }
+        if (partitionRowsSum != totalRows) {
+            return false;
         }
         if (!request.verifyTableColumns(reader.getMetadata(), columnIndexes)) {
             return false;
@@ -1675,7 +1686,7 @@ public final class TableScan extends AbstractTableScan {
         }
         final int tsType = reader.getMetadata().getColumnType(tableTsIdx);
         if (!pageFrameCursor.hasIntervalFilter()) {
-            return tryReadUnfilteredTimestampEndpoints(reader, tableTsIdx, tsType, out);
+            return tryReadUnfilteredTimestampEndpoints(reader, tableTsIdx, tsType, out, circuitBreaker);
         }
         if (isSingleFrameBound) {
             return false;
@@ -1728,9 +1739,44 @@ public final class TableScan extends AbstractTableScan {
         return Numbers.LONG_NULL;
     }
 
-    private boolean tryReadUnfilteredTimestampEndpoints(TableReader reader, int tableTsIdx, int tsType, long[] out) {
+    private boolean tryReadUnfilteredTimestampEndpoints(
+            TableReader reader,
+            int tableTsIdx,
+            int tsType,
+            long[] out,
+            SqlExecutionCircuitBreaker circuitBreaker
+    ) {
         final long totalRows = pageFrameCursor.size();
         if (totalRows < 0) {
+            return false;
+        }
+        final int partCount = reader.getPartitionCount();
+        long partitionRowsSum = 0;
+        int pFirst = -1;
+        int pLast = -1;
+        for (int p = 0; p < partCount; p++) {
+            if ((p & 1023) == 0) {
+                circuitBreaker.statefulThrowExceptionIfTripped();
+            }
+            final long partRows = reader.getPartitionRowCountFromMetadata(p);
+            if (partRows < 0) {
+                return false;
+            }
+            if (partRows > 0) {
+                if (pFirst < 0) {
+                    pFirst = p;
+                }
+                pLast = p;
+                final long next = partitionRowsSum + partRows;
+                if (next < partitionRowsSum) {
+                    return false;
+                }
+                partitionRowsSum = next;
+            }
+        }
+        // Fall back to scanning all partitions when _txn rowCount disagrees with attached partition
+        // sizes (for example after TableWriter.repairDataGaps detects a missing interior partition).
+        if (partitionRowsSum != totalRows) {
             return false;
         }
         if (totalRows == 0) {
@@ -1739,21 +1785,6 @@ public final class TableScan extends AbstractTableScan {
             out[2] = Numbers.LONG_NULL;
             out[3] = isBackward ? 1L : 0L;
             return true;
-        }
-        final int partCount = reader.getPartitionCount();
-        int pFirst = -1;
-        for (int p = 0; p < partCount; p++) {
-            if (reader.getPartitionRowCountFromMetadata(p) > 0) {
-                pFirst = p;
-                break;
-            }
-        }
-        int pLast = -1;
-        for (int p = partCount - 1; p >= 0; p--) {
-            if (reader.getPartitionRowCountFromMetadata(p) > 0) {
-                pLast = p;
-                break;
-            }
         }
         if (pFirst < 0 || pLast < 0) {
             return false;

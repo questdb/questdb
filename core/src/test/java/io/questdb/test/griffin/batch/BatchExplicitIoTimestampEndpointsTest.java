@@ -26,6 +26,11 @@ package io.questdb.test.griffin.batch;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.TableReader;
+import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -38,8 +43,10 @@ import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.mp.WorkerPool;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.Files;
+import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.str.LPSZ;
+import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
@@ -822,6 +829,100 @@ public class BatchExplicitIoTimestampEndpointsTest extends AbstractCairoTest {
                 pool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
             }
         }, configuration, LOG));
+    }
+
+    @Test
+    public void testMissingPartitionDirectoriesReportPartitionMissingError() throws Exception {
+        final TestWorkerPool pool = new TestWorkerPool(4, WorkerPoolMode.FIBER_HOST);
+        assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> {
+            try {
+                final FilesFacade ff = engine.getConfiguration().getFilesFacade();
+
+                // 1. Native partitioned table: missing partition directory across endpoint, interval search, and scan paths.
+                engine.execute(
+                        "CREATE TABLE miss_native AS ("
+                                + "SELECT ('2024-01-01'::TIMESTAMP + ((x - 1) / 100) * 86_400_000_000L + ((x - 1) % 100) * 1_000_000L)::TIMESTAMP ts, x v "
+                                + "FROM long_sequence(300)"
+                                + ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+                        context
+                );
+                final TableToken nativeToken = engine.verifyTableName("miss_native");
+                engine.releaseInactive();
+                try (Path p = new Path().of(engine.getConfiguration().getDbRoot()).concat(nativeToken).concat("2024-01-01")) {
+                    Assert.assertTrue(ff.rmdir(p));
+                }
+                final String expectedNativeMsg = "Partition '2024-01-01' does not exist in table 'miss_native' directory. "
+                        + "Run [ALTER TABLE miss_native FORCE DROP PARTITION LIST '2024-01-01'] to repair the table or the database from the backup.";
+                assertMissingPartitionError(compiler, context, "SELECT min(ts), max(ts), count(*) FROM miss_native", expectedNativeMsg);
+                assertMissingPartitionError(compiler, context, "SELECT v FROM miss_native WHERE ts BETWEEN '2024-01-01T00:00:05' AND '2024-01-01T00:00:10'", expectedNativeMsg);
+                assertMissingPartitionError(compiler, context, "SELECT sum(v) FROM miss_native", expectedNativeMsg);
+
+                // 2. Parquet partitioned table: missing partition directory across Parquet endpoint and scan paths.
+                engine.execute(
+                        "CREATE TABLE miss_pq AS ("
+                                + "SELECT ('2024-02-01'::TIMESTAMP + ((x - 1) / 100) * 86_400_000_000L + ((x - 1) % 100) * 1_000_000L)::TIMESTAMP ts, x v "
+                                + "FROM long_sequence(200)"
+                                + ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+                        context
+                );
+                engine.execute("ALTER TABLE miss_pq CONVERT PARTITION TO PARQUET WHERE ts >= '2024-02-01'", context);
+                final TableToken pqToken = engine.verifyTableName("miss_pq");
+                final long pqPartTs;
+                final long pqNameTxn;
+                try (TableReader r = engine.getReader(pqToken)) {
+                    pqPartTs = r.getPartitionTimestampByIndex(0);
+                    pqNameTxn = r.getPartitionNameTxnByIndex(0);
+                }
+                engine.releaseInactive();
+                try (Path p = new Path().of(engine.getConfiguration().getDbRoot()).concat(pqToken)) {
+                    TableUtils.setPathForNativePartition(p, ColumnType.TIMESTAMP, PartitionBy.DAY, pqPartTs, pqNameTxn);
+                    Assert.assertTrue(ff.rmdir(p));
+                }
+                final String expectedPqMsg = "Partition '2024-02-01' does not exist in table 'miss_pq' directory. "
+                        + "Run [ALTER TABLE miss_pq FORCE DROP PARTITION LIST '2024-02-01'] to repair the table or the database from the backup.";
+                assertMissingPartitionError(compiler, context, "SELECT min(ts), max(ts), count(*) FROM miss_pq", expectedPqMsg);
+                assertMissingPartitionError(compiler, context, "SELECT min(v), max(v), count(*) FROM miss_pq", expectedPqMsg);
+                assertMissingPartitionError(compiler, context, "SELECT sum(v) FROM miss_pq", expectedPqMsg);
+
+                // 3. Unpartitioned table: missing default data directory reports table data directory error.
+                engine.execute(
+                        "CREATE TABLE miss_unpart AS ("
+                                + "SELECT timestamp_sequence('2024-03-01'::TIMESTAMP, 1_000_000L) ts, x v FROM long_sequence(100)"
+                                + ") TIMESTAMP(ts) PARTITION BY NONE BYPASS WAL",
+                        context
+                );
+                final TableToken unpartToken = engine.verifyTableName("miss_unpart");
+                engine.releaseInactive();
+                try (Path p = new Path().of(engine.getConfiguration().getDbRoot()).concat(unpartToken).concat("default")) {
+                    Assert.assertTrue(ff.rmdir(p));
+                }
+                final String expectedUnpartMsg = "Table 'miss_unpart' data directory does not exist on the disk at ";
+                assertMissingPartitionError(compiler, context, "SELECT min(ts), max(ts), count(*) FROM miss_unpart", expectedUnpartMsg);
+                assertMissingPartitionError(compiler, context, "SELECT sum(v) FROM miss_unpart", expectedUnpartMsg);
+            } finally {
+                pool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
+            }
+        }, configuration, LOG));
+    }
+
+    private static void assertMissingPartitionError(
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            String sql,
+            String expectedMessage
+    ) throws Exception {
+        context.setQueryEngine(QueryEngine.BATCH);
+        try (
+                RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
+                RecordCursor cursor = factory.getCursor(context)
+        ) {
+            cursor.hasNext();
+            Assert.fail("expected missing partition error for: " + sql);
+        } catch (CairoException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), expectedMessage);
+        } finally {
+            assertZeroTrackedMemory(context);
+        }
     }
 
     private static void assertFactoryResult(
