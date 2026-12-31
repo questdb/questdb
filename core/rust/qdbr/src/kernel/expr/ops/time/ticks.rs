@@ -2059,11 +2059,10 @@ mod tests {
         text.encode_utf16().map(u16::to_le_bytes).collect()
     }
 
-    fn empty_settings(epoch: SqlType) -> Settings {
-        use crate::kernel::expr::ops::time::locale::register_date_locale;
-        let locale_id = register_date_locale(&[0u8; 44]).unwrap() as i64;
+    fn test_settings(epoch: SqlType) -> Settings {
+        crate::kernel::expr::tests::time::register();
         Settings {
-            locale: locale(locale_id).unwrap(),
+            locale: locale(ENGLISH).unwrap(),
             calendars: Arc::default(),
             max_depth: 16,
             merge_threshold: 1_000,
@@ -2084,18 +2083,45 @@ mod tests {
         assert_eq!(span, [i64::MIN, i64::MAX]);
 
         // 2. Repeating interval whose `period * width` overflows i64 (Nanos and Micros).
-        for expr in ["2024-01-01;1h;200000d;2", "2024-01-01;1h;-200000d;2"] {
-            let settings = empty_settings(SqlType::TIMESTAMP_NANO);
+        // Exact expectations computed from Java `IntervalUtils.addLinearInterval` wrapping arithmetic.
+        // 2024-01-01 is 19,723 days after 1970-01-01 (54 years + 13 leap days).
+        const DAYS_2024_01_01: i64 = 19_723;
+        let expected_linear_pair = |base_lo: i64, hour: i64, step: i64| -> [[i64; 2]; 2] {
+            let base_hi = base_lo + hour - 1;
+            if step < 0 {
+                [
+                    [base_lo.wrapping_add(step), base_hi.wrapping_add(step)],
+                    [base_lo, base_hi],
+                ]
+            } else {
+                [
+                    [base_lo, base_hi],
+                    [base_lo.wrapping_add(step), base_hi.wrapping_add(step)],
+                ]
+            }
+        };
+
+        let nano_base_lo = DAYS_2024_01_01 * <Nanos as Scale>::DAY;
+        for (expr, period_days) in [
+            ("2024-01-01;1h;200000d;2", 200_000i64),
+            ("2024-01-01;1h;-200000d;2", -200_000i64),
+        ] {
+            let settings = test_settings(SqlType::TIMESTAMP_NANO);
             let mut buffers = Buffers {
                 text: AcVec::new_in(alloc.clone()),
                 ranges: AcVec::new_in(alloc.clone()),
             };
             buffers.text.extend_from_slice(&utf16(expr)).unwrap();
             parse_ticks::<Nanos>(&settings, 0, &mut buffers).unwrap();
-            assert!(!buffers.ranges.is_empty(), "{expr}");
+            let step = period_days.wrapping_mul(<Nanos as Scale>::DAY);
+            assert_eq!(
+                buffers.ranges.as_slice(),
+                &expected_linear_pair(nano_base_lo, <Nanos as Scale>::HOUR, step),
+                "{expr}"
+            );
         }
         {
-            let settings = empty_settings(SqlType::TIMESTAMP_MICRO);
+            let settings = test_settings(SqlType::TIMESTAMP_MICRO);
             let mut buffers = Buffers {
                 text: AcVec::new_in(alloc.clone()),
                 ranges: AcVec::new_in(alloc.clone()),
@@ -2105,31 +2131,39 @@ mod tests {
                 .extend_from_slice(&utf16("2024-01-01;1h;200000000d;2"))
                 .unwrap();
             parse_ticks::<Micros>(&settings, 0, &mut buffers).unwrap();
-            assert!(!buffers.ranges.is_empty());
+            let micro_base_lo = DAYS_2024_01_01 * <Micros as Scale>::DAY;
+            let step = 200_000_000i64.wrapping_mul(<Micros as Scale>::DAY);
+            assert_eq!(
+                buffers.ranges.as_slice(),
+                &expected_linear_pair(micro_base_lo, <Micros as Scale>::HOUR, step)
+            );
         }
 
         // 3. `filter_days` reaching the last representable day (`start_of_day(i64::MAX)`),
-        // where `start + day - 1` wraps past `i64::MAX` (2262-04-11 in Nanos).
-        {
-            let settings = empty_settings(SqlType::TIMESTAMP_NANO);
+        // where `start + day - 1` wraps past `i64::MAX` (2262-04-11 in Nanos, 294247-01-10 in Micros).
+        fn check_filter_days_at_max<S: TickScale>(alloc: &QdbAllocator, epoch: SqlType) {
+            let settings = test_settings(epoch);
             let mut buffers = Buffers {
                 text: AcVec::new_in(alloc.clone()),
                 ranges: AcVec::new_in(alloc.clone()),
             };
-            let last_day = start_of_day::<Nanos>(i64::MAX);
-            buffers
-                .ranges
-                .push([last_day - <Nanos as Scale>::DAY, i64::MAX])
-                .unwrap();
-            let mut ticks = Ticks::<Nanos>::new(&settings, 0, &mut buffers);
+            let day = <S as Scale>::DAY;
+            let last_day = start_of_day::<S>(i64::MAX);
+            buffers.ranges.push([last_day - day, i64::MAX]).unwrap();
+            let mut ticks = Ticks::<S>::new(&settings, 0, &mut buffers);
             // Keep all 7 days of the week so `last_day` is guaranteed to pass `is_kept`.
             ticks.filter_days(0, 0x7f, false).unwrap();
-            assert_eq!(buffers.ranges.len(), 2);
-            assert_eq!(buffers.ranges[1][0], last_day);
             assert_eq!(
-                buffers.ranges[1][1],
-                last_day.wrapping_add(<Nanos as Scale>::DAY - 1)
+                buffers.ranges.as_slice(),
+                &[
+                    [last_day - day, last_day - 1],
+                    [last_day, last_day.wrapping_add(day - 1)],
+                ]
             );
         }
+        check_filter_days_at_max::<Nanos>(&alloc, SqlType::TIMESTAMP_NANO);
+        check_filter_days_at_max::<Micros>(&alloc, SqlType::TIMESTAMP_MICRO);
+
+        assert_eq!(tas.rss_mem_used(), 0);
     }
 }

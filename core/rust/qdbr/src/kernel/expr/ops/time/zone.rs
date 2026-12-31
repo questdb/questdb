@@ -996,7 +996,7 @@ mod tests {
         // 2024-11-03T06:00:00Z: US Eastern fall back (02:00 -> 01:00 local)
         let fall_utc = 1_730_613_600 * sec;
 
-        let samples = vec![
+        let samples = [
             i64::MIN,
             i64::MIN + 1,
             i64::MIN + 2 * day - 1,

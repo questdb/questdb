@@ -822,5 +822,71 @@ mod tests {
         let mut out = [0i64; 16];
         huge.starts(u64::MAX, &mut out);
         assert!(out.iter().all(|&ts| ts == LONG_NULL));
+
+        // Direct `Lines::local_of` overflow coverage for both `Steps::Fixed` and `Steps::Months`
+        // (positive and negative `line`, overflowing both `checked_mul` and `checked_add`).
+        let fixed_mul = Lines::<Micros>::new(&GridSpec {
+            is_nano: false,
+            unit: b'U',
+            stride: 2,
+            clock: Clock::Ahead(0),
+            origin: 0,
+            first: 0,
+            end: LONG_NULL,
+        })
+        .unwrap();
+        assert_eq!(fixed_mul.local_of(i128::MAX), LONG_NULL);
+        assert_eq!(fixed_mul.local_of(i128::MIN), LONG_NULL);
+
+        let fixed_pos_add = Lines::<Micros>::new(&GridSpec {
+            is_nano: false,
+            unit: b'U',
+            stride: 1,
+            clock: Clock::Ahead(0),
+            origin: 0,
+            first: 1,
+            end: LONG_NULL,
+        })
+        .unwrap();
+        assert_eq!(fixed_pos_add.local_of(i128::MAX), LONG_NULL);
+
+        let fixed_neg_add = Lines::<Micros>::new(&GridSpec {
+            is_nano: false,
+            unit: b'U',
+            stride: 1,
+            clock: Clock::Ahead(0),
+            origin: 0,
+            first: -1,
+            end: LONG_NULL,
+        })
+        .unwrap();
+        assert_eq!(fixed_neg_add.local_of(i128::MIN), LONG_NULL);
+
+        let months_mul = Lines::<Micros>::new(&GridSpec {
+            is_nano: false,
+            unit: b'M',
+            stride: 2,
+            clock: Clock::Ahead(0),
+            origin: 0,
+            first: 0,
+            end: LONG_NULL,
+        })
+        .unwrap();
+        assert_eq!(months_mul.local_of(i128::MAX), LONG_NULL);
+        assert_eq!(months_mul.local_of(i128::MIN), LONG_NULL);
+
+        // `first: 0` gives `first_month = EPOCH_MONTH > 0`, so `i128::MAX * 1 + first` overflows `checked_add`.
+        let months_add = Lines::<Micros>::new(&GridSpec {
+            is_nano: false,
+            unit: b'M',
+            stride: 1,
+            clock: Clock::Ahead(0),
+            origin: 0,
+            first: 0,
+            end: LONG_NULL,
+        })
+        .unwrap();
+        assert_eq!(months_add.local_of(i128::MAX), LONG_NULL);
+        assert_eq!(months_add.local_of(i128::MIN), LONG_NULL);
     }
 }

@@ -323,7 +323,6 @@ fn a_sort_that_ends_halfway_frees_its_memory() {
 #[test]
 fn spread_ranks_symbols_and_takes_zero_copy_fast_path_when_ordered() {
     use crate::allocator::AcVec;
-    use crate::kernel::expr::input::ColumnDesc;
     use crate::kernel::expr::tests::layouts::Column;
     use crate::kernel::per_driver::PerDriver;
     use crate::kernel::simd::Tier;
@@ -373,7 +372,7 @@ fn spread_ranks_symbols_and_takes_zero_copy_fast_path_when_ordered() {
                 .map(|s| Some(s.to_le_bytes().to_vec()))
                 .collect();
             let col = Column::fixed(SqlType::SYMBOL, &bytes);
-            let cols = [ColumnDesc { ..col.desc() }];
+            let cols = [col.desc()];
             let mut drivers: PerDriver<Driver<Fixed<1>>> = PerDriver::new(1, &alloc).unwrap();
             let input = Input {
                 columns: &cols,
@@ -522,7 +521,17 @@ fn spread_ranks_symbols_and_takes_zero_copy_fast_path_when_ordered() {
     assert!(orders.iter().all(|&o| o == KeyOrder::Unknown));
     assert_eq!(got, expected_order(&asc_ties, true));
 
-    // (c) Unsorted after ranking: takes scatter path (`desk.rows() > 0`) and sorts stably.
+    // (c1) Deterministic: raw symbol IDs are strictly ascending (0..SYMS) BEFORE ranking,
+    // yet unsorted AFTER ranking; proves `notice_order` inspects ranked keys, not raw IDs.
+    let raw_asc: Vec<i32> = (0..SYMS as i32).collect();
+    let (desk_rows, _, got) = run_spread(&raw_asc, false, false);
+    assert!(
+        desk_rows > 0,
+        "raw-ascending symbols that become unsorted after ranking must take scatter path"
+    );
+    assert_eq!(got, expected_order(&raw_asc, false));
+
+    // (c2) Unsorted after ranking: takes scatter path (`desk.rows() > 0`) and sorts stably.
     let mut rng = StdRng::seed_from_u64(test_seed());
     let unsorted: Vec<i32> = (0..512)
         .map(|_| id_of_rank[rng.random_range(0..=SYMS)])
@@ -668,6 +677,10 @@ fn spread_ranks_symbols_and_takes_zero_copy_fast_path_when_ordered() {
         spread.take_chunks(&mut drivers, 128).unwrap();
         assert!(spread.pieces() >= 8);
         spread.cut(&keys, 8).unwrap();
+        assert!(
+            (0..spread.ranges()).any(|r| spread.needs_no_sort(r)),
+            "expected heavy-key range to set `has_one_key` (`needs_no_sort`)"
+        );
 
         let mut desk = Desk::new(alloc.clone(), tier);
         for piece in 0..spread.pieces() {
