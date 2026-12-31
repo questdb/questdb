@@ -97,9 +97,8 @@ class WalEventWriter implements Closeable {
             eventMem.close(truncate, truncateMode);
         } catch (Throwable th) {
             failure = th;
-            if (CairoException.isDataSyncFailure(th) || th instanceof Error) {
-                isTruncateIndex = false;
-            }
+            // Skip truncating the paired index file after closing the event file failed.
+            isTruncateIndex = false;
         }
         try {
             eventIndexMem.close(isTruncateIndex, truncateMode);

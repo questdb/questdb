@@ -51,6 +51,7 @@ import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -59,7 +60,10 @@ import java.lang.reflect.Modifier;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.Lock;
 
 /**
@@ -729,6 +733,124 @@ public class WriteFenceEntryPointMatrixTest extends AbstractCairoTest {
                 } finally {
                     lockA.unlock();
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testAcquireWriteFenceRecognizesWrappedRoleSwitchReadLock() throws Exception {
+        assertMemoryLeak(() -> {
+            AtomicBoolean isReadOnly = new AtomicBoolean(false);
+            AtomicInteger wrapperLockCalls = new AtomicInteger();
+            AtomicInteger wrapperUnlockCalls = new AtomicInteger();
+            String dir = temp.newFolder().getAbsolutePath();
+            CairoConfiguration cfg = new DefaultTestCairoConfiguration(dir);
+            try (CairoEngine wrappedEngine = new CairoEngine(cfg) {
+                private Lock readLock;
+
+                @Override
+                public Lock getRoleSwitchReadLock() {
+                    if (readLock == null) {
+                        final Lock delegate = super.getRoleSwitchReadLock();
+                        readLock = new Lock() {
+                            @Override
+                            public void lock() {
+                                wrapperLockCalls.incrementAndGet();
+                                delegate.lock();
+                            }
+
+                            @Override
+                            public void lockInterruptibly() throws InterruptedException {
+                                wrapperLockCalls.incrementAndGet();
+                                delegate.lockInterruptibly();
+                            }
+
+                            @Override
+                            public @NotNull Condition newCondition() {
+                                return delegate.newCondition();
+                            }
+
+                            @Override
+                            public boolean tryLock() {
+                                wrapperLockCalls.incrementAndGet();
+                                return delegate.tryLock();
+                            }
+
+                            @Override
+                            public boolean tryLock(long time, @NotNull TimeUnit unit) throws InterruptedException {
+                                wrapperLockCalls.incrementAndGet();
+                                return delegate.tryLock(time, unit);
+                            }
+
+                            @Override
+                            public void unlock() {
+                                wrapperUnlockCalls.incrementAndGet();
+                                delegate.unlock();
+                            }
+                        };
+                    }
+                    return readLock;
+                }
+
+                @Override
+                public boolean isReadOnlyMode() {
+                    return isReadOnly.get();
+                }
+            }) {
+                Assert.assertFalse(wrappedEngine.hasRoleSwitchReadLock());
+
+                // Non-reentrant acquireWriteFence() on a writable wrapped engine delegates to
+                // MatViewCommitFence.acquire(), acquiring and returning the wrapped read lock.
+                final Lock nonReentrant = wrappedEngine.acquireWriteFence();
+                try {
+                    Assert.assertTrue(wrappedEngine.hasRoleSwitchReadLock());
+                } finally {
+                    nonReentrant.unlock();
+                }
+                Assert.assertFalse(wrappedEngine.hasRoleSwitchReadLock());
+                Assert.assertEquals(1, wrapperLockCalls.get());
+                Assert.assertEquals(1, wrapperUnlockCalls.get());
+
+                // Holding only this engine's write lock must not satisfy hasRoleSwitchReadLock()
+                // or bypass a read-only fence.
+                final Lock writeLock = wrappedEngine.getRoleSwitchWriteLock();
+                writeLock.lock();
+                try {
+                    Assert.assertFalse(wrappedEngine.hasRoleSwitchReadLock());
+                    isReadOnly.set(true);
+                    try {
+                        Lock fenced = wrappedEngine.acquireWriteFence();
+                        fenced.unlock();
+                        Assert.fail("holding only the write lock must not bypass the read-only fence");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), CairoException.READ_ONLY_ACCESS_MESSAGE);
+                    }
+                } finally {
+                    writeLock.unlock();
+                }
+
+                // Acquiring through the wrapped getRoleSwitchReadLock() must be recognized by
+                // hasRoleSwitchReadLock() and allow reentrant acquireWriteFence() even after
+                // the engine flips read-only.
+                isReadOnly.set(false);
+                final Lock outerLock = wrappedEngine.getRoleSwitchReadLock();
+                outerLock.lock();
+                try {
+                    Assert.assertTrue(wrappedEngine.hasRoleSwitchReadLock());
+                    isReadOnly.set(true);
+                    final Lock nested = wrappedEngine.acquireWriteFence();
+                    try {
+                        Assert.assertTrue(wrappedEngine.hasRoleSwitchReadLock());
+                    } finally {
+                        nested.unlock();
+                    }
+                    Assert.assertTrue(wrappedEngine.hasRoleSwitchReadLock());
+                } finally {
+                    outerLock.unlock();
+                }
+                Assert.assertFalse(wrappedEngine.hasRoleSwitchReadLock());
+                Assert.assertEquals(2, wrapperLockCalls.get());
+                Assert.assertEquals(2, wrapperUnlockCalls.get());
             }
         });
     }

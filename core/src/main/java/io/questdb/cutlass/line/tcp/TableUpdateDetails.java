@@ -48,7 +48,6 @@ import io.questdb.cairo.wal.WalWriter;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.log.LogRecord;
-import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.std.BitSet;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
@@ -332,7 +331,7 @@ public class TableUpdateDetails implements Closeable {
      * failure like {@code commit(false)}.
      */
     public void commitUnderRoleSwitchFence() throws CommitFailedException {
-        assert SuspensionScope.hasRoleSwitchReadLock(SuspensionScope.scope(), engine.getRoleSwitchReadLock())
+        assert engine.hasRoleSwitchReadLock()
                 : "the caller must hold this engine's role-switch read lock";
         assert writerAPI.getUncommittedRowCount() > 0 : "a fenced commit has no rows to commit";
         if (!isCommitAdmitted()) {

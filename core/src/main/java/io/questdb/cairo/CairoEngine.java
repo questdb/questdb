@@ -1627,10 +1627,9 @@ public class CairoEngine implements Closeable, WriterSource {
         // also when a managed demote has closed writes since. Check this engine's own lock so a lock
         // held on another engine in a multi-engine JVM (or a write lock) cannot bypass this engine's
         // read-only / admission fence.
-        final Lock lock = getRoleSwitchReadLock();
-        if (SuspensionScope.hasRoleSwitchReadLock(SuspensionScope.scope(), lock)) {
-            lock.lock();
-            return lock;
+        if (hasRoleSwitchReadLock()) {
+            roleSwitchReadLock.lock();
+            return roleSwitchReadLock;
         }
         return MatViewCommitFence.acquire(this);
     }
@@ -3334,6 +3333,15 @@ public class CairoEngine implements Closeable, WriterSource {
     public TableWriter getWriterUnsafe(TableToken tableToken, @NotNull String lockReason) {
         throwIfDurabilityFailed();
         return writerPool.get(tableToken, lockReason);
+    }
+
+    /**
+     * Returns true when the current execution holds this engine's role-switch read lock.
+     * Checks the canonical internal read lock so subclasses overriding
+     * {@link #getRoleSwitchReadLock()} with a delegating wrapper are recognized accurately.
+     */
+    public boolean hasRoleSwitchReadLock() {
+        return SuspensionScope.hasRoleSwitchReadLock(SuspensionScope.scope(), roleSwitchReadLock);
     }
 
     /**

@@ -87,10 +87,8 @@ public class MemoryPMARImpl extends MemoryPARWImpl implements MemoryMAR {
             releaseCurrentPage();
         } catch (Throwable th) {
             closeError = th;
-            if (CairoException.isDataSyncFailure(th)) {
-                // Skip truncating the file after its own msync failed and poisoned durability.
-                sz = -1L;
-            }
+            // Skip truncating the file after page release failed.
+            sz = -1L;
         }
         try {
             super.close();

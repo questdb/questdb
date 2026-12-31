@@ -909,6 +909,76 @@ public class WalWriterPoolReleaseIdleTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testWalEventWriterCloseSkipsIndexTruncateOnNonDataSyncEventFailure() throws Exception {
+        final AtomicBoolean isFailingEventTruncate = new AtomicBoolean();
+        final ConcurrentHashMap<Long, String> openFds = new ConcurrentHashMap<>();
+        final CopyOnWriteArrayList<String> truncatedAfterEventFailure = new CopyOnWriteArrayList<>();
+        final AtomicBoolean isEventFailureFired = new AtomicBoolean();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean close(long fd) {
+                openFds.remove(fd);
+                return super.close(fd);
+            }
+
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                final long fd = super.openRW(name, opts);
+                if (fd > -1) {
+                    openFds.put(fd, name.asAsciiCharSequence().toString());
+                }
+                return fd;
+            }
+
+            @Override
+            public boolean truncate(long fd, long size) {
+                final String path = openFds.get(fd);
+                if (path != null
+                        && path.endsWith("_event")
+                        && isFailingEventTruncate.compareAndSet(true, false)) {
+                    isEventFailureFired.set(true);
+                    throw CairoException.critical(5).put("injected non-data-sync _event truncate failure");
+                }
+                if (isEventFailureFired.get()) {
+                    truncatedAfterEventFailure.add(path != null ? path : "fd=" + fd);
+                }
+                return super.truncate(fd, size);
+            }
+        };
+
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE base (x INT)");
+            execute("CREATE VIEW v_ev AS (SELECT x FROM base)");
+            final TableToken viewToken = engine.verifyTableName("v_ev");
+            final WalLocker walLocker = engine.getWalLocker();
+            final int walId;
+            try (ViewWalWriter writer = engine.getViewWalWriter(viewToken)) {
+                walId = writer.getWalId();
+                writer.replaceViewDefinition("SELECT x FROM base WHERE x > 0", dependencies(), ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION);
+            }
+
+            isFailingEventTruncate.set(true);
+            try {
+                engine.releaseAllViewWalWriters();
+                Assert.fail("expected non-data-sync CairoException from _event close");
+            } catch (CairoException expected) {
+                Assert.assertFalse("failure must not be a data-sync failure", CairoException.isDataSyncFailure(expected));
+                TestUtils.assertContains(expected.getFlyweightMessage(), "injected non-data-sync _event truncate failure");
+            } finally {
+                isFailingEventTruncate.set(false);
+            }
+
+            Assert.assertTrue("event truncate fault must have fired", isEventFailureFired.get());
+            Assert.assertTrue(
+                    "WalEventWriter.close must not truncate _event.i after _event close failed: " + truncatedAfterEventFailure,
+                    truncatedAfterEventFailure.isEmpty()
+            );
+            Assert.assertFalse("WAL lock must be released", walLocker.isWalLocked(viewToken, walId));
+            assertNoOpenFdsFor(openFds, viewToken.getDirName(), "wal" + walId);
+        });
+    }
+
     private static void appendRow(WalWriter writer, long timestamp, int x) {
         final TableWriter.Row row = writer.newRow(timestamp);
         row.putInt(0, x);

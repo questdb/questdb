@@ -1421,9 +1421,36 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
                     tud.commitUnderRoleSwitchFence();
                     Assert.fail("a fenced commit outside the role-switch read lock must trip the assert");
                 } catch (AssertionError e) {
-                    TestUtils.assertContains(e.getMessage(), "the caller must hold the role-switch read lock");
+                    TestUtils.assertContains(e.getMessage(), "the caller must hold this engine's role-switch read lock");
                 }
                 Assert.assertEquals("the refused commit commits nothing", txnBefore, engine.getTableSequencerAPI().lastTxn(token));
+                Assert.assertFalse("the row stays uncommitted", tud.isFirstRow());
+
+                // Holding only this engine's write lock or another engine's read lock must still trip the assert.
+                final Lock writeLock = engine.getRoleSwitchWriteLock();
+                writeLock.lock();
+                try {
+                    tud.commitUnderRoleSwitchFence();
+                    Assert.fail("a fenced commit under only the write lock must trip the assert");
+                } catch (AssertionError e) {
+                    TestUtils.assertContains(e.getMessage(), "the caller must hold this engine's role-switch read lock");
+                } finally {
+                    writeLock.unlock();
+                }
+
+                try (CairoEngine otherEngine = new CairoEngine(new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath()))) {
+                    final Lock otherReadLock = otherEngine.getRoleSwitchReadLock();
+                    otherReadLock.lock();
+                    try {
+                        tud.commitUnderRoleSwitchFence();
+                        Assert.fail("a fenced commit under another engine's read lock must trip the assert");
+                    } catch (AssertionError e) {
+                        TestUtils.assertContains(e.getMessage(), "the caller must hold this engine's role-switch read lock");
+                    } finally {
+                        otherReadLock.unlock();
+                    }
+                }
+                Assert.assertEquals("refused commits under wrong locks commit nothing", txnBefore, engine.getTableSequencerAPI().lastTxn(token));
                 Assert.assertFalse("the row stays uncommitted", tud.isFirstRow());
 
                 final Lock lock = engine.getRoleSwitchReadLock();
