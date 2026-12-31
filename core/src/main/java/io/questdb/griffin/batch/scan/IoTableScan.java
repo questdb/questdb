@@ -40,6 +40,7 @@ import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableReaderSnapshot;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.TxReader;
 import io.questdb.cairo.map.Map;
 import io.questdb.cairo.read.FileReadPool;
 import io.questdb.cairo.read.FileReadQueue;
@@ -684,12 +685,13 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
             return false;
         }
         final int partCount = ioReader.getPartitionCount();
+        final TxReader txFile = reader.getTxFile();
         long totalExpectedRows = 0;
         for (int p = 0; p < partCount; p++) {
             if ((p & 1023) == 0) {
                 circuitBreaker.statefulThrowExceptionIfTripped();
             }
-            final long partRows = reader.getPartitionRowCountFromMetadata(p);
+            final long partRows = txFile.getPartitionSize(p);
             if (partRows < 0) {
                 return false;
             }
@@ -721,7 +723,7 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
         try {
             for (int p = 0; p < partCount; p++) {
                 circuitBreaker.statefulThrowExceptionIfTripped();
-                final long partRows = reader.getPartitionRowCountFromMetadata(p);
+                final long partRows = txFile.getPartitionSize(p);
                 if (partRows == 0) {
                     continue;
                 }
@@ -922,6 +924,7 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
             return false;
         }
         final int partCount = ioReader.getPartitionCount();
+        final TxReader txFile = reader.getTxFile();
         long totalRows = 0;
         int pFirst = -1;
         long pFirstRows = 0;
@@ -931,7 +934,7 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
             if ((p & 1023) == 0) {
                 circuitBreaker.statefulThrowExceptionIfTripped();
             }
-            final long partRows = reader.getPartitionRowCountFromMetadata(p);
+            final long partRows = txFile.getPartitionSize(p);
             if (partRows < 0) {
                 return false;
             }
@@ -1126,12 +1129,38 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
     ) {
         assert intervals != null;
         final int intervalCount = intervals.size() / 2;
-        if (intervalCount == 0 || ioReader.getPartitionCount() == 0) {
+        final int partCount = ioReader.getPartitionCount();
+        if (intervalCount == 0 || partCount == 0) {
             out[0] = 0;
             out[1] = Numbers.LONG_NULL;
             out[2] = Numbers.LONG_NULL;
             out[3] = isBackward ? 1L : 0L;
             return true;
+        }
+        final long readerRows = reader.size();
+        if (readerRows < 0) {
+            return false;
+        }
+        final TxReader txFile = reader.getTxFile();
+        long partitionRowsSum = 0;
+        for (int p = 0; p < partCount; p++) {
+            if ((p & 1023) == 0) {
+                circuitBreaker.statefulThrowExceptionIfTripped();
+            }
+            final long partRows = txFile.getPartitionSize(p);
+            if (partRows < 0) {
+                return false;
+            }
+            final long next = partitionRowsSum + partRows;
+            if (next < partitionRowsSum) {
+                return false;
+            }
+            partitionRowsSum = next;
+        }
+        // Fall back to scanning all partitions when _txn rowCount disagrees with attached partition
+        // sizes (for example after TableWriter.repairDataGaps detects a missing interior partition).
+        if (partitionRowsSum != readerRows) {
+            return false;
         }
         // Require strictly ascending, non-overlapping valid intervals so rows are never double-counted.
         boolean hasPrev = false;
@@ -1187,7 +1216,7 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
                     if ((++checked & 1023) == 0) {
                         circuitBreaker.statefulThrowExceptionIfTripped();
                     }
-                    final long partRows = reader.getPartitionRowCountFromMetadata(p);
+                    final long partRows = txFile.getPartitionSize(p);
                     if (partRows < 0) {
                         return false;
                     }

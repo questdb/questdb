@@ -2149,6 +2149,60 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNarrowProjectionParquetRespectsTightQueryMemoryLimit() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+        assertMemoryLeak(() -> {
+            // Narrow 2-column (< 4) projection exercises Rust AcVec minimum 4-slot ColumnChunkBuffers
+            // capacity accounting, frameDescriptorBytes in getScatteredFrameCapacity/isGatherRequired,
+            // and the non-gather PASSES/COLLECT cap in KeyOrderedPageFrameRecordCursor.of().
+            execute("""
+                    CREATE TABLE t AS (
+                        SELECT x id, ('k' || (x % 200))::SYMBOL s, timestamp_sequence(0, 1_000_000) ts
+                        FROM long_sequence(2_000)
+                    ), INDEX(s) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            execute("INSERT INTO t VALUES (2_001, 'k1', '1970-01-02')");
+            execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts < '1970-01-02'");
+
+            final StringSink manyKeys = new StringSink();
+            manyKeys.put("'k0'");
+            for (int i = 1; i < 150; i++) {
+                manyKeys.put(", 'k").put(i).put('\'');
+            }
+            // Few keys -> isGatherRequired() == false (PASSES/COLLECT path -> hits of() else branch cap).
+            final String fewKeysTail = "s, ts FROM t WHERE ts IN '1970-01-01' AND s IN ('k0', 'k1') ORDER BY s, ts";
+            // Many keys -> isGatherRequired() == true (exercises frameDescriptorBytes + getScatteredFrameCapacity).
+            final String manyKeysTail = "s, ts FROM t WHERE ts IN '1970-01-01' AND s IN (" + manyKeys + ") ORDER BY s, ts";
+
+            final StringSink expectedFew = new StringSink();
+            printSql("SELECT /*+ no_index(t) */ " + fewKeysTail, expectedFew);
+            final StringSink expectedMany = new StringSink();
+            printSql("SELECT /*+ no_index(t) */ " + manyKeysTail, expectedMany);
+
+            final StringSink actual = new StringSink();
+            // Tight limit calibrated for LEGACY KeyOrderedPageFrameRecordCursor's narrow (<4 col) Parquet cache.
+            final long effectiveLimit = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? 0L : 96 * 1024L;
+            node1.setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, effectiveLimit);
+            try {
+                try (RecordCursorFactory fewFactory = select("SELECT " + fewKeysTail);
+                     RecordCursor cursor = fewFactory.getCursor(sqlExecutionContext)) {
+                    TestUtils.assertCursor(expectedFew, cursor, fewFactory.getMetadata(), true, actual);
+                    cursor.toTop();
+                    TestUtils.assertCursor(expectedFew, cursor, fewFactory.getMetadata(), true, actual);
+                }
+                try (RecordCursorFactory manyFactory = select("SELECT " + manyKeysTail);
+                     RecordCursor cursor = manyFactory.getCursor(sqlExecutionContext)) {
+                    TestUtils.assertCursor(expectedMany, cursor, manyFactory.getMetadata(), true, actual);
+                    cursor.toTop();
+                    TestUtils.assertCursor(expectedMany, cursor, manyFactory.getMetadata(), true, actual);
+                }
+            } finally {
+                node1.setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+            }
+        });
+    }
+
+    @Test
     public void testGatherOverRssLimitKeepsItsRecordsAndFails() throws Exception {
         node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 8);
         assertMemoryLeak(() -> {

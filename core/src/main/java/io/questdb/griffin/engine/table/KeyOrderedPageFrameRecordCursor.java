@@ -494,8 +494,11 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
                 } else {
                     startGatherOrPasses();
                 }
-            } else if (getMemoryCap() < Long.MAX_VALUE) {
-                frameMemoryPool.setParquetDecodeHint(frameMemoryPool.getDecodeHint(), getMemoryCap());
+            } else {
+                final long memoryCap = getMemoryCap();
+                if (memoryCap < Long.MAX_VALUE) {
+                    frameMemoryPool.setParquetDecodeHint(frameMemoryPool.getDecodeHint(), memoryCap);
+                }
             }
         } catch (Throwable th) {
             Misc.free(this, th);
@@ -1636,7 +1639,7 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
         final long budgetFrames = frameMemoryPool.getCacheableBytes(ParquetDecodeHint.SCATTERED, parquetFrameCount, decodedBytes) / frameBytes;
         final long memoryCap = getMemoryCap();
         final long cappedFrames = memoryCap < Long.MAX_VALUE
-                ? memoryCap / Math.max(frameBytes + frameDescriptorBytes, 1)
+                ? (frameBytes > Long.MAX_VALUE - frameDescriptorBytes ? 0 : memoryCap / (frameBytes + frameDescriptorBytes))
                 : parquetFrameCount;
         return Math.clamp(Math.min(budgetFrames, cappedFrames), 1, parquetFrameCount);
     }

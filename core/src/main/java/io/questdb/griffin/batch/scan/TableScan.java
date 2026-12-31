@@ -48,6 +48,7 @@ import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderSnapshot;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TimestampDriver;
+import io.questdb.cairo.TxReader;
 import io.questdb.cairo.idx.AbstractPostingIndexReader;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.sql.ColumnMapping;
@@ -1608,12 +1609,13 @@ public final class TableScan extends AbstractTableScan {
             return false;
         }
         final int partCount = reader.getPartitionCount();
+        final TxReader txFile = reader.getTxFile();
         long partitionRowsSum = 0;
         for (int p = 0; p < partCount; p++) {
             if ((p & 1023) == 0) {
                 circuitBreaker.statefulThrowExceptionIfTripped();
             }
-            final long partRows = reader.getPartitionRowCountFromMetadata(p);
+            final long partRows = txFile.getPartitionSize(p);
             if (partRows < 0) {
                 return false;
             }
@@ -1640,7 +1642,7 @@ public final class TableScan extends AbstractTableScan {
         }
         for (int p = 0; p < partCount; p++) {
             circuitBreaker.statefulThrowExceptionIfTripped();
-            final long partRows = reader.getPartitionRowCountFromMetadata(p);
+            final long partRows = txFile.getPartitionSize(p);
             if (partRows == 0) {
                 continue;
             }
@@ -1751,6 +1753,7 @@ public final class TableScan extends AbstractTableScan {
             return false;
         }
         final int partCount = reader.getPartitionCount();
+        final TxReader txFile = reader.getTxFile();
         long partitionRowsSum = 0;
         int pFirst = -1;
         int pLast = -1;
@@ -1758,7 +1761,7 @@ public final class TableScan extends AbstractTableScan {
             if ((p & 1023) == 0) {
                 circuitBreaker.statefulThrowExceptionIfTripped();
             }
-            final long partRows = reader.getPartitionRowCountFromMetadata(p);
+            final long partRows = txFile.getPartitionSize(p);
             if (partRows < 0) {
                 return false;
             }

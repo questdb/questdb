@@ -905,6 +905,195 @@ public class BatchExplicitIoTimestampEndpointsTest extends AbstractCairoTest {
         }, configuration, LOG));
     }
 
+    @Test
+    public void testMissingSingleFileInsideExistingPartitionPreservesOriginalCairoException() throws Exception {
+        final TestWorkerPool pool = new TestWorkerPool(4, WorkerPoolMode.FIBER_HOST);
+        assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> {
+            try {
+                final FilesFacade ff = engine.getConfiguration().getFilesFacade();
+
+                // 1. Native partition: delete only ts.d while partition directory still exists.
+                engine.execute(
+                        "CREATE TABLE single_native AS ("
+                                + "SELECT ('2024-01-01'::TIMESTAMP + ((x - 1) / 100) * 86_400_000_000L + ((x - 1) % 100) * 1_000_000L)::TIMESTAMP ts, x v "
+                                + "FROM long_sequence(200)"
+                                + ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+                        context
+                );
+                final TableToken nativeToken = engine.verifyTableName("single_native");
+                engine.releaseInactive();
+                try (Path p = new Path().of(engine.getConfiguration().getDbRoot()).concat(nativeToken).concat("2024-01-01")) {
+                    final int dirLen = p.size();
+                    Assert.assertTrue(ff.exists(p.$()));
+                    p.trimTo(dirLen).concat("ts.d");
+                    ff.remove(p.$());
+                    Assert.assertTrue(ff.exists(p.trimTo(dirLen).$()));
+                }
+                for (String sql : new String[]{
+                        "SELECT min(ts), max(ts), count(*) FROM single_native",
+                        "SELECT v FROM single_native WHERE ts BETWEEN '2024-01-01T00:00:05' AND '2024-01-01T00:00:10'",
+                        "SELECT sum(ts::LONG) FROM single_native"
+                }) {
+                    assertOriginalFileErrorNotMissingPartition(compiler, context, sql);
+                }
+
+                // 2. Parquet partition: delete only _pm while partition directory still exists.
+                engine.execute(
+                        "CREATE TABLE single_pq AS ("
+                                + "SELECT ('2024-02-01'::TIMESTAMP + ((x - 1) / 100) * 86_400_000_000L + ((x - 1) % 100) * 1_000_000L)::TIMESTAMP ts, x v "
+                                + "FROM long_sequence(200)"
+                                + ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+                        context
+                );
+                engine.execute("ALTER TABLE single_pq CONVERT PARTITION TO PARQUET WHERE ts >= '2024-02-01'", context);
+                final TableToken pqToken = engine.verifyTableName("single_pq");
+                final long pqPartTs;
+                final long pqNameTxn;
+                try (TableReader r = engine.getReader(pqToken)) {
+                    pqPartTs = r.getPartitionTimestampByIndex(0);
+                    pqNameTxn = r.getPartitionNameTxnByIndex(0);
+                }
+                engine.releaseInactive();
+                try (Path p = new Path().of(engine.getConfiguration().getDbRoot()).concat(pqToken)) {
+                    TableUtils.setPathForNativePartition(p, ColumnType.TIMESTAMP, PartitionBy.DAY, pqPartTs, pqNameTxn);
+                    final int dirLen = p.size();
+                    Assert.assertTrue(ff.exists(p.$()));
+                    p.trimTo(dirLen).concat(TableUtils.PARQUET_METADATA_FILE_NAME);
+                    ff.remove(p.$());
+                    Assert.assertTrue(ff.exists(p.trimTo(dirLen).$()));
+                }
+                for (String sql : new String[]{
+                        "SELECT min(ts), max(ts), count(*) FROM single_pq",
+                        "SELECT min(v), max(v), count(*) FROM single_pq",
+                        "SELECT sum(v) FROM single_pq"
+                }) {
+                    assertOriginalFileErrorNotMissingPartition(compiler, context, sql);
+                }
+            } finally {
+                pool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
+            }
+        }, configuration, LOG));
+    }
+
+    @Test
+    public void testRepairDataGapsRowCountMismatchFallsBackForUnfilteredAndIntervalEndpoints() throws Exception {
+        // Test IoTableScan (io / direct_io) on every parameterized run, and also TableScan (mmap) once.
+        final String[] modes = isDirect ? new String[]{"direct_io"} : new String[]{"io", "mmap"};
+        final String configuredMode = isDirect ? "direct_io" : "io";
+        try {
+            for (String mode : modes) {
+                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
+                final TestWorkerPool pool = new TestWorkerPool(4, WorkerPoolMode.FIBER_HOST);
+                assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> {
+                    try {
+                        final FilesFacade ff = engine.getConfiguration().getFilesFacade();
+                        final String nativeTable = "gap_t_" + mode;
+                        final String pqTable = "gap_pq_" + mode;
+                        engine.execute(
+                                "CREATE TABLE " + nativeTable + " AS ("
+                                        + "SELECT ('2024-01-01'::TIMESTAMP + ((x - 1) / 10) * 86_400_000_000L + ((x - 1) % 10) * 1_000_000L)::TIMESTAMP ts, x v "
+                                        + "FROM long_sequence(50)"
+                                        + ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+                                context
+                        );
+                        final TableToken token = engine.verifyTableName(nativeTable);
+                        engine.releaseInactive();
+
+                        // Delete the second-to-last partition directory (2024-01-04), then trigger
+                        // TableWriter.repairDataGaps() via a failing FORCE DROP of the last partition (2024-01-05):
+                        // dropping 2024-01-05 tries to open 2024-01-04 to find the new maxTimestamp, fails and rolls
+                        // back while leaving _txn rowCount diverged from attached partition sizes.
+                        try (Path p = new Path().of(engine.getConfiguration().getDbRoot()).concat(token).concat("2024-01-04")) {
+                            Assert.assertTrue(ff.rmdir(p));
+                        }
+                        try {
+                            engine.execute("ALTER TABLE " + nativeTable + " FORCE DROP PARTITION LIST '2024-01-05'", context);
+                            Assert.fail("expected FORCE DROP to fail on missing interior partition 2024-01-04");
+                        } catch (CairoException e) {
+                            TestUtils.assertContains(e.getFlyweightMessage(), "2024-01-04");
+                        }
+
+                        final String expectedMsg = "Partition '2024-01-04' does not exist in table '" + nativeTable + "' directory.";
+                        // Unfiltered timestamp-endpoint shortcut must fall back and surface the missing interior partition.
+                        assertMissingPartitionError(compiler, context, "SELECT min(ts), max(ts), count(*) FROM " + nativeTable, expectedMsg);
+                        // Interval timestamp-endpoint shortcut spanning the missing interior partition (2024-01-03 .. 2024-01-05)
+                        // must also fall back and surface the missing interior partition rather than returning inflated counts.
+                        assertMissingPartitionError(
+                                compiler,
+                                context,
+                                "SELECT min(ts), max(ts), count(*) FROM " + nativeTable + " WHERE ts BETWEEN '2024-01-03T00:00:01' AND '2024-01-05T00:00:05'",
+                                expectedMsg
+                        );
+
+                        // Also test all-Parquet partitioned table after repairDataGaps(): covers tryReadParquetColumnStats,
+                        // tryReadUnfilteredTimestampEndpoints, and tryReadIntervalTimestampEndpoints.
+                        engine.execute(
+                                "CREATE TABLE " + pqTable + " AS ("
+                                        + "SELECT ('2024-02-01'::TIMESTAMP + ((x - 1) / 10) * 86_400_000_000L + ((x - 1) % 10) * 1_000_000L)::TIMESTAMP ts, x v "
+                                        + "FROM long_sequence(50)"
+                                        + ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+                                context
+                        );
+                        engine.execute("ALTER TABLE " + pqTable + " CONVERT PARTITION TO PARQUET WHERE ts >= '2024-02-01'", context);
+                        final TableToken pqToken = engine.verifyTableName(pqTable);
+                        final long pqPartTs;
+                        final long pqNameTxn;
+                        try (TableReader r = engine.getReader(pqToken)) {
+                            pqPartTs = r.getPartitionTimestampByIndex(3);
+                            pqNameTxn = r.getPartitionNameTxnByIndex(3);
+                        }
+                        engine.releaseInactive();
+                        try (Path p = new Path().of(engine.getConfiguration().getDbRoot()).concat(pqToken)) {
+                            TableUtils.setPathForNativePartition(p, ColumnType.TIMESTAMP, PartitionBy.DAY, pqPartTs, pqNameTxn);
+                            Assert.assertTrue(ff.rmdir(p));
+                        }
+                        try {
+                            engine.execute("ALTER TABLE " + pqTable + " FORCE DROP PARTITION LIST '2024-02-05'", context);
+                            Assert.fail("expected FORCE DROP to fail on missing interior Parquet partition 2024-02-04");
+                        } catch (CairoException e) {
+                            TestUtils.assertContains(e.getFlyweightMessage(), "2024-02-04");
+                        }
+
+                        final String expectedPqMsg = "Partition '2024-02-04' does not exist in table '" + pqTable + "' directory.";
+                        assertMissingPartitionError(compiler, context, "SELECT min(ts), max(ts), count(*) FROM " + pqTable, expectedPqMsg);
+                        assertMissingPartitionError(compiler, context, "SELECT min(v), max(v), count(*) FROM " + pqTable, expectedPqMsg);
+                        assertMissingPartitionError(
+                                compiler,
+                                context,
+                                "SELECT min(ts), max(ts), count(*) FROM " + pqTable + " WHERE ts BETWEEN '2024-02-03T00:00:01' AND '2024-02-05T00:00:05'",
+                                expectedPqMsg
+                        );
+                    } finally {
+                        pool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
+                    }
+                }, configuration, LOG));
+            }
+        } finally {
+            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, configuredMode);
+        }
+    }
+
+    private static void assertOriginalFileErrorNotMissingPartition(
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            String sql
+    ) throws Exception {
+        context.setQueryEngine(QueryEngine.BATCH);
+        try (
+                RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
+                RecordCursor cursor = factory.getCursor(context)
+        ) {
+            cursor.hasNext();
+            Assert.fail("expected file-open error for: " + sql);
+        } catch (CairoException e) {
+            final String msg = e.getFlyweightMessage().toString();
+            Assert.assertFalse("existing partition dir must not report missing partition, got: " + msg, msg.contains("does not exist in table"));
+            Assert.assertFalse("existing partition dir must not suggest FORCE DROP, got: " + msg, msg.contains("FORCE DROP PARTITION"));
+        } finally {
+            assertZeroTrackedMemory(context);
+        }
+    }
+
     private static void assertMissingPartitionError(
             SqlCompiler compiler,
             SqlExecutionContext context,

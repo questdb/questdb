@@ -91,6 +91,7 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
     boolean descending;
     boolean firstParquetWriteCall = true;
     boolean hasNext;
+    boolean isExpRequest;
     RecordMetadata metadata;
     boolean noMeta = false;
     PageFrameCursor pageFrameCursor;
@@ -99,6 +100,7 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
     QueryHandoff handoff;
     boolean pausedQuery = false;
     int queryState;
+    int recompileAttempts;
     Record record;
     RecordCursorFactory recordCursorFactory;
     Rnd rnd;
@@ -230,6 +232,8 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
         sqlText.clear();
         queryVariables.clear();
         queryState = JsonQueryProcessorState.QUERY_SETUP_FIRST_RECORD;
+        recompileAttempts = 0;
+        isExpRequest = false;
         columnIndex = 0;
         skip = 0;
         stop = 0;
@@ -375,6 +379,38 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
 
     public void setParquetTempTableCreate(CreateTableOperation createOp) {
         this.createParquetOp = createOp;
+    }
+
+    void clearExecutionForRecompile() {
+        record = null;
+        hasNext = false;
+        count = 0;
+        columnIndex = 0;
+        columnValueFullySent = true;
+        arrayState.clear();
+        metadata = null;
+        queryState = ExportQueryProcessor.QUERY_SETUP_FIRST_RECORD;
+        parquetExportMode = null;
+        parquetFileOffset = 0;
+        firstParquetWriteCall = true;
+        serialExporterInit = false;
+        releaseBatchEncoder();
+        materializer.clear();
+        materializerColumnData.clear();
+        resultBatch = null;
+        cursor = Misc.free(cursor);
+        pageFrameCursor = Misc.free(pageFrameCursor);
+        final RecordCursorFactory outOfDate = recordCursorFactory;
+        recordCursorFactory = null;
+        if (outOfDate != null) {
+            SelectCache.release(
+                    httpConnectionContext.getSelectCache(),
+                    getSelectCacheReturnKey(),
+                    outOfDate,
+                    false
+            );
+        }
+        queryCacheable = false;
     }
 
     boolean advanceCsvRow() {

@@ -1632,20 +1632,29 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
 
     private DecodedFrameBuffers acquireBuffer(int frameIndex, byte usageBit) {
         assert getBound(usageBit) == null : "acquireBuffer requires the prior pin to have been cleared by tryHit";
+        final boolean isNativeCapped = maxNativeBytes > 0 && maxNativeBytes < Long.MAX_VALUE;
+        final boolean isBudgetOversizeEvict = decodeHint == ParquetDecodeHint.SCATTERED && effectiveBudgetBytes > 0;
+        // Evict any unpinned entry that alone exceeds the budget (on revisiting hints) or finite
+        // native cap before selecting a victim, so an oversized entry sitting behind a normal entry
+        // in the LRU is not left resident while decoding the next frame. On MONOTONIC without a
+        // finite native cap, preserve in-place buffer reuse across wide row groups.
+        if ((isBudgetOversizeEvict && cachedBytes > effectiveBudgetBytes)
+                || (isNativeCapped && cachedNativeBytes > maxNativeBytes)) {
+            DecodedFrameBuffers entry = firstVictim();
+            while (entry != null) {
+                final DecodedFrameBuffers next = nextVictim(entry);
+                if (entry.usageFlags == 0
+                        && ((isBudgetOversizeEvict && entry.retainedBytes > effectiveBudgetBytes)
+                        || (isNativeCapped && entry.getNativeBytes() > maxNativeBytes))) {
+                    evictAndClose(entry);
+                }
+                entry = next;
+            }
+        }
         DecodedFrameBuffers victim = firstVictim();
         while (victim != null) {
-            final DecodedFrameBuffers next = nextVictim(victim);
             if (victim.usageFlags != 0) {
-                victim = next;
-                continue;
-            }
-            // An entry that alone exceeds the configured budget or native cap stayed cached only while pinned.
-            // Free it rather than reusing its oversized native buffers for narrower frames.
-            final boolean isOversized = (effectiveBudgetBytes > 0 && victim.retainedBytes > effectiveBudgetBytes)
-                    || (maxNativeBytes > 0 && victim.getNativeBytes() > maxNativeBytes);
-            if (isOversized) {
-                evictAndClose(victim);
-                victim = next;
+                victim = nextVictim(victim);
                 continue;
             }
             final boolean isFull = cachedBytes >= effectiveBudgetBytes

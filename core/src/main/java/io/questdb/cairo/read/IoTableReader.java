@@ -363,6 +363,13 @@ public final class IoTableReader implements QuietCloseable {
         return search;
     }
 
+    /**
+     * Checks whether the partition (or unpartitioned table) directory still exists after a file open
+     * failure, returning {@code original} when the directory is present or a missing-partition /
+     * missing-data-directory {@link CairoException} when it is gone.
+     * <p>
+     * Note: trims {@code path} in place to {@code partitionPathLen}.
+     */
     public static CairoException missingPartitionOrRethrow(
             FilesFacade ff,
             Path path,

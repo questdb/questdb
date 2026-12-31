@@ -519,6 +519,168 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testMonotonicReusesWideRowGroupBufferInPlaceWhileScatteredEvictsIt() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE w AS (
+                        SELECT x id,
+                            rpad('w', CASE WHEN x = 1 THEN 65_536 ELSE 16 END, 'w')::VARCHAR v,
+                            timestamp_sequence('2020-01-01', 1_000) ts
+                        FROM long_sequence(300)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            execute("INSERT INTO w VALUES (301, 'x', '2020-01-02')");
+            execute("ALTER TABLE w CONVERT PARTITION TO PARQUET WHERE ts < '2020-01-02'");
+            try (RecordCursorFactory factory = selectLegacy("w");
+                 PageFrameCursor frameCursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                 PageFrameAddressCache addressCache = new PageFrameAddressCache()) {
+                Assert.assertTrue(loadFrames(factory, frameCursor, addressCache) >= 3);
+                Assert.assertEquals(PartitionFormat.PARQUET, addressCache.getFrameFormat(0));
+                Assert.assertEquals(PartitionFormat.PARQUET, addressCache.getFrameFormat(1));
+                Assert.assertEquals(PartitionFormat.PARQUET, addressCache.getFrameFormat(2));
+
+                // Measure wide frame 0 vs narrow frame 1 native sizes.
+                final long wideNativeBytes;
+                final long narrowNativeBytes;
+                try (PageFrameMemoryPool probe = new PageFrameMemoryPool(configuration, 1024 * 1024)) {
+                    probe.of(addressCache, ParquetDecodeHint.SCATTERED);
+                    probe.navigateTo(0);
+                    wideNativeBytes = probe.getCachedNativeBytes();
+                    probe.of(addressCache, ParquetDecodeHint.SCATTERED);
+                    probe.navigateTo(1);
+                    narrowNativeBytes = probe.getCachedNativeBytes();
+                }
+                Assert.assertTrue("expected frame 0 to be much wider than frame 1", wideNativeBytes > narrowNativeBytes * 4);
+
+                // Cache size below wideNativeBytes so wide frame 0 exceeds both MONOTONIC's (cache >>> 2)
+                // and SCATTERED's (cache) effectiveBudgetBytes.
+                final long smallCacheBytes = narrowNativeBytes * 2;
+                Assert.assertTrue(smallCacheBytes < wideNativeBytes);
+
+                // 1. MONOTONIC with default unbounded maxNativeBytes and with maxNativeBytes=0 (as ScanRows sets):
+                // must reuse the single wide buffer in place across subsequent frames with zero eviction/reallocation.
+                for (long nativeCap : new long[]{Long.MAX_VALUE, 0L}) {
+                    try (PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration, smallCacheBytes)) {
+                        pool.of(addressCache, ParquetDecodeHint.MONOTONIC);
+                        if (nativeCap == 0L) {
+                            pool.setParquetDecodeHint(ParquetDecodeHint.MONOTONIC, 0L);
+                        }
+                        pool.navigateTo(0);
+                        Assert.assertEquals(1, pool.getCachedFrameCount());
+                        Assert.assertEquals(wideNativeBytes, pool.getCachedNativeBytes());
+                        pool.takeCachedNativePeak();
+                        pool.releaseFrameMemory();
+
+                        // Subsequent narrow frames must reuse the single wide buffer in place (no free/malloc churn).
+                        pool.navigateTo(1);
+                        Assert.assertEquals(1, pool.getCachedFrameCount());
+                        Assert.assertEquals(wideNativeBytes, pool.getCachedNativeBytes());
+                        Assert.assertEquals(wideNativeBytes, pool.takeCachedNativePeak());
+                        pool.releaseFrameMemory();
+
+                        pool.navigateTo(2);
+                        Assert.assertEquals(1, pool.getCachedFrameCount());
+                        Assert.assertEquals(wideNativeBytes, pool.getCachedNativeBytes());
+                        Assert.assertEquals(wideNativeBytes, pool.takeCachedNativePeak());
+                    }
+                }
+
+                // 2. SCATTERED on the same cache size: must evict the oversized wide buffer instead of retaining it.
+                try (PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration, smallCacheBytes)) {
+                    pool.of(addressCache, ParquetDecodeHint.SCATTERED);
+                    pool.navigateTo(0);
+                    Assert.assertEquals(1, pool.getCachedFrameCount());
+                    Assert.assertEquals(wideNativeBytes, pool.getCachedNativeBytes());
+                    pool.releaseFrameMemory();
+
+                    pool.navigateTo(1);
+                    Assert.assertEquals(1, pool.getCachedFrameCount());
+                    Assert.assertEquals(narrowNativeBytes, pool.getCachedNativeBytes());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testOversizedUnpinnedEntryBehindNormalEntryInLruIsEvictedBeforeDecode() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+        assertMemoryLeak(() -> {
+            // Frame 0: narrow, Frame 1: wide (64 KiB value), Frame 2: narrow.
+            execute("""
+                    CREATE TABLE w2 AS (
+                        SELECT x id,
+                            rpad('w', CASE WHEN x = 101 THEN 65_536 ELSE 16 END, 'w')::VARCHAR v,
+                            timestamp_sequence('2020-01-01', 1_000) ts
+                        FROM long_sequence(300)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            execute("INSERT INTO w2 VALUES (301, 'x', '2020-01-02')");
+            execute("ALTER TABLE w2 CONVERT PARTITION TO PARQUET WHERE ts < '2020-01-02'");
+            try (RecordCursorFactory factory = selectLegacy("w2");
+                 PageFrameCursor frameCursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                 PageFrameAddressCache addressCache = new PageFrameAddressCache();
+                 PageFrameMemoryRecord recordA = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER)) {
+                Assert.assertTrue(loadFrames(factory, frameCursor, addressCache) >= 3);
+                recordA.of(frameCursor);
+
+                final long narrowNativeBytes;
+                final long wideNativeBytes;
+                try (PageFrameMemoryPool probe = new PageFrameMemoryPool(configuration, 1024 * 1024)) {
+                    probe.of(addressCache, ParquetDecodeHint.SCATTERED);
+                    probe.navigateTo(0);
+                    narrowNativeBytes = probe.getCachedNativeBytes();
+                    probe.of(addressCache, ParquetDecodeHint.SCATTERED);
+                    probe.navigateTo(1);
+                    wideNativeBytes = probe.getCachedNativeBytes();
+                }
+                Assert.assertTrue(wideNativeBytes > narrowNativeBytes * 4);
+
+                final long tightCap = narrowNativeBytes * 2 + 1024;
+                Assert.assertTrue(tightCap < wideNativeBytes);
+
+                // Test BOTH SCATTERED (budget cap) AND MONOTONIC with finite maxNativeBytes cap:
+                // pin narrow frame 0 (RECORD_A) then decode wide frame 1 (FRAME_MEMORY) so LRU order is
+                // [frame0 (normal), frame1 (oversized)]. After unbindAll(), navigating to narrow frame 2
+                // under a LimitedMemoryTracker with zero extra headroom above (narrow + wide) must evict
+                // frame 1 BEFORE allocating/decoding frame 2 so frame 1 is not left resident behind frame 0.
+                for (boolean scattered : new boolean[]{true, false}) {
+                    final long cacheBytes = scattered ? tightCap : 1024 * 1024;
+                    final LimitedMemoryTracker tracker = new LimitedMemoryTracker(narrowNativeBytes + wideNativeBytes);
+                    try (PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration, cacheBytes)) {
+                        pool.setMemoryTracker(tracker);
+                        if (scattered) {
+                            pool.of(addressCache, ParquetDecodeHint.SCATTERED);
+                        } else {
+                            pool.of(addressCache, ParquetDecodeHint.MONOTONIC);
+                            pool.setParquetDecodeHint(ParquetDecodeHint.MONOTONIC, tightCap);
+                        }
+                        pool.navigateTo(0, recordA);
+                        pool.navigateTo(1);
+                        Assert.assertEquals(2, pool.getCachedFrameCount());
+                        Assert.assertEquals(narrowNativeBytes + wideNativeBytes, pool.getCachedNativeBytes());
+                        Assert.assertTrue(tracker.getUsed() > wideNativeBytes && tracker.getUsed() <= narrowNativeBytes + wideNativeBytes);
+
+                        pool.unbindAll();
+                        pool.navigateTo(2);
+                        Assert.assertTrue(
+                                "oversized frame 1 sitting behind frame 0 must be evicted before decoding frame 2",
+                                pool.getCachedNativeBytes() <= tightCap
+                        );
+                        Assert.assertTrue(tracker.getUsed() <= tightCap);
+                        // Navigating back to frame 1 (column 0 only, so decompression stays tiny) must decode anew, proving frame 1 was evicted.
+                        final long decodesBefore = pool.getDecodeCount();
+                        pool.navigateTo(1, columns(0));
+                        Assert.assertEquals(decodesBefore + 1, pool.getDecodeCount());
+                    } finally {
+                        tracker.close();
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testCountRowsContractViolationsAndExceptions() throws Exception {
         assertMemoryLeak(() -> {
             final int rows = 10;

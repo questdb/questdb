@@ -434,6 +434,32 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
                 }
                 state.resumeSqlExecutionOwner();
                 doResumeSend(state, context);
+            } catch (TableReferenceOutOfDateException e) {
+                if (context.getLastRequestBytesSent() == 0 && state.isBeforeResponseHeader()) {
+                    state.clearCursorAndFactory();
+                    if (state.isCompiled() && state.getRecompileAttempts() >= maxSqlRecompileAttempts) {
+                        state.setQueryCacheable(false);
+                        sendException(state, 0, e.getFlyweightMessage(), HTTP_BAD_REQUEST);
+                        readyForNextRequest(context);
+                        return;
+                    }
+                    if (state.isCompiled()) {
+                        state.incrementRecompileAttempts();
+                    }
+                    LOG.info().$safe(e.getFlyweightMessage()).$();
+                    final SqlExecutionContextImpl sqlExecutionContext = context.getOrCreateSqlExecutionContext(engine, sharedWorkerCount);
+                    state.setRnd(sqlExecutionContext.getRandom());
+                    state.unmountSqlExecutionOwner();
+                    resumeRecompile(state, context);
+                    return;
+                }
+                state.setQueryCacheable(false);
+                internalError(
+                        HTTP_INTERNAL_ERROR,
+                        e,
+                        state,
+                        context.getMetrics()
+                );
             } catch (CairoException e) {
                 state.setQueryCacheable(state.isQueryCacheable() && e.isCacheable());
                 internalError(
@@ -596,7 +622,9 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
             HttpConnectionContext context
     ) throws PeerDisconnectedException, PeerIsSlowToReadException {
         try {
-            if (!context.isOnQueryHost(engine) && context.deferQuery(engine)) {
+            final QueryEngine queryEngine = context.getRequestQueryEngine(engine);
+            if (queryEngine == QueryEngine.BATCH && !context.isOnQueryHost(engine) && context.deferQuery(engine)) {
+                state.parkSqlExecutionOwner();
                 state.handoff = QueryHandoff.RECOMPILE;
                 throw PeerIsSlowToReadException.INSTANCE;
             }
@@ -605,7 +633,7 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
             sqlExecutionContext.setQueryFutureUpdateListener(configuration.getQueryFutureUpdateListener());
             sqlExecutionContext.with(context.getSecurityContext(), null, state.getRnd(), context.getFd(), circuitBreaker.of(context.getFd()));
             sqlExecutionContext.setSessionResourceGroup(state.getResourceGroup());
-            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            sqlExecutionContext.setQueryEngine(queryEngine);
             state.resumeExecutionTimer();
             state.mountSqlExecutionOwner();
             compileAndExecuteQuery(state);
@@ -649,7 +677,7 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
     ) throws PeerDisconnectedException, PeerIsSlowToReadException, SqlException {
         SqlExecutionContextImpl sqlExecutionContext = state.getHttpConnectionContext().getOrCreateSqlExecutionContext(engine, sharedWorkerCount);
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            for (int retries = 0; ; retries++) {
+            for (; ; ) {
                 final long compilationStart = nanosecondClock.getTicks();
                 final CompiledQuery cc;
                 // The variables reach this statement's compile and nothing else: an operation
@@ -660,6 +688,7 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
                 } finally {
                     sqlExecutionContext.setQueryVariables(null, null);
                 }
+                state.markCompiled();
                 state.ofCompiled(cc);
                 state.setQueryType(cc.getType());
                 if (!state.isSqlExecutionOwnerStarted()) {
@@ -706,9 +735,10 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
                     );
                     break;
                 } catch (TableReferenceOutOfDateException e) {
-                    if (retries == maxSqlRecompileAttempts) {
+                    if (state.getRecompileAttempts() >= maxSqlRecompileAttempts) {
                         throw SqlException.$(0, e.getFlyweightMessage());
                     }
+                    state.incrementRecompileAttempts();
                     LOG.info().$safe(e.getFlyweightMessage()).$();
                     // will recompile
                 }
@@ -966,6 +996,13 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
             }
             doResumeSend(state, context);
             metrics.jsonQueryMetrics().markComplete();
+        } catch (TableReferenceOutOfDateException ex) {
+            if (context.getLastRequestBytesSent() == 0 && state.isBeforeResponseHeader()) {
+                state.clearCursorAndFactory();
+                throw ex;
+            }
+            state.setQueryCacheable(false);
+            throw ex;
         } catch (CairoException ex) {
             state.setQueryCacheable(queryCacheable && ex.isCacheable());
             throw ex;

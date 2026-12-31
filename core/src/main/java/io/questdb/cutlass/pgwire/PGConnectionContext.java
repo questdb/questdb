@@ -204,6 +204,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
     private SimpleAssociativeCache<TypesAndInsert> taiCache;
     private final PGResumeCallback msgFlushRef = this::msgFlush0;
     private final PGResumeCallback settleOpenRef = this::settleExecutedOpen;
+    private final PGResumeCallback settleSimpleOpenRef = this::settleSimpleOpen;
     private boolean tlsSessionStarting = false;
     private long totalReceived = 0;
     private int transactionState = IMPLICIT_TRANSACTION;
@@ -1140,7 +1141,15 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
                     preparedStatementDeallocator,
                     isDeferRecompile
             ));
-            if (!pipelineCurrentEntry.settleOpen(sqlExecutionContext, false)) {
+            if (!pipelineCurrentEntry.settleOpen(
+                    sqlExecutionContext,
+                    taiPool,
+                    bindVariableValuesCharacterStore,
+                    utf8String,
+                    binarySequenceParamsPool,
+                    false,
+                    isDeferRecompile
+            )) {
                 // the connection reads no further message until the open completes
                 resumeCallback = settleOpenRef;
                 throw QueryPendingException.INSTANCE;
@@ -1156,13 +1165,42 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
     private void settleExecutedOpen() {
         pipelineCurrentEntry.resumeSqlExecutionOwner();
         try {
-            if (!pipelineCurrentEntry.settleOpen(sqlExecutionContext, false)) {
+            if (!pipelineCurrentEntry.settleOpen(
+                    sqlExecutionContext,
+                    taiPool,
+                    bindVariableValuesCharacterStore,
+                    utf8String,
+                    binarySequenceParamsPool,
+                    false,
+                    false
+            )) {
                 throw QueryPendingException.INSTANCE;
             }
             resumeCallback = null;
         } finally {
             pipelineCurrentEntry.unmountSqlExecutionOwnerAfterExecute();
         }
+    }
+
+    private void settleSimpleOpen() throws PeerIsSlowToReadException, PeerDisconnectedException {
+        pipelineCurrentEntry.resumeSqlExecutionOwner();
+        try {
+            if (!pipelineCurrentEntry.settleOpen(
+                    sqlExecutionContext,
+                    taiPool,
+                    bindVariableValuesCharacterStore,
+                    utf8String,
+                    binarySequenceParamsPool,
+                    false,
+                    false
+            )) {
+                throw QueryPendingException.INSTANCE;
+            }
+            resumeCallback = null;
+        } finally {
+            pipelineCurrentEntry.unmountSqlExecutionOwnerAfterExecute();
+        }
+        msgSync();
     }
 
     private void retirePortal(PGPipelineEntry portal) {
@@ -1392,13 +1430,38 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
             circuitBreaker.resetTimer();
         }
         CharSequence activeSqlText = sqlTextCharacterStore.toImmutable();
-        try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            compiler.compileBatch(activeSqlText, sqlExecutionContext, batchCallback);
-            if (pipelineCurrentEntry == null) {
-                pipelineCurrentEntry = entryPool.next();
-                pipelineCurrentEntry.ofEmpty(activeSqlText);
-                pipelineCurrentEntry.setStateExec(true);
+        boolean shouldSync = true;
+        try {
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                compiler.compileBatch(activeSqlText, sqlExecutionContext, batchCallback);
+                if (pipelineCurrentEntry == null) {
+                    pipelineCurrentEntry = entryPool.next();
+                    pipelineCurrentEntry.ofEmpty(activeSqlText);
+                    pipelineCurrentEntry.setStateExec(true);
+                }
             }
+            if (pipelineCurrentEntry.isOpenPending()) {
+                pipelineCurrentEntry.resumeSqlExecutionOwner();
+                try {
+                    if (!pipelineCurrentEntry.settleOpen(
+                            sqlExecutionContext,
+                            taiPool,
+                            bindVariableValuesCharacterStore,
+                            utf8String,
+                            binarySequenceParamsPool,
+                            false,
+                            false
+                    )) {
+                        shouldSync = false;
+                        resumeCallback = settleSimpleOpenRef;
+                        throw QueryPendingException.INSTANCE;
+                    }
+                } finally {
+                    pipelineCurrentEntry.unmountSqlExecutionOwnerAfterExecute();
+                }
+            }
+        } catch (QueryPendingException ex) {
+            throw ex;
         } catch (PGMessageProcessingException ex) {
             if (transactionState == IN_TRANSACTION) {
                 transactionState = ERROR_TRANSACTION;
@@ -1412,10 +1475,12 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
             }
             throw msgKaput().put(ex);
         } finally {
-            if (pipelineCurrentEntry != null) {
-                pipelineCurrentEntry.unmountSqlExecutionOwner();
+            if (shouldSync) {
+                if (pipelineCurrentEntry != null) {
+                    pipelineCurrentEntry.unmountSqlExecutionOwner();
+                }
+                msgSync();
             }
-            msgSync();
         }
     }
 
@@ -2148,7 +2213,15 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
                 // open of the previous one completes in place before this one runs
                 pipelineCurrentEntry.mountSqlExecutionOwner();
                 try {
-                    pipelineCurrentEntry.settleOpen(sqlExecutionContext, true);
+                    pipelineCurrentEntry.settleOpen(
+                            sqlExecutionContext,
+                            taiPool,
+                            bindVariableValuesCharacterStore,
+                            utf8String,
+                            binarySequenceParamsPool,
+                            true,
+                            false
+                    );
                 } finally {
                     pipelineCurrentEntry.unmountSqlExecutionOwner();
                 }
