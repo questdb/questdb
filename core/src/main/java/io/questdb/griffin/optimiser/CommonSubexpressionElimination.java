@@ -158,7 +158,13 @@ final class CommonSubexpressionElimination implements OptimiserPass {
 
     @Override
     public LogicalPlan apply(LogicalPlan plan) throws SqlException {
-        return context.isBatch() ? rewritePlan(plan, false) : plan;
+        // Live view compilation enforces a single output/input projection around its WindowPlan,
+        // so hoisting a second ProjectPlan here breaks live view plan-shape validation.
+        final boolean isLiveViewCompile = context.getExecutionContext() != null
+                && context.getExecutionContext().isLiveViewCompile();
+        return context.isBatch() && !isLiveViewCompile
+                ? rewritePlan(plan, false)
+                : plan;
     }
 
     @Override

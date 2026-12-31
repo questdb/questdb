@@ -1460,7 +1460,7 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                 // the plan shows the policy as it states it
                 printSql("EXPLAIN SELECT * FROM mv");
                 if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
-                    TestUtils.assertContains(sink, "filter: NOT ts IN (sym)");
+                    TestUtils.assertContains(sink, "filter: ts NOT IN (sym)");
                 } else {
                     TestUtils.assertContains(sink, "filter: not (ts in [sym])");
                 }
@@ -3429,10 +3429,23 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
             final String cutoffReason = " cannot be materialized view 'pmv' because its EXPIRE ROWS policy is not a cutoff on the designated timestamp";
             final String structuralReason = " cannot be materialized view 'pmv' because its EXPIRE ROWS policy uses KEEP or a window function";
 
+            final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
+
             // The expired -1.0 and -2.0 prices never prevail, so the four trades see 5.0, 5.0, 20.0 and 30.0.
             execute("alter materialized view pmv set expire rows when price < 0");
             drainWalAndMatViewQueues();
-            assertExceptionNoLeakCheck(windowJoin, windowJoin.indexOf("pmv"), "right side of window join" + cutoffReason);
+            if (isBatch) {
+                // Batch collects any right-hand side input, so WINDOW JOIN enforces the value policy directly.
+                assertQuery(windowJoin).noLeakCheck().timestamp("ts").returns("""
+                        sym\tts\twp
+                        A\t2020-01-01T00:00:00.000000Z\t5.0
+                        A\t2024-01-01T00:00:10.000000Z\t15.0
+                        A\t2024-02-10T00:00:10.000000Z\t30.0
+                        B\t2024-02-10T00:00:50.000000Z\t30.0
+                        """);
+            } else {
+                assertExceptionNoLeakCheck(windowJoin, windowJoin.indexOf("pmv"), "right side of window join" + cutoffReason);
+            }
             assertQuery(horizonJoin).noLeakCheck().noRandomAccess().expectSize().returns("""
                     avg
                     15.0
@@ -3479,12 +3492,42 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                     "keep highest on price partition by sym",
                     "when price < max(price) over (partition by sym)"
             };
-            for (String policy : structuralPolicies) {
-                execute("alter materialized view pmv set expire rows " + policy);
+            final String[] batchStructuralWindowRows = {
+                    """
+                            sym\tts\twp
+                            A\t2020-01-01T00:00:00.000000Z\tnull
+                            A\t2024-01-01T00:00:10.000000Z\tnull
+                            A\t2024-02-10T00:00:10.000000Z\t20.0
+                            B\t2024-02-10T00:00:50.000000Z\t-2.0
+                            """,
+                    """
+                            sym\tts\twp
+                            A\t2020-01-01T00:00:00.000000Z\tnull
+                            A\t2024-01-01T00:00:10.000000Z\tnull
+                            A\t2024-02-10T00:00:10.000000Z\t20.0
+                            B\t2024-02-10T00:00:50.000000Z\t30.0
+                            """,
+                    """
+                            sym\tts\twp
+                            A\t2020-01-01T00:00:00.000000Z\tnull
+                            A\t2024-01-01T00:00:10.000000Z\tnull
+                            A\t2024-02-10T00:00:10.000000Z\t20.0
+                            B\t2024-02-10T00:00:50.000000Z\t30.0
+                            """
+            };
+            final String[] batchStructuralHorizonAvg = {"9.0", "25.0", "25.0"};
+            for (int i = 0; i < structuralPolicies.length; i++) {
+                execute("alter materialized view pmv set expire rows " + structuralPolicies[i]);
                 drainWalAndMatViewQueues();
-                assertExceptionNoLeakCheck(windowJoin, windowJoin.indexOf("pmv"), "right side of window join" + cutoffReason);
-                assertExceptionNoLeakCheck(horizonJoin, horizonJoin.indexOf("pmv"), "right-hand side of HORIZON JOIN" + structuralReason);
-                assertExceptionNoLeakCheck(multiHorizonJoin, multiHorizonJoin.indexOf("pmv"), "right-hand side of HORIZON JOIN" + structuralReason);
+                if (isBatch) {
+                    assertQuery(windowJoin).noLeakCheck().timestamp("ts").returns(batchStructuralWindowRows[i]);
+                    assertQuery(horizonJoin).noLeakCheck().noRandomAccess().expectSize().returns("avg\n" + batchStructuralHorizonAvg[i] + "\n");
+                    assertQuery(multiHorizonJoin).noLeakCheck().noRandomAccess().expectSize().returns("ab\tap\n5.5\t" + batchStructuralHorizonAvg[i] + "\n");
+                } else {
+                    assertExceptionNoLeakCheck(windowJoin, windowJoin.indexOf("pmv"), "right side of window join" + cutoffReason);
+                    assertExceptionNoLeakCheck(horizonJoin, horizonJoin.indexOf("pmv"), "right-hand side of HORIZON JOIN" + structuralReason);
+                    assertExceptionNoLeakCheck(multiHorizonJoin, multiHorizonJoin.indexOf("pmv"), "right-hand side of HORIZON JOIN" + structuralReason);
+                }
             }
 
             execute("alter materialized view pmv set expire rows when ts < '2020-01-01'");
@@ -3506,11 +3549,20 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                     5.5\t5.666666666666667
                     """);
 
-            // A filtered sub-query the caller wrote keeps the generic error: the view's own policy is a
-            // timestamp cutoff here, so the caller's filter is what removes the time frames.
+            // A filtered sub-query the caller wrote keeps the generic error on legacy; batch executes it directly.
             final String subQueryJoin = "select t.sym, sum(p.price) wp from trades t window join (select * from pmv where price > 0) p " +
                     "on (t.sym = p.sym) range between 1 minute preceding and 1 minute following";
-            assertExceptionNoLeakCheck(subQueryJoin, subQueryJoin.indexOf("window join"), "right side of window join must be a table, not sub-query");
+            if (isBatch) {
+                assertQuery(subQueryJoin).noLeakCheck().returns("""
+                        sym\twp
+                        A\tnull
+                        A\t10.0
+                        A\t30.0
+                        B\t30.0
+                        """);
+            } else {
+                assertExceptionNoLeakCheck(subQueryJoin, subQueryJoin.indexOf("window join"), "right side of window join must be a table, not sub-query");
+            }
         });
     }
 

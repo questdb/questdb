@@ -11334,23 +11334,30 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                                                     durableRowsBelowFloor + appendedRows + repairKeyedReplay.getMergedRows());
                                         }
                                     }
-                                    if (mayYield && session != null
-                                            && isRepairReplayBudgetSpent(scannedRows)
-                                            && BatchLiveViewWindow.isFoldBoundary(windowCursor)) {
-                                        // Out of budget. This row is folded and, if it qualified,
-                                        // emitted, so the next turn re-opens at its timestamp and
-                                        // skips the rows of that group it has already seen.
-                                        // Nothing is committed or published here, so the durable
-                                        // view stays the pre-repair one until the final turn.
-                                        //
-                                        // A keyed park transfers the partially consumed stored-row merge,
-                                        // key domain, route kind and cold arithmetic to the repair session.
-                                        // The next turn therefore continues the same cursor and runtime
-                                        // state instead of re-planning either route.
-                                        yielded = true;
-                                        resumeFromTs = ts;
-                                        resumeSkipRows = groupFoldedRows;
-                                        break;
+                                    if (mayYield && session != null && BatchLiveViewWindow.isFoldBoundary(windowCursor)) {
+                                        if (isRepairReplayBudgetSpent(scannedRows)) {
+                                            // Out of budget. This row is folded and, if it qualified,
+                                            // emitted, so the next turn re-opens at its timestamp and
+                                            // skips the rows of that group it has already seen.
+                                            // Nothing is committed or published here, so the durable
+                                            // view stays the pre-repair one until the final turn.
+                                            //
+                                            // A keyed park transfers the partially consumed stored-row merge,
+                                            // key domain, route kind and cold arithmetic to the repair session.
+                                            // The next turn therefore continues the same cursor and runtime
+                                            // state instead of re-planning either route.
+                                            yielded = true;
+                                            resumeFromTs = ts;
+                                            resumeSkipRows = groupFoldedRows;
+                                            break;
+                                        }
+                                        // Cap the next batch fold to the remaining turn budget so the
+                                        // replay stops on the exact row budget instead of overshooting
+                                        // into later boundaries within the same batch.
+                                        if (!isRowByRowBatch && windowCursor instanceof BatchLiveViewWindow window
+                                                && replayRowBudget > scannedRows && replayRowBudget < Long.MAX_VALUE) {
+                                            window.limitFoldRows(replayRowBudget - scannedRows);
+                                        }
                                     }
                                 }
                                 // Boundaries the replay's cursor never crossed.

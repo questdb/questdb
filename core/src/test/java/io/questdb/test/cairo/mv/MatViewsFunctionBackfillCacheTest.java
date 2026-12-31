@@ -34,6 +34,7 @@ import io.questdb.cairo.pool.PoolListener;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.engine.functions.catalogue.MatViewsFunctionFactory;
 import io.questdb.std.Chars;
 import io.questdb.std.Numbers;
@@ -203,6 +204,10 @@ public class MatViewsFunctionBackfillCacheTest extends AbstractCairoTest {
 
                 final ReaderBorrowCounter recreateBorrows = new ReaderBorrowCounter();
                 engine.setPoolListener(recreateBorrows);
+                // Stepping row-by-row across a mid-scan base table drop/recreate requires a non-buffered
+                // cursor; batch CursorSource drains up to 2048 rows on the first hasNext().
+                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
                 try (
                         RecordCursorFactory factory = select("SELECT view_name, backfill_max_ts FROM materialized_views()");
                         RecordCursor cursor = factory.getCursor(sqlExecutionContext)
@@ -236,6 +241,7 @@ public class MatViewsFunctionBackfillCacheTest extends AbstractCairoTest {
 
                     Assert.assertFalse(cursor.hasNext());
                 } finally {
+                    sqlExecutionContext.setQueryEngine(previousEngine);
                     engine.setPoolListener(previousListener);
                 }
             } finally {
@@ -523,6 +529,10 @@ public class MatViewsFunctionBackfillCacheTest extends AbstractCairoTest {
                 final ReaderBorrowCounter borrows = new ReaderBorrowCounter();
                 final PoolListener previousListener = engine.getPoolListener();
                 engine.setPoolListener(borrows);
+                // Stepping row-by-row across a mid-scan base txn advance requires a non-buffered
+                // cursor; batch CursorSource drains up to 2048 rows on the first hasNext().
+                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
                 try (RecordCursorFactory factory = select("SELECT view_name, backfill_max_ts FROM materialized_views()")) {
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         final Record record = cursor.getRecord();
@@ -569,6 +579,9 @@ public class MatViewsFunctionBackfillCacheTest extends AbstractCairoTest {
                         Assert.assertEquals(1, borrows.borrowsFor("base_price"));
                     }
 
+                    // Restore engine before testing the normal full scan on the active engine.
+                    sqlExecutionContext.setQueryEngine(previousEngine);
+
                     // Adding an immediate view on the same base table shares the single cached borrow.
                     execute("CREATE MATERIALIZED VIEW view_imm REFRESH IMMEDIATE AS (SELECT sym, last(price) AS price, ts FROM base_price SAMPLE BY 1h) PARTITION BY DAY");
                     execute("ALTER MATERIALIZED VIEW view_imm SET REFRESH LIMIT 1 HOUR");
@@ -582,6 +595,7 @@ public class MatViewsFunctionBackfillCacheTest extends AbstractCairoTest {
                     Assert.assertEquals(expected, rows.get("view_imm").longValue());
                     Assert.assertEquals(1, borrows.borrowsFor("base_price"));
                 } finally {
+                    sqlExecutionContext.setQueryEngine(previousEngine);
                     engine.setPoolListener(previousListener);
                 }
             } finally {
@@ -612,6 +626,10 @@ public class MatViewsFunctionBackfillCacheTest extends AbstractCairoTest {
                 final ReaderBorrowCounter borrows = new ReaderBorrowCounter();
                 final PoolListener previousListener = engine.getPoolListener();
                 engine.setPoolListener(borrows);
+                // Stepping row-by-row across a mid-scan base txn advance requires a non-buffered
+                // cursor; batch CursorSource drains up to 2048 rows on the first hasNext().
+                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
                 try (
                         RecordCursorFactory factory = select("SELECT view_name, backfill_max_ts FROM materialized_views()");
                         RecordCursor cursor = factory.getCursor(sqlExecutionContext)
@@ -638,6 +656,7 @@ public class MatViewsFunctionBackfillCacheTest extends AbstractCairoTest {
 
                     Assert.assertFalse(cursor.hasNext());
                 } finally {
+                    sqlExecutionContext.setQueryEngine(previousEngine);
                     engine.setPoolListener(previousListener);
                 }
             } finally {

@@ -55,6 +55,7 @@ import io.questdb.cairo.wal.CheckWalTransactionsJob;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -453,9 +454,11 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                 TestUtils.assertEquals(expected, removedByBase);
                 replay.assertBaseRows();
 
-                // Without stream group-by, the base's SELECT DISTINCT ts sorts a hash group-by, and the sort's cursor
-                // supports random access: the builder fails though the base holds the replay's rows, and the replay
-                // passes the builder's error on.
+                // Without stream group-by on legacy, the base's SELECT DISTINCT ts sorts a hash group-by, and the
+                // sort's cursor supports random access: the builder fails though the base holds the replay's rows,
+                // and the replay passes the builder's error on.
+                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
                 sqlExecutionContext.setStreamGroupByEnabled(false);
                 try {
                     replay.assertBaseRows();
@@ -464,6 +467,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                     TestUtils.assertEquals("supports random access (remove .noRandomAccess()) expected:<false> but was:<true>", e.getMessage());
                 } finally {
                     sqlExecutionContext.setStreamGroupByEnabled(configuration.isSqlStreamGroupByEnabled());
+                    sqlExecutionContext.setQueryEngine(previousEngine);
                 }
 
                 // A replay that misses the last transaction and takes on one the base did not ends with other rows than

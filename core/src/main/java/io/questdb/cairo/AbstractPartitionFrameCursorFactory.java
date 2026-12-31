@@ -257,6 +257,7 @@ public abstract class AbstractPartitionFrameCursorFactory implements PartitionFr
         private TableReader anchor;
         private CairoEngine detachedFrom;
         private boolean hasTableScan;
+        private boolean isAnchorLeased;
         private TableReaderSnapshot partitions;
         // the snapshot of the latest execution, which the next one opens again unless a batch still reads it
         private TableReaderSnapshot spare;
@@ -265,6 +266,7 @@ public abstract class AbstractPartitionFrameCursorFactory implements PartitionFr
         public void close() {
             final TableReader reader = anchor;
             anchor = null;
+            isAnchorLeased = false;
             if (partitions != null) {
                 final TableReaderSnapshot snapshot = partitions;
                 partitions = null;
@@ -308,7 +310,7 @@ public abstract class AbstractPartitionFrameCursorFactory implements PartitionFr
                 }
                 if (bind(context, anchor, attempt)) {
                     if (partitions == null && hasTableScan) {
-                        final TableReader reader = engine.getReaderAtTxn(anchor, context, true);
+                        final TableReader reader = leaseAnchorOrGetReaderAtTxn(engine, context);
                         try {
                             partitions = openPartitions(reader);
                         } catch (Throwable th) {
@@ -320,10 +322,21 @@ public abstract class AbstractPartitionFrameCursorFactory implements PartitionFr
                         return source.canSharePartitions ? partitions.acquireReader(token, metadataVersion)
                                 : partitions.acquirePrivateReader(source, engine, context, metadataVersion);
                     }
-                    return CairoEngine.checkReaderVersion(token, metadataVersion, engine.getReaderAtTxn(anchor, context, true));
+                    return CairoEngine.checkReaderVersion(token, metadataVersion, leaseAnchorOrGetReaderAtTxn(engine, context));
                 }
                 close();
             }
+        }
+
+        private TableReader leaseAnchorOrGetReaderAtTxn(CairoEngine engine, SqlExecutionContext context) {
+            // When context.getReader() returned a reader that was already detached (such as a mat view
+            // or live view refresh context's fixed base reader), its detachedRefCount is 1 for this
+            // snapshot's anchor. Reuse that sole detached lease once instead of borrowing a copy.
+            if (detachedFrom == null && !isAnchorLeased && engine.tryLeaseDetachedAnchor(anchor)) {
+                isAnchorLeased = true;
+                return anchor;
+            }
+            return engine.getReaderAtTxn(anchor, context, true);
         }
 
         private TableReaderSnapshot openPartitions(TableReader reader) {

@@ -26,6 +26,7 @@
 package io.questdb.test.cairo.lv;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.lv.IncrementalWindowFactory;
 import io.questdb.cairo.lv.LiveViewAnchor;
 import io.questdb.cairo.lv.LiveViewDefinition;
 import io.questdb.cairo.lv.LiveViewInstance;
@@ -33,7 +34,6 @@ import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.LiveViewCompileMode;
 import io.questdb.griffin.SqlException;
-import io.questdb.griffin.engine.window.WindowRecordCursorFactory;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -455,12 +455,12 @@ public class LiveViewAnchorBindingTest extends AbstractLiveViewTest {
         return names;
     }
 
-    private static WindowRecordCursorFactory windowFactory(RecordCursorFactory factory) {
+    private static IncrementalWindowFactory windowFactory(RecordCursorFactory factory) {
         RecordCursorFactory root = factory;
-        while (!(root instanceof WindowRecordCursorFactory)) {
+        while (!(root instanceof IncrementalWindowFactory)) {
             root = root.getBaseFactory();
         }
-        return (WindowRecordCursorFactory) root;
+        return (IncrementalWindowFactory) root;
     }
 
     private void assertTwoDays() throws Exception {

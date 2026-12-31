@@ -155,15 +155,34 @@ public class LiveViewExplainCreateTest extends AbstractLiveViewTest {
         assertMemoryLeak(() -> {
             createBase();
             final String select = "SELECT ts, sym, px * 2 p2, px - " + W + " d FROM base WHERE px > 0 ORDER BY ts";
-            final String selectPlan = TestUtils.printSqlToString(engine, sqlExecutionContext, "EXPLAIN " + select, sink);
-            final StringBuilder expected = new StringBuilder("QUERY PLAN\nCreate live view\n");
-            final String[] selectPlanLines = selectPlan.split("\n");
-            Assert.assertEquals("QUERY PLAN", selectPlanLines[0]);
-            for (int i = 1; i < selectPlanLines.length; i++) {
-                expected.append("    ").append(selectPlanLines[i]).append('\n');
-            }
             TestUtils.printSql(engine, sqlExecutionContext, "EXPLAIN " + PREFIX + select, sink);
-            TestUtils.assertEquals(expected, sink);
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                TestUtils.assertEquals("""
+                        QUERY PLAN
+                        Create live view
+                            Batch Projection
+                              functions: [ts,sym,p2,px-avg]
+                                Batch Live View Window
+                                  functions: [avg(px) over (partition by [sym] rows between 2 preceding and current row)]
+                                    VirtualRecord
+                                      functions: [ts,sym,px*2,px]
+                                        Batch Filter
+                                          filter: 0<px
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: base
+                        """, sink);
+            } else {
+                final String selectPlan = TestUtils.printSqlToString(engine, sqlExecutionContext, "EXPLAIN " + select, sink);
+                final StringBuilder expected = new StringBuilder("QUERY PLAN\nCreate live view\n");
+                final String[] selectPlanLines = selectPlan.split("\n");
+                Assert.assertEquals("QUERY PLAN", selectPlanLines[0]);
+                for (int i = 1; i < selectPlanLines.length; i++) {
+                    expected.append("    ").append(selectPlanLines[i]).append('\n');
+                }
+                TestUtils.printSql(engine, sqlExecutionContext, "EXPLAIN " + PREFIX + select, sink);
+                TestUtils.assertEquals(expected, sink);
+            }
             Assert.assertNull(engine.getTableTokenIfExists("lv"));
         });
     }

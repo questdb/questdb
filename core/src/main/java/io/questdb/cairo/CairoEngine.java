@@ -4887,6 +4887,14 @@ public class CairoEngine implements Closeable, WriterSource {
         return true;
     }
 
+    boolean tryLeaseDetachedAnchor(TableReader reader) {
+        if (readerPool.isDetached(reader) && readerPool.getDetachedRefCount(reader) == 1 && !reader.hasAnyDelta()) {
+            readerPool.incDetachedRefCount(reader);
+            return true;
+        }
+        return false;
+    }
+
     /**
      * The non-timestamp dedup key of a live view's own table, or
      * {@link LiveViewCheckpointOutputUniqueness#NO_KEY_COLUMN} when it carries none or more than

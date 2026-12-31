@@ -29,6 +29,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypes;
 import io.questdb.griffin.OperatorExpression;
 import io.questdb.griffin.OperatorRegistry;
+import io.questdb.griffin.engine.functions.PolicyTextFunctionFactory;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.model.WindowExpression;
 import io.questdb.std.Chars;
@@ -298,6 +299,10 @@ public final class LogicalPlanPrinter {
                 && ColumnType.tagOf(constant.getDataType()) == ColumnType.NULL;
     }
 
+    private static boolean isPolicyText(FunctionExpression function) {
+        return function.getOverload().getImplementation() instanceof PolicyTextFunctionFactory;
+    }
+
     private static boolean isPredicate(FunctionExpression function) {
         final String name = function.getName();
         final int count = function.getArgumentCount();
@@ -313,6 +318,9 @@ public final class LogicalPlanPrinter {
     private static int sqlPrecedence(BoundExpression expression) {
         if (!(expression instanceof FunctionExpression function)) {
             return 0;
+        }
+        if (isPolicyText(function)) {
+            return sqlPrecedence(function.argumentAt(0));
         }
         final OperatorRegistry registry = OperatorExpression.getRegistry();
         final String name = function.getName();
@@ -1116,6 +1124,10 @@ public final class LogicalPlanPrinter {
      * Prints the call as SQL writes it, with the parentheses the SQL parser's operator precedence requires.
      */
     private void sqlFunction(FunctionExpression function) {
+        if (isPolicyText(function)) {
+            expression(function.argumentAt(0));
+            return;
+        }
         final int precedence = sqlPrecedence(function);
         if (precedence == 0) {
             call(function);

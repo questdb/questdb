@@ -530,6 +530,11 @@ public final class LiveViewCompiledPlan {
         }
 
         @Override
+        public String getBaseColumnName(int idx) {
+            return stage.getMetadata().getColumnName(idx);
+        }
+
+        @Override
         public RecordCursorFactory getBaseFactory() {
             return definition;
         }

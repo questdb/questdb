@@ -176,6 +176,7 @@ final class LiveViewBatchInput implements NoRandomAccessRecordCursor {
 
     private boolean hasBatch() {
         while (!done && (batch == null || row == batch.getRowCount())) {
+            breaker.statefulThrowExceptionIfTrippedOrYield();
             batch = frames.nextBatch();
             done = batch == null;
             if (!done) {

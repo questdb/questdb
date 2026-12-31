@@ -1428,6 +1428,8 @@ public class LiveViewAnchorResetScopeTest extends AbstractLiveViewTest {
      */
     @Test
     public void testFrontierSweepReclaimsEveryFirstValueRingArena() throws Exception {
+        // This test inspects the per-function legacy ring and scratch arenas.
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, "legacy");
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_PARTITION_COMPACT_THRESHOLD, 2);
         assertMemoryLeak(() -> {
             // One column per implementation family: DOUBLE and LONG carry their own classes,
@@ -1533,6 +1535,8 @@ public class LiveViewAnchorResetScopeTest extends AbstractLiveViewTest {
      */
     @Test
     public void testFrontierSweepReclaimsEveryLastValueRingArena() throws Exception {
+        // This test inspects the per-function legacy ring and scratch arenas.
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, "legacy");
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_PARTITION_COMPACT_THRESHOLD, 2);
         assertMemoryLeak(() -> {
             // One column per implementation family: DOUBLE and LONG carry their own classes,
@@ -1637,6 +1641,8 @@ public class LiveViewAnchorResetScopeTest extends AbstractLiveViewTest {
      */
     @Test
     public void testFrontierSweepReclaimsEveryNthValueRingArena() throws Exception {
+        // This test inspects the per-function legacy ring and scratch arenas.
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, "legacy");
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_PARTITION_COMPACT_THRESHOLD, 2);
         assertMemoryLeak(() -> {
             // One column per implementation family: DOUBLE and LONG carry their own classes,

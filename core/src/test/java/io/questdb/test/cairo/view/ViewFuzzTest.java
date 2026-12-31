@@ -34,6 +34,7 @@ import io.questdb.cairo.view.ViewCompilerJob;
 import io.questdb.cairo.view.ViewCompilerTask;
 import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.cairo.wal.ApplyWal2TableJob;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -378,9 +379,9 @@ public class ViewFuzzTest extends AbstractFuzzTest {
             }
             final String sql = "SELECT no_such_col FROM (" + q + ")";
             LOG.info().$("failing read [sql=").$(sql).I$();
-            // The binder reads FROM before the select list, so the deepest EXISTS, which has no function, fails first.
+            // The binder reads FROM before the select list, so on legacy the deepest EXISTS, which has no function, fails first.
             final int existsPosition = sql.lastIndexOf("EXISTS (");
-            if (existsPosition > -1) {
+            if (existsPosition > -1 && sqlExecutionContext.getQueryEngine() == QueryEngine.LEGACY) {
                 assertExceptionNoLeakCheck(sql, existsPosition, "unknown function name: EXISTS(CURSOR)");
             } else {
                 assertExceptionNoLeakCheck(sql, 7, "Invalid column: no_such_col");

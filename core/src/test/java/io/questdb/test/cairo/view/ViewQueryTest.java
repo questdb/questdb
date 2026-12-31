@@ -155,15 +155,21 @@ public class ViewQueryTest extends AbstractViewTest {
             assertQuery(callerCte + "SELECT * FROM v_in")
                     .noLeakCheck()
                     .withBatchPlan("""
-                            -------------------------------------------
-                            | Id | Operation      | Table   | Workers |
-                            -------------------------------------------
-                            |* 0 | Table Scan     | trades  |       1 |
-                            |  1 | └─Subquery #1  |         |       1 |
-                            |  2 |   └─Table Scan | allowed |       1 |
-                            -------------------------------------------
+                            ---------------------------------------------
+                            | Id | Operation        | Table   | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection       |         |       1 |
+                            |* 1 | └─Hash Semi Join |         |       1 |
+                            |  2 |   ├─Table Scan   | trades  |       1 |
+                            |  3 |   └─Hash Build   |         |       1 |
+                            |  4 |     └─Table Scan | allowed |       1 |
+                            ---------------------------------------------
                             
-                              0 - filter: symbol IN (subquery #1)
+                              0 - columns: [trades.symbol, trades.price]
+                              1 - condition: trades.symbol = _xQdbA1.symbol
+                            
+                            Note
+                              - operation 3 keeps the keys of its rows
                             """)
                     .assertsPlan("""
                             Async Filter workers: 1
@@ -2642,22 +2648,24 @@ public class ViewQueryTest extends AbstractViewTest {
                                             Frame forward scan on: table2
                             """,
                     """
-                            -----------------------------------------------
-                            | Id | Operation           | Table  | Workers |
-                            -----------------------------------------------
-                            |  0 | Projection          |        |       1 |
-                            |* 1 | └─Hash Join         |        |       1 |
-                            |  2 |   ├─Stream Group By |        |       1 |
-                            |* 3 |   │ └─Table Scan    | table1 |       1 |
-                            |  4 |   └─Hash Build      |        |       1 |
-                            |  5 |     └─Table Scan    | table2 |       1 |
-                            -----------------------------------------------
+                            ---------------------------------------------------
+                            | Id | Operation               | Table  | Workers |
+                            ---------------------------------------------------
+                            |  0 | Projection              |        |       1 |
+                            |* 1 | └─Hash Join             |        |       1 |
+                            |  2 |   ├─Table Scan          | table2 |       1 |
+                            |  3 |   └─Hash Build          |        |       1 |
+                            |  4 |     └─Projection        |        |       1 |
+                            |  5 |       └─Stream Group By |        |       1 |
+                            |* 6 |         └─Table Scan    | table1 |       1 |
+                            ---------------------------------------------------
                             
                               0 - columns: [v1.ts, v1.v_max]
                               1 - condition: v1.v_max = t2.v
-                              2 - keys: [ts, k]
+                              4 - columns: [ts, v_max]
+                              5 - keys: [ts, k]
                                   values: [max(v) AS v_max]
-                              3 - filter: v > 4
+                              6 - filter: v > 4
                             """,
                     VIEW1
             );
@@ -2699,7 +2707,7 @@ public class ViewQueryTest extends AbstractViewTest {
                             -----------------------------------------------------
                             |  0 | Projection                |        |       1 |
                             |* 1 | └─Hash Join               |        |       1 |
-                            |  2 |   ├─Table Scan            | table1 |       1 |
+                            |* 2 |   ├─Table Scan            | table1 |       1 |
                             |  3 |   └─Hash Build            |        |       1 |
                             |  4 |     └─Projection          |        |       1 |
                             |* 5 |       └─Filter            |        |       1 |
@@ -2709,6 +2717,7 @@ public class ViewQueryTest extends AbstractViewTest {
                             
                               0 - columns: [t1.ts, t2.v_max]
                               1 - condition: t1.v = t2.v_max
+                              2 - filter: t1.v > 6
                               4 - columns: [v_max]
                               5 - filter: v_max > 6
                               6 - keys: [ts, k]
@@ -2754,7 +2763,7 @@ public class ViewQueryTest extends AbstractViewTest {
                             -----------------------------------------------------
                             |  0 | Projection                |        |       1 |
                             |* 1 | └─Hash Join               |        |       1 |
-                            |  2 |   ├─Table Scan            | table1 |       1 |
+                            |* 2 |   ├─Table Scan            | table1 |       1 |
                             |  3 |   └─Hash Build            |        |       1 |
                             |  4 |     └─Projection          |        |       1 |
                             |* 5 |       └─Filter            |        |       1 |
@@ -2764,6 +2773,7 @@ public class ViewQueryTest extends AbstractViewTest {
                             
                               0 - columns: [t1.ts, t2.v_max]
                               1 - condition: t1.v = t2.v_max
+                              2 - filter: t1.v > 6
                               4 - columns: [v_max]
                               5 - filter: v_max > 6
                               6 - keys: [ts, k]
@@ -2814,23 +2824,25 @@ public class ViewQueryTest extends AbstractViewTest {
                             ---------------------------------------------------
                             |  0 | Projection              |        |       1 |
                             |* 1 | └─Hash Join             |        |       1 |
-                            |  2 |   ├─Stream Group By     |        |       1 |
-                            |* 3 |   │ └─Table Scan        | table1 |       1 |
-                            |  4 |   └─Hash Build          |        |       1 |
-                            |* 5 |     └─Filter            |        |       1 |
-                            |  6 |       └─Stream Group By |        |       1 |
-                            |* 7 |         └─Table Scan    | table1 |       1 |
+                            |* 2 |   ├─Filter              |        |       1 |
+                            |  3 |   │ └─Stream Group By   |        |       1 |
+                            |* 4 |   │   └─Table Scan      | table1 |       1 |
+                            |  5 |   └─Hash Build          |        |       1 |
+                            |* 6 |     └─Filter            |        |       1 |
+                            |  7 |       └─Stream Group By |        |       1 |
+                            |* 8 |         └─Table Scan    | table1 |       1 |
                             ---------------------------------------------------
                             
                               0 - columns: [v11.ts, v11.k, v11.v_max, v12.ts AS ts1, v12.k AS k1, v12.v_max AS v_max1]
                               1 - condition: v11.v_max = v12.v_max
-                              2 - keys: [ts, k]
+                              2 - filter: v_max < 7
+                              3 - keys: [ts, k]
                                   values: [max(v) AS v_max]
-                              3 - filter: v > 4
-                              5 - filter: v_max < 7
-                              6 - keys: [ts, k]
+                              4 - filter: v > 4
+                              6 - filter: v_max < 7
+                              7 - keys: [ts, k]
                                   values: [max(v) AS v_max]
-                              7 - filter: v > 4
+                              8 - filter: v > 4
                             """,
                     VIEW1
             );
@@ -2878,37 +2890,34 @@ public class ViewQueryTest extends AbstractViewTest {
                                                                     Frame forward scan on: table1
                             """,
                     """
-                            ----------------------------------------------------------
-                            |  Id | Operation                     | Table  | Workers |
-                            ----------------------------------------------------------
-                            |   0 | Projection                    |        |       1 |
-                            |*  1 | └─Hash Join                   |        |       1 |
-                            |   2 |   ├─Table Scan                | table1 |       1 |
-                            |   3 |   └─Hash Build                |        |       1 |
-                            |   4 |     └─Projection              |        |       1 |
-                            |*  5 |       └─Hash Join             |        |       1 |
-                            |   6 |         ├─Stream Group By     |        |       1 |
-                            |*  7 |         │ └─Table Scan        | table1 |       1 |
-                            |   8 |         └─Hash Build          |        |       1 |
-                            |*  9 |           └─Filter            |        |       1 |
-                            |  10 |             └─Stream Group By |        |       1 |
-                            |* 11 |               └─Table Scan    | table1 |       1 |
-                            ----------------------------------------------------------
+                            ------------------------------------------------------------
+                            |  Id | Operation                       | Table  | Workers |
+                            ------------------------------------------------------------
+                            |   0 | Projection                      |        |       1 |
+                            |*  1 | └─Hash Join                     |        |       1 |
+                            |   2 |   ├─Table Scan                  | table1 |       1 |
+                            |   3 |   └─Hash Build                  |        |       1 |
+                            |   4 |     └─Projection                |        |       1 |
+                            |*  5 |       └─Hash Join               |        |       1 |
+                            |   6 |         ├─Projection            |        |       1 |
+                            |   7 |         │ └─Shared Result #1    |        |       1 |
+                            |*  8 |         │   └─Filter            |        |       1 |
+                            |   9 |         │     └─Stream Group By |        |       1 |
+                            |* 10 |         │       └─Table Scan    | table1 |       1 |
+                            |  11 |         └─Hash Build            |        |       1 |
+                            |  12 |           └─Shared Read #1      |        |       1 |
+                            ------------------------------------------------------------
                             
                                0 - columns: [t1.ts, t2.v_max]
                                1 - condition: t1.v = t2.v_max
                                4 - columns: [v11.v_max]
                                5 - condition: v11.v_max = v12.v_max
-                               6 - keys: [ts, k]
+                               6 - columns: [v_max]
+                               7 - rows: stored for 2 readers
+                               8 - filter: v_max > 6
+                               9 - keys: [ts, k]
                                    values: [max(v) AS v_max]
-                               7 - filter: v > 4
-                               9 - filter: v_max > 6
-                              10 - keys: [ts, k]
-                                   values: [max(v) AS v_max]
-                              11 - filter: v > 4
-                            
-                            Note
-                              - output ordered by ts
+                              10 - filter: v > 4
                             """,
                     VIEW1
             );
