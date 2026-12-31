@@ -448,7 +448,9 @@ impl PageIndexSink for AcPageIndexSink {
             self.total_seen = mark;
             if !self.locs.is_empty() {
                 // Scan only the discarded tail so repeated duplicate field-1 overwrites remain
-                // O(N) amortized across the entire footer.
+                // O(N) amortized across the entire footer. Keep the already-materialized zeroed
+                // prefix `0..mark` intact so subsequent pushes at `mark` stay O(1) and never
+                // re-trigger the `0..idx` backfill loop.
                 if let Some(discarded) = self.locs.as_slice().get(mark..) {
                     for loc in discarded {
                         if loc.offset_index_offset > 0 && loc.offset_index_length > 0 {
@@ -460,9 +462,6 @@ impl PageIndexSink for AcPageIndexSink {
                     }
                 }
                 self.locs.truncate(mark);
-                if self.offset_index_count == 0 && self.column_index_count == 0 {
-                    self.locs.clear();
-                }
             }
         }
     }

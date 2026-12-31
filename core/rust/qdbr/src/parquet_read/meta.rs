@@ -5149,13 +5149,63 @@ mod tests {
             assert_matches_eager(&raw_3b, "multi-RG mark>0 RG1 no-PI -> PI");
 
             // 3c: RG 0 has no-PI, RG 1 starts with PI (materializes locs) then overwrites -> no-PI
-            //     (counts drop to 0, clears locs), RG 2 has no-PI -> has_page_index() == false.
+            //     (counts drop to 0 while keeping zeroed prefix intact), RG 2 has no-PI -> has_page_index() == false.
             let mut base_clear = build_synthetic_thrift_footer(2, 3, 20, false, false);
             base_clear.row_groups[1] = rg_with_pi.clone();
             let raw_3c = splice_rg_dup_field1(&base_clear, 1, &[&rg_no_pi]);
-            assert_matches_eager(&raw_3c, "multi-RG mark>0 RG1 PI -> no-PI clears all");
+            assert_matches_eager(&raw_3c, "multi-RG mark>0 RG1 PI -> no-PI drops to None");
             let dec_3c = ParquetDecoder::read_from_footer(allocator.clone(), &raw_3c).unwrap();
             assert!(!dec_3c.has_page_index());
+
+            // 3e: Large no-PI prefix (`mark = 4_096`) followed by 2_000 alternating 1-PI / truncate(mark)
+            //     overwrites must stay strictly O(1) per cycle (never re-triggering 0..mark backfill)
+            //     and produce exact None / Some results for both ending states.
+            {
+                const PREFIX: usize = 4_096;
+                const CYCLES: usize = 2_000;
+                for end_with_pi in [false, true] {
+                    let mut sink = AcPageIndexSink::new(allocator.clone());
+                    sink.hint_total_chunks(PREFIX + 1);
+                    for _ in 0..PREFIX {
+                        sink.push(PageIndexLocation::default());
+                    }
+                    let mark = sink.mark();
+                    assert_eq!(mark, PREFIX);
+                    for cycle in 0..CYCLES {
+                        sink.push(PageIndexLocation {
+                            offset_index_offset: 1_000 + cycle as i64,
+                            offset_index_length: 64,
+                            column_index_offset: 0,
+                            column_index_length: 0,
+                        });
+                        sink.truncate(mark);
+                    }
+                    if end_with_pi {
+                        sink.push(PageIndexLocation {
+                            offset_index_offset: 9_999,
+                            offset_index_length: 48,
+                            column_index_offset: 10_047,
+                            column_index_length: 32,
+                        });
+                        let pi = sink.into_file_page_index(PREFIX + 1, 1).unwrap();
+                        let dir = pi.directory();
+                        assert_eq!(dir.get(0, 0).unwrap(), ChunkIndexLoc::default());
+                        assert_eq!(dir.get(PREFIX - 1, 0).unwrap(), ChunkIndexLoc::default());
+                        assert_eq!(
+                            dir.get(PREFIX, 0).unwrap(),
+                            ChunkIndexLoc {
+                                offset_index_offset: 9_999,
+                                offset_index_length: 48,
+                                column_index_offset: 10_047,
+                                column_index_length: 32,
+                            }
+                        );
+                    } else {
+                        sink.push(PageIndexLocation::default());
+                        assert!(sink.into_file_page_index(PREFIX + 1, 1).is_none());
+                    }
+                }
+            }
 
             // 3d: Many duplicate field-1 overwrites on the last RG of a 64-RG file (O(N) regression).
             let many_rg = build_synthetic_thrift_footer(4, 64, 10, true, false);
