@@ -20693,7 +20693,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                                     // ATTACH PARTITION or seal) while holding un-flushed lead rows already fed
                                     // into windowFactory. Flush that lead first so those commits land once rather
                                     // than being fed a second time by the coupled raw-WAL drain below.
-                                    if (instance.getRefreshedUpToSeqTxn() > lastSeqTxn) {
+                                    if (readOnlyBase && instance.getRefreshedUpToSeqTxn() > lastSeqTxn) {
                                         final boolean isLeadKeptFromReaders = isPublishedLeadKeptFromReaders(instance);
                                         flushPublishedLead(instance);
                                         if (isLeadKeptFromReaders && isLiveViewWalFullyApplied(instance)) {

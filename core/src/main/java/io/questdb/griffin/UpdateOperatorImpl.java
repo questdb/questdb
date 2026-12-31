@@ -155,6 +155,7 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
             final long rndSeed1 = rnd.getSeed1();
             final TimestampDriver timestampDriver = ColumnType.getTimestampDriver(tableWriter.getTimestampType());
             final boolean prevPartitionFormatChangeTolerated = sqlExecutionContext.isPartitionFormatChangeTolerated();
+            final boolean prevMetadataProbe = sqlExecutionContext.isMetadataProbe();
             boolean allowPreScan = true;
             long stopAfterRowId = Long.MIN_VALUE;
             long rowsUpdated;
@@ -195,9 +196,14 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
                                 ? preScanLastRowId
                                 : Long.MIN_VALUE;
                     }
+                    // Pass 1 already opened and closed op.getFactory(), recording any audited view
+                    // reads for this statement. Mark the internal write retry pass as a metadata
+                    // probe so closing its cursor cleanly does not emit a duplicate audit row.
+                    sqlExecutionContext.setMetadataProbe(true);
                     rnd.reset(rndSeed0, rndSeed1);
                 }
             } finally {
+                sqlExecutionContext.setMetadataProbe(prevMetadataProbe);
                 sqlExecutionContext.setPartitionFormatChangeTolerated(prevPartitionFormatChangeTolerated);
             }
             return rowsUpdated;

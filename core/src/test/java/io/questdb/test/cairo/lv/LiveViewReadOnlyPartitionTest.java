@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.lv.LiveViewCheckpointRecoveryPhase;
@@ -902,6 +903,175 @@ public class LiveViewReadOnlyPartitionTest extends AbstractLiveViewTest {
                 }
             }
         });
+    }
+
+    @Test
+    public void testPreRestartWalSegmentNonDataEventExcludesDroppedRowAtZeroTruncateVersion() throws Exception {
+        // Exercises LiveViewRefreshJob.hasPreRestartReadOnlyRisk()'s WAL-segment non-DATA event check
+        // (walId > 0, segmentTxn >= 0, !WalTxnType.isDataType(...)) when truncateVersion == 0 and
+        // maxReadOnlyPartitionCeil == READ_ONLY_PARTITION_CEIL_NONE after a cold restart (e.g.,
+        // sealing a partition, discarding a write to it, then clearing read_only via a downstream
+        // event without dropping/truncating partitions).
+        final byte sealType = 64;
+        final byte unsealType = 65;
+        final WalTxnTypeHandler sealUnsealHandler = (walTxnType, writer, cursor, seqTxn) -> {
+            if (walTxnType == sealType) {
+                writer.getTxWriter().setPartitionReadOnly(0, true);
+                writer.getTxWriter().bumpPartitionTableVersion();
+                writer.commitSeqTxn(seqTxn);
+                return 1;
+            }
+            if (walTxnType == unsealType) {
+                writer.getTxWriter().setPartitionReadOnly(0, false);
+                writer.getTxWriter().bumpPartitionTableVersion();
+                writer.commitSeqTxn(seqTxn);
+                return 1;
+            }
+            return 0;
+        };
+
+        for (boolean flushPastSeal : new boolean[]{true, false}) {
+            assertMemoryLeak(() -> {
+                final long day1 = MicrosTimestampDriver.floor("2024-01-01");
+                currentMicros = day1;
+
+                final File rootDir = temp.newFolder();
+                final CairoConfiguration cfg = new DefaultTestCairoConfiguration(rootDir.getAbsolutePath()) {
+                    @Override
+                    public MicrosecondClock getMicrosecondClock() {
+                        return () -> currentMicros;
+                    }
+                };
+
+                try (CairoEngine warmEngine = new CairoEngine(cfg) {
+                    @Override
+                    public WalTxnTypeHandler getWalTxnTypeHandler() {
+                        return sealUnsealHandler;
+                    }
+                }) {
+                    warmEngine.load();
+                    warmEngine.buildViewGraphs();
+                    try (SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(warmEngine);
+                         LiveViewRefreshJob refreshJob = new LiveViewRefreshJob(0, warmEngine, 1)) {
+                        warmEngine.execute("CREATE TABLE base_zero_tv (ts TIMESTAMP, k SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL", ctx);
+                        warmEngine.execute("CREATE LIVE VIEW lv_zero_tv FLUSH EVERY 60s START FROM BEGINNING AS "
+                                + "SELECT ts, k, v, sum(v) OVER (PARTITION BY k ORDER BY ts RANGE BETWEEN 7 DAYS PRECEDING AND CURRENT ROW) AS total FROM base_zero_tv", ctx);
+                        warmEngine.execute("CREATE TABLE base_set_param (ts TIMESTAMP, k SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL", ctx);
+                        warmEngine.execute("CREATE LIVE VIEW lv_set_param FLUSH EVERY 60s START FROM BEGINNING AS "
+                                + "SELECT ts, k, v, sum(v) OVER (PARTITION BY k ORDER BY ts RANGE BETWEEN 7 DAYS PRECEDING AND CURRENT ROW) AS total FROM base_set_param", ctx);
+
+                        warmEngine.execute("INSERT INTO base_zero_tv VALUES ('2024-01-01T01:00:00', 'a', 10)", ctx);
+                        warmEngine.execute("INSERT INTO base_set_param VALUES ('2024-01-01T01:00:00', 'a', 10)", ctx);
+                        drainWalQueue(warmEngine);
+                        while (refreshJob.run(Job.RUNNING_STATUS)) {
+                        }
+                        drainWalQueue(warmEngine);
+
+                        final TableToken baseToken = warmEngine.verifyTableName("base_zero_tv");
+                        try (WalWriter walWriter = warmEngine.getWalWriter(baseToken)) {
+                            walWriter.appendCustomEvent(sealType, mem -> mem.putLong(day1));
+                        }
+                        drainWalQueue(warmEngine);
+                        if (flushPastSeal) {
+                            currentMicros += 61 * Micros.SECOND_MICROS;
+                            while (refreshJob.run(Job.RUNNING_STATUS)) {
+                            }
+                            drainWalQueue(warmEngine);
+                        }
+
+                        // Discarded write targeting sealed day 1, followed by unseal (truncateVersion stays 0)
+                        // and a valid day-2 write.
+                        warmEngine.execute("INSERT INTO base_zero_tv VALUES ('2024-01-01T02:00:00', 'a', 999)", ctx);
+                        try (WalWriter walWriter = warmEngine.getWalWriter(baseToken)) {
+                            walWriter.appendCustomEvent(unsealType, mem -> mem.putLong(day1));
+                        }
+                        warmEngine.execute("INSERT INTO base_zero_tv VALUES ('2024-01-02T01:00:00', 'a', 20)", ctx);
+
+                        // Also queue a WAL-segment WalTxnType.SQL event (SET PARAM) at truncateVersion == 0.
+                        warmEngine.execute("INSERT INTO base_set_param VALUES ('2024-01-01T02:00:00', 'a', 20)", ctx);
+                        warmEngine.execute("ALTER TABLE base_set_param SET PARAM maxUncommittedRows = 100", ctx);
+                        drainWalQueue(warmEngine);
+
+                        try (TableReader reader = warmEngine.getReader(baseToken)) {
+                            Assert.assertEquals(0L, reader.getTxFile().getTruncateVersion());
+                            Assert.assertEquals(SeqTxnTracker.READ_ONLY_PARTITION_CEIL_NONE,
+                                    reader.getTxFile().getMaxReadOnlyPartitionCeil());
+                        }
+                    }
+                }
+
+                // Cold restart: both tables have truncateVersion == 0 and ceil == NONE, so
+                // hasPreRestartReadOnlyRisk() must detect the WAL-segment non-DATA events.
+                try (CairoEngine coldEngine = new CairoEngine(cfg) {
+                    @Override
+                    public WalTxnTypeHandler getWalTxnTypeHandler() {
+                        return sealUnsealHandler;
+                    }
+                }) {
+                    coldEngine.load();
+                    coldEngine.buildViewGraphs();
+                    drainWalQueue(coldEngine);
+                    try (SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(coldEngine);
+                         LiveViewRefreshJob refreshJob = new LiveViewRefreshJob(0, coldEngine, 1)) {
+                        final LiveViewInstance zeroTvInstance = coldEngine.getLiveViewRegistry().getViewInstance("lv_zero_tv");
+                        final LiveViewInstance setParamInstance = coldEngine.getLiveViewRegistry().getViewInstance("lv_set_param");
+                        Assert.assertNotNull(zeroTvInstance);
+                        Assert.assertNotNull(setParamInstance);
+                        zeroTvInstance.setLastFlushTimeUs(currentMicros);
+                        setParamInstance.setLastFlushTimeUs(currentMicros);
+
+                        // Within FLUSH EVERY window: both views must detect pre-restart risk and hold off lead drain.
+                        currentMicros += Micros.SECOND_MICROS;
+                        while (refreshJob.run(Job.RUNNING_STATUS)) {
+                        }
+                        Assert.assertTrue("expected cached pre-restart risk (flushPastSeal=" + flushPastSeal + ")",
+                                zeroTvInstance.isCachedPreRestartReadOnlyRisk());
+                        Assert.assertEquals(0L, zeroTvInstance.getLeadRowCount());
+                        Assert.assertTrue("expected cached pre-restart risk for SET PARAM",
+                                setParamInstance.isCachedPreRestartReadOnlyRisk());
+                        Assert.assertEquals(0L, setParamInstance.getLeadRowCount());
+
+                        // Past FLUSH EVERY: coupled refresh catches up from applied base and excludes dropped v=999.
+                        currentMicros += 61 * Micros.SECOND_MICROS;
+                        while (refreshJob.run(Job.RUNNING_STATUS)) {
+                        }
+                        drainWalQueue(coldEngine);
+
+                        assertQuery("SELECT ts, k, v, total FROM lv_zero_tv")
+                                .withEngine(coldEngine)
+                                .withContext(ctx)
+                                .timestamp("ts")
+                                .noLeakCheck()
+                                .expectSize()
+                                .returns("""
+                                        ts\tk\tv\ttotal
+                                        2024-01-01T01:00:00.000000Z\ta\t10\t10.0
+                                        2024-01-02T01:00:00.000000Z\ta\t20\t30.0
+                                        """);
+
+                        // Subsequent write after catch-up resumes in-memory lead mode.
+                        coldEngine.execute("INSERT INTO base_zero_tv VALUES ('2024-01-02T02:00:00', 'a', 5)", ctx);
+                        drainWalQueue(coldEngine);
+                        currentMicros += Micros.SECOND_MICROS;
+                        while (refreshJob.run(Job.RUNNING_STATUS)) {
+                        }
+                        Assert.assertEquals(1L, zeroTvInstance.getLeadRowCount());
+                        assertQuery("SELECT ts, k, v, total FROM lv_zero_tv")
+                                .withEngine(coldEngine)
+                                .withContext(ctx)
+                                .timestamp("ts")
+                                .noLeakCheck()
+                                .expectSize()
+                                .returns("""
+                                        ts\tk\tv\ttotal
+                                        2024-01-01T01:00:00.000000Z\ta\t10\t10.0
+                                        2024-01-02T01:00:00.000000Z\ta\t20\t30.0
+                                        2024-01-02T02:00:00.000000Z\ta\t5\t35.0
+                                        """);
+                    }
+                }
+            });
+        }
     }
 
     @Test
