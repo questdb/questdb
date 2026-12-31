@@ -326,7 +326,24 @@ final class PhysicalChoiceVerifier {
             return valueCount == 0 && ParquetPushdownPlanning.isNullOpPushable(columnType, operation);
         }
         if (valueCount == ParquetPushdown.RANGE) {
-            return operation == PushdownFilterCondition.OP_BETWEEN && (ColumnType.isTimestamp(columnType) || columnType == ColumnType.DATE);
+            if (ColumnType.isTimestamp(columnType) || columnType == ColumnType.DATE) {
+                return operation == PushdownFilterCondition.OP_BETWEEN
+                        || operation == PushdownFilterCondition.OP_GE
+                        || operation == PushdownFilterCondition.OP_LE;
+            }
+            return OptimiserPlanChecks.isExactIntegralType(columnType) && (
+                    operation == PushdownFilterCondition.OP_BETWEEN
+                            || operation == PushdownFilterCondition.OP_GE
+                            || operation == PushdownFilterCondition.OP_LE
+                            || operation == PushdownFilterCondition.OP_LT
+            );
+        }
+        if (valueCount == ParquetPushdown.UTF8_VALUE) {
+            return ColumnType.isSymbolOrStringOrVarchar(columnType) && (
+                    operation == PushdownFilterCondition.OP_EQ
+                            || operation == PushdownFilterCondition.OP_GE
+                            || operation == PushdownFilterCondition.OP_LT
+            );
         }
         return columnType != ColumnType.LONG256 && switch (operation) {
             case PushdownFilterCondition.OP_EQ -> valueCount > 0;
@@ -362,22 +379,28 @@ final class PhysicalChoiceVerifier {
                                              @Nullable IntList sourceIndexes) {
         final int conditionCount = pushdown.getConditionCount();
         if (!pushdown.isPushed() || predicate == null) {
-            return !pushdown.isPushed() && conditionCount == 0 && pushdown.valueMark() == 0 && pushdown.getRangeCount() == 0;
+            return !pushdown.isPushed() && conditionCount == 0 && pushdown.valueMark() == 0
+                    && pushdown.getRangeCount() == 0 && pushdown.getUtf8ValueCount() == 0;
         }
         int valueCount = 0;
         int rangeCount = 0;
+        int utf8Count = 0;
         for (int i = 0; i < conditionCount; i++) {
             final int index = input.getColumnIndexById(pushdown.getColumnId(i));
             if (index < 0 || sourceIndexes != null && sourceIndexes.getQuick(index) < 0 || !isPushable(pushdown, i, input.getColumnType(index))) {
                 return false;
             }
-            if (pushdown.getValueCount(i) == ParquetPushdown.RANGE) {
+            final int count = pushdown.getValueCount(i);
+            if (count == ParquetPushdown.RANGE) {
                 rangeCount++;
+            } else if (count == ParquetPushdown.UTF8_VALUE) {
+                utf8Count++;
             } else {
-                valueCount += pushdown.getValueCount(i);
+                valueCount += count;
             }
         }
         return valueCount == pushdown.valueMark() && rangeCount == pushdown.getRangeCount()
+                && utf8Count == pushdown.getUtf8ValueCount()
                 && matchPushdownConjuncts(predicate, pushdown, 0) == conditionCount;
     }
 
@@ -483,7 +506,20 @@ final class PhysicalChoiceVerifier {
             }
             return next;
         }
-        return isPushdownConjunct(predicate, pushdown, condition) ? condition + 1 : condition;
+        if (!isPushdownConjunct(predicate, pushdown, condition)) {
+            return condition;
+        }
+        int next = condition + 1;
+        // Anchored prefix filters emit a lower (OP_GE) and an upper (OP_LT) UTF-8 bound from a single conjunct.
+        if (next < pushdown.getConditionCount()
+                && pushdown.getValueCount(condition) == ParquetPushdown.UTF8_VALUE
+                && pushdown.getOperation(condition) == PushdownFilterCondition.OP_GE
+                && pushdown.getValueCount(next) == ParquetPushdown.UTF8_VALUE
+                && pushdown.getOperation(next) == PushdownFilterCondition.OP_LT
+                && pushdown.getColumnId(next) == pushdown.getColumnId(condition)) {
+            next++;
+        }
+        return next;
     }
 
     /**

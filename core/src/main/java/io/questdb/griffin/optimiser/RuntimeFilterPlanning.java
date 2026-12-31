@@ -1490,6 +1490,7 @@ final class RuntimeFilterPlanning implements Mutable {
                 && agg.getBucketKeyIndex() < 0
                 && agg.getReaderCount() == 0
                 && agg.getSharedConsumerCount() == 0
+                && LogicalPlans.postingDistinctScan(agg) == null
                 && !hasBarrierExpression(agg)
                 && !hasFallibleAggregates(agg.getAggregates())
                 && agg.getGroupingExpressions().getQuick(idx) instanceof ColumnExpression col) {

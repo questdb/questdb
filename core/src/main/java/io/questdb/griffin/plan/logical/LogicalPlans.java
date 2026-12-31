@@ -1842,12 +1842,16 @@ public final class LogicalPlans {
     }
 
     /**
-     * The direct or filtered scan whose native timestamp is the LATEST BY timestamp. Both IDs may be absent
-     * for a deprecated LATEST BY in physical row order.
+     * The direct or filtered scan whose native timestamp is the LATEST BY timestamp, unless the scan or the filter
+     * over it is a shared producer. Both IDs may be absent for a deprecated LATEST BY in physical row order.
      */
     public static ScanPlan latestByScan(LatestByPlan latest) {
-        final ScanPlan scan = scanThroughFilter(latest.getChild());
-        return scan != null && scan.getNativeTimestampColumnId() == latest.getTimestampColumnId() ? scan : null;
+        final LogicalPlan child = latest.getChild();
+        if (child.isSharedProducer()) {
+            return null;
+        }
+        final ScanPlan scan = scanThroughFilter(child);
+        return scan != null && !scan.isSharedProducer() && scan.getNativeTimestampColumnId() == latest.getTimestampColumnId() ? scan : null;
     }
 
     /**

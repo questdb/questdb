@@ -31,6 +31,7 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.SqlHints;
+import io.questdb.griffin.batch.agg.BatchAggregateCompiler;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
@@ -425,8 +426,15 @@ final class PartialAggregation implements OptimiserPass {
                 aggregates.add(mergedCount);
                 takenNames.of(output);
                 output.addFunctionColumn(context.newColumnId(), takenNames.take(mergedCount.getName(), characterStore), mergedCount, false);
+                final BoundExpression sum = value;
                 value = context.bindCall("/", original.getPosition(), value,
                         castTo(context.columnAt(output, output.getColumnCount() - 1, original.getPosition()), ColumnType.DOUBLE, output), output);
+                final int argType = original.withoutAggregateFilters().argumentAt(0).getDataType();
+                if (argType == ColumnType.DOUBLE || argType == ColumnType.FLOAT) {
+                    // `/` nullifies non-finite quotients and count(DOUBLE) skips +/-Infinity;
+                    // 2-arg coalesce preserves +/-Infinity from the merged sum while keeping NaN as NULL.
+                    value = context.bindCall("coalesce", original.getPosition(), value, context.getRewriter().copy(sum), output);
+                }
             } else if (isCount) {
                 value = context.bindCall("coalesce", original.getPosition(), value,
                         context.bindEmptyGroupValue(FunctionFactory.EmptyGroupValue.ZERO, merge.getDataType(), original.getPosition(), output), output);
@@ -553,7 +561,8 @@ final class PartialAggregation implements OptimiserPass {
             return PlanHints.VOLATILE_INPUT;
         }
         final boolean isRepeatable = merge == FunctionFactory.PartialMerge.MIN || merge == FunctionFactory.PartialMerge.MAX;
-        if (lowered == null || Fallibility.mayFailOnColumnValue(lowered)) {
+        if (lowered == null || Fallibility.mayFailOnColumnValue(lowered)
+                || context.isBatch() && BatchAggregateCompiler.canFinishFail(lowered, placed.getInput())) {
             if (isRepeatable) {
                 addColumnReads(call, 0);
                 merges.add(null);

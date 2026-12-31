@@ -31,6 +31,7 @@ import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
+import io.questdb.std.str.Utf8String;
 
 /**
  * The Parquet row-group pushdown conditions operator planning derives from the predicate a scan or a function source
@@ -40,15 +41,21 @@ import io.questdb.std.ObjList;
  */
 public final class ParquetPushdown implements Mutable {
     /**
-     * The value count of a condition that searches the timestamp range {@link #getRangeLo}, {@link #getRangeHi}
-     * instead of values.
+     * The value count of a condition that searches the range {@link #getRangeLo}, {@link #getRangeHi}
+     * instead of bound expressions.
      */
     public static final int RANGE = -1;
+    /**
+     * The value count of a condition that compares a UTF-8 column with a synthesized {@link Utf8String}
+     * bound from {@link #getUtf8Value}, such as the lower/upper bounds of an anchored prefix filter.
+     */
+    public static final int UTF8_VALUE = -2;
     private final IntList columnIds = new IntList();
     private final BoolList nullMatching = new BoolList();
     private final IntList operations = new IntList();
     private final LongList ranges = new LongList();
     private final ObjList<TemporalReading> readings = new ObjList<>();
+    private final ObjList<Utf8String> utf8Values = new ObjList<>();
     private final IntList valueCounts = new IntList();
     private final ObjList<BoundExpression> values = new ObjList<>();
     private boolean isPushed;
@@ -66,7 +73,7 @@ public final class ParquetPushdown implements Mutable {
     }
 
     /**
-     * Records a condition that searches the column {@code columnId} for the timestamp range from {@code lo} to
+     * Records a condition that searches the column {@code columnId} for the range from {@code lo} to
      * {@code hi}, both inclusive, at the precision of the column.
      */
     public void addRangeCondition(int columnId, int operation, TemporalReading reading, long lo, long hi) {
@@ -76,6 +83,18 @@ public final class ParquetPushdown implements Mutable {
         nullMatching.add(false);
         valueCounts.add(RANGE);
         ranges.add(lo, hi);
+    }
+
+    /**
+     * Records a condition that compares the UTF-8 column {@code columnId} against {@code value}.
+     */
+    public void addUtf8Condition(int columnId, int operation, Utf8String value) {
+        columnIds.add(columnId);
+        operations.add(operation);
+        readings.add(TemporalReading.EXACT);
+        nullMatching.add(false);
+        valueCounts.add(UTF8_VALUE);
+        utf8Values.add(value);
     }
 
     public void addValue(BoundExpression value) {
@@ -89,6 +108,7 @@ public final class ParquetPushdown implements Mutable {
         operations.clear();
         ranges.clear();
         readings.clear();
+        utf8Values.clear();
         valueCounts.clear();
         values.clear();
         isPushed = false;
@@ -129,6 +149,17 @@ public final class ParquetPushdown implements Mutable {
 
     public TemporalReading getReading(int condition) {
         return readings.getQuick(condition);
+    }
+
+    public Utf8String getUtf8Value(int index) {
+        return utf8Values.getQuick(index);
+    }
+
+    /**
+     * The number of conditions that compare against a synthesized UTF-8 value, see {@link #UTF8_VALUE}.
+     */
+    public int getUtf8ValueCount() {
+        return utf8Values.size();
     }
 
     public BoundExpression getValue(int index) {
@@ -187,5 +218,13 @@ public final class ParquetPushdown implements Mutable {
         }
         visitor.facts("pushdownValueCounts", valueCounts);
         visitor.facts("pushdownRanges", ranges);
+        visitor.fact("pushdownUtf8ValueCount", utf8Values.size());
+        for (int i = 0, n = utf8Values.size(); i < n; i++) {
+            final Utf8String value = utf8Values.getQuick(i);
+            visitor.fact("pushdownUtf8ValueLen", value.size());
+            for (int k = 0, m = value.size(); k < m; k++) {
+                visitor.fact("pushdownUtf8ValueByte", value.byteAt(k));
+            }
+        }
     }
 }

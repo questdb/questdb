@@ -26,6 +26,7 @@ package io.questdb.griffin.optimiser;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.SqlExecutionRequirements;
+import io.questdb.griffin.batch.agg.BatchAggregateCompiler;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
@@ -221,7 +222,8 @@ final class OptimiserPlanChecks {
                 }
                 final ObjList<FunctionExpression> aggs = agg.getAggregates();
                 for (int i = 0, n = aggs.size(); i < n; i++) {
-                    if (isUnsafeExpr(aggs.getQuick(i))) {
+                    final FunctionExpression call = aggs.getQuick(i);
+                    if (isUnsafeExpr(call) || BatchAggregateCompiler.canFinishFail(call, agg.getChild())) {
                         yield TreeWalk.STOP;
                     }
                 }

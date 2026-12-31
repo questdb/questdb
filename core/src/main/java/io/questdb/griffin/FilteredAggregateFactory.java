@@ -142,6 +142,11 @@ public final class FilteredAggregateFactory implements FunctionFactory {
     }
 
     @Override
+    public boolean isFallible(@Transient ObjList<BoundExpression> args) {
+        return base.getFactory().isFallible(stripLast(args, args.size() - 1));
+    }
+
+    @Override
     public boolean isGroupBy() {
         return true;
     }

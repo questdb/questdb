@@ -32,7 +32,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.BindCallContext;
-import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.FallibleFunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.IntFunction;
@@ -44,7 +44,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
 
-public class DoubleArrayInsertionPointFunctionFactory implements FunctionFactory {
+public class DoubleArrayInsertionPointFunctionFactory implements FallibleFunctionFactory {
     private static final String FUNCTION_NAME = "insertion_point";
 
     @Override

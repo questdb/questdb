@@ -125,6 +125,7 @@ final class AccessPathPlanning implements Mutable {
             return expression;
         }
     };
+    private final IntList coveringColumnIndexes = new IntList();
     private final IntervalAnalysis intervals;
     private final SymbolKeyExtractor keys;
     private final IntHashSet nonFusedReadIds = new IntHashSet();
@@ -223,6 +224,7 @@ final class AccessPathPlanning implements Mutable {
         nonFusedReadIds.clear();
         nonFusedVisited.clear();
         prunedTimestampIds.clear();
+        coveringColumnIndexes.clear();
     }
 
     private static int keyPosition(BoundExpression expression, IntList keyIds) {
@@ -474,7 +476,7 @@ final class AccessPathPlanning implements Mutable {
         return context.isBatch() ? scan.getScanDirection() : SortDirection.ASCENDING;
     }
 
-    private void planIndexed(ScanPlan scan, BoundExpression residual, boolean hasModel, boolean isTimestampRequired) {
+    private void planIndexed(ScanPlan scan, BoundExpression residual, @Nullable BoundExpression frameResidual, boolean hasModel, boolean isTimestampRequired) {
         final OutputSchema output = scan.getOutput();
         final int keyId = keys.getColumnId();
         final int tableKeyIndex = tableColumnIndex(output, keyId);
@@ -532,7 +534,7 @@ final class AccessPathPlanning implements Mutable {
         scan.setAccessPath(ScanPlan.AccessPath.SYMBOL_INDEX, filter);
         final boolean isCovering = context.getExecutionContext().isCoveringIndexEnabled() && !scan.isUpdate()
                 && (keyCount == 1 || indexOrder != IndexOrder.KEY) && !scan.hasHint(ScanPlan.HINT_NO_COVERING)
-                && table.isCovering(tableKeyIndex, tableColumnIndexes)
+                && isCoveringForScan(scan, tableKeyIndex, isTimestampRequired, frameResidual)
                 && isCoveringRandomAccessSatisfied(scan, false);
         scan.setIndex(keyId, isCovering ? ScanPlan.IndexRead.COVERING : ScanPlan.IndexRead.INDEX);
         scan.setCoveringReadReversible(context.isBatch());
@@ -643,7 +645,7 @@ final class AccessPathPlanning implements Mutable {
      * consumers request, which the merge of the keys does not deliver, see {@link #mergedReadDirection}: the order has
      * no LIMIT, or a parallel top-K would implement its LIMIT over every page frame of the table.
      */
-    private boolean planPattern(ScanPlan scan, BoundExpression residual) throws SqlException {
+    private boolean planPattern(ScanPlan scan, BoundExpression residual, boolean isTimestampRequired) throws SqlException {
         final SortDirection readDirection = mergedReadDirection(scan);
         if (scan.getStoredReadDirection() == SortDirection.DESCENDING && readDirection != SortDirection.DESCENDING
                 && (scan.getLimitLo() == null || context.isParallelTopKEnabled()
@@ -678,7 +680,7 @@ final class AccessPathPlanning implements Mutable {
                 : unrequestedIndexOrder(scan, symbolCount), readDirection);
         scan.setAccessPath(ScanPlan.AccessPath.SYMBOL_PATTERN, residual);
         final boolean isCovering = context.getExecutionContext().isCoveringIndexEnabled() && !scan.hasHint(ScanPlan.HINT_NO_COVERING)
-                && !isNegated && table.isCovering(tableColumnIndex(output, keyId), tableColumnIndexes)
+                && !isNegated && isCoveringForScan(scan, tableColumnIndex(output, keyId), isTimestampRequired, null)
                 && isCoveringRandomAccessSatisfied(scan, false);
         scan.setIndex(keyId, isCovering ? ScanPlan.IndexRead.COVERING : ScanPlan.IndexRead.INDEX);
         return true;
@@ -696,16 +698,22 @@ final class AccessPathPlanning implements Mutable {
             return false;
         }
         LogicalPlan source = aggregate.getChild();
+        if (source.isSharedProducer()) {
+            return false;
+        }
         BoundExpression predicate = null;
         if (source instanceof FilterPlan filter) {
             predicate = filter.getPredicate();
             source = filter.getChild();
         }
-        if (!(source instanceof ScanPlan scan) || scan.isSequencedUpdate() || scan.hasHint(ScanPlan.HINT_NO_COVERING)
+        if (!(source instanceof ScanPlan scan) || scan.isSharedProducer() || scan.isSequencedUpdate() || scan.hasHint(ScanPlan.HINT_NO_COVERING)
                 || scan.hasHint(ScanPlan.HINT_NO_INDEX)) {
             return false;
         }
+        final SqlExecutionContext executionContext = context.getExecutionContext();
         final OutputSchema output = scan.getOutput();
+        final boolean isOverridden = executionContext.isOverriddenIntrinsics(scan.getTableToken());
+        boolean hasExtractor = predicate != null;
         if (predicate != null) {
             if (scan.getNativeTimestampColumnId() < 0) {
                 return false;
@@ -716,18 +724,29 @@ final class AccessPathPlanning implements Mutable {
                 return false;
             }
         }
+        if (isOverridden) {
+            if (scan.getNativeTimestampColumnId() < 0) {
+                return false;
+            }
+            if (!hasExtractor) {
+                intervals.of(scan.getNativeTimestampType());
+                hasExtractor = true;
+            }
+            intervals.override(scan.getTableToken(), executionContext);
+        }
         final TableAccessInfo table = context.getTableAccessInfo(scan);
         final int index = table.getColumnIndex(output.getColumnName(output.getColumnIndexById(key.getColumnId())));
         assert index > -1 : "bound column is missing from its table version";
         if (!IndexType.isPosting(table.getIndexType(index))
-                || predicate != null && (!intervals.hasIntervalFilters() || intervals.isStatic() && intervals.getStaticIntervals().size() == 0
+                || hasExtractor && (!intervals.hasIntervalFilters() || intervals.isIntrinsicFalse()
+                || intervals.isStatic() && intervals.getStaticIntervals().size() == 0
                 || isKeyLookupCostly(table, index))) {
             return false;
         }
         scan.clearAccessPath();
         scan.setDepth(depth);
         scan.setHasParquetPartitions(table.hasParquetPartitions());
-        scan.setIntervalScan(predicate != null ? intervals.getIntervalScan() : ScanPlan.IntervalScan.NONE, intervals.getStaticIntervals(), predicate);
+        scan.setIntervalScan(hasExtractor ? intervals.getIntervalScan() : ScanPlan.IntervalScan.NONE, intervals.getStaticIntervals(), predicate);
         scan.setAccessPath(ScanPlan.AccessPath.POSTING_DISTINCT, null);
         scan.setIndex(key.getColumnId(), ScanPlan.IndexRead.INDEX);
         return true;
@@ -912,14 +931,14 @@ final class AccessPathPlanning implements Mutable {
                 return;
             }
             if (!keys.hasKey() && configuration.isSymbolPatternIndexEnabled() && !scan.isUpdate()
-                    && !scan.hasHint(ScanPlan.HINT_NO_SYMBOL_PATTERN_INDEX) && planPattern(scan, residual)) {
+                    && !scan.hasHint(ScanPlan.HINT_NO_SYMBOL_PATTERN_INDEX) && planPattern(scan, residual, isTimestampRequired)) {
                 capture(hasModel);
                 return;
             }
             if (keys.hasKey()) {
                 if (keys.getValues().size() > 0 || table.getSymbolCount(tableColumnIndex(output, keys.getColumnId()))
                         < configuration.getMaxSymbolNotEqualsCount()) {
-                    planIndexed(scan, residual, hasModel, isTimestampRequired);
+                    planIndexed(scan, residual, frameResidual, hasModel, isTimestampRequired);
                     if (scan.getAccessPath() != ScanPlan.AccessPath.EMPTY) {
                         scan.setFrameResidual(frameResidual);
                     }
@@ -1198,12 +1217,7 @@ final class AccessPathPlanning implements Mutable {
         return false;
     }
 
-    /**
-     * Prunes the designated timestamp column from {@code scan} when interval extraction fully absorbed
-     * its predicate into partition/interval bounds and no residual, index, order, or downstream consumer
-     * reads the column.
-     */
-    private void tryPruneDeadTimestamp(ScanPlan scan, boolean isTimestampRequired) {
+    private boolean canPruneDeadTimestamp(ScanPlan scan, boolean isTimestampRequired, @Nullable BoundExpression extraResidual) {
         if (isTimestampRequired
                 || scan.isUpdate()
                 || scan.isSequencedUpdate()
@@ -1211,24 +1225,50 @@ final class AccessPathPlanning implements Mutable {
                 || scan.getTableToken().isLiveView()
                 || scan.getIntervalScan() == ScanPlan.IntervalScan.NONE
                 || scan.getIntervalScan() == ScanPlan.IntervalScan.STATIC && scan.getStaticIntervals().size() == 0) {
-            return;
+            return false;
         }
         final ScanPlan.AccessPath accessPath = scan.getAccessPath();
         if (accessPath == null
                 || accessPath == ScanPlan.AccessPath.EMPTY
                 || accessPath == ScanPlan.AccessPath.UPDATE_STUB
                 || accessPath == ScanPlan.AccessPath.POSTING_DISTINCT) {
-            return;
+            return false;
         }
         final int tsId = scan.getNativeTimestampColumnId();
         if (tsId < 0 || nonFusedReadIds.contains(tsId)) {
-            return;
+            return false;
         }
         final OutputSchema output = scan.getOutput();
         final int tsIdx = output.getColumnIndexById(tsId);
-        if (tsIdx < 0 || scanReadsColumn(scan, tsId)) {
+        return tsIdx >= 0 && !scanReadsColumn(scan, tsId) && !expressionReadsColumn(extraResidual, tsId);
+    }
+
+    private boolean isCoveringForScan(ScanPlan scan, int tableKeyIndex, boolean isTimestampRequired, @Nullable BoundExpression extraResidual) {
+        if (!canPruneDeadTimestamp(scan, isTimestampRequired, extraResidual)) {
+            return table.isCovering(tableKeyIndex, tableColumnIndexes);
+        }
+        final int tsIdx = scan.getOutput().getColumnIndexById(scan.getNativeTimestampColumnId());
+        coveringColumnIndexes.clear();
+        for (int i = 0, n = tableColumnIndexes.size(); i < n; i++) {
+            if (i != tsIdx) {
+                coveringColumnIndexes.add(tableColumnIndexes.getQuick(i));
+            }
+        }
+        return table.isCovering(tableKeyIndex, coveringColumnIndexes);
+    }
+
+    /**
+     * Prunes the designated timestamp column from {@code scan} when interval extraction fully absorbed
+     * its predicate into partition/interval bounds and no residual, index, order, or downstream consumer
+     * reads the column.
+     */
+    private void tryPruneDeadTimestamp(ScanPlan scan, boolean isTimestampRequired) {
+        if (!canPruneDeadTimestamp(scan, isTimestampRequired, null)) {
             return;
         }
+        final int tsId = scan.getNativeTimestampColumnId();
+        final OutputSchema output = scan.getOutput();
+        final int tsIdx = output.getColumnIndexById(tsId);
         scan.setNativeTimestampColumnName(output.getColumnName(tsIdx));
         output.remove(tsIdx);
         scan.getSourceColumnIndexes().removeIndex(tsIdx);

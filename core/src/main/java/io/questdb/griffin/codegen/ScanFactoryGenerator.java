@@ -971,7 +971,15 @@ public final class ScanFactoryGenerator {
         return generateExtracted(frame, scan, predicate, executionContext, scanIntervals -> {
             final PlanTable table = planTables.of(scan);
             frame.placeScan(scan, table);
-            return generatePostingDistinctScan(aggregate, scan, scanIntervals, table);
+            IntervalExtractor rangeIntervals = scanIntervals;
+            if (executionContext.isOverriddenIntrinsics(scan.getTableToken()) && isIntervalExtractionRequired(scan)) {
+                if (rangeIntervals == null) {
+                    rangeIntervals = frame.intervals;
+                    rangeIntervals.of(scan.getNativeTimestampType());
+                }
+                rangeIntervals.override(scan.getTableToken(), executionContext);
+            }
+            return generatePostingDistinctScan(aggregate, scan, rangeIntervals, table);
         });
     }
 

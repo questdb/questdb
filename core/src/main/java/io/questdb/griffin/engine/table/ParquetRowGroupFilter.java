@@ -460,7 +460,31 @@ public final class ParquetRowGroupFilter {
                             break;
                         case ColumnType.CHAR:
                             for (int j = 0; j < valueCount; j++) {
-                                filterValues.putInt(valueFunctions.getQuick(j).getChar(null));
+                                Function f = valueFunctions.getQuick(j);
+                                int vType = ColumnType.tagOf(f.getType());
+                                if (vType == ColumnType.CHAR || vType == ColumnType.NULL) {
+                                    filterValues.putInt(f.getChar(null));
+                                } else if (vType == ColumnType.STRING || vType == ColumnType.SYMBOL) {
+                                    CharSequence s = f.getStrA(null);
+                                    if (s != null && s.length() != 1) {
+                                        supported = false;
+                                        break;
+                                    }
+                                    filterValues.putInt(s == null ? Numbers.CHAR_NULL : s.charAt(0));
+                                } else if (vType == ColumnType.VARCHAR || vType == ColumnType.VARCHAR_SLICE) {
+                                    Utf8Sequence u = f.getVarcharA(null);
+                                    if (u != null && u.size() == 0) {
+                                        supported = false;
+                                        break;
+                                    }
+                                    filterValues.putInt(f.getChar(null));
+                                } else {
+                                    // Numeric bounds (e.g. SHORT/BYTE/INT) compare CHAR as a parsed digit
+                                    // and raise ImplicitCastException on non-digits; pushing raw code points
+                                    // would both prune matching digits and skip throwing rows.
+                                    supported = false;
+                                    break;
+                                }
                             }
                             break;
                         case ColumnType.INT:
@@ -468,14 +492,14 @@ public final class ParquetRowGroupFilter {
                                 Function f = valueFunctions.getQuick(j);
                                 int vType = f.getType();
                                 if (vType == ColumnType.LONG) {
-                                    // An out-of-INT-range LONG bound saturates in the 32-bit stats
-                                    // slot and would false-prune a group whose INT stats sit on the
-                                    // boundary (all INT_MAX vs "< 5e9"). Unlike BYTE/SHORT, INT stats
-                                    // can reach it, so it takes the op no INT row satisfies (prune
-                                    // every group) or declines -- see unsatisfiableIntOp.
+                                    // An out-of-INT-range LONG bound (including Integer.MIN_VALUE, which is
+                                    // Numbers.INT_NULL) saturates or collides with the NULL sentinel in the
+                                    // 32-bit stats slot and would false-prune or leak NULL. Unlike BYTE/SHORT,
+                                    // INT stats can reach the boundary, so it takes the op no INT row satisfies
+                                    // (prune every group) or declines -- see unsatisfiableIntOp.
                                     long v = f.getLong(null);
-                                    if (v != Numbers.LONG_NULL && (v < Integer.MIN_VALUE || v > Integer.MAX_VALUE)) {
-                                        effectiveOp = unsatisfiableIntOp(opType, valueCount, v > 0);
+                                    if (v != Numbers.LONG_NULL && (v <= Integer.MIN_VALUE || v > Integer.MAX_VALUE)) {
+                                        effectiveOp = unsatisfiableIntOp(opType, valueCount, v > 0, condition.isNullMatching());
                                         if (effectiveOp == PushdownFilterCondition.OP_UNSUPPORTED) {
                                             supported = false;
                                             break;
@@ -490,8 +514,8 @@ public final class ParquetRowGroupFilter {
                                         supported = false;
                                         break;
                                     }
-                                    if (b < Integer.MIN_VALUE || b > Integer.MAX_VALUE) {
-                                        effectiveOp = unsatisfiableIntOp(opType, valueCount, b > 0);
+                                    if (b <= Integer.MIN_VALUE || b > Integer.MAX_VALUE) {
+                                        effectiveOp = unsatisfiableIntOp(opType, valueCount, b > 0, condition.isNullMatching());
                                         if (effectiveOp == PushdownFilterCondition.OP_UNSUPPORTED) {
                                             supported = false;
                                             break;
@@ -794,7 +818,7 @@ public final class ParquetRowGroupFilter {
         }
         // Numbers.INT_NULL == Integer.MIN_VALUE, so a non-null value must not collapse
         // onto the null sentinel after clamping.
-        if (v < Integer.MIN_VALUE) {
+        if (v <= Integer.MIN_VALUE) {
             return Integer.MIN_VALUE + 1;
         }
         return (int) v;
@@ -1422,7 +1446,7 @@ public final class ParquetRowGroupFilter {
     // handles its own out-of-range bounds, where the column's range makes them decidable.)
     private static boolean tryPutIntFromDouble(MemoryCARWImpl filterValues, double d, int opType) {
         final double b = integralBound(d, opType);
-        if (Numbers.isNull(b) || b < Integer.MIN_VALUE || b > Integer.MAX_VALUE) {
+        if (Numbers.isNull(b) || b <= Integer.MIN_VALUE || b > Integer.MAX_VALUE) {
             return false;
         }
         filterValues.putInt((int) b);
@@ -1480,16 +1504,18 @@ public final class ParquetRowGroupFilter {
      * and BETWEEN (two bounds) decline as well - the op travels with the whole condition, so only
      * a lone bound can rewrite it, which {@code valueCount} enforces.
      */
-    private static int unsatisfiableIntOp(int opType, int valueCount, boolean isAboveRange) {
+    private static int unsatisfiableIntOp(int opType, int valueCount, boolean isAboveRange, boolean isNullMatching) {
         if (valueCount != 1) {
             return PushdownFilterCondition.OP_UNSUPPORTED;
         }
         if (isAboveRange) {
             return opType == PushdownFilterCondition.OP_GT || opType == PushdownFilterCondition.OP_GE
+                    || (opType == PushdownFilterCondition.OP_EQ && !isNullMatching)
                     ? PushdownFilterCondition.OP_GT
                     : PushdownFilterCondition.OP_UNSUPPORTED;
         }
         return opType == PushdownFilterCondition.OP_LT || opType == PushdownFilterCondition.OP_LE
+                || (opType == PushdownFilterCondition.OP_EQ && !isNullMatching)
                 ? PushdownFilterCondition.OP_LT
                 : PushdownFilterCondition.OP_UNSUPPORTED;
     }

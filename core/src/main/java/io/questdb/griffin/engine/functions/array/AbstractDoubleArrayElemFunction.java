@@ -34,6 +34,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.WeakDimsArrayFunction;
 import io.questdb.griffin.BindCallContext;
+import io.questdb.griffin.FallibleFunctionFactory;
 import io.questdb.griffin.ResultTypes;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -436,7 +437,7 @@ public abstract class AbstractDoubleArrayElemFunction extends WeakDimsArrayFunct
     protected void postProcess(int totalFlatLen) {
     }
 
-    public interface Factory {
+    public interface Factory extends FallibleFunctionFactory {
         AbstractDoubleArrayElemFunction newKernel(CairoConfiguration configuration, int position, int type, MemoryTracker tracker);
     }
 }

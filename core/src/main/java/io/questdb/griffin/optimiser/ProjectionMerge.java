@@ -419,6 +419,7 @@ final class ProjectionMerge implements OptimiserPass {
             if (isCompleteColumnPermutation(project, tmpIds) && input instanceof AggregatePlan aggregate
                     && aggregate.getGroupingExpressions().size() > 0
                     || (input instanceof JoinPlan || sort.getChild() instanceof WindowPlan)
+                    && !project.hasTimestampDeclaration()
                     && !sort.isMarkoutHorizon() && LogicalPlans.projectsSortKeys(project, sort)) {
                 return sortOverProject(project, sort);
             }

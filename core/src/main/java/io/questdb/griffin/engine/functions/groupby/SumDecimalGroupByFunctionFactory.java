@@ -74,6 +74,11 @@ public class SumDecimalGroupByFunctionFactory implements SumAggregate {
     }
 
     @Override
+    public boolean isFallible(@Transient ObjList<BoundExpression> args) {
+        return ColumnType.tagOf(args.getQuick(0).getDataType()) == ColumnType.DECIMAL256;
+    }
+
+    @Override
     public boolean isGroupBy() {
         return true;
     }

@@ -33,7 +33,10 @@ import io.questdb.griffin.DecimalUtil;
 import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.constants.IntConstant;
+import io.questdb.griffin.engine.functions.constants.LongConstant;
 import io.questdb.griffin.engine.functions.constants.TimestampConstant;
+import io.questdb.griffin.engine.functions.constants.VarcharConstant;
 import io.questdb.griffin.engine.table.PushdownFilterCondition;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
@@ -72,25 +75,35 @@ public final class PushdownFilterConditionBuilder {
         ObjList<PushdownFilterCondition> result = null;
         PushdownFilterCondition condition = null;
         try {
-            for (int i = 0, v = 0, r = 0, n = pushdown.getConditionCount(); i < n; i++) {
+            for (int i = 0, v = 0, r = 0, u = 0, n = pushdown.getConditionCount(); i < n; i++) {
                 final int inputIndex = input.getColumnIndexById(pushdown.getColumnId(i));
                 final int index = sourceIndexes == null ? inputIndex : sourceIndexes.getQuick(inputIndex);
                 final int columnType = source.getColumnType(index);
                 if (ParanoiaState.PLAN_PARANOIA_MODE && columnType != input.getColumnType(inputIndex)) {
                     throw new AssertionError("planned pushdown column type differs from its source");
                 }
+                final int op = pushdown.getOperation(i);
                 condition = new PushdownFilterCondition(source.getColumnName(index), source.getWriterIndex(index), columnType,
-                        pushdown.getOperation(i), pushdown.getReading(i));
+                        op, pushdown.getReading(i));
                 if (pushdown.isNullMatching(i)) {
                     condition.setNullMatching();
                 }
                 final int count = pushdown.getValueCount(i);
                 boolean isPushable = true;
                 if (count == ParquetPushdown.RANGE) {
-                    final int timestampType = ColumnType.getTimestampType(columnType);
-                    condition.addValueFunction(TimestampConstant.newInstance(pushdown.getRangeLo(r), timestampType));
-                    condition.addValueFunction(TimestampConstant.newInstance(pushdown.getRangeHi(r), timestampType));
+                    final long lo = pushdown.getRangeLo(r);
+                    final long hi = pushdown.getRangeHi(r);
                     r++;
+                    if (op == PushdownFilterCondition.OP_BETWEEN) {
+                        condition.addValueFunction(newRangeBoundConstant(lo, columnType));
+                        condition.addValueFunction(newRangeBoundConstant(hi, columnType));
+                    } else if (op == PushdownFilterCondition.OP_GE || op == PushdownFilterCondition.OP_GT) {
+                        condition.addValueFunction(newRangeBoundConstant(lo, columnType));
+                    } else {
+                        condition.addValueFunction(newRangeBoundConstant(hi, columnType));
+                    }
+                } else if (count == ParquetPushdown.UTF8_VALUE) {
+                    condition.addValueFunction(VarcharConstant.fromValue(pushdown.getUtf8Value(u++)));
                 } else {
                     for (int k = 0; k < count && isPushable; k++) {
                         isPushable = addValue(condition, pushdown.getValue(v + k), input, metadata, instantiator, executionContext);
@@ -160,6 +173,17 @@ public final class PushdownFilterConditionBuilder {
         }
         condition.addValueFunction(function);
         return true;
+    }
+
+    private static Function newRangeBoundConstant(long value, int columnType) {
+        if (ColumnType.isTimestamp(columnType) || columnType == ColumnType.DATE) {
+            return TimestampConstant.newInstance(value, ColumnType.getTimestampType(columnType));
+        }
+        return switch (ColumnType.tagOf(columnType)) {
+            case ColumnType.LONG -> LongConstant.newInstance(value);
+            case ColumnType.INT, ColumnType.SHORT, ColumnType.BYTE -> IntConstant.newInstance((int) value);
+            default -> throw new IllegalStateException("unexpected range pushdown column type: " + ColumnType.nameOf(columnType));
+        };
     }
 
     /**

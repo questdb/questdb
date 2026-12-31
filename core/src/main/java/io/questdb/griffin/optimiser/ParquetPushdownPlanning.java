@@ -26,7 +26,13 @@ package io.questdb.griffin.optimiser;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TimestampDriver;
+import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.TemporalReading;
+import io.questdb.griffin.engine.functions.regex.LikeStrFunctionFactory;
+import io.questdb.griffin.engine.functions.regex.LikeSymbolFunctionFactory;
+import io.questdb.griffin.engine.functions.regex.LikeVarcharFunctionFactory;
+import io.questdb.griffin.engine.functions.str.StartsWithStrFunctionFactory;
+import io.questdb.griffin.engine.functions.str.StartsWithVarcharFunctionFactory;
 import io.questdb.griffin.engine.table.PushdownFilterCondition;
 import io.questdb.griffin.model.IntervalSearch;
 import io.questdb.griffin.plan.logical.BoundExpression;
@@ -41,7 +47,12 @@ import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
+import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8Sequence;
+import io.questdb.std.str.Utf8String;
+import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -153,9 +164,7 @@ final class ParquetPushdownPlanning {
                 collect(call.argumentAt(i), input, sourceIndexes, target);
             }
         } else if (call.isOr()) {
-            final int valueMark = target.valueMark();
-            final int columnId = collectOrValues(call, input, sourceIndexes, -1, target);
-            commit(target, columnId, PushdownFilterCondition.OP_EQ, TemporalReading.EXACT, false, valueMark, input);
+            collectOr(call, input, sourceIndexes, target);
         } else if (call.isMembershipTest() && call.getOverload().isIntrinsic() && call.getArgumentCount() >= 2) {
             final int columnId = columnId(call.argumentAt(0), input, sourceIndexes);
             if (columnId >= 0) {
@@ -171,7 +180,9 @@ final class ParquetPushdownPlanning {
                         false, valueMark, input);
             }
         } else if (call.getArgumentCount() == 2) {
-            collectComparison(call, false, input, sourceIndexes, target);
+            if (!collectComparison(call, false, input, sourceIndexes, target)) {
+                collectPrefix(call, input, sourceIndexes, target);
+            }
         } else if (call.getArgumentCount() == 1 && "not".equals(name) && call.argumentAt(0) instanceof FunctionExpression comparison
                 && comparison.getArgumentCount() == 2) {
             collectComparison(comparison, true, input, sourceIndexes, target);
@@ -181,26 +192,28 @@ final class ParquetPushdownPlanning {
     /**
      * Collects a comparison of a column with a value. A negated range comparison keeps the rows its complement keeps
      * and every NULL row, so its condition carries the complementary operation and prunes only row groups without NULLs.
+     *
+     * @return true when {@code call} is a comparison operator (whether or not a condition was committed)
      */
-    private static void collectComparison(FunctionExpression call, boolean isNegated, OutputSchema input, @Nullable IntList sourceIndexes,
-                                          ParquetPushdown target) {
+    private static boolean collectComparison(FunctionExpression call, boolean isNegated, OutputSchema input, @Nullable IntList sourceIndexes,
+                                             ParquetPushdown target) {
         final int operation = operation(call.getIntrinsicName());
         if (operation == PushdownFilterCondition.OP_UNSUPPORTED || isNegated && complement(operation) == PushdownFilterCondition.OP_UNSUPPORTED) {
-            return;
+            return false;
         }
         int columnId = columnId(call.argumentAt(0), input, sourceIndexes);
         int valueIndex = 1;
         int effective = operation;
         if (columnId < 0 || call.argumentAt(1) instanceof ColumnExpression) {
             if (call.argumentAt(0) instanceof ColumnExpression) {
-                return;
+                return true;
             }
             columnId = columnId(call.argumentAt(1), input, sourceIndexes);
             valueIndex = 0;
             effective = flip(operation);
         }
         if (columnId < 0) {
-            return;
+            return true;
         }
         final BoundExpression value = call.argumentAt(valueIndex);
         // a negated comparison reads its value as the comparison does: NOT (ts < x) is ts >= x
@@ -224,6 +237,7 @@ final class ParquetPushdownPlanning {
             target.addValue(value);
             commit(target, columnId, effective, reading, false, valueMark, input);
         }
+        return true;
     }
 
     /**
@@ -317,19 +331,71 @@ final class ParquetPushdownPlanning {
     }
 
     /**
-     * Adds the values of an OR chain of equalities of a common column to {@code target} and returns the id of that
-     * column, or -1.
+     * Collects an OR tree over a common column: first tries exact OP_EQ over equalities and non-interval IN lists
+     * (tightest pruning for sparse values), then falls back to a sound range hull over temporal (TIMESTAMP, DATE) or
+     * exact integral (BYTE, SHORT, INT, LONG) branches combining equalities, IN lists, BETWEENs, comparisons, and ANDs.
+     */
+    private static void collectOr(FunctionExpression call, OutputSchema input, @Nullable IntList sourceIndexes, ParquetPushdown target) {
+        final int valueMark = target.valueMark();
+        final int condMark = target.getConditionCount();
+        final int columnId = collectOrValues(call, input, sourceIndexes, -1, target);
+        commit(target, columnId, PushdownFilterCondition.OP_EQ, TemporalReading.EXACT, false, valueMark, input);
+        if (target.getConditionCount() > condMark) {
+            return;
+        }
+        collectOrHull(call, input, sourceIndexes, target);
+    }
+
+    /**
+     * Computes a bounding range hull across all branches of an OR tree for one common temporal or exact integral column.
+     */
+    private static void collectOrHull(FunctionExpression call, OutputSchema input, @Nullable IntList sourceIndexes, ParquetPushdown target) {
+        final BoundExpression firstBranch = leftmostOrBranch(call);
+        if (firstBranch instanceof FunctionExpression andCall && andCall.isAnd()) {
+            tryAndBranchCandidates(call, andCall, input, sourceIndexes, target);
+            return;
+        }
+        final int candidate = leafColumnId(firstBranch, input, sourceIndexes);
+        if (candidate >= 0) {
+            tryOrHullForColumn(call, candidate, input, sourceIndexes, target);
+        }
+    }
+
+    /**
+     * Adds the values of an OR chain of equalities and non-interval IN lists of a common column to {@code target}
+     * and returns the id of that column, or -1.
      */
     private static int collectOrValues(BoundExpression expression, OutputSchema input, @Nullable IntList sourceIndexes, int columnId,
                                        ParquetPushdown target) {
-        if (!(expression instanceof FunctionExpression call) || call.getArgumentCount() != 2) {
+        if (!(expression instanceof FunctionExpression call)) {
             return -1;
         }
-        if (call.isOr()) {
+        if (call.isOr() && call.getArgumentCount() == 2) {
             final int left = collectOrValues(call.argumentAt(0), input, sourceIndexes, columnId, target);
             return left < 0 ? -1 : collectOrValues(call.argumentAt(1), input, sourceIndexes, left, target);
         }
-        if (!"=".equals(call.getIntrinsicName())) {
+        if (call.isMembershipTest() && call.getOverload().isIntrinsic() && call.getArgumentCount() >= 2) {
+            final int column = columnId(call.argumentAt(0), input, sourceIndexes);
+            if (column < 0 || columnId >= 0 && column != columnId) {
+                return -1;
+            }
+            final int type = input.getColumnType(input.getColumnIndexById(column));
+            final int count = call.getArgumentCount();
+            if (call.getOverload().getFactory().isIntervalSearch() && (ColumnType.isTimestamp(type) || type == ColumnType.DATE)) {
+                for (int i = 1; i < count; i++) {
+                    final BoundExpression element = call.argumentAt(i);
+                    if (element instanceof ConstantExpression constant && constant.getIntervalSearch() != null
+                            || ColumnType.isSymbolOrStringOrVarchar(element.getDataType())) {
+                        return -1;
+                    }
+                }
+            }
+            for (int i = 1; i < count; i++) {
+                target.addValue(call.argumentAt(i));
+            }
+            return column;
+        }
+        if (call.getArgumentCount() != 2 || !"=".equals(call.getIntrinsicName())) {
             return -1;
         }
         int column = columnId(call.argumentAt(0), input, sourceIndexes);
@@ -349,10 +415,115 @@ final class ParquetPushdownPlanning {
     }
 
     /**
-     * The id of the column of {@code input} the expression reads directly, which the source of the node holds at
-     * {@code sourceIndexes}, if given; -1 when the expression reads none.
+     * Collects anchored prefix bounds from {@code starts_with(col, const)} and case-sensitive {@code col LIKE const}
+     * over STRING, VARCHAR or SYMBOL columns: emits UTF-8 {@code [prefix, nextPrefix)} ({@code OP_GE} + {@code OP_LT}),
+     * {@code OP_EQ} for pure-literal LIKE patterns, or {@code OP_IS_NOT_NULL} for empty-prefix wildcards.
+     */
+    private static void collectPrefix(FunctionExpression call, OutputSchema input, @Nullable IntList sourceIndexes, ParquetPushdown target) {
+        final FunctionFactory factory = call.getOverload().getFactory();
+        final boolean isStartsWith = factory instanceof StartsWithStrFunctionFactory
+                || factory instanceof StartsWithVarcharFunctionFactory;
+        final boolean isLike = factory instanceof LikeStrFunctionFactory
+                || factory instanceof LikeVarcharFunctionFactory
+                || factory instanceof LikeSymbolFunctionFactory;
+        if (!isStartsWith && !isLike) {
+            return;
+        }
+        final int columnId = columnId(call.argumentAt(0), input, sourceIndexes);
+        if (columnId < 0) {
+            return;
+        }
+        final int columnType = input.getColumnType(input.getColumnIndexById(columnId));
+        if (!ColumnType.isSymbolOrStringOrVarchar(columnType)) {
+            return;
+        }
+        if (!(call.argumentAt(1) instanceof ConstantExpression pattern) || pattern.isNull()) {
+            return;
+        }
+        if (isStartsWith) {
+            if (ColumnType.tagOf(pattern.getDataType()) == ColumnType.VARCHAR) {
+                final Utf8Sequence utf8 = pattern.getVarcharValue();
+                if (utf8 == null) {
+                    return;
+                }
+                if (utf8.size() == 0) {
+                    target.addCondition(columnId, PushdownFilterCondition.OP_IS_NOT_NULL, TemporalReading.EXACT, false, target.valueMark());
+                    return;
+                }
+                final StringSink sink = Misc.getThreadLocalSink();
+                if (!Utf8s.utf8ToUtf16(utf8, sink)) {
+                    return;
+                }
+                emitUtf8PrefixRange(target, columnId, sink);
+                return;
+            }
+            final CharSequence text = pattern.getChars();
+            if (text == null) {
+                return;
+            }
+            if (text.isEmpty()) {
+                target.addCondition(columnId, PushdownFilterCondition.OP_IS_NOT_NULL, TemporalReading.EXACT, false, target.valueMark());
+                return;
+            }
+            if (hasUnpairedSurrogate(text)) {
+                return;
+            }
+            final StringSink sink = Misc.getThreadLocalSink();
+            sink.put(text);
+            emitUtf8PrefixRange(target, columnId, sink);
+            return;
+        }
+        // Case-sensitive LIKE: reject invalid UTF-8 VARCHAR patterns before UTF-16 unescaping.
+        if (ColumnType.tagOf(pattern.getDataType()) == ColumnType.VARCHAR) {
+            final Utf8Sequence utf8 = pattern.getVarcharValue();
+            if (utf8 == null || !utf8.isAscii() && !Utf8s.utf8ToUtf16(utf8, Misc.getThreadLocalSink())) {
+                return;
+            }
+        }
+        final CharSequence text = pattern.getChars();
+        if (text == null || text.isEmpty() || hasUnpairedSurrogate(text)) {
+            return;
+        }
+        final StringSink sink = Misc.getThreadLocalSink();
+        boolean hasWildcard = false;
+        for (int i = 0, n = text.length(); i < n; i++) {
+            final char c = text.charAt(i);
+            if (c == '%' || c == '_') {
+                hasWildcard = true;
+                break;
+            }
+            if (c == '\\') {
+                if (++i >= n) {
+                    return;
+                }
+                sink.put(text.charAt(i));
+            } else {
+                sink.put(c);
+            }
+        }
+        if (sink.isEmpty()) {
+            if (hasWildcard) {
+                target.addCondition(columnId, PushdownFilterCondition.OP_IS_NOT_NULL, TemporalReading.EXACT, false, target.valueMark());
+            }
+            return;
+        }
+        if (!hasWildcard) {
+            target.addUtf8Condition(columnId, PushdownFilterCondition.OP_EQ, new Utf8String(sink));
+        } else {
+            emitUtf8PrefixRange(target, columnId, sink);
+        }
+    }
+
+    /**
+     * The id of the column of {@code input} the expression reads directly (unwrapping lossless order- and
+     * null-preserving widening casts), which the source of the node holds at {@code sourceIndexes}, if given;
+     * -1 when the expression reads none.
      */
     private static int columnId(BoundExpression expression, OutputSchema input, @Nullable IntList sourceIndexes) {
+        while (expression instanceof FunctionExpression call && call.isCast() && call.getArgumentCount() == 2
+                && isLosslessWideningCast(call.argumentAt(0).getDataType(), call.getDataType())) {
+            expression = call.argumentAt(0);
+        }
         if (!(expression instanceof ColumnExpression column) || !column.isDirectReference()) {
             return -1;
         }
@@ -430,5 +601,635 @@ final class ParquetPushdownPlanning {
             case "!=", "<>" -> PushdownFilterCondition.OP_IS_NOT_NULL;
             default -> PushdownFilterCondition.OP_UNSUPPORTED;
         };
+    }
+
+    private static boolean collectBranchIntoHull(
+            BoundExpression expr,
+            int columnId,
+            int columnType,
+            boolean isTemporal,
+            OutputSchema input,
+            @Nullable IntList sourceIndexes,
+            RangeHull out
+    ) {
+        if (!(expr instanceof FunctionExpression call)) {
+            return false;
+        }
+        if (call.isOr() && call.getArgumentCount() == 2) {
+            return collectBranchIntoHull(call.argumentAt(0), columnId, columnType, isTemporal, input, sourceIndexes, out)
+                    && collectBranchIntoHull(call.argumentAt(1), columnId, columnType, isTemporal, input, sourceIndexes, out);
+        }
+        if (call.isAnd()) {
+            final RangeHull branch = new RangeHull();
+            if (!intersectAndBranch(call, columnId, columnType, isTemporal, input, sourceIndexes, branch)) {
+                return false;
+            }
+            out.unionWith(branch);
+            return true;
+        }
+        final RangeHull leaf = new RangeHull();
+        if (!extractLeafRange(call, columnId, columnType, isTemporal, input, sourceIndexes, leaf)) {
+            return false;
+        }
+        out.unionWith(leaf);
+        return true;
+    }
+
+    /**
+     * Emits {@code >= prefix} and, when a valid Unicode scalar-value successor exists, {@code < nextPrefix}.
+     * Incrementing at the Unicode scalar-value level (skipping the surrogate range U+D800..U+DFFF and
+     * trimming trailing U+10FFFF) guarantees both bounds are valid UTF-8 and valid UTF-16 while preserving
+     * strict unsigned UTF-8 byte order because UTF-8 is prefix-free and order-preserving.
+     */
+    private static void emitUtf8PrefixRange(ParquetPushdown target, int columnId, StringSink prefixSink) {
+        target.addUtf8Condition(columnId, PushdownFilterCondition.OP_GE, new Utf8String(prefixSink));
+        int end = prefixSink.length();
+        while (end > 0) {
+            final int cp = Character.codePointBefore(prefixSink, end);
+            end -= Character.charCount(cp);
+            if (cp < Character.MAX_CODE_POINT) {
+                final int nextCp = cp == 0xD7FF ? 0xE000 : cp + 1;
+                prefixSink.clear(end);
+                if (Character.isBmpCodePoint(nextCp)) {
+                    prefixSink.put((char) nextCp);
+                } else {
+                    prefixSink.put(Character.highSurrogate(nextCp));
+                    prefixSink.put(Character.lowSurrogate(nextCp));
+                }
+                target.addUtf8Condition(columnId, PushdownFilterCondition.OP_LT, new Utf8String(prefixSink));
+                return;
+            }
+        }
+    }
+
+    private static long exactIntegralValue(ConstantExpression constant) {
+        return switch (ColumnType.tagOf(constant.getDataType())) {
+            case ColumnType.BYTE -> constant.getByteValue();
+            case ColumnType.SHORT -> constant.getShortValue();
+            case ColumnType.INT -> constant.getIntValue();
+            case ColumnType.LONG -> constant.getLongValue();
+            default -> throw new IllegalStateException("not an exact integral constant");
+        };
+    }
+
+    private static boolean extractLeafRange(
+            FunctionExpression call,
+            int columnId,
+            int columnType,
+            boolean isTemporal,
+            OutputSchema input,
+            @Nullable IntList sourceIndexes,
+            RangeHull out
+    ) {
+        final String name = call.getIntrinsicName();
+        if (call.isMembershipTest() && call.getOverload().isIntrinsic() && call.getArgumentCount() >= 2) {
+            if (columnId(call.argumentAt(0), input, sourceIndexes) != columnId) {
+                return false;
+            }
+            return isTemporal
+                    ? extractTemporalIn(call, columnType, out)
+                    : extractIntegralIn(call, columnType, out);
+        }
+        if ("between".equals(name) && call.getArgumentCount() == 3) {
+            if (columnId(call.argumentAt(0), input, sourceIndexes) != columnId) {
+                return false;
+            }
+            if (!(call.argumentAt(1) instanceof ConstantExpression a) || !(call.argumentAt(2) instanceof ConstantExpression b)) {
+                return false;
+            }
+            if (a.isNull() || b.isNull()) {
+                // BETWEEN with a NULL bound matches no row.
+                return true;
+            }
+            if (isTemporal) {
+                return extractTemporalBetween(a, b, columnType, out);
+            }
+            if (!OptimiserPlanChecks.isExactIntegralType(a.getDataType()) || !OptimiserPlanChecks.isExactIntegralType(b.getDataType())) {
+                return false;
+            }
+            final long va = exactIntegralValue(a);
+            final long vb = exactIntegralValue(b);
+            out.addIntegralInterval(Math.min(va, vb), Math.max(va, vb), columnType);
+            return true;
+        }
+        if (call.getArgumentCount() != 2) {
+            return false;
+        }
+        final int operation = operation(name);
+        if (operation == PushdownFilterCondition.OP_UNSUPPORTED) {
+            return false;
+        }
+        int col = columnId(call.argumentAt(0), input, sourceIndexes);
+        int valueIndex = 1;
+        int effective = operation;
+        if (col < 0 || call.argumentAt(1) instanceof ColumnExpression) {
+            if (call.argumentAt(0) instanceof ColumnExpression) {
+                return false;
+            }
+            col = columnId(call.argumentAt(1), input, sourceIndexes);
+            valueIndex = 0;
+            effective = flip(operation);
+        }
+        if (col != columnId) {
+            return false;
+        }
+        final BoundExpression valueExpr = call.argumentAt(valueIndex);
+        if (!(valueExpr instanceof ConstantExpression constant)) {
+            return false;
+        }
+        if (operation == PushdownFilterCondition.OP_IS_NOT_NULL) {
+            if (!isNull(constant)) {
+                return false;
+            }
+            out.setAllNonNull(columnType, isTemporal);
+            return true;
+        }
+        if (constant.isNull()) {
+            if (effective == PushdownFilterCondition.OP_EQ && isNullOpPushable(columnType, PushdownFilterCondition.OP_IS_NULL)) {
+                out.isNullSearched = true;
+            }
+            return true;
+        }
+        if (isTemporal) {
+            return extractTemporalComparison(effective, constant, columnType, out);
+        }
+        if (!OptimiserPlanChecks.isExactIntegralType(constant.getDataType())) {
+            return false;
+        }
+        final long v = exactIntegralValue(constant);
+        final long colMin = integralMin(columnType);
+        final long colMax = integralMax(columnType);
+        switch (effective) {
+            case PushdownFilterCondition.OP_EQ -> out.addIntegralInterval(v, v, columnType);
+            case PushdownFilterCondition.OP_GE -> out.addIntegralInterval(v, colMax, columnType);
+            case PushdownFilterCondition.OP_GT -> {
+                if (v < colMax) {
+                    out.addIntegralInterval(v + 1, colMax, columnType);
+                }
+            }
+            case PushdownFilterCondition.OP_LE -> out.addIntegralInterval(colMin, v, columnType);
+            case PushdownFilterCondition.OP_LT -> {
+                if (v > colMin) {
+                    out.addIntegralInterval(colMin, v - 1, columnType);
+                }
+            }
+            default -> {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean extractIntegralIn(FunctionExpression call, int columnType, RangeHull out) {
+        final boolean hasNull = isNullOpPushable(columnType, PushdownFilterCondition.OP_IS_NULL);
+        for (int i = 1, n = call.getArgumentCount(); i < n; i++) {
+            if (!(call.argumentAt(i) instanceof ConstantExpression element)) {
+                return false;
+            }
+            if (element.isNull()) {
+                if (hasNull) {
+                    out.isNullSearched = true;
+                }
+            } else if (OptimiserPlanChecks.isExactIntegralType(element.getDataType())) {
+                final long v = exactIntegralValue(element);
+                out.addIntegralInterval(v, v, columnType);
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean extractTemporalBetween(ConstantExpression a, ConstantExpression b, int columnType, RangeHull out) {
+        final int aType = a.getDataType();
+        final int bType = b.getDataType();
+        if (!isTemporalType(aType) || !isTemporalType(bType)) {
+            return false;
+        }
+        final TimestampDriver driver = ColumnType.getTimestampDriver(ColumnType.getTimestampType(columnType));
+        try {
+            final long aLo = driver.floorFrom(a.getLongValue(), aType);
+            final long aHi = driver.ceilFrom(a.getLongValue(), aType);
+            final long bLo = driver.floorFrom(b.getLongValue(), bType);
+            final long bHi = driver.ceilFrom(b.getLongValue(), bType);
+            out.addTemporalBounded(Math.min(aLo, bLo), Math.max(aHi, bHi));
+            return true;
+        } catch (ArithmeticException e) {
+            return false;
+        }
+    }
+
+    private static boolean extractTemporalComparison(int op, ConstantExpression constant, int columnType, RangeHull out) {
+        final int valueType = constant.getDataType();
+        if (!isTemporalType(valueType)) {
+            return false;
+        }
+        final TimestampDriver driver = ColumnType.getTimestampDriver(ColumnType.getTimestampType(columnType));
+        try {
+            final long val = constant.getLongValue();
+            switch (op) {
+                case PushdownFilterCondition.OP_EQ -> {
+                    final long lo = driver.floorFrom(val, valueType);
+                    final long hi = driver.ceilFrom(val, valueType);
+                    out.addTemporalBounded(lo, hi);
+                }
+                case PushdownFilterCondition.OP_GE -> out.addTemporalLower(driver.ceilFrom(val, valueType));
+                case PushdownFilterCondition.OP_GT -> {
+                    final long floor = driver.floorFrom(val, valueType);
+                    if (floor < Long.MAX_VALUE) {
+                        out.addTemporalLower(floor + 1);
+                    }
+                }
+                case PushdownFilterCondition.OP_LE -> out.addTemporalUpper(driver.floorFrom(val, valueType));
+                case PushdownFilterCondition.OP_LT -> {
+                    final long ceil = driver.ceilFrom(val, valueType);
+                    if (ceil > Long.MIN_VALUE + 1) {
+                        out.addTemporalUpper(ceil - 1);
+                    }
+                }
+                default -> {
+                    return false;
+                }
+            }
+            return true;
+        } catch (ArithmeticException e) {
+            return false;
+        }
+    }
+
+    private static boolean extractTemporalIn(FunctionExpression call, int columnType, RangeHull out) {
+        final int timestampType = ColumnType.getTimestampType(columnType);
+        final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
+        for (int i = 1, n = call.getArgumentCount(); i < n; i++) {
+            if (!(call.argumentAt(i) instanceof ConstantExpression element)) {
+                return false;
+            }
+            final IntervalSearch search = element.getIntervalSearch();
+            if (search != null) {
+                final LongList intervals = search.getIntervals();
+                if (intervals == null) {
+                    return false;
+                }
+                assert search.getTimestampType() == timestampType : "intervals parsed at another precision";
+                for (int k = 0, m = intervals.size(); k < m; k += 2) {
+                    final long intervalLo = intervals.getQuick(k);
+                    if (intervalLo == Numbers.LONG_NULL) {
+                        out.isNullSearched = true;
+                    } else {
+                        out.addTemporalBounded(intervalLo, intervals.getQuick(k + 1));
+                    }
+                }
+            } else if (element.isNull()) {
+                out.isNullSearched = true;
+            } else {
+                final int elementType = element.getDataType();
+                if (!isTemporalType(elementType)) {
+                    return false;
+                }
+                try {
+                    out.addTemporalBounded(
+                            driver.floorFrom(element.getLongValue(), elementType),
+                            driver.ceilFrom(element.getLongValue(), elementType)
+                    );
+                } catch (ArithmeticException e) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static boolean hasUnpairedSurrogate(CharSequence text) {
+        for (int i = 0, n = text.length(); i < n; i++) {
+            final char c = text.charAt(i);
+            if (Character.isHighSurrogate(c)) {
+                if (++i >= n || !Character.isLowSurrogate(text.charAt(i))) {
+                    return true;
+                }
+            } else if (Character.isLowSurrogate(c)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static long integralMax(int columnType) {
+        return switch (ColumnType.tagOf(columnType)) {
+            case ColumnType.BYTE -> Byte.MAX_VALUE;
+            case ColumnType.SHORT -> Short.MAX_VALUE;
+            case ColumnType.INT -> Integer.MAX_VALUE;
+            case ColumnType.LONG -> Long.MAX_VALUE;
+            default -> throw new IllegalStateException("not an exact integral type");
+        };
+    }
+
+    private static long integralMin(int columnType) {
+        return switch (ColumnType.tagOf(columnType)) {
+            case ColumnType.BYTE -> Byte.MIN_VALUE;
+            case ColumnType.SHORT -> Short.MIN_VALUE;
+            case ColumnType.INT -> Integer.MIN_VALUE + 1;
+            case ColumnType.LONG -> Long.MIN_VALUE + 1;
+            default -> throw new IllegalStateException("not an exact integral type");
+        };
+    }
+
+    /**
+     * Intersects all conjuncts of an AND branch that constrain {@code columnId}. Conjuncts that do not constrain
+     * {@code columnId} are skipped (widening the branch, which stays sound for an OR hull). Returns true when at least
+     * one conjunct constrained {@code columnId}.
+     */
+    private static boolean intersectAndBranch(
+            FunctionExpression andCall,
+            int columnId,
+            int columnType,
+            boolean isTemporal,
+            OutputSchema input,
+            @Nullable IntList sourceIndexes,
+            RangeHull out
+    ) {
+        boolean hasConstraint = false;
+        final RangeHull part = new RangeHull();
+        for (int i = 0, n = andCall.getArgumentCount(); i < n; i++) {
+            final BoundExpression arg = andCall.argumentAt(i);
+            part.clear();
+            final boolean matched;
+            if (arg instanceof FunctionExpression nested && nested.isAnd()) {
+                matched = intersectAndBranch(nested, columnId, columnType, isTemporal, input, sourceIndexes, part);
+            } else {
+                matched = collectBranchIntoHull(arg, columnId, columnType, isTemporal, input, sourceIndexes, part);
+            }
+            if (matched) {
+                if (!hasConstraint) {
+                    out.copyFrom(part);
+                    hasConstraint = true;
+                } else {
+                    out.intersectWith(part);
+                }
+            }
+        }
+        return hasConstraint;
+    }
+
+    private static boolean isLosslessWideningCast(int fromType, int toType) {
+        return switch (ColumnType.tagOf(fromType)) {
+            case ColumnType.BYTE -> toType == ColumnType.SHORT || toType == ColumnType.INT || toType == ColumnType.LONG;
+            case ColumnType.SHORT -> toType == ColumnType.INT || toType == ColumnType.LONG;
+            case ColumnType.INT -> toType == ColumnType.LONG;
+            case ColumnType.SYMBOL, ColumnType.STRING -> toType == ColumnType.VARCHAR;
+            default -> false;
+        };
+    }
+
+    private static boolean isTemporalType(int type) {
+        return ColumnType.isTimestamp(type) || type == ColumnType.DATE;
+    }
+
+    private static int leafColumnId(BoundExpression expr, OutputSchema input, @Nullable IntList sourceIndexes) {
+        if (!(expr instanceof FunctionExpression call)) {
+            return -1;
+        }
+        if (call.isMembershipTest() && call.getOverload().isIntrinsic() && call.getArgumentCount() >= 2) {
+            return columnId(call.argumentAt(0), input, sourceIndexes);
+        }
+        if ("between".equals(call.getIntrinsicName()) && call.getArgumentCount() == 3) {
+            return columnId(call.argumentAt(0), input, sourceIndexes);
+        }
+        if (call.getArgumentCount() == 2 && operation(call.getIntrinsicName()) != PushdownFilterCondition.OP_UNSUPPORTED) {
+            int col = columnId(call.argumentAt(0), input, sourceIndexes);
+            if (col < 0 || call.argumentAt(1) instanceof ColumnExpression) {
+                if (call.argumentAt(0) instanceof ColumnExpression) {
+                    return -1;
+                }
+                col = columnId(call.argumentAt(1), input, sourceIndexes);
+            }
+            return col;
+        }
+        return -1;
+    }
+
+    private static BoundExpression leftmostOrBranch(FunctionExpression call) {
+        BoundExpression current = call;
+        while (current instanceof FunctionExpression fn && fn.isOr() && fn.getArgumentCount() == 2) {
+            current = fn.argumentAt(0);
+        }
+        return current;
+    }
+
+    private static boolean tryAndBranchCandidates(
+            FunctionExpression orCall,
+            FunctionExpression andBranch,
+            OutputSchema input,
+            @Nullable IntList sourceIndexes,
+            ParquetPushdown target
+    ) {
+        for (int i = 0, n = andBranch.getArgumentCount(); i < n; i++) {
+            final BoundExpression arg = andBranch.argumentAt(i);
+            if (arg instanceof FunctionExpression nested && nested.isAnd()) {
+                if (tryAndBranchCandidates(orCall, nested, input, sourceIndexes, target)) {
+                    return true;
+                }
+            } else {
+                final int candidate = leafColumnId(arg, input, sourceIndexes);
+                if (candidate >= 0 && tryOrHullForColumn(orCall, candidate, input, sourceIndexes, target)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean tryOrHullForColumn(
+            FunctionExpression call,
+            int columnId,
+            OutputSchema input,
+            @Nullable IntList sourceIndexes,
+            ParquetPushdown target
+    ) {
+        final int columnType = input.getColumnType(input.getColumnIndexById(columnId));
+        final boolean isTemporal = isTemporalType(columnType);
+        if (!isTemporal && !OptimiserPlanChecks.isExactIntegralType(columnType)) {
+            return false;
+        }
+        final RangeHull hull = new RangeHull();
+        if (!collectBranchIntoHull(call, columnId, columnType, isTemporal, input, sourceIndexes, hull)) {
+            return false;
+        }
+        if (hull.isNullSearched) {
+            if (!hull.hasRange && isNullOpPushable(columnType, PushdownFilterCondition.OP_IS_NULL)) {
+                target.addCondition(columnId, PushdownFilterCondition.OP_IS_NULL, TemporalReading.EXACT, false, target.valueMark());
+                return true;
+            }
+            return false;
+        }
+        if (!hull.hasRange) {
+            if (!isTemporal) {
+                final long colMin = integralMin(columnType);
+                target.addRangeCondition(columnId, PushdownFilterCondition.OP_LT, TemporalReading.EXACT, colMin, colMin);
+                return true;
+            }
+            return false;
+        }
+        if (hull.isUnboundedLo && hull.isUnboundedHi) {
+            if (isNullOpPushable(columnType, PushdownFilterCondition.OP_IS_NOT_NULL)) {
+                target.addCondition(columnId, PushdownFilterCondition.OP_IS_NOT_NULL, TemporalReading.EXACT, false, target.valueMark());
+                return true;
+            }
+            return false;
+        }
+        if (hull.isUnboundedLo) {
+            target.addRangeCondition(
+                    columnId,
+                    PushdownFilterCondition.OP_LE,
+                    isTemporal ? TemporalReading.FLOOR : TemporalReading.EXACT,
+                    hull.hi,
+                    hull.hi
+            );
+            return true;
+        }
+        if (hull.isUnboundedHi) {
+            target.addRangeCondition(
+                    columnId,
+                    PushdownFilterCondition.OP_GE,
+                    isTemporal ? TemporalReading.CEIL : TemporalReading.EXACT,
+                    hull.lo,
+                    hull.lo
+            );
+            return true;
+        }
+        target.addRangeCondition(
+                columnId,
+                PushdownFilterCondition.OP_BETWEEN,
+                isTemporal ? TemporalReading.SYMMETRIC : TemporalReading.EXACT,
+                hull.lo,
+                hull.hi
+        );
+        return true;
+    }
+
+    private static final class RangeHull {
+        private boolean hasRange;
+        private long hi;
+        private boolean isNullSearched;
+        private boolean isUnboundedHi;
+        private boolean isUnboundedLo;
+        private long lo;
+
+        void addIntegralInterval(long intervalLo, long intervalHi, int columnType) {
+            final long colMin = integralMin(columnType);
+            final long colMax = integralMax(columnType);
+            if (intervalLo > colMax || intervalHi < colMin || intervalLo > intervalHi) {
+                return;
+            }
+            final boolean unbLo = intervalLo <= colMin;
+            final boolean unbHi = intervalHi >= colMax;
+            final long clampedLo = unbLo ? colMin : intervalLo;
+            final long clampedHi = unbHi ? colMax : intervalHi;
+            unionInterval(clampedLo, clampedHi, unbLo, unbHi);
+        }
+
+        void addTemporalBounded(long intervalLo, long intervalHi) {
+            if (intervalLo > intervalHi) {
+                return;
+            }
+            unionInterval(intervalLo, intervalHi, false, false);
+        }
+
+        void addTemporalLower(long intervalLo) {
+            unionInterval(intervalLo, Long.MAX_VALUE, false, true);
+        }
+
+        void addTemporalUpper(long intervalHi) {
+            unionInterval(Long.MIN_VALUE, intervalHi, true, false);
+        }
+
+        void clear() {
+            hasRange = false;
+            isNullSearched = false;
+            isUnboundedLo = false;
+            isUnboundedHi = false;
+            lo = 0;
+            hi = 0;
+        }
+
+        void copyFrom(RangeHull other) {
+            this.hasRange = other.hasRange;
+            this.isNullSearched = other.isNullSearched;
+            this.isUnboundedLo = other.isUnboundedLo;
+            this.isUnboundedHi = other.isUnboundedHi;
+            this.lo = other.lo;
+            this.hi = other.hi;
+        }
+
+        void intersectWith(RangeHull other) {
+            isNullSearched &= other.isNullSearched;
+            if (!hasRange || !other.hasRange) {
+                hasRange = false;
+                isUnboundedLo = false;
+                isUnboundedHi = false;
+                return;
+            }
+            final boolean newUnbLo = isUnboundedLo && other.isUnboundedLo;
+            final boolean newUnbHi = isUnboundedHi && other.isUnboundedHi;
+            final long newLo;
+            if (isUnboundedLo) {
+                newLo = other.lo;
+            } else if (other.isUnboundedLo) {
+                newLo = lo;
+            } else {
+                newLo = Math.max(lo, other.lo);
+            }
+            final long newHi;
+            if (isUnboundedHi) {
+                newHi = other.hi;
+            } else if (other.isUnboundedHi) {
+                newHi = hi;
+            } else {
+                newHi = Math.min(hi, other.hi);
+            }
+            if (!newUnbLo && !newUnbHi && newLo > newHi) {
+                hasRange = false;
+                isUnboundedLo = false;
+                isUnboundedHi = false;
+                return;
+            }
+            lo = newLo;
+            hi = newHi;
+            isUnboundedLo = newUnbLo;
+            isUnboundedHi = newUnbHi;
+        }
+
+        void setAllNonNull(int columnType, boolean isTemporal) {
+            hasRange = true;
+            isUnboundedLo = true;
+            isUnboundedHi = true;
+            lo = isTemporal ? Long.MIN_VALUE : integralMin(columnType);
+            hi = isTemporal ? Long.MAX_VALUE : integralMax(columnType);
+        }
+
+        void unionWith(RangeHull other) {
+            isNullSearched |= other.isNullSearched;
+            if (other.hasRange) {
+                unionInterval(other.lo, other.hi, other.isUnboundedLo, other.isUnboundedHi);
+            }
+        }
+
+        private void unionInterval(long intervalLo, long intervalHi, boolean unbLo, boolean unbHi) {
+            if (!hasRange) {
+                hasRange = true;
+                lo = intervalLo;
+                hi = intervalHi;
+                isUnboundedLo = unbLo;
+                isUnboundedHi = unbHi;
+                return;
+            }
+            isUnboundedLo |= unbLo;
+            isUnboundedHi |= unbHi;
+            if (!isUnboundedLo) {
+                lo = Math.min(lo, intervalLo);
+            }
+            if (!isUnboundedHi) {
+                hi = Math.max(hi, intervalHi);
+            }
+        }
     }
 }
