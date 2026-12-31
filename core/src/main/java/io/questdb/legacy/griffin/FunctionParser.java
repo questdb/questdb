@@ -191,6 +191,7 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
     // recompiling their IQueryModel; nulled while recursively compiling an unborrowed sub-query.
     private @Nullable IdentityHashMap<IQueryModel, RecordCursorFactory> borrowedSubQueryFactories;
     private boolean cursorFunctionInstantiated;
+    private boolean subqueryInstantiated;
     // Where the view metadata subquery check records requirements instead of rejecting them, or null, see
     // deferViewMetadataChecks()
     private SqlExecutionRequirements deferredViewMetadataRequirements;
@@ -313,6 +314,7 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
         this.sqlExecutionContext = null;
         this.borrowedSubQueryFactories = null;
         this.cursorFunctionInstantiated = false;
+        this.subqueryInstantiated = false;
         this.hasRuntimeConst = false;
         this.hasThrowingConversion = false;
         this.isLastFunctionNonThrowing = false;
@@ -468,8 +470,13 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
         return parseFunction(node, metadata, executionContext, false);
     }
 
+    public boolean isSubqueryInstantiated() {
+        return subqueryInstantiated;
+    }
+
     public void resetCursorFunctionInstantiated() {
         cursorFunctionInstantiated = false;
+        subqueryInstantiated = false;
     }
 
     public void setSqlCodeGenerator(SqlCodeGenerator sqlCodeGenerator) {
@@ -1402,6 +1409,7 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
 
     private Function createCursorFunction(ExpressionNode node) throws SqlException {
         assert node.queryModel != null;
+        subqueryInstantiated = true;
         final ScalarTimestampBoundHolder scalarBoundHolder = node.scalarBoundHolder;
         if (scalarBoundHolder != null) {
             // This sub-query was already compiled and evaluated once as a designated-timestamp

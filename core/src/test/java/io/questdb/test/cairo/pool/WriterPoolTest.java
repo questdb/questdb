@@ -41,10 +41,15 @@ import io.questdb.cairo.pool.WriterPool;
 import io.questdb.cairo.pool.ex.EntryLockedException;
 import io.questdb.cairo.pool.ex.PoolClosedException;
 import io.questdb.cairo.sql.AsyncWriterCommand;
+import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.wal.MetadataService;
+import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlException;
+import io.questdb.mp.SCSequence;
 import io.questdb.mp.SOCountDownLatch;
 import io.questdb.std.Chars;
 import io.questdb.std.ConcurrentHashMap;
@@ -143,6 +148,180 @@ public class WriterPoolTest extends AbstractCairoTest {
             Assert.assertTrue(writerCount.get() > 0);
             Assert.assertEquals(0, errors1.get());
             Assert.assertEquals(0, errors2.get());
+        });
+    }
+
+    @Test
+    public void testAsyncCommandDistressingWriterInPublisherTickClosesIt() throws Exception {
+        // The owner returns the writer while the command is still being serialized, so the return's own tick finds
+        // nothing to run, and the publisher ticks the pooled writer itself. A command that distresses the writer
+        // there must not leave it in the pool for the next borrower.
+        assertWithPool(pool -> {
+            final SOCountDownLatch publisherInSerialize = new SOCountDownLatch(1);
+            final SOCountDownLatch releaseSerialize = new SOCountDownLatch(1);
+            final AtomicReference<Throwable> error = new AtomicReference<>();
+            final TableWriter ownerWriter = pool.get(zTableToken, "owner");
+            final DistressingCommand command = new DistressingCommand(zTableToken, publisherInSerialize, releaseSerialize, null);
+            final Thread publisher = new Thread(() -> {
+                try {
+                    Assert.assertNull(pool.getWriterOrPublishCommand(zTableToken, "publisher", command));
+                } catch (Throwable t) {
+                    error.compareAndSet(null, t);
+                } finally {
+                    Path.clearThreadLocals();
+                }
+            });
+            publisher.start();
+            try {
+                if (!publisherInSerialize.await(TimeUnit.SECONDS.toNanos(30))) {
+                    throw new AssertionError("publisher never reached serialize()", error.get());
+                }
+                ownerWriter.close();
+            } finally {
+                releaseSerialize.countDown();
+                publisher.join();
+            }
+            if (error.get() != null) {
+                throw new AssertionError("publisher failed", error.get());
+            }
+            Assert.assertTrue("the publisher's tick must run the command", command.isApplied);
+            Assert.assertEquals("the distressed writer must leave the pool", 0, pool.size());
+            try (TableWriter writer = pool.get(zTableToken, "next")) {
+                Assert.assertNotSame("the pool must not hand out the distressed writer", ownerWriter, writer);
+                Assert.assertFalse(writer.isDistressed());
+            }
+        });
+    }
+
+    @Test
+    public void testAsyncCommandDistressingWriterInReturnTickClosesIt() throws Exception {
+        // A command published to a busy writer runs in the tick that returns the writer to the pool. When it
+        // distresses the writer there, the pool must close the writer rather than hand it to the next borrower.
+        assertWithPool(pool -> {
+            final AtomicReference<Throwable> error = new AtomicReference<>();
+            final TableWriter ownerWriter = pool.get(zTableToken, "owner");
+            final DistressingCommand command = new DistressingCommand(zTableToken, null, null, null);
+            final Thread publisher = new Thread(() -> {
+                try {
+                    Assert.assertNull(pool.getWriterOrPublishCommand(zTableToken, "publisher", command));
+                } catch (Throwable t) {
+                    error.compareAndSet(null, t);
+                } finally {
+                    Path.clearThreadLocals();
+                }
+            });
+            publisher.start();
+            publisher.join();
+            if (error.get() != null) {
+                throw new AssertionError("publisher failed", error.get());
+            }
+            Assert.assertFalse("the busy writer must queue the command", command.isApplied);
+
+            ownerWriter.close();
+            Assert.assertTrue("the return's tick must run the command", command.isApplied);
+            Assert.assertEquals("the distressed writer must leave the pool", 0, pool.size());
+            try (TableWriter writer = pool.get(zTableToken, "next")) {
+                Assert.assertNotSame("the pool must not hand out the distressed writer", ownerWriter, writer);
+                Assert.assertFalse(writer.isDistressed());
+            }
+        });
+    }
+
+    @Test
+    public void testAsyncCommandDistressingWriterInReturnTickReleasesWaitingPublisher() throws Exception {
+        // A publisher that queued its command while the owner held the writer waits for the entry to leave the
+        // queue-processing owner that the return sets for its tick. When the tick distresses the writer, the pool
+        // closes the writer and evicts the entry rather than hand it back, so the returning thread has to take the
+        // entry back, or the publisher waits forever. The first command the tick runs lets the publisher finish its
+        // serialize(), so the publisher always reaches that wait after the return has set the owner.
+        assertWithPool(pool -> {
+            final SOCountDownLatch publisherInSerialize = new SOCountDownLatch(1);
+            final SOCountDownLatch releaseSerialize = new SOCountDownLatch(1);
+            final AtomicReference<Throwable> error = new AtomicReference<>();
+            final TableWriter ownerWriter = pool.get(zTableToken, "owner");
+            final DistressingCommand first = new DistressingCommand(zTableToken, null, null, releaseSerialize);
+            Assert.assertNull("the busy writer must queue the command", pool.getWriterOrPublishCommand(zTableToken, "first", first));
+            final DistressingCommand second = new DistressingCommand(zTableToken, publisherInSerialize, releaseSerialize, null);
+            final Thread publisher = new Thread(() -> {
+                try {
+                    Assert.assertNull(pool.getWriterOrPublishCommand(zTableToken, "publisher", second));
+                } catch (Throwable t) {
+                    error.compareAndSet(null, t);
+                } finally {
+                    Path.clearThreadLocals();
+                }
+            });
+            // A publisher left waiting must not keep the JVM alive.
+            publisher.setDaemon(true);
+            publisher.start();
+            if (!publisherInSerialize.await(TimeUnit.SECONDS.toNanos(30))) {
+                throw new AssertionError("publisher never reached serialize()", error.get());
+            }
+
+            ownerWriter.close();
+            Assert.assertTrue("the return's tick must run the first command", first.isApplied);
+            publisher.join(TimeUnit.SECONDS.toMillis(30));
+            Assert.assertFalse("the publisher must not wait on the entry of the closed writer", publisher.isAlive());
+            if (error.get() != null) {
+                throw new AssertionError("publisher failed", error.get());
+            }
+            Assert.assertEquals("the distressed writer must leave the pool", 0, pool.size());
+            try (TableWriter writer = pool.get(zTableToken, "next")) {
+                Assert.assertNotSame("the pool must not hand out the distressed writer", ownerWriter, writer);
+                Assert.assertFalse(writer.isDistressed());
+            }
+        });
+    }
+
+    @Test
+    public void testAsyncCommandQueuedBehindDistressingCommandIsRefused() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_distress_q (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t_distress_q VALUES (1, '2024-01-01T00:00:00'), (2, '2024-01-02T00:00:00')");
+            drainWalQueue();
+
+            final TableToken tableToken = engine.verifyTableName("t_distress_q");
+            final DistressingCommand first = new DistressingCommand(tableToken, null, null, null);
+            final SCSequence eventSubSeq = new SCSequence();
+
+            final TableWriter ownerWriter = engine.getWriter(tableToken, "owner");
+            final OperationFuture forceDropFuture;
+            try {
+                Assert.assertNull(
+                        "the busy writer must queue the distressing command",
+                        engine.getWriterOrPublishCommand(tableToken, first)
+                );
+                // Queue a WAL-bypassing FORCE DROP PARTITION strictly behind the distressing command
+                // while the writer is still held, so both commands sit in commandQueue for one tick().
+                try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                    final CompiledQuery cq = compiler.compile("ALTER TABLE t_distress_q FORCE DROP PARTITION LIST '2024-01-01'", sqlExecutionContext);
+                    forceDropFuture = cq.execute(eventSubSeq);
+                }
+                Assert.assertEquals(OperationFuture.QUERY_NO_RESPONSE, forceDropFuture.getStatus());
+            } finally {
+                ownerWriter.close();
+            }
+
+            Assert.assertTrue("the return tick must run the first command", first.isApplied);
+            try {
+                forceDropFuture.await(TimeUnit.SECONDS.toMillis(30));
+                Assert.fail("queued command behind a distressing command must be refused");
+            } catch (SqlException expected) {
+                TestUtils.assertContains(expected.getFlyweightMessage(), "writer is distressed");
+            } finally {
+                forceDropFuture.close();
+            }
+
+            // Partition 2024-01-01 must remain intact because FORCE DROP PARTITION never executed.
+            assertQuery("SELECT x, ts FROM t_distress_q")
+                    .timestamp("ts")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            x\tts
+                            1\t2024-01-01T00:00:00.000000Z
+                            2\t2024-01-02T00:00:00.000000Z
+                            """);
         });
     }
 
@@ -3106,6 +3285,101 @@ public class WriterPoolTest extends AbstractCairoTest {
 
     private interface PoolAwareCode {
         void run(WriterPool pool) throws Exception;
+    }
+
+    // An async command whose apply distresses the writer, as a storage-policy cold switch of the active partition does
+    // when it fails after closing the partition's append columns. With latches it parks inside serialize(), and counts
+    // down a latch once it has applied.
+    private static class DistressingCommand implements AsyncWriterCommand {
+        private final SOCountDownLatch applied;
+        private final SOCountDownLatch inSerialize;
+        private final SOCountDownLatch release;
+        private final TableToken tableToken;
+        volatile boolean isApplied;
+
+        DistressingCommand(TableToken tableToken, SOCountDownLatch inSerialize, SOCountDownLatch release, SOCountDownLatch applied) {
+            this.tableToken = tableToken;
+            this.inSerialize = inSerialize;
+            this.release = release;
+            this.applied = applied;
+        }
+
+        @Override
+        public long apply(MetadataService svc, boolean contextAllowsAnyStructureChanges) {
+            ((TableWriter) svc).markDistressed();
+            isApplied = true;
+            if (applied != null) {
+                applied.countDown();
+            }
+            return 0;
+        }
+
+        @Override
+        public void close() {
+        }
+
+        @Override
+        public AsyncWriterCommand deserialize(TableWriterTask task) {
+            return this;
+        }
+
+        @Override
+        public int getCmdType() {
+            return TableWriterTask.CMD_STORAGE_POLICY;
+        }
+
+        @Override
+        public String getCommandName() {
+            return "TEST_DISTRESS";
+        }
+
+        @Override
+        public long getCorrelationId() {
+            return 0;
+        }
+
+        @Override
+        public int getTableId() {
+            return tableToken.getTableId();
+        }
+
+        @Override
+        public int getTableNamePosition() {
+            return 0;
+        }
+
+        @Override
+        public TableToken getTableToken() {
+            return tableToken;
+        }
+
+        @Override
+        public long getTableVersion() {
+            return 0;
+        }
+
+        @Override
+        public boolean isStructural() {
+            return false;
+        }
+
+        @Override
+        public void serialize(TableWriterTask task) {
+            task.of(getCmdType(), tableToken.getTableId(), tableToken);
+            task.setAsyncWriterCommand(this);
+            if (inSerialize != null) {
+                inSerialize.countDown();
+                release.await();
+            }
+        }
+
+        @Override
+        public void setCommandCorrelationId(long correlationId) {
+        }
+
+        @Override
+        public void startAsync() {
+        }
     }
 
     /**

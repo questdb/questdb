@@ -117,6 +117,11 @@ public class DeferredSingleSymbolFilterPageFrameRecordCursorFactory extends Page
     }
 
     @Override
+    public boolean isNonDeterministic() {
+        return (symbolFunc != null && symbolFunc.isNonDeterministic()) || super.isNonDeterministic();
+    }
+
+    @Override
     public boolean isStableAcrossRewinds() {
         return (symbolFunc == null || symbolFunc.isStableWithinExecution()) && super.isStableAcrossRewinds();
     }

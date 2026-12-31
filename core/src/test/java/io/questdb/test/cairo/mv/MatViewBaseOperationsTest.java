@@ -26,6 +26,7 @@ package io.questdb.test.cairo.mv;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
@@ -2860,7 +2861,7 @@ public class MatViewBaseOperationsTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testUpdateThenParquetUpdateFailureInSameBatchSkipped() throws Exception {
+    public void testUpdateThenParquetUpdateInSameBatchSucceeds() throws Exception {
         assertMemoryLeak(() -> {
             createBase();
             execute("""
@@ -2879,13 +2880,53 @@ public class MatViewBaseOperationsTest extends AbstractCairoTest {
             assertQuery("SELECT suspended FROM wal_tables() WHERE name = 'base'")
                     .noLeakCheck()
                     .noRandomAccess()
-                    .returns("suspended\ntrue\n");
+                    .returns("suspended\nfalse\n");
+            try (TableReader reader = getReader("base")) {
+                Assert.assertFalse(reader.getTxFile().isPartitionParquet(1));
+            }
+            assertViewRows("""
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t999.0
+                    2024-01-02T00:00:00.000000Z\tb\t888.0
+                    """);
+            assertViewValidAndCaughtUp("price_1h");
+        });
+    }
+
+    @Test
+    public void testUpdateThenReadOnlyPartitionUpdateFailureInSameBatchSkipped() throws Exception {
+        assertMemoryLeak(() -> {
+            createBase();
+            execute("""
+                    INSERT INTO base VALUES
+                    ('a', 10.0, '2024-01-01T00:10:00.000000Z'),
+                    ('b', 20.0, '2024-01-02T00:10:00.000000Z')
+                    """);
+            createView("price_1h", "IMMEDIATE");
+            drainWalAndMatViewQueues();
 
             final TableToken baseToken = engine.verifyTableName("base");
+            try (TableWriter writer = getWriter(baseToken)) {
+                writer.getTxWriter().setPartitionReadOnly(1, true);
+                writer.bumpPartitionTableVersion();
+            }
+
+            execute("UPDATE base SET price = 999.0 WHERE sym = 'a'");
+            execute("UPDATE base SET price = 888.0 WHERE sym = 'b'");
+            drainWalAndMatViewQueues();
+
+            assertQuery("SELECT suspended FROM wal_tables() WHERE name = 'base'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("suspended\ntrue\n");
+
             final long seqTxn = engine.getTableSequencerAPI().getTxnTracker(baseToken).getSeqTxn();
             execute("ALTER TABLE base RESUME WAL FROM TXN " + (seqTxn + 1));
-            execute("ALTER TABLE base CONVERT PARTITION TO NATIVE LIST '2024-01-02'");
             drainWalAndMatViewQueues();
+            try (TableWriter writer = getWriter(baseToken)) {
+                writer.getTxWriter().setPartitionReadOnly(1, false);
+                writer.bumpPartitionTableVersion();
+            }
             execute("UPDATE base SET price = 888.0 WHERE sym = 'b'");
             drainWalAndMatViewQueues();
 

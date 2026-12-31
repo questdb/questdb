@@ -102,6 +102,15 @@ public interface RowCursorFactory extends Plannable, QuietCloseable {
     }
 
     /**
+     * Fail-safe determinism contract mirroring {@link RecordCursorFactory#isNonDeterministic()}:
+     * returns {@code true} unless the row cursor can prove that two opens over the same snapshot
+     * select the same rows.
+     */
+    default boolean isNonDeterministic() {
+        return true;
+    }
+
+    /**
      * The row cursor's part of {@link RecordCursorFactory#isStableAcrossRewinds()}: whether every pass over the
      * frames of one open cursor selects the same rows. The record cursor prepares the row cursor factory once when it
      * opens, so only what the row cursor evaluates for each row can change between passes. An unknown row cursor

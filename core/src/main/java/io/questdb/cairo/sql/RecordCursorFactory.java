@@ -199,6 +199,16 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
     }
 
     /**
+     * Inclusive upper timestamp bound of the currently open cursor's resolved intervals, or
+     * {@link Long#MAX_VALUE} when no interval bound is active. Read-only: never re-evaluates
+     * interval expressions or advances PRNG state.
+     */
+    default long getMaxReachableTimestamp() {
+        final RecordCursorFactory base = getBaseFactory();
+        return base == null ? Long.MAX_VALUE : base.getMaxReachableTimestamp();
+    }
+
+    /**
      * Metadata of the SQL result. It includes column names, indexes and types.
      *
      * @return metadata

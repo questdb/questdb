@@ -38,6 +38,7 @@ import org.junit.*;
 import org.junit.rules.TemporaryFolder;
 
 import java.io.IOException;
+import java.nio.file.Paths;
 
 public class TxSerializerTest {
     @ClassRule
@@ -174,6 +175,48 @@ public class TxSerializerTest {
                 ") timestamp(ts)";
 
         testRoundTxnSerialization(createTableSql, false);
+    }
+
+    @Test
+    public void testUnsupportedTxWriterVersionRejectedWithoutModifyingTarget() throws Exception {
+        engine.execute(
+                "create table xxx as (select x, timestamp_sequence(0, 1000000) ts from long_sequence(5)) timestamp(ts) PARTITION BY DAY",
+                sqlExecutionContext
+        );
+        engine.releaseAllWriters();
+        engine.releaseAllReaders();
+
+        final TxSerializer serializer = new TxSerializer();
+        final String txPath = root.toString() + Files.SEPARATOR + "xxx" + Files.SEPARATOR + "_txn";
+        final byte[] originalBytes = java.nio.file.Files.readAllBytes(Paths.get(txPath));
+        final String validJson = serializer.toJson(txPath);
+        Assert.assertTrue(validJson.contains("\"TX_WRITER_VERSION\": 2"));
+
+        final String missingTarget = root.toString() + Files.SEPARATOR + "xxx" + Files.SEPARATOR + "_txn_invalid";
+        for (int badVersion : new int[]{-1, 3, 99}) {
+            final String badJson = validJson.replace("\"TX_WRITER_VERSION\": 2", "\"TX_WRITER_VERSION\": " + badVersion);
+            try {
+                serializer.serializeJson(badJson, txPath);
+                Assert.fail("expected IllegalArgumentException for TX_WRITER_VERSION=" + badVersion);
+            } catch (IllegalArgumentException e) {
+                Assert.assertTrue(e.getMessage().contains("unsupported TX_WRITER_VERSION"));
+            }
+            Assert.assertArrayEquals(
+                    "existing _txn must not be modified on rejected TX_WRITER_VERSION=" + badVersion,
+                    originalBytes,
+                    java.nio.file.Files.readAllBytes(Paths.get(txPath))
+            );
+            try {
+                serializer.serializeJson(badJson, missingTarget);
+                Assert.fail("expected IllegalArgumentException for TX_WRITER_VERSION=" + badVersion);
+            } catch (IllegalArgumentException e) {
+                Assert.assertTrue(e.getMessage().contains("unsupported TX_WRITER_VERSION"));
+            }
+            Assert.assertFalse(
+                    "new target file must not be created on rejected TX_WRITER_VERSION=" + badVersion,
+                    java.nio.file.Files.exists(Paths.get(missingTarget))
+            );
+        }
     }
 
     private void assertFirstColumnValueLong(String sql, long expected) throws SqlException {

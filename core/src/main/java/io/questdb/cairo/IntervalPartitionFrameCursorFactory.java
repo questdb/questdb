@@ -38,6 +38,7 @@ import org.jetbrains.annotations.Nullable;
 public class IntervalPartitionFrameCursorFactory extends AbstractPartitionFrameCursorFactory {
     private final int baseOrder;
     private final RuntimeIntrinsicIntervalModel intervalModel;
+    private AbstractIntervalPartitionFrameCursor activeCursor;
     private IntervalBwdPartitionFrameCursor bwdCursor;
     private IntervalFwdPartitionFrameCursor fwdCursor;
 
@@ -58,6 +59,7 @@ public class IntervalPartitionFrameCursorFactory extends AbstractPartitionFrameC
     @Override
     public void close() {
         super.close();
+        activeCursor = null;
         fwdCursor = Misc.free(fwdCursor);
         bwdCursor = Misc.free(bwdCursor);
         Misc.free(intervalModel);
@@ -66,6 +68,7 @@ public class IntervalPartitionFrameCursorFactory extends AbstractPartitionFrameC
     @Override
     public PartitionFrameCursor getCursor(SqlExecutionContext executionContext, IntList columnIndexes, int order) throws SqlException {
         authorizeSelect(executionContext, columnIndexes);
+        activeCursor = null;
         final TableReader reader = getReader(executionContext);
         try {
             final int timestampIndex = getTableDescriptor().getTimestampIndex();
@@ -74,17 +77,26 @@ public class IntervalPartitionFrameCursorFactory extends AbstractPartitionFrameC
                 if (fwdCursor == null) {
                     fwdCursor = new IntervalFwdPartitionFrameCursor(reader.getConfiguration(), intervalModel, timestampIndex);
                 }
-                return fwdCursor.of(reader, executionContext);
+                final AbstractIntervalPartitionFrameCursor cursor = fwdCursor.of(reader, executionContext);
+                activeCursor = cursor;
+                return cursor;
             }
 
             if (bwdCursor == null) {
                 bwdCursor = new IntervalBwdPartitionFrameCursor(reader.getConfiguration(), intervalModel, timestampIndex);
             }
-            return bwdCursor.of(reader, executionContext);
+            final AbstractIntervalPartitionFrameCursor cursor = bwdCursor.of(reader, executionContext);
+            activeCursor = cursor;
+            return cursor;
         } catch (Throwable th) {
             Misc.free(reader);
             throw th;
         }
+    }
+
+    @Override
+    public long getMaxReachableTimestamp() {
+        return activeCursor != null ? activeCursor.getMaxIntervalTimestamp() : Long.MAX_VALUE;
     }
 
     @Override

@@ -56,6 +56,7 @@ public class UpdateOperation extends AbstractOperation {
     private RecordCursorFactory clientPlan;
     private boolean executingAsync;
     private RecordCursorFactory factory;
+    private boolean hasCursorOrSubquery;
     private volatile boolean requesterTimeout;
 
     public UpdateOperation(
@@ -155,6 +156,14 @@ public class UpdateOperation extends AbstractOperation {
 
     public RecordCursorFactory getFactory() {
         return factory;
+    }
+
+    public boolean hasCursorOrSubquery() {
+        return hasCursorOrSubquery;
+    }
+
+    public void setHasCursorOrSubquery(boolean hasCursorOrSubquery) {
+        this.hasCursorOrSubquery = hasCursorOrSubquery;
     }
 
     @Override

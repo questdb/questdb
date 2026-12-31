@@ -155,6 +155,11 @@ public class DeferredSymbolIndexRowCursorFactory implements FunctionBasedRowCurs
         return symbol == null || symbol.isStableWithinExecution();
     }
 
+    @Override
+    public boolean isNonDeterministic() {
+        return symbol != null && symbol.isNonDeterministic();
+    }
+
     // prepareCursor() resolves the key once per open
     @Override
     public boolean isStableAcrossRewinds() {

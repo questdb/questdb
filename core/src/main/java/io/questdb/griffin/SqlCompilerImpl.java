@@ -5232,14 +5232,13 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 // Before binding, which is what fixes the check to this spot rather than to
                 // generateUpdate() where the WAL join rejection lives: the check reads the
                 // parser's record of which sub-queries the statement contains.
+                // Opens the window generateUpdate() closes. It has to start here rather than
+                // at code generation because binding already instantiates cursor functions and
+                // subqueries (e.g. a FROM source or pruning bound). Everything instantiated
+                // between here and generateUpdate() belongs to this statement.
+                functionResolver.resetCursorFunctionInstantiated();
                 if (tableToken.isWal() && !executionContext.isWalApplication()) {
                     rejectWalUpdateAcrossTables(queryModel, tableToken);
-                    // Opens the window generateUpdate() closes. It has to start here rather than
-                    // at code generation because binding already instantiates the cursor
-                    // function of a FROM source, so by code generation time that one is never
-                    // instantiated again. Everything instantiated between here and there belongs
-                    // to this statement.
-                    functionResolver.resetCursorFunctionInstantiated();
                 }
                 planner.compileQuery(queryModel.getNestedModel(), executionContext);
                 authorizeUpdate(executionContext);
@@ -9246,7 +9245,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         }
 
         if (!updateTarget.isSequenced()) {
-            return new UpdateOperation(
+            final UpdateOperation op = new UpdateOperation(
                     updateTableToken,
                     updateTarget.getTableId(),
                     updateTarget.getMetadataVersion(),
@@ -9254,6 +9253,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     recordCursorFactory,
                     updateColumnNames
             );
+            op.setHasCursorOrSubquery(functionResolver.isCursorFunctionInstantiated() || functionResolver.isSubqueryInstantiated());
+            return op;
         } else {
             if (selectQueryModel.containsJoin()) {
                 recordCursorFactory.close();

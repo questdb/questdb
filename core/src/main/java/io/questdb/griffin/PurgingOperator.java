@@ -275,6 +275,56 @@ public final class PurgingOperator {
         }
     }
 
+    /**
+     * Unlinks all tracked files synchronously without scheduling async purge. Intended for
+     * uncommitted files created by a rolled-back operation that no reader has ever seen.
+     */
+    public void removeFiles(Path path, int timestampType, int partitionBy) {
+        final int cleanupVersionSize = cleanupColumnVersions.size();
+        if (cleanupVersionSize == 0) {
+            return;
+        }
+        final int rootLen = path.size();
+        try {
+            final int intsPerEntry = 4;
+            for (int entry = 0, i = 0; i < cleanupVersionSize; entry += intsPerEntry, i += 4) {
+                final int columnType = updateColumnIndexes.getQuick(entry + 1);
+                final byte indexType = (byte) updateColumnIndexes.getQuick(entry + 2);
+                final String columnName = columnNames.getQuick(updateColumnIndexes.getQuick(entry + 3));
+                final long columnVersion = cleanupColumnVersions.getQuick(i + 1);
+                final long partitionTimestamp = cleanupColumnVersions.getQuick(i + 2);
+                final long partitionNameTxn = cleanupColumnVersions.getQuick(i + 3);
+
+                path.trimTo(rootLen);
+                TableUtils.setPathForNativePartition(path, timestampType, partitionBy, partitionTimestamp, partitionNameTxn);
+                final int pathPartitionLen = path.size();
+                TableUtils.dFile(path, columnName, columnVersion);
+                ff.removeQuiet(path.$());
+
+                if (ColumnType.isVarSize(columnType)) {
+                    TableUtils.iFile(path.trimTo(pathPartitionLen), columnName, columnVersion);
+                    ff.removeQuiet(path.$());
+                }
+
+                if (indexType != IndexType.NONE) {
+                    if (IndexType.isPosting(indexType)) {
+                        sealedFileRemover.remove(ff, path, pathPartitionLen, columnName, columnVersion);
+                        IndexFactory.keyFileName(indexType, path.trimTo(pathPartitionLen), columnName, columnVersion);
+                        ff.removeQuiet(path.$());
+                    } else {
+                        IndexFactory.valueFileName(indexType, path.trimTo(pathPartitionLen), columnName, columnVersion, columnVersion);
+                        ff.removeQuiet(path.$());
+                        IndexFactory.keyFileName(indexType, path.trimTo(pathPartitionLen), columnName, columnVersion);
+                        ff.removeQuiet(path.$());
+                    }
+                }
+            }
+        } finally {
+            path.trimTo(rootLen);
+            clear();
+        }
+    }
+
     private void purgeColumnVersionAsync(
             TableToken tableToken,
             String columnName,

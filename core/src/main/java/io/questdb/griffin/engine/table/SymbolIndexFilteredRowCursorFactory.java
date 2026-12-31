@@ -102,6 +102,13 @@ public class SymbolIndexFilteredRowCursorFactory implements SymbolFunctionRowCur
                 && (filter == null || filter.isStableWithinExecution());
     }
 
+    @Override
+    public boolean isNonDeterministic() {
+        final Function filter = cursor.getFilter();
+        return (symbolFunction != null && symbolFunction.isNonDeterministic())
+                || (filter != null && filter.isNonDeterministic());
+    }
+
     // the key is resolved once per open, and the filter runs on every row
     @Override
     public boolean isStableAcrossRewinds() {

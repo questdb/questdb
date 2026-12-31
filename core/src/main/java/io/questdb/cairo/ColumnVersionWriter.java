@@ -199,6 +199,50 @@ public class ColumnVersionWriter extends ColumnVersionReader {
         }
     }
 
+    /**
+     * Removes all records belonging to any partition timestamp in {@code sortedUniqueTimestamps}
+     * (strictly ascending) in a single O(V + K) compaction pass. Preserves
+     * {@link #COL_TOP_DEFAULT_PARTITION} records.
+     */
+    public void removePartitions(LongList sortedUniqueTimestamps) {
+        final int dropCount = sortedUniqueTimestamps.size();
+        final int size = cachedColumnVersionList.size();
+        if (dropCount == 0 || size == 0) {
+            return;
+        }
+        int writePos = 0;
+        int dropIdx = 0;
+        long dropTs = sortedUniqueTimestamps.getQuick(0);
+        for (int readPos = 0; readPos < size; readPos += BLOCK_SIZE) {
+            final long ts = cachedColumnVersionList.getQuick(readPos);
+            while (dropTs < ts) {
+                if (++dropIdx == dropCount) {
+                    if (writePos != readPos) {
+                        cachedColumnVersionList.arrayCopy(readPos, writePos, size - readPos);
+                        writePos += size - readPos;
+                        cachedColumnVersionList.setPos(writePos);
+                        hasChanges = true;
+                    }
+                    return;
+                }
+                dropTs = sortedUniqueTimestamps.getQuick(dropIdx);
+            }
+            if (ts == dropTs) {
+                hasChanges = true;
+                continue;
+            }
+            if (writePos != readPos) {
+                for (int k = 0; k < BLOCK_SIZE; k++) {
+                    cachedColumnVersionList.setQuick(writePos + k, cachedColumnVersionList.getQuick(readPos + k));
+                }
+            }
+            writePos += BLOCK_SIZE;
+        }
+        if (writePos != size) {
+            cachedColumnVersionList.setPos(writePos);
+        }
+    }
+
     public void replaceInitialPartitionRecords(long lastPartitionTimestamp, long transientRowCount) {
         // Remove all default partitions that point beyond the last partition
         // Replace them as if the column was added to the last partition

@@ -115,6 +115,7 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     private long intervalPlanGenerationCounter;
     private boolean isMatViewCompile;
     private boolean isMetadataProbe;
+    private boolean isPartitionFormatChangeTolerated;
     private boolean isSessionScoped;
     private boolean isViewCompile;
     private boolean isViewMetadataSubquery;
@@ -600,6 +601,11 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     }
 
     @Override
+    public boolean isPartitionFormatChangeTolerated() {
+        return isPartitionFormatChangeTolerated;
+    }
+
+    @Override
     public boolean isSessionScoped() {
         return isSessionScoped;
     }
@@ -897,6 +903,11 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
         this.parallelWindowJoinEnabled = parallelWindowJoinEnabled;
     }
 
+    @Override
+    public void setPartitionFormatChangeTolerated(boolean isTolerated) {
+        this.isPartitionFormatChangeTolerated = isTolerated;
+    }
+
     /**
      * Sets the variables the client declared outside the text of the statement it sent, and that
      * text, or {@code null} for both without variables, see {@link #getQueryVariables()}. Empty
@@ -1114,6 +1125,7 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
         isMatViewCompile = false;
         this.tableFunctionView = null;
         isMetadataProbe = false;
+        isPartitionFormatChangeTolerated = false;
         isViewCompile = false;
         isViewMetadataSubquery = false;
         // QueryRegistry owns the tracker lifecycle; null it defensively so an error

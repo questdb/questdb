@@ -141,13 +141,11 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
         return followsOrderByAdvice;
     }
 
-    // Provably deterministic only for a plain (entity, non-indexed) scan of a deterministic frame
-    // set with a deterministic (or absent) filter. Index-driven row cursors may embed value
-    // functions (for example a deferred symbol lookup) that this factory cannot inspect, so they
-    // stay fail-safe.
+    // Provably deterministic only when the row cursor, optional filter, and partition frames
+    // are all deterministic.
     @Override
     public boolean isNonDeterministic() {
-        if (!rowCursorFactory.isEntity() || rowCursorFactory.isUsingIndex()) {
+        if (rowCursorFactory.isNonDeterministic()) {
             return true;
         }
         final Function filter = this.filter;

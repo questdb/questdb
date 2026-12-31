@@ -78,6 +78,15 @@ public interface PartitionFrameCursorFactory extends Sinkable, Closeable, Planna
     PartitionFrameCursor getCursor(SqlExecutionContext executionContext, IntList columnIndexes, int order) throws SqlException;
 
     /**
+     * Inclusive upper timestamp bound of the currently open cursor's resolved intervals, or
+     * {@link Long#MAX_VALUE} when no interval bound is active. Read-only: never re-evaluates
+     * interval expressions or advances PRNG state.
+     */
+    default long getMaxReachableTimestamp() {
+        return Long.MAX_VALUE;
+    }
+
+    /**
      * Order of records in the partition frame in regard to timestamp.
      *
      * @return 0 for ascending and 1 for descending

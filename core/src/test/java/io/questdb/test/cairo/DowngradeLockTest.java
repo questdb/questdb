@@ -62,6 +62,7 @@ import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.LongToIntFunction;
 
 /**
  * Every commit mode stores a checksum trailer after each {@code _cv} area. An older release does not know the
@@ -228,7 +229,8 @@ public class DowngradeLockTest extends AbstractCairoTest {
             engine.releaseAllReaders();
             assertDedupSortedBits(token, "00");
 
-            // 2. Simulate an unknown future writer version (e.g. V2 XOR): 4.2.3 conservatively ignores bit 57.
+            // 2. A stamp that names no writer version for the record's txn, such as a bare XOR constant that is not
+            //    mixed with it, makes the reader conservatively ignore bit 57.
             corruptActiveTxnWriterStamp(token, 0x5458_5732);
             engine.releaseAllReaders();
             assertDedupSortedBits(token, "00");
@@ -277,6 +279,47 @@ public class DowngradeLockTest extends AbstractCairoTest {
                     2024-09-04T00:00:00.000000Z\t1\t5
                     2024-09-05T00:00:00.000000Z\t1\t6
                     2024-09-05T00:00:01.000000Z\t1\t7
+                    """);
+        });
+    }
+
+    @Test
+    public void testTxnWriterStampOfPreviousReleaseKeepsDedupSortedBits() throws Exception {
+        // The previous release stamps its records with writer version 1, which maintains bit 57 but predates the
+        // conversion licence. After the upgrade, a reader, the writer that opens such a record and the writer's first
+        // commit keep the bits.
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+        assertMemoryLeak(() -> {
+            execute("create table t (ts timestamp, k long, v long) timestamp(ts) partition by day wal dedup upsert keys(ts, k)");
+            execute("insert into t values ('2024-09-01T00:00:00.000000Z', 2, 1), ('2024-09-01T00:00:00.000000Z', 1, 2), ('2024-09-02T00:00:00.000000Z', 1, 3)");
+            drainWalQueue();
+            engine.releaseAllWriters();
+            engine.releaseAllReaders();
+            final TableToken token = engine.verifyTableName("t");
+            assertDedupSortedBits(token, "11");
+
+            stampActiveTxnWriterVersion(token, TableUtils.TX_WRITER_VERSION_DEDUP_SORT);
+            engine.releaseAllReaders();
+            assertDedupSortedBits(token, "11");
+            try (Path path = new Path(); TxWriter txWriter = new TxWriter(configuration.getFilesFacade(), configuration)) {
+                tablePath(path, token).concat(TableUtils.TXN_FILE_NAME);
+                txWriter.ofRW(path.$());
+                Assert.assertTrue(txWriter.isPartitionDedupSorted(0));
+                Assert.assertTrue(txWriter.isPartitionDedupSorted(1));
+            }
+
+            // The first commit after the upgrade writes a new partition only.
+            execute("insert into t values ('2024-09-03T00:00:00.000000Z', 1, 4)");
+            drainWalQueue();
+            engine.releaseAllWriters();
+            engine.releaseAllReaders();
+            assertDedupSortedBits(token, "111");
+            assertQuery("t").timestamp("ts").expectSize().returns("""
+                    ts\tk\tv
+                    2024-09-01T00:00:00.000000Z\t1\t2
+                    2024-09-01T00:00:00.000000Z\t2\t1
+                    2024-09-02T00:00:00.000000Z\t1\t3
+                    2024-09-03T00:00:00.000000Z\t1\t4
                     """);
         });
     }
@@ -934,23 +977,7 @@ public class DowngradeLockTest extends AbstractCairoTest {
      * (simulating a commit by an older binary that did not update the stamp, or by a newer unknown version).
      */
     private static void corruptActiveTxnWriterStamp(TableToken token, int stampValue) {
-        final FilesFacade ff = configuration.getFilesFacade();
-        final long tempMem8b = Unsafe.malloc(Long.BYTES, MemoryTag.NATIVE_DEFAULT);
-        try (Path path = new Path()) {
-            tablePath(path, token).concat(TableUtils.TXN_FILE_NAME);
-            final long fd = TableUtils.openRW(ff, path.$(), LOG, configuration.getWriterFileOpenOpts());
-            try {
-                final long version = TableUtils.readLongOrFail(ff, fd, TableUtils.TX_BASE_OFFSET_VERSION_64, tempMem8b, path.$());
-                final long stampOffset = (version & 1L) == 0L
-                        ? TableUtils.TX_BASE_OFFSET_WRITER_STAMP_A_32
-                        : TableUtils.TX_BASE_OFFSET_WRITER_STAMP_B_32;
-                TableUtils.writeIntOrFail(ff, fd, stampOffset, stampValue, tempMem8b, path);
-            } finally {
-                ff.close(fd);
-            }
-        } finally {
-            Unsafe.free(tempMem8b, Long.BYTES, MemoryTag.NATIVE_DEFAULT);
-        }
+        writeActiveTxnWriterStamp(token, txn -> stampValue);
     }
 
     private static boolean cvAreaHasTrailer(FilesFacade ff, long fd, Path path, long tempMem8b, int offsetField, int sizeField) {
@@ -1215,8 +1242,37 @@ public class DowngradeLockTest extends AbstractCairoTest {
         }
     }
 
+    /**
+     * Overwrites the active A/B slot's base-header writer stamp in {@code _txn} with the one a binary of
+     * {@code writerVersion} publishes the slot's record under.
+     */
+    private static void stampActiveTxnWriterVersion(TableToken token, int writerVersion) {
+        writeActiveTxnWriterStamp(token, txn -> TableUtils.txnWriterVersionStamp(txn, writerVersion));
+    }
+
     private static Path tablePath(Path path, TableToken token) {
         return path.of(configuration.getDbRoot()).concat(token);
+    }
+
+    private static void writeActiveTxnWriterStamp(TableToken token, LongToIntFunction stampOfTxn) {
+        final FilesFacade ff = configuration.getFilesFacade();
+        final long tempMem8b = Unsafe.malloc(Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+        try (Path path = new Path()) {
+            tablePath(path, token).concat(TableUtils.TXN_FILE_NAME);
+            final long fd = TableUtils.openRW(ff, path.$(), LOG, configuration.getWriterFileOpenOpts());
+            try {
+                // The version of the live record is its txn.
+                final long version = TableUtils.readLongOrFail(ff, fd, TableUtils.TX_BASE_OFFSET_VERSION_64, tempMem8b, path.$());
+                final long stampOffset = (version & 1L) == 0L
+                        ? TableUtils.TX_BASE_OFFSET_WRITER_STAMP_A_32
+                        : TableUtils.TX_BASE_OFFSET_WRITER_STAMP_B_32;
+                TableUtils.writeIntOrFail(ff, fd, stampOffset, stampOfTxn.applyAsInt(version), tempMem8b, path);
+            } finally {
+                ff.close(fd);
+            }
+        } finally {
+            Unsafe.free(tempMem8b, Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+        }
     }
 
     private void assertCommitModeLocks(String commitMode) throws Exception {
