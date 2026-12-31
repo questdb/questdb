@@ -54,6 +54,111 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class BatchCoveringZeroAuxFaultTest extends AbstractCairoTest {
 
     @Test
+    public void testAbsentColumnPartitionOnCoveringIndexAndBitmapAdaptiveParallel() throws Exception {
+        final TestWorkerPool pool = new TestWorkerPool("absent-col-bitmap-par", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
+        assertMemoryLeak(() -> TestUtils.execute(pool, (db, compiler, ctx) -> {
+            ctx.setQueryEngine(QueryEngine.LEGACY);
+
+            // Part A: partition 0 completely lacks the posting-indexed symbol column (IndexFwdNullReader / IndexBwdNullReader)
+            db.execute("""
+                    CREATE TABLE t_abs_plain (
+                        val DOUBLE,
+                        vc VARCHAR,
+                        ts TIMESTAMP
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""", ctx);
+            db.execute("""
+                    CREATE TABLE t_abs_cov (
+                        val DOUBLE,
+                        vc VARCHAR,
+                        ts TIMESTAMP
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""", ctx);
+
+            for (String tbl : new String[]{"t_abs_plain", "t_abs_cov"}) {
+                db.execute("INSERT INTO " + tbl + " " + """
+                        SELECT
+                            x::DOUBLE,
+                            CASE WHEN x % 11 = 0 THEN NULL ELSE ('abs_p0_' || x)::VARCHAR END,
+                            timestamp_sequence('2024-01-01', 30_000_000L)
+                        FROM long_sequence(600)""", ctx);
+                db.execute("ALTER TABLE " + tbl + " ADD COLUMN sym SYMBOL", ctx);
+            }
+            db.execute("ALTER TABLE t_abs_cov ALTER COLUMN sym ADD INDEX TYPE POSTING INCLUDE (val, vc, ts)", ctx);
+
+            // Insert only into partitions 1 and 2 so partition 0 has sym 100% absent (columnTop == fileRowCount)
+            for (String tbl : new String[]{"t_abs_plain", "t_abs_cov"}) {
+                db.execute("INSERT INTO " + tbl + " " + """
+                        SELECT
+                            (1_000 + x)::DOUBLE,
+                            ('p1_' || x)::VARCHAR,
+                            timestamp_sequence('2024-01-02', 30_000_000L),
+                            CASE WHEN x % 9 = 0 THEN NULL ELSE ('k' || (x % 4))::SYMBOL END
+                        FROM long_sequence(700)""", ctx);
+                db.execute("INSERT INTO " + tbl + " " + """
+                        SELECT
+                            (2_000 + x)::DOUBLE,
+                            ('p2_' || x)::VARCHAR,
+                            timestamp_sequence('2024-01-03', 30_000_000L),
+                            CASE WHEN x % 7 = 0 THEN NULL ELSE ('k' || (x % 4))::SYMBOL END
+                        FROM long_sequence(500)""", ctx);
+            }
+
+            final String[] absentQueries = {
+                    "SELECT sym, val, vc, ts FROM TBL WHERE sym IS NULL",
+                    "SELECT sym, val, vc, ts FROM TBL WHERE sym IS NULL ORDER BY ts DESC",
+                    "SELECT sym, val, vc, ts FROM TBL WHERE sym IS NULL LIMIT -10",
+                    "SELECT sym, val, vc, ts FROM TBL WHERE sym IN (NULL, 'k1')",
+                    "SELECT sym, val, vc, ts FROM TBL WHERE sym IN (NULL, 'k1') ORDER BY ts DESC",
+                    "SELECT sym, val, vc, ts FROM TBL WHERE sym != 'k1'",
+                    "SELECT sym, val, vc, ts FROM TBL WHERE sym !~ '^k1$'",
+                    "SELECT sym, val, vc, ts FROM TBL ORDER BY sym, ts",
+                    "SELECT sym, val, vc, ts FROM TBL ORDER BY sym DESC, ts DESC",
+                    "SELECT sym, val, vc, ts FROM TBL WHERE sym IN (NULL, 'k0', 'k2') ORDER BY sym, ts",
+                    "SELECT /*+ no_covering */ sym, val, vc, ts FROM TBL WHERE sym IN ('k0', 'k1', 'k2') ORDER BY sym, ts"
+            };
+            for (String template : absentQueries) {
+                assertMatchesLegacy(compiler, ctx, template.replace("TBL", "t_abs_cov"), template.replace("TBL", "t_abs_plain"));
+            }
+
+            // Part B: Bitmap-indexed table adaptive selectivity sampling and parallel multi-driver key-ordered scan
+            db.execute("CREATE TABLE t_bmp_plain (sym SYMBOL, val INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL", ctx);
+            db.execute("CREATE TABLE t_bmp_idx (sym SYMBOL INDEX, val INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL", ctx);
+            for (int day = 1; day <= 4; day++) {
+                final String dayStr = String.format("2024-02-%02d", day);
+                final String select = "SELECT "
+                        + "CASE WHEN x % 100 = 0 THEN 'rare'::SYMBOL "
+                        + "WHEN x % 100 <= 70 THEN 'hot'::SYMBOL "
+                        + "ELSE ('m' || (x % 6))::SYMBOL END sym, "
+                        + "((" + day + " * 10_000) + x)::INT val, "
+                        + "timestamp_sequence('" + dayStr + "', 30_000_000L) ts "
+                        + "FROM long_sequence(2_000)";
+                for (String tbl : new String[]{"t_bmp_plain", "t_bmp_idx"}) {
+                    db.execute("INSERT INTO " + tbl + " " + select, ctx);
+                }
+            }
+
+            ctx.setQueryEngine(QueryEngine.BATCH);
+            final StringSink rarePlan = new StringSink();
+            TestUtils.printSql(compiler, ctx, "EXPLAIN SELECT sym, val, ts FROM t_bmp_idx WHERE sym = 'rare'", rarePlan);
+            TestUtils.assertContains(rarePlan, "Index Scan");
+            TestUtils.assertNotContains(rarePlan, "sampled rows");
+
+            final StringSink hotPlan = new StringSink();
+            TestUtils.printSql(compiler, ctx, "EXPLAIN SELECT sym, val, ts FROM t_bmp_idx WHERE sym = 'hot'", hotPlan);
+            TestUtils.assertContains(hotPlan, "sampled rows, threshold 1/4");
+
+            for (String template : new String[]{
+                    "SELECT sym, val, ts FROM TBL WHERE sym = 'rare'",
+                    "SELECT sym, val, ts FROM TBL WHERE sym = 'hot'",
+                    "SELECT sym, val, ts FROM TBL WHERE sym IN ('rare', 'm1', 'm3') ORDER BY sym, ts",
+                    "SELECT sym, val, ts FROM TBL ORDER BY sym, ts",
+                    "SELECT sym, val, ts FROM TBL ORDER BY sym DESC, ts DESC"
+            }) {
+                assertMatchesLegacy(compiler, ctx, template.replace("TBL", "t_bmp_idx"), template.replace("TBL", "t_bmp_plain"));
+            }
+        }, configuration, LOG));
+    }
+
+    @Test
     public void testCoveringFallbacksEnsureNativeAddresses() throws Exception {
         final TestWorkerPool pool = new TestWorkerPool("covering-fallback-ensure", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
         assertMemoryLeak(() -> TestUtils.execute(pool, (db, compiler, ctx) -> {

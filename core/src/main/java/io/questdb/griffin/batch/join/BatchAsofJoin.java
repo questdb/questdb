@@ -36,7 +36,6 @@ import io.questdb.griffin.batch.KeptDriver;
 import io.questdb.griffin.batch.NativeBatch;
 import io.questdb.griffin.batch.NativeOutputs;
 import io.questdb.griffin.batch.PlanAnalysis;
-import io.questdb.griffin.batch.expr.NativePredicate;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.RecordMetadata;
@@ -100,17 +99,16 @@ abstract class BatchAsofJoin implements BatchOperator {
 
     /**
      * Indexed {@code ASOF}/{@code LT JOIN} over {@code frameTable}/{@code table} ({@code ASOF_INDEX} hint).
-     * Takes ownership of {@code table} and {@code slavePredicate}.
+     * Takes ownership of {@code table}.
      */
     static BatchOperator ofIndexed(
             FrameTable frameTable,
             FrameReader table,
             AsofIndexSpec indexSpec,
-            @Nullable NativePredicate slavePredicate,
             IntList masterColumns,
             JoinedColumns slaveColumns
     ) {
-        return new BatchIndexedAsofJoin(frameTable, table, indexSpec, slavePredicate, masterColumns, slaveColumns);
+        return new BatchIndexedAsofJoin(frameTable, table, indexSpec, masterColumns, slaveColumns);
     }
 
     @Override

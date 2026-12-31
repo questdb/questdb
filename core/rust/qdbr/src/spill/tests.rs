@@ -264,9 +264,10 @@ fn test_spill_kway_merge_stability_symbols_varchar_string_and_cleanup() {
         assert!(p.exists(), "spill file must exist before drop");
     }
 
+    let handles = Arc::new(handles);
     {
         let mut cursor = SpillMergeCursor::new(
-            &handles,
+            Arc::clone(&handles),
             4,
             I64AscKey { col_idx: 0 },
             all_runs,
@@ -456,9 +457,10 @@ fn test_spill_unsorted_zero_permute_order_and_64_run_o1_merge() {
 
     expected.sort_by_key(|e| (e.0, e.1));
 
+    let handles = Arc::new(handles);
     {
         let mut cursor = SpillMergeCursor::new(
-            &handles,
+            Arc::clone(&handles),
             4,
             I64AscKey { col_idx: 0 },
             all_runs,
@@ -630,11 +632,11 @@ fn test_ram_first_spill_zero_disk_files_and_exact_capacity() {
     assert!(handle.ram_block_count() > 0);
     assert!(handle.ram_end_offset() > 0);
 
-    let handles = [handle];
+    let handles = Arc::new(vec![handle]);
     let run_inputs: Vec<(usize, SpillRunMeta)> = runs.into_iter().map(|r| (0, r)).collect();
     {
         let mut cursor = SpillMergeCursor::new(
-            &handles,
+            Arc::clone(&handles),
             3,
             I64AscKey { col_idx: 0 },
             run_inputs,
@@ -727,11 +729,11 @@ fn test_ram_first_hybrid_split_and_oom_fallback() {
     assert!(handle.ram_end_offset() > 0);
     assert!(disk_path.exists());
 
-    let handles = [handle];
+    let handles = Arc::new(vec![handle]);
     let run_inputs: Vec<(usize, SpillRunMeta)> = runs.into_iter().map(|r| (0, r)).collect();
     {
         let mut cursor = SpillMergeCursor::new(
-            &handles,
+            Arc::clone(&handles),
             2,
             I64AscKey { col_idx: 0 },
             run_inputs,
@@ -855,7 +857,7 @@ fn test_u64_fixed_bytes_and_var_bytes_keys_asc_and_desc() {
                 });
 
                 let mut cursor = SpillMergeCursor::new(
-                    &handles,
+                    Arc::new(handles),
                     2,
                     U64Key { col_idx: 0, direction: dir },
                     run_inputs,
@@ -974,7 +976,7 @@ fn test_u64_fixed_bytes_and_var_bytes_keys_asc_and_desc() {
                 });
 
                 let mut cursor = SpillMergeCursor::new(
-                    &handles,
+                    Arc::new(handles),
                     2,
                     FixedBytesKey { col_idx: 0, key_len: 16, direction: dir },
                     run_inputs,
@@ -1073,7 +1075,7 @@ fn test_u64_fixed_bytes_and_var_bytes_keys_asc_and_desc() {
                 });
 
                 let mut cursor = SpillMergeCursor::new(
-                    &handles,
+                    Arc::new(handles),
                     1,
                     VarBytesKey { col_idx: 0, direction: dir },
                     run_inputs,
@@ -1274,9 +1276,11 @@ fn test_composite_key_multi_column_nulls_and_array_payload() {
 
     all_expected.sort_by(cmp_row);
 
+    let handles = Arc::new(handles);
     {
         let mut cursor =
-            SpillMergeCursor::new(&handles, 5, spec, run_inputs, alloc.clone()).unwrap();
+            SpillMergeCursor::new(Arc::clone(&handles), 5, spec, run_inputs, alloc.clone())
+                .unwrap();
         let mut picks = Vec::new();
         let mut slices = Vec::new();
         let mut grouped = GroupedPicks::new();
@@ -1546,9 +1550,11 @@ fn test_composite_key_wide_types_uuid_decimal_ipv4_string_binary() {
 
     expected.sort_by(cmp_wide);
 
+    let handles = Arc::new(handles);
     {
         let mut cursor =
-            SpillMergeCursor::new(&handles, 5, spec, run_inputs, alloc.clone()).unwrap();
+            SpillMergeCursor::new(Arc::clone(&handles), 5, spec, run_inputs, alloc.clone())
+                .unwrap();
         let mut picks = Vec::new();
         let mut slices = Vec::new();
         let mut grouped = GroupedPicks::new();
@@ -1857,9 +1863,10 @@ fn test_grouped_picks_validation_reuse_and_parallel_materialize_all_kinds() {
         })
         .collect();
 
+    let handles = Arc::new(handles);
     {
         let mut cursor = SpillMergeCursor::new(
-            &handles,
+            Arc::clone(&handles),
             6,
             I64AscKey { col_idx: 0 },
             run_inputs,
@@ -2044,12 +2051,12 @@ fn test_materialize_column_cancellation_parallel() {
     ];
     writer.spill_run(0, n, &cols, None, None).unwrap();
     let (handle, runs) = writer.finish().unwrap();
-    let handles = [handle];
+    let handles = Arc::new(vec![handle]);
     let run_inputs: Vec<(usize, SpillRunMeta)> = runs.into_iter().map(|r| (0, r)).collect();
 
     {
         let mut cursor = SpillMergeCursor::new(
-            &handles,
+            Arc::clone(&handles),
             5,
             I64AscKey { col_idx: 0 },
             run_inputs,
@@ -2199,11 +2206,11 @@ fn test_ram_first_real_allocator_oom_fallback() {
                     rb.load(Ordering::Relaxed),
                     initial_budget - h.ram_end_offset() as usize
                 );
-                let handles = [h];
+                let handles = Arc::new(vec![h]);
                 let run_inputs: Vec<(usize, SpillRunMeta)> =
                     runs.into_iter().map(|r| (0, r)).collect();
                 let mut cursor = SpillMergeCursor::new(
-                    &handles,
+                    Arc::clone(&handles),
                     2,
                     I64AscKey { col_idx: 0 },
                     run_inputs,
@@ -2444,7 +2451,7 @@ fn test_merge_cursor_poisoned_after_reload_error() {
         }
 
         let mut cursor = SpillMergeCursor::new(
-            &handles,
+            Arc::new(handles),
             1,
             I64AscKey { col_idx: 0 },
             run_inputs,
@@ -2567,9 +2574,14 @@ fn test_composite_key_all_types_as_primary_all_orders() {
                 }
                 all_expected.sort_by_key(|(rank, r, _)| (*rank, *r));
 
-                let mut cursor =
-                    SpillMergeCursor::new(&handles, 2, spec.clone(), run_inputs, alloc.clone())
-                        .unwrap();
+                let mut cursor = SpillMergeCursor::new(
+                    Arc::new(handles),
+                    2,
+                    spec.clone(),
+                    run_inputs,
+                    alloc.clone(),
+                )
+                .unwrap();
                 let mut picks = Vec::new();
                 let mut slices = Vec::new();
                 let mut grouped = GroupedPicks::new();
@@ -2987,9 +2999,14 @@ fn test_composite_key_all_types_as_primary_all_orders() {
                 }
                 expected_ranks.sort_by_key(|&(rank, _)| rank);
 
-                let mut cursor =
-                    SpillMergeCursor::new(&handles, 1, spec.clone(), run_inputs, alloc.clone())
-                        .unwrap();
+                let mut cursor = SpillMergeCursor::new(
+                    Arc::new(handles),
+                    1,
+                    spec.clone(),
+                    run_inputs,
+                    alloc.clone(),
+                )
+                .unwrap();
                 let mut picks = Vec::new();
                 let mut slices = Vec::new();
                 let mut grouped = GroupedPicks::new();

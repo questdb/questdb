@@ -369,6 +369,9 @@ final class TimeStepPlanner {
             final RecordMetadata slaveMetadata = ownedSlave.getMetadata();
             if (slaveScan != null && ownedSlave instanceof TimeSide.Table tableSide) {
                 ownedIndexSpec = tryBuildAsofIndexSpec(step, slaveScan, tableSide, left);
+                if (ownedIndexSpec != null) {
+                    tableSide.requirePrivateReader();
+                }
             }
             final String algorithm = ownedIndexSpec != null
                     ? " Frame Lookup (Indexed)"
@@ -389,7 +392,6 @@ final class TimeStepPlanner {
             rows.setRows(JoinStepLayout.joined(join, position, masterMetadata, masterColumns, slaveMetadata, slaveColumns), step.getOutput());
         } catch (Throwable th) {
             Misc.free(stage, th);
-            Misc.free(ownedIndexSpec, th);
             Misc.free(ownedSlave, th);
             throw th;
         }
@@ -1154,6 +1156,9 @@ final class TimeStepPlanner {
                 scanNode.predicate("dictionary filter", generator.printer.conjunctionText(slave.getDictionaryConjuncts()));
             }
             ownedIndexSpec = tryBuildAsofIndexSpec(step, scan, slave, left);
+            if (ownedIndexSpec != null) {
+                slave.requirePrivateReader();
+            }
             final boolean isIndexed = ownedIndexSpec != null;
             final boolean isCovering = isIndexed && ownedIndexSpec.isCoveringIndex();
             final String coveringKeyName = isCovering ? ownedIndexSpec.rightKeyColumnName() : null;
@@ -1233,7 +1238,6 @@ final class TimeStepPlanner {
         } catch (Throwable th) {
             Misc.free(matched, th);
             Misc.free(stage, th);
-            Misc.free(ownedIndexSpec, th);
             Misc.free(slave, th);
             Misc.free(joinScan, th);
             throw th;
@@ -1280,9 +1284,14 @@ final class TimeStepPlanner {
         if (singleKey == null) {
             return false;
         }
+        final int masterKeyIdx = masterOutput.getColumnIndexById(singleKey.getMasterColumnId());
+        if (masterKeyIdx < 0 || !ColumnType.isSymbolOrStringOrVarchar(masterOutput.getColumnType(masterKeyIdx))) {
+            return false;
+        }
         final OutputSchema scanOutput = scan.getOutput();
         final int scanTsIdx = scanOutput.getTimestampIndex();
-        if (scanTsIdx < 0 || scan.getNativeTimestampColumnId() != scanOutput.getColumnId(scanTsIdx)) {
+        final IntList sourceCols = scan.getSourceColumnIndexes();
+        if (scanTsIdx < 0 || scanTsIdx >= sourceCols.size() || scan.getNativeTimestampColumnId() != scanOutput.getColumnId(scanTsIdx)) {
             return false;
         }
         final int rightScanCol;
@@ -1304,7 +1313,6 @@ final class TimeStepPlanner {
                 rightScanCol = scanOutput.getColumnIndexById(singleKey.getSlaveColumnId());
             }
         }
-        final IntList sourceCols = scan.getSourceColumnIndexes();
         if (rightScanCol < 0 || rightScanCol >= sourceCols.size()) {
             return false;
         }
@@ -1315,7 +1323,7 @@ final class TimeStepPlanner {
                 && planTable.isSymbolTableStatic(rightKeyTableCol);
     }
 
-    private @Nullable AsofIndexSpec tryBuildAsofIndexSpec(JoinInput step, ScanPlan scan, TimeSide.Table slave, InputProjection left) throws SqlException {
+    private @Nullable AsofIndexSpec tryBuildAsofIndexSpec(JoinInput step, ScanPlan scan, TimeSide.Table slave, InputProjection left) {
         if (!isAsofIndexHinted(step)) {
             return null;
         }
@@ -1399,9 +1407,7 @@ final class TimeStepPlanner {
                 outputCoveringMapping,
                 tsCoverInclude,
                 requiredIncludes,
-                scan.getResidual(),
-                scan.getResidual() != null ? scanOutput : null,
-                generator.state.scope()
+                scan.getResidual() != null
         );
     }
 

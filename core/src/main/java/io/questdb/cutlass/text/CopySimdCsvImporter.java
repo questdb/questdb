@@ -24,13 +24,16 @@
 
 package io.questdb.cutlass.text;
 
+import io.questdb.cairo.BulkParallelRunner;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ColumnVersionReader;
 import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.MapWriter;
 import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.ParquetWindowEncodeScheduler;
 import io.questdb.cairo.SymbolMapWriter;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TableToken;
@@ -38,6 +41,7 @@ import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.VarcharTypeDriver;
+import io.questdb.cairo.idx.PartitionIndexStreamBuilder;
 import io.questdb.cairo.sql.ExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.TableRecordMetadata;
@@ -59,7 +63,9 @@ import io.questdb.griffin.engine.table.parquet.ParquetCompression;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.BitSet;
+import io.questdb.std.Chars;
 import io.questdb.std.DirectIntList;
+import io.questdb.std.DirectLongList;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.FilesFacadeImpl;
@@ -85,6 +91,7 @@ import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
+import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Lock;
 
@@ -119,10 +126,11 @@ public final class CopySimdCsvImporter {
     private static final long DEFAULT_SPILL_BUDGET_UNBOUNDED_BYTES = 2L * 1024L * 1024L * 1024L;
     private static final long HEADER_SCAN_INITIAL_BYTES = 64L * 1024L;
     private static final long HEADER_SCAN_MAX_BYTES = 16L * 1024L * 1024L;
-    private static final long JOB_POLL_WAIT_MS = 5L;
     private static final Log LOG = LogFactory.getLog(CopySimdCsvImporter.class);
+    private static final long MAX_ENCODE_WINDOW_BYTES = 32L * 1024L * 1024L;
     private static final long MAX_FF_IN_MEMORY_CSV_BYTES = 16L * 1024L * 1024L;
     private static final long MAX_SERIAL_SLIDING_BUF_BYTES = 64L * 1024L * 1024L;
+    private static final long MIN_ENCODE_WINDOW_BYTES = 4L * 1024L * 1024L;
     private static final long MIN_SERIAL_SLIDING_BUF_BYTES = 2L * 1024L * 1024L;
     private static final long PARTITIONED_READ_CHUNK_BYTES = 2L * 1024L * 1024L;
     private static final int SERIAL_BATCH_ROWS = 4_096;
@@ -225,10 +233,12 @@ public final class CopySimdCsvImporter {
             return false;
         }
 
-        // Validate every target column has no dropped/indexed columns and is SIMD-supported.
+        // Validate every target column has no dropped columns and is SIMD-supported.
+        // Indexed SYMBOL columns (BITMAP, POSTING*, and covering INCLUDE) are built directly from
+        // Rust RAM buffers via PartitionIndexStreamBuilder (0x Parquet decode, 0x native readback).
         for (int c = 0; c < targetColCount; c++) {
             final int colType = writerMeta.getColumnType(c);
-            if (colType <= 0 || writerMeta.isColumnIndexed(c) || !isSupportedColumnType(colType)) {
+            if (colType <= 0 || !isSupportedColumnType(colType)) {
                 return false;
             }
         }
@@ -307,24 +317,22 @@ public final class CopySimdCsvImporter {
         }
 
         final boolean isNanoTs = ColumnType.isTimestampNano(writerMeta.getColumnType(targetTsIdx));
+        final CopyImportParallelRunner runner = importer.getParallelRunner();
+        final int effectiveWorkers = Math.min(Math.max(1, importer.getWorkerCount()), runner.getMaxWorkers());
 
         long sessionPtr = 0;
         long colMetaAddr = 0;
         long statsAddr = 0;
         long partsAddr = 0;
-        long targetsAddr = 0;
         long resultsAddr = 0;
-        long bufInfoAddr = 0;
-        long symDescsOrRemapsAddr = 0;
-        long symDescsOrRemapsBytes = 0;
-        long partDirsAddr = 0;
-        long partDirsBytes = 0;
+        long symRemapsAddr = 0;
+        long symRemapsBytes = 0;
+        long symDescsAddr = 0;
+        long symDescsBytes = 0;
         long cancelFlagAddr = 0;
         final long colMetaBytes = (long) targetColCount * 5L * Long.BYTES;
         final long statsBytes = (long) CsvNativeDecoder.COPY_STATS_LONGS * Long.BYTES;
-        final long bufInfoBytes = 4L * Long.BYTES;
         long partsBytes = 0;
-        long targetsBytes = 0;
         long resultsBytes = 0;
 
         final ObjList<DirectIntList> unifiedToGlobal = new ObjList<>();
@@ -414,9 +422,12 @@ public final class CopySimdCsvImporter {
             cancelFlagAddr = Unsafe.malloc(Long.BYTES, MemoryTag.NATIVE_PARALLEL_IMPORT);
             Unsafe.putLong(cancelFlagAddr, 0L);
 
-            // Pack column metadata and stage in Rust BEFORE emitting phase prologues so
-            // COPY_ERR_FALLBACK (bare CR outside quotes, mid-field quotes, named TZ, extra fields
-            // with omitted columns) falls back cleanly to legacy ParallelCsvFileImporter with zero side effects.
+            // Phase 1 & 2: plan slices in Rust, fan out single-threaded SIMD CSV slice parsing on
+            // CopyImportParallelRunner (sharedPoolWrite), then reconcile multiline quote boundaries
+            // and unify symbol dictionaries BEFORE emitting phase prologues so COPY_ERR_FALLBACK
+            // returns cleanly with zero side effects.
+            long planPtr = 0;
+            boolean isPlanReconciled = false;
             try (DirectUtf8Sink tableNameSink = new DirectUtf8Sink(64, true, MemoryTag.NATIVE_PARALLEL_IMPORT);
                  DirectUtf8Sink colNamesSink = new DirectUtf8Sink(256, true, MemoryTag.NATIVE_PARALLEL_IMPORT);
                  DirectUtf8Sink inputPathSink = new DirectUtf8Sink(128, true, MemoryTag.NATIVE_PARALLEL_IMPORT);
@@ -451,7 +462,8 @@ public final class CopySimdCsvImporter {
 
                 statsAddr = Unsafe.malloc(statsBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
                 final long allocator = Unsafe.getNativeAllocator(MemoryTag.NATIVE_PARALLEL_IMPORT);
-                final long stageJobPtr = CsvNativeDecoder.copyIngestStageStart(
+                Unsafe.getUnsafe().putByteVolatile(null, cancelFlagAddr, (byte) 0);
+                planPtr = CsvNativeDecoder.copyIngestPlanCreate(
                         allocator,
                         tableNameSink.ptr(),
                         tableNameSink.size(),
@@ -471,27 +483,40 @@ public final class CopySimdCsvImporter {
                         delimiter,
                         csvColCount,
                         atomicity == Atomicity.SKIP_ROW,
-                        importer.getWorkerCount(),
+                        effectiveWorkers,
                         isSpillDirCreated ? spillDirSink.ptr() : 0L,
                         isSpillDirCreated ? spillDirSink.size() : 0,
                         isSpillDirCreated ? spillBudgetBytes : 0L,
-                        isSpillDirCreated ? ramSpillBudgetBytes : 0L,
-                        circuitBreaker != null ? cancelFlagAddr : 0L
+                        isSpillDirCreated ? ramSpillBudgetBytes : 0L
                 );
-                if (stageJobPtr != 0) {
-                    final boolean isStageCancelled = pollCopyIngestJob(stageJobPtr, cancelFlagAddr, circuitBreaker);
-                    sessionPtr = CsvNativeDecoder.copyIngestStageFinish(stageJobPtr, statsAddr);
-                    if (isStageCancelled) {
-                        if (sessionPtr != 0) {
-                            CsvNativeDecoder.copyIngestDestroy(sessionPtr);
-                            sessionPtr = 0;
-                        }
-                        Unsafe.putLong(statsAddr + 40L, CsvNativeDecoder.COPY_ERR_CANCELLED);
-                    }
+                final int sliceCount = CsvNativeDecoder.copyIngestPlanGetSliceCount(planPtr);
+                if (sliceCount > 0) {
+                    final long finalPlanPtr = planPtr;
+                    final long finalCancelFlagAddr = cancelFlagAddr;
+                    runParallelPhase(
+                            runner,
+                            sliceCount,
+                            effectiveWorkers,
+                            sliceIdx -> CsvNativeDecoder.copyIngestParseSlice(finalPlanPtr, sliceIdx, finalCancelFlagAddr),
+                            circuitBreaker,
+                            cancelFlagAddr,
+                            CopyImportTask.PHASE_INDEXING
+                    );
                 }
+                checkCancelled(circuitBreaker, CopyImportTask.PHASE_INDEXING);
+                isPlanReconciled = true;
+                try {
+                    sessionPtr = CsvNativeDecoder.copyIngestReconcileSlices(planPtr, statsAddr, cancelFlagAddr);
+                } catch (CairoException e) {
+                    rethrowOrCancel(e, circuitBreaker, cancelFlagAddr, CopyImportTask.PHASE_INDEXING);
+                }
+                planPtr = 0;
             } finally {
-                // Release the raw CSV input buffer immediately once staging finishes so it never
-                // overlaps with symbol merge, sort, or Parquet encoding peak RSS.
+                if (planPtr != 0 && !isPlanReconciled) {
+                    CsvNativeDecoder.copyIngestPlanDestroy(planPtr);
+                }
+                // Release the raw CSV input buffer immediately once reconciliation finishes so it
+                // never overlaps with symbol merge, sort, or Parquet encoding peak RSS.
                 if (inputAddr != 0) {
                     Unsafe.free(inputAddr, fileLength, MemoryTag.NATIVE_PARALLEL_IMPORT);
                     inputAddr = 0;
@@ -720,6 +745,38 @@ public final class CopySimdCsvImporter {
                 SPILLED_COPY_COUNT.incrementAndGet();
             }
 
+            // Snapshot column-name txns and build PartitionIndexStreamBuilder.Factory if any column is indexed.
+            // - FORMAT PARQUET: default columnNameTxn per writer column index (exact post-commit txn for
+            //   brand-new partitions committed via commitDirectParquetPartitions).
+            // - Native .attachable: COLUMN_NAME_TXN_NONE (-1L) for all columns, matching TableWriter.attachPartition
+            //   pinning -1L for plain .d files when !isColumnVersionKnown.
+            // txnAtSeal = snapshotTxn guarantees sealTxn <= committedTxn even if symbol pre-scaling bumps txn.
+            final long[] indexColNameTxns = new long[targetColCount];
+            final PartitionIndexStreamBuilder.Factory indexFactory = buildIndexFactory(
+                    configuration,
+                    writerMeta,
+                    writer,
+                    isParquetTarget,
+                    snapshotTxn,
+                    indexColNameTxns
+            );
+
+            // Build CopyIngestSymbolRemap array shared by both Parquet and Native createMergePlan / createSpillRunSet.
+            final int symCount = symColIndices.size();
+            if (symCount > 0) {
+                symRemapsBytes = (long) symCount * CsvNativeDecoder.COPY_SYMBOL_REMAP_BYTES;
+                symRemapsAddr = Unsafe.malloc(symRemapsBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
+                for (int s = 0; s < symCount; s++) {
+                    final int targetCol = symColIndices.getQuick(s);
+                    final DirectIntList remap = unifiedToGlobal.getQuick(s);
+                    final long base = symRemapsAddr + (long) s * CsvNativeDecoder.COPY_SYMBOL_REMAP_BYTES;
+                    Unsafe.putInt(base, targetCol);
+                    Unsafe.putInt(base + 4, 0);
+                    Unsafe.putLong(base + 8, remap.size() > 0 ? remap.getAddress() : 0L);
+                    Unsafe.putLong(base + 16, remap.size());
+                }
+            }
+
             checkCancelled(circuitBreaker, CopyImportTask.PHASE_MOVE_PARTITIONS);
             importer.runSimdPhasePrologue(CopyImportTask.PHASE_MOVE_PARTITIONS);
 
@@ -727,88 +784,21 @@ public final class CopySimdCsvImporter {
                 resultsBytes = (long) partCount * CsvNativeDecoder.COPY_PARTITION_RESULT_BYTES;
                 resultsAddr = Unsafe.malloc(resultsBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
 
-                // Direct-to-Parquet path: build self-owned read-only projected symbol tables and
-                // encode data.parquet + _pm straight into a collision-resistant registered staging
-                // directory, eliminating all intermediate uncompressed native partition files!
-                final int symCount = symColIndices.size();
+                // Build self-owned read-only projected symbol tables (remapPtr=0, remapLen=0 because
+                // PartitionMergePlan / SpillRunSet already remaps symbols to global IDs using symRemapsAddr!).
                 if (symCount > 0) {
-                    symDescsOrRemapsBytes = (long) symCount * CsvNativeDecoder.COPY_SYMBOL_DESC_BYTES;
-                    symDescsOrRemapsAddr = Unsafe.malloc(symDescsOrRemapsBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
-                    for (int s = 0; s < symCount; s++) {
-                        final int targetCol = symColIndices.getQuick(s);
-                        final MapWriter mapWriter = writer.getSymbolMapWriter(targetCol);
-                        final DirectIntList remap = unifiedToGlobal.getQuick(s);
-                        final int existingCount = expectedSymbolCounts.getQuick(targetCol);
-                        final ObjList<String> added = newSymbolsToAdd.getQuick(targetCol);
-                        final int addedCount = added != null ? added.size() : 0;
-                        final int projectedCount = existingCount + addedCount;
-
-                        final long projectedValsPtr;
-                        final long projectedValsSize;
-                        final long projectedOffsPtr;
-                        if (projectedCount > 0) {
-                            long existingValsBytes = 0;
-                            long existingValsSrcAddr = 0;
-                            long existingOffsSrcAddr = 0;
-                            if (existingCount > 0) {
-                                final MemoryR offsetsMem = mapWriter.getSymbolOffsetsMemory();
-                                final MemoryR valuesMem = mapWriter.getSymbolValuesMemory();
-                                existingValsBytes = offsetsMem.getLong(SymbolMapWriter.keyToOffset(existingCount));
-                                existingValsSrcAddr = existingValsBytes > 0 ? valuesMem.addressOf(0) : 0;
-                                existingOffsSrcAddr = offsetsMem.addressOf(SymbolMapWriter.HEADER_SIZE);
-                            }
-                            long addedValsBytes = 0;
-                            for (int i = 0; i < addedCount; i++) {
-                                addedValsBytes += Integer.BYTES + ((long) added.getQuick(i).length() << 1);
-                            }
-                            projectedValsSize = existingValsBytes + addedValsBytes;
-                            final long offsBytes = (long) projectedCount << 3;
-                            projectedOffsPtr = Unsafe.malloc(offsBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
-                            projectedBufAddrs.add(projectedOffsPtr);
-                            projectedBufSizes.add(offsBytes);
-                            if (projectedValsSize > 0) {
-                                projectedValsPtr = Unsafe.malloc(projectedValsSize, MemoryTag.NATIVE_PARALLEL_IMPORT);
-                                projectedBufAddrs.add(projectedValsPtr);
-                                projectedBufSizes.add(projectedValsSize);
-                            } else {
-                                projectedValsPtr = 0;
-                            }
-
-                            if (existingCount > 0) {
-                                Unsafe.getUnsafe().copyMemory(existingOffsSrcAddr, projectedOffsPtr, (long) existingCount << 3);
-                                if (existingValsBytes > 0) {
-                                    Unsafe.getUnsafe().copyMemory(existingValsSrcAddr, projectedValsPtr, existingValsBytes);
-                                }
-                            }
-                            long curValOff = existingValsBytes;
-                            for (int i = 0; i < addedCount; i++) {
-                                final String sym = added.getQuick(i);
-                                Unsafe.putLong(projectedOffsPtr + ((long) (existingCount + i) << 3), curValOff);
-                                final int len = sym.length();
-                                Unsafe.putInt(projectedValsPtr + curValOff, len);
-                                curValOff += Integer.BYTES;
-                                for (int ch = 0; ch < len; ch++) {
-                                    Unsafe.putChar(projectedValsPtr + curValOff, sym.charAt(ch));
-                                    curValOff += Character.BYTES;
-                                }
-                            }
-                        } else {
-                            projectedValsPtr = 0;
-                            projectedValsSize = 0;
-                            projectedOffsPtr = 0;
-                        }
-
-                        final boolean isNotNull = !mapWriter.getNullFlag() && !symbolNullFlags.get(targetCol);
-                        final long base = symDescsOrRemapsAddr + (long) s * CsvNativeDecoder.COPY_SYMBOL_DESC_BYTES;
-                        Unsafe.putInt(base, targetCol);
-                        Unsafe.putInt(base + 4, isNotNull ? 1 : 0);
-                        Unsafe.putLong(base + 8, projectedValsPtr);
-                        Unsafe.putLong(base + 16, projectedValsSize);
-                        Unsafe.putLong(base + 24, projectedOffsPtr);
-                        Unsafe.putLong(base + 32, projectedCount);
-                        Unsafe.putLong(base + 40, remap.size() > 0 ? remap.getAddress() : 0L);
-                        Unsafe.putLong(base + 48, remap.size());
-                    }
+                    symDescsBytes = (long) symCount * CsvNativeDecoder.COPY_SYMBOL_DESC_BYTES;
+                    symDescsAddr = Unsafe.malloc(symDescsBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
+                    fillProjectedSymbolDescs(
+                            writer,
+                            symColIndices,
+                            expectedSymbolCounts,
+                            newSymbolsToAdd,
+                            symbolNullFlags,
+                            symDescsAddr,
+                            projectedBufAddrs,
+                            projectedBufSizes
+                    );
                 }
 
                 // Collision-resistant staging directory registered so concurrent startup/cleanup
@@ -831,8 +821,8 @@ public final class CopySimdCsvImporter {
                 isStagingCreated = true;
                 final int stagingLen = stagingRoot.size();
 
-                targetsBytes = (long) partCount * CsvNativeDecoder.COPY_PARTITION_TARGET_BYTES;
-                targetsAddr = Unsafe.malloc(targetsBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
+                final ObjList<DirectUtf8Sink> partDirSinks = new ObjList<>(partCount);
+                final ObjList<DirectUtf8Sink> partParquetPathSinks = new ObjList<>(partCount);
                 try (Path partPath = new Path()) {
                     for (int p = 0; p < partCount; p++) {
                         partPath.of(stagingRoot).trimTo(stagingLen).concat("p").put(p);
@@ -840,17 +830,16 @@ public final class CopySimdCsvImporter {
                             throw CairoException.critical(ff.errno())
                                     .put("could not create staged parquet partition directory [path=").put(partPath).put(']');
                         }
-                        partPath.concat(TableUtils.PARQUET_PARTITION_NAME);
-                        final DirectUtf8Sink dstSink = new DirectUtf8Sink(partPath.size(), true, MemoryTag.NATIVE_PARALLEL_IMPORT);
-                        dstSink.put(partPath);
-                        pathSinks.add(dstSink);
+                        final DirectUtf8Sink dirSink = new DirectUtf8Sink(partPath.size(), true, MemoryTag.NATIVE_PARALLEL_IMPORT);
+                        dirSink.put(partPath);
+                        partDirSinks.add(dirSink);
+                        pathSinks.add(dirSink);
 
-                        final long base = targetsAddr + (long) p * CsvNativeDecoder.COPY_PARTITION_TARGET_BYTES;
-                        Unsafe.putInt(base, p);
-                        Unsafe.putInt(base + 4, CsvNativeDecoder.META_FD_CREATE_BESIDE_DATA);
-                        Unsafe.putLong(base + 8, dstSink.ptr());
-                        Unsafe.putInt(base + 16, dstSink.size());
-                        Unsafe.putInt(base + 20, 0);
+                        partPath.concat(TableUtils.PARQUET_PARTITION_NAME);
+                        final DirectUtf8Sink pqSink = new DirectUtf8Sink(partPath.size(), true, MemoryTag.NATIVE_PARALLEL_IMPORT);
+                        pqSink.put(partPath);
+                        partParquetPathSinks.add(pqSink);
+                        pathSinks.add(pqSink);
                     }
                 }
 
@@ -860,53 +849,97 @@ public final class CopySimdCsvImporter {
                         configuration.getPartitionEncoderParquetCompressionCodec(),
                         configuration.getPartitionEncoderParquetCompressionLevel()
                 );
-                Unsafe.putLong(cancelFlagAddr, 0L);
-                final long finalizeJobPtr = CsvNativeDecoder.copyIngestFinalizeParquetStart(
-                        sessionPtr,
-                        targetsAddr,
-                        partCount,
-                        symDescsOrRemapsAddr,
-                        symCount,
-                        compressionCodec,
-                        configuration.isPartitionEncoderParquetStatisticsEnabled(),
-                        configuration.isPartitionEncoderParquetRawArrayEncoding(),
-                        configuration.getPartitionEncoderParquetRowGroupSize(),
-                        configuration.getPartitionEncoderParquetRowGroupMaxBytes(),
-                        configuration.getPartitionEncoderParquetDataPageSize(),
-                        configuration.getPartitionEncoderParquetVersion(),
-                        configuration.getPartitionEncoderParquetBloomFilterFpp(),
-                        configuration.getPartitionEncoderParquetMinCompressionRatio(),
-                        snapshotSeqTxn,
-                        circuitBreaker != null ? cancelFlagAddr : 0L
+                final boolean isStatisticsEnabled = configuration.isPartitionEncoderParquetStatisticsEnabled();
+                final boolean isRawArrayEncoding = configuration.isPartitionEncoderParquetRawArrayEncoding();
+                final long rowGroupSize = configuration.getPartitionEncoderParquetRowGroupSize();
+                final long rowGroupMaxBytes = configuration.getPartitionEncoderParquetRowGroupMaxBytes();
+                final long dataPageSize = configuration.getPartitionEncoderParquetDataPageSize();
+                final int parquetVersion = configuration.getPartitionEncoderParquetVersion();
+                final double bloomFilterFpp = configuration.getPartitionEncoderParquetBloomFilterFpp();
+                final double minCompressionRatio = configuration.getPartitionEncoderParquetMinCompressionRatio();
+                final long maxWindowBytes = Math.min(
+                        MAX_ENCODE_WINDOW_BYTES,
+                        Math.max(MIN_ENCODE_WINDOW_BYTES, spillBudgetBytes / 4L)
                 );
-                final boolean isEncoded;
-                if (finalizeJobPtr != 0) {
-                    final boolean isFinalizeCancelled = pollCopyIngestJob(finalizeJobPtr, cancelFlagAddr, circuitBreaker);
-                    final boolean isFinished = CsvNativeDecoder.copyIngestFinalizeParquetFinish(finalizeJobPtr, resultsAddr);
-                    isEncoded = !isFinalizeCancelled && isFinished;
+
+                Unsafe.getUnsafe().putByteVolatile(null, cancelFlagAddr, (byte) 0);
+                if (isSessionSpilled) {
+                    encodeParquetSpilled(
+                            sessionPtr,
+                            symRemapsAddr,
+                            symDescsAddr,
+                            symCount,
+                            targetColCount,
+                            partCount,
+                            partsAddr,
+                            partDirSinks,
+                            partParquetPathSinks,
+                            resultsAddr,
+                            indexFactory,
+                            compressionCodec,
+                            isStatisticsEnabled,
+                            isRawArrayEncoding,
+                            rowGroupSize,
+                            rowGroupMaxBytes,
+                            dataPageSize,
+                            parquetVersion,
+                            bloomFilterFpp,
+                            minCompressionRatio,
+                            snapshotSeqTxn,
+                            runner,
+                            effectiveWorkers,
+                            circuitBreaker,
+                            cancelFlagAddr
+                    );
                 } else {
-                    isEncoded = false;
-                }
-                if (!isEncoded) {
-                    throwCancelled(CopyImportTask.PHASE_MOVE_PARTITIONS);
+                    encodeParquetInRam(
+                            sessionPtr,
+                            symRemapsAddr,
+                            symDescsAddr,
+                            symCount,
+                            targetColCount,
+                            partCount,
+                            partsAddr,
+                            partDirSinks,
+                            partParquetPathSinks,
+                            resultsAddr,
+                            indexFactory,
+                            compressionCodec,
+                            isStatisticsEnabled,
+                            isRawArrayEncoding,
+                            rowGroupSize,
+                            rowGroupMaxBytes,
+                            dataPageSize,
+                            parquetVersion,
+                            bloomFilterFpp,
+                            minCompressionRatio,
+                            snapshotSeqTxn,
+                            maxWindowBytes,
+                            runner,
+                            effectiveWorkers,
+                            circuitBreaker,
+                            cancelFlagAddr
+                    );
                 }
 
-                // Under power-loss durable modes, fsync data.parquet before _pm before acquiring publish locks.
-                final boolean isStagingFilesSynced;
-                if (CommitMode.isPowerLossDurable(flushMode)) {
+                // Fsync staged index files (value/sidecar -> key), data.parquet -> _pm, and partition dirs
+                // before acquiring publish locks.
+                if (flushMode != CommitMode.NOSYNC) {
                     try (Path syncPath = new Path()) {
                         for (int p = 0; p < partCount; p++) {
                             syncPath.of(stagingRoot).trimTo(stagingLen).concat("p").put(p);
-                            final int partSyncLen = syncPath.size();
-                            TableUtils.fsyncFileDurable(ff, syncPath.concat(TableUtils.PARQUET_PARTITION_NAME).$());
-                            syncPath.trimTo(partSyncLen);
-                            TableUtils.fsyncFileDurable(ff, syncPath.concat(TableUtils.PARQUET_METADATA_FILE_NAME).$());
+                            TableUtils.fsyncStagedParquetPartitionDir(
+                                    ff,
+                                    syncPath,
+                                    writerMeta,
+                                    indexColNameTxns,
+                                    flushMode,
+                                    true
+                            );
                         }
                     }
-                    isStagingFilesSynced = true;
-                } else {
-                    isStagingFilesSynced = false;
                 }
+                final boolean isStagingFilesSynced = flushMode != CommitMode.NOSYNC;
 
                 importer.runSimdPhaseEpilogue(CopyImportTask.PHASE_MOVE_PARTITIONS, 0);
 
@@ -1002,31 +1035,15 @@ public final class CopySimdCsvImporter {
 
                 importer.runSimdPhaseEpilogue(CopyImportTask.PHASE_ATTACH_PARTITIONS, 0);
             } else {
-                // Native table path: mark symbol null flags, merge + sort partitions in parallel
-                // inside Rust, then stream sorted .attachable column files through FilesFacade so
-                // every directory and file operation honors FilesFacade contracts and never clobbers
-                // pre-existing .attachable directories.
+                // Native table path: mark symbol null flags, pre-create kill-safe .attachable dirs,
+                // merge/sort/write .d/.i + build symbol/covering indexes directly from RAM (0x disk
+                // readback!) on CopyImportParallelRunner, then move & attach via TableWriter.
                 for (int c = 0; c < targetColCount; c++) {
                     if (symbolNullFlags.get(c)) {
                         final MapWriter mapWriter = writer.getSymbolMapWriter(c);
                         if (!mapWriter.getNullFlag()) {
                             mapWriter.updateNullFlag(true);
                         }
-                    }
-                }
-
-                final int symCount = symColIndices.size();
-                if (symCount > 0) {
-                    symDescsOrRemapsBytes = (long) symCount * CsvNativeDecoder.COPY_SYMBOL_REMAP_BYTES;
-                    symDescsOrRemapsAddr = Unsafe.malloc(symDescsOrRemapsBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
-                    for (int s = 0; s < symCount; s++) {
-                        final int targetCol = symColIndices.getQuick(s);
-                        final DirectIntList remap = unifiedToGlobal.getQuick(s);
-                        final long base = symDescsOrRemapsAddr + (long) s * CsvNativeDecoder.COPY_SYMBOL_REMAP_BYTES;
-                        Unsafe.putInt(base, targetCol);
-                        Unsafe.putInt(base + 4, 0);
-                        Unsafe.putLong(base + 8, remap.size() > 0 ? remap.getAddress() : 0L);
-                        Unsafe.putLong(base + 16, remap.size());
                     }
                 }
 
@@ -1041,234 +1058,129 @@ public final class CopySimdCsvImporter {
                 final int fileOpenOpts = configuration.getWriterFileOpenOpts();
                 final int mkDirMode = configuration.getMkDirMode();
 
-                if (isSessionSpilled) {
-                    // Spilled Native path: pre-create staged .attachable dirs (preserving P1-37
-                    // user .attachable checks), stream K-way merged chunks column-at-a-time in
-                    // parallel from Rust (max 2 FDs & ~25 MiB/partition), then move & attach.
-                    partDirsBytes = (long) partCount * CsvNativeDecoder.COPY_PART_DIR_DESC_BYTES;
-                    partDirsAddr = Unsafe.malloc(partDirsBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
-                    final ObjList<String> partDirNames = new ObjList<>(partCount);
-                    try (Path workPartPath = new Path();
-                         Path dstPath = new Path()) {
-                        workPartPath.of(importer.getImportRoot());
-                        final int workRootLen = workPartPath.size();
+                final ObjList<String> partDirNames = new ObjList<>(partCount);
+                final ObjList<DirectUtf8Sink> workPartDirSinks = new ObjList<>(partCount);
 
-                        dstPath.of(configuration.getDbRoot()).concat(tableToken);
-                        final int tableRootLen = dstPath.size();
-                        if (!ff.exists(dstPath.slash$())) {
-                            if (ff.mkdirs(dstPath, mkDirMode) != 0) {
-                                throw CairoException.critical(ff.errno())
-                                        .put("could not create table directory [path='").put(dstPath).put("']");
+                try (Path workPartPath = new Path();
+                     Path dstPath = new Path()) {
+                    workPartPath.of(importer.getImportRoot());
+                    final int workRootLen = workPartPath.size();
+
+                    dstPath.of(configuration.getDbRoot()).concat(tableToken);
+                    final int tableRootLen = dstPath.size();
+                    if (!ff.exists(dstPath.slash$())) {
+                        if (ff.mkdirs(dstPath, mkDirMode) != 0) {
+                            throw CairoException.critical(ff.errno())
+                                    .put("could not create table directory [path='").put(dstPath).put("']");
+                        }
+                    }
+
+                    // Pre-create staged .attachable directories and validate destination collisions
+                    // upfront so a pre-existing user .attachable dir fails fast without touching it.
+                    for (int p = 0; p < partCount; p++) {
+                        checkCancelled(circuitBreaker, CopyImportTask.PHASE_MOVE_PARTITIONS);
+                        final long partTs = Unsafe.getLong(partsAddr + (long) p * 16L);
+
+                        dirNameSink.clear();
+                        dirFormat.format(partTs, EN_LOCALE, null, dirNameSink);
+                        final String dirName = dirNameSink.toString();
+                        partDirNames.add(dirName);
+
+                        dstPath.trimTo(tableRootLen)
+                                .concat(dirName)
+                                .put(configuration.getAttachPartitionSuffix());
+                        final int dstPartLen = dstPath.size();
+                        if (ff.exists(dstPath.$())) {
+                            dstPath.concat(COPY_STAGED_MARKER_FILE);
+                            final boolean isStaleCopyLeftover = ff.exists(dstPath.$());
+                            dstPath.trimTo(dstPartLen);
+                            if (isStaleCopyLeftover) {
+                                ff.rmdir(dstPath);
+                            } else {
+                                throw CairoException.critical(0)
+                                        .put("could not create attachable partition directory, already exists [path='").put(dstPath).put("']");
                             }
                         }
 
-                        for (int p = 0; p < partCount; p++) {
-                            checkCancelled(circuitBreaker, CopyImportTask.PHASE_MOVE_PARTITIONS);
-                            final long partTs = Unsafe.getLong(partsAddr + (long) p * 16L);
-
-                            dirNameSink.clear();
-                            dirFormat.format(partTs, EN_LOCALE, null, dirNameSink);
-                            final String dirName = dirNameSink.toString();
-                            partDirNames.add(dirName);
-
-                            dstPath.trimTo(tableRootLen)
-                                    .concat(dirName)
-                                    .put(configuration.getAttachPartitionSuffix());
-                            final int dstPartLen = dstPath.size();
-                            if (ff.exists(dstPath.$())) {
-                                dstPath.concat(COPY_STAGED_MARKER_FILE);
-                                final boolean isStaleCopyLeftover = ff.exists(dstPath.$());
-                                dstPath.trimTo(dstPartLen);
-                                if (isStaleCopyLeftover) {
-                                    ff.rmdir(dstPath);
-                                } else {
-                                    throw CairoException.critical(0)
-                                            .put("could not create attachable partition directory, already exists [path='").put(dstPath).put("']");
-                                }
-                            }
-
-                            workPartPath.trimTo(workRootLen)
-                                    .concat(dirName)
-                                    .put(configuration.getAttachPartitionSuffix());
-                            if (ff.mkdir(workPartPath.$(), mkDirMode) != 0) {
-                                throw CairoException.critical(ff.errno())
-                                        .put("could not create staged attachable partition directory [path='").put(workPartPath).put("']");
-                            }
-                            final int workPartLen = workPartPath.size();
-                            workPartPath.concat(COPY_STAGED_MARKER_FILE);
-                            writeNativeBufferViaFf(ff, workPartPath, 0L, 0L, fileOpenOpts);
-                            workPartPath.trimTo(workPartLen);
-
-                            final DirectUtf8Sink dirSink = new DirectUtf8Sink(workPartPath.size(), true, MemoryTag.NATIVE_PARALLEL_IMPORT);
-                            dirSink.put(workPartPath);
-                            pathSinks.add(dirSink);
-
-                            final long base = partDirsAddr + (long) p * CsvNativeDecoder.COPY_PART_DIR_DESC_BYTES;
-                            Unsafe.putLong(base, dirSink.ptr());
-                            Unsafe.putInt(base + 8, dirSink.size());
-                            Unsafe.putInt(base + 12, 0);
+                        workPartPath.trimTo(workRootLen)
+                                .concat(dirName)
+                                .put(configuration.getAttachPartitionSuffix());
+                        if (ff.mkdir(workPartPath.$(), mkDirMode) != 0) {
+                            throw CairoException.critical(ff.errno())
+                                    .put("could not create staged attachable partition directory [path='").put(workPartPath).put("']");
                         }
+                        final int workPartLen = workPartPath.size();
+                        workPartPath.concat(COPY_STAGED_MARKER_FILE);
+                        writeNativeBufferViaFf(ff, workPartPath, 0L, 0L, fileOpenOpts);
+                        workPartPath.trimTo(workPartLen);
 
-                        Unsafe.putLong(cancelFlagAddr, 0L);
-                        final long writeJobPtr = CsvNativeDecoder.copyIngestWriteNativeSpilledStart(
+                        final DirectUtf8Sink dirSink = new DirectUtf8Sink(workPartPath.size(), true, MemoryTag.NATIVE_PARALLEL_IMPORT);
+                        dirSink.put(workPartPath);
+                        workPartDirSinks.add(dirSink);
+                        pathSinks.add(dirSink);
+                    }
+
+                    Unsafe.getUnsafe().putByteVolatile(null, cancelFlagAddr, (byte) 0);
+                    if (isSessionSpilled) {
+                        writeNativeSpilled(
                                 sessionPtr,
-                                symDescsOrRemapsAddr,
+                                symRemapsAddr,
                                 symCount,
                                 targetColCount,
-                                partDirsAddr,
                                 partCount,
-                                circuitBreaker != null ? cancelFlagAddr : 0L
+                                partsAddr,
+                                workPartDirSinks,
+                                indexFactory,
+                                runner,
+                                effectiveWorkers,
+                                circuitBreaker,
+                                cancelFlagAddr
                         );
-                        final boolean isWritten;
-                        if (writeJobPtr != 0) {
-                            final boolean isWriteCancelled = pollCopyIngestJob(writeJobPtr, cancelFlagAddr, circuitBreaker);
-                            final boolean isFinished = CsvNativeDecoder.copyIngestWriteNativeSpilledFinish(writeJobPtr);
-                            isWritten = !isWriteCancelled && isFinished;
-                        } else {
-                            isWritten = false;
-                        }
-                        if (!isWritten) {
-                            throwCancelled(CopyImportTask.PHASE_MOVE_PARTITIONS);
-                        }
-
-                        for (int p = 0; p < partCount; p++) {
-                            checkCancelled(circuitBreaker, CopyImportTask.PHASE_MOVE_PARTITIONS);
-                            final long partTs = Unsafe.getLong(partsAddr + (long) p * 16L);
-                            final long partRows = Unsafe.getLong(partsAddr + (long) p * 16L + 8L);
-                            final String dirName = partDirNames.getQuick(p);
-
-                            workPartPath.trimTo(workRootLen)
-                                    .concat(dirName)
-                                    .put(configuration.getAttachPartitionSuffix());
-                            dstPath.trimTo(tableRootLen)
-                                    .concat(dirName)
-                                    .put(configuration.getAttachPartitionSuffix());
-                            if (ff.rename(workPartPath.$(), dstPath.$()) != Files.FILES_RENAME_OK) {
-                                if (ff.copyRecursive(workPartPath, dstPath, mkDirMode) != 0) {
-                                    final int errno = ff.errno();
-                                    ff.rmdir(dstPath);
-                                    throw CairoException.critical(errno)
-                                            .put("could not move staged attachable partition directory [from='").put(workPartPath)
-                                            .put("', to='").put(dstPath).put("']");
-                                }
-                                ff.rmdir(workPartPath);
-                            }
-                            createdAttachableDirs.add(dstPath.toString());
-                            importer.addSimdPartition(partTs, dirName, partRows);
-                        }
-                    }
-                } else {
-                    Unsafe.putLong(cancelFlagAddr, 0L);
-                    final long prepareJobPtr = CsvNativeDecoder.copyIngestPrepareNativeStart(
-                            sessionPtr,
-                            symDescsOrRemapsAddr,
-                            symCount,
-                            targetColCount,
-                            circuitBreaker != null ? cancelFlagAddr : 0L
-                    );
-                    final boolean isPrepared;
-                    if (prepareJobPtr != 0) {
-                        final boolean isPrepCancelled = pollCopyIngestJob(prepareJobPtr, cancelFlagAddr, circuitBreaker);
-                        final boolean isFinished = CsvNativeDecoder.copyIngestPrepareNativeFinish(prepareJobPtr);
-                        isPrepared = !isPrepCancelled && isFinished;
                     } else {
-                        isPrepared = false;
+                        writeNativeInRam(
+                                sessionPtr,
+                                symRemapsAddr,
+                                symCount,
+                                targetColCount,
+                                partCount,
+                                partsAddr,
+                                workPartDirSinks,
+                                writerMeta,
+                                ff,
+                                fileOpenOpts,
+                                indexFactory,
+                                runner,
+                                effectiveWorkers,
+                                circuitBreaker,
+                                cancelFlagAddr
+                        );
                     }
-                    if (!isPrepared) {
-                        throwCancelled(CopyImportTask.PHASE_MOVE_PARTITIONS);
-                    }
 
-                    bufInfoAddr = Unsafe.malloc(bufInfoBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
+                    for (int p = 0; p < partCount; p++) {
+                        checkCancelled(circuitBreaker, CopyImportTask.PHASE_MOVE_PARTITIONS);
+                        final long partTs = Unsafe.getLong(partsAddr + (long) p * 16L);
+                        final long partRows = Unsafe.getLong(partsAddr + (long) p * 16L + 8L);
+                        final String dirName = partDirNames.getQuick(p);
 
-                    try (Path workPartPath = new Path();
-                         Path dstPath = new Path()) {
-                        workPartPath.of(importer.getImportRoot());
-                        final int workRootLen = workPartPath.size();
-
-                        dstPath.of(configuration.getDbRoot()).concat(tableToken);
-                        final int tableRootLen = dstPath.size();
-                        if (!ff.exists(dstPath.slash$())) {
-                            if (ff.mkdirs(dstPath, mkDirMode) != 0) {
-                                throw CairoException.critical(ff.errno())
-                                        .put("could not create table directory [path='").put(dstPath).put("']");
+                        workPartPath.trimTo(workRootLen)
+                                .concat(dirName)
+                                .put(configuration.getAttachPartitionSuffix());
+                        dstPath.trimTo(tableRootLen)
+                                .concat(dirName)
+                                .put(configuration.getAttachPartitionSuffix());
+                        if (ff.rename(workPartPath.$(), dstPath.$()) != Files.FILES_RENAME_OK) {
+                            // Cross-device fallback when inputWorkRoot and dbRoot sit on different mounts.
+                            if (ff.copyRecursive(workPartPath, dstPath, mkDirMode) != 0) {
+                                final int errno = ff.errno();
+                                ff.rmdir(dstPath);
+                                throw CairoException.critical(errno)
+                                        .put("could not move staged attachable partition directory [from='").put(workPartPath)
+                                        .put("', to='").put(dstPath).put("']");
                             }
+                            ff.rmdir(workPartPath);
                         }
-
-                        for (int p = 0; p < partCount; p++) {
-                            checkCancelled(circuitBreaker, CopyImportTask.PHASE_MOVE_PARTITIONS);
-                            final long partTs = Unsafe.getLong(partsAddr + (long) p * 16L);
-                            final long partRows = Unsafe.getLong(partsAddr + (long) p * 16L + 8L);
-
-                            dirNameSink.clear();
-                            dirFormat.format(partTs, EN_LOCALE, null, dirNameSink);
-                            final String dirName = dirNameSink.toString();
-
-                            // Check destination in table directory BEFORE writing so a pre-existing
-                            // user .attachable directory fails fast without touching it.
-                            dstPath.trimTo(tableRootLen)
-                                    .concat(dirName)
-                                    .put(configuration.getAttachPartitionSuffix());
-                            final int dstPartLen = dstPath.size();
-                            if (ff.exists(dstPath.$())) {
-                                dstPath.concat(COPY_STAGED_MARKER_FILE);
-                                final boolean isStaleCopyLeftover = ff.exists(dstPath.$());
-                                dstPath.trimTo(dstPartLen);
-                                if (isStaleCopyLeftover) {
-                                    ff.rmdir(dstPath);
-                                } else {
-                                    throw CairoException.critical(0)
-                                            .put("could not create attachable partition directory, already exists [path='").put(dstPath).put("']");
-                                }
-                            }
-
-                            workPartPath.trimTo(workRootLen)
-                                    .concat(dirName)
-                                    .put(configuration.getAttachPartitionSuffix());
-                            if (ff.mkdir(workPartPath.$(), mkDirMode) != 0) {
-                                throw CairoException.critical(ff.errno())
-                                        .put("could not create staged attachable partition directory [path='").put(workPartPath).put("']");
-                            }
-                            final int workPartLen = workPartPath.size();
-
-                            // Write marker file first so any interrupted move leaves a recognizable marker.
-                            workPartPath.concat(COPY_STAGED_MARKER_FILE);
-                            writeNativeBufferViaFf(ff, workPartPath, 0L, 0L, fileOpenOpts);
-
-                            for (int c = 0; c < targetColCount; c++) {
-                                CsvNativeDecoder.copyIngestGetMergedColumnBuffers(sessionPtr, p, c, bufInfoAddr);
-                                final long dataPtr = Unsafe.getLong(bufInfoAddr);
-                                final long dataBytes = Unsafe.getLong(bufInfoAddr + 8);
-                                final long auxPtr = Unsafe.getLong(bufInfoAddr + 16);
-                                final long auxBytes = Unsafe.getLong(bufInfoAddr + 24);
-                                final CharSequence colName = writerMeta.getColumnName(c);
-
-                                workPartPath.trimTo(workPartLen).concat(colName).put(".d");
-                                writeNativeBufferViaFf(ff, workPartPath, dataPtr, dataBytes, fileOpenOpts);
-
-                                final int colType = writerMeta.getColumnType(c);
-                                if (colType == ColumnType.VARCHAR || colType == ColumnType.STRING) {
-                                    workPartPath.trimTo(workPartLen).concat(colName).put(".i");
-                                    writeNativeBufferViaFf(ff, workPartPath, auxPtr, auxBytes, fileOpenOpts);
-                                }
-                            }
-                            CsvNativeDecoder.copyIngestReleaseMergedPartition(sessionPtr, p);
-
-                            workPartPath.trimTo(workPartLen);
-                            dstPath.trimTo(dstPartLen);
-                            if (ff.rename(workPartPath.$(), dstPath.$()) != Files.FILES_RENAME_OK) {
-                                // Cross-device fallback when inputWorkRoot and dbRoot sit on different mounts.
-                                if (ff.copyRecursive(workPartPath, dstPath, mkDirMode) != 0) {
-                                    final int errno = ff.errno();
-                                    ff.rmdir(dstPath);
-                                    throw CairoException.critical(errno)
-                                            .put("could not move staged attachable partition directory [from='").put(workPartPath)
-                                            .put("', to='").put(dstPath).put("']");
-                                }
-                                ff.rmdir(workPartPath);
-                            }
-                            createdAttachableDirs.add(dstPath.toString());
-                            importer.addSimdPartition(partTs, dirName, partRows);
-                        }
+                        createdAttachableDirs.add(dstPath.toString());
+                        importer.addSimdPartition(partTs, dirName, partRows);
                     }
                 }
 
@@ -1326,20 +1238,14 @@ public final class CopySimdCsvImporter {
             if (partsAddr != 0) {
                 Unsafe.free(partsAddr, partsBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
             }
-            if (targetsAddr != 0) {
-                Unsafe.free(targetsAddr, targetsBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
-            }
             if (resultsAddr != 0) {
                 Unsafe.free(resultsAddr, resultsBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
             }
-            if (bufInfoAddr != 0) {
-                Unsafe.free(bufInfoAddr, bufInfoBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
+            if (symRemapsAddr != 0) {
+                Unsafe.free(symRemapsAddr, symRemapsBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
             }
-            if (symDescsOrRemapsAddr != 0) {
-                Unsafe.free(symDescsOrRemapsAddr, symDescsOrRemapsBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
-            }
-            if (partDirsAddr != 0) {
-                Unsafe.free(partDirsAddr, partDirsBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
+            if (symDescsAddr != 0) {
+                Unsafe.free(symDescsAddr, symDescsBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
             }
             if (isStagingCreated) {
                 ff.rmdir(stagingRoot);
@@ -1406,10 +1312,12 @@ public final class CopySimdCsvImporter {
             return false;
         }
 
-        // Validate no dropped or indexed columns and all column types are SIMD-supported.
+        // Validate no dropped columns and all column types are SIMD-supported.
+        // Indexed columns (BITMAP, POSTING*, and covering INCLUDE) are built by TableWriter.commit()
+        // via updateIndexes() and syncColumns().
         for (int c = 0; c < targetColCount; c++) {
             final int colType = writerMeta.getColumnType(c);
-            if (colType <= 0 || writerMeta.isColumnIndexed(c) || !isSupportedColumnType(colType)) {
+            if (colType <= 0 || !isSupportedColumnType(colType)) {
                 return false;
             }
         }
@@ -1745,6 +1653,18 @@ public final class CopySimdCsvImporter {
         }
     }
 
+    private static void checkWorkerCancelled(@Nullable ExecutionCircuitBreaker workerBreaker, long cancelFlagAddr) {
+        if (workerBreaker != null && workerBreaker.checkIfTripped()) {
+            if (cancelFlagAddr != 0L) {
+                Unsafe.getUnsafe().putByteVolatile(null, cancelFlagAddr, (byte) 1);
+            }
+            throw CairoException.queryCancelled();
+        }
+        if (cancelFlagAddr != 0L && Unsafe.getUnsafe().getByteVolatile(null, cancelFlagAddr) != 0) {
+            throw CairoException.queryCancelled();
+        }
+    }
+
     private static long computeDataStart(long addr, long len, boolean hasHeader) {
         if (!hasHeader) {
             return 0;
@@ -1871,31 +1791,1071 @@ public final class CopySimdCsvImporter {
         }
     }
 
-    private static boolean pollCopyIngestJob(
-            long jobPtr,
-            long cancelFlagAddr,
-            @Nullable ExecutionCircuitBreaker circuitBreaker
+    private static @Nullable PartitionIndexStreamBuilder.Factory buildIndexFactory(
+            CairoConfiguration configuration,
+            TableRecordMetadata writerMeta,
+            TableWriter writer,
+            boolean isParquetTarget,
+            long snapshotTxn,
+            long[] outColNameTxns
     ) {
-        boolean isCancelled = false;
+        Arrays.fill(outColNameTxns, TableUtils.COLUMN_NAME_TXN_NONE);
+        boolean isAnyIndexed = false;
+        final int colCount = writerMeta.getColumnCount();
+        final ColumnVersionReader cvr = isParquetTarget ? writer.columnVersionReader() : null;
+        for (int c = 0; c < colCount; c++) {
+            final int colType = writerMeta.getColumnType(c);
+            if (colType <= 0) {
+                continue;
+            }
+            if (writerMeta.isColumnIndexed(c)) {
+                isAnyIndexed = true;
+            }
+            if (isParquetTarget) {
+                final int rawW = writerMeta.getWriterIndex(c);
+                final int wIdx = rawW >= 0 ? rawW : c;
+                if (wIdx < outColNameTxns.length) {
+                    outColNameTxns[wIdx] = cvr.getDefaultColumnNameTxn(wIdx);
+                }
+            }
+        }
+        if (!isAnyIndexed) {
+            return null;
+        }
+        final PartitionIndexStreamBuilder.Factory factory = PartitionIndexStreamBuilder.Factory.create(
+                configuration,
+                writerMeta,
+                outColNameTxns,
+                snapshotTxn,
+                CommitMode.NOSYNC,
+                true
+        );
+        return factory.hasIndexedColumns() ? factory : null;
+    }
+
+    private static void encodeParquetInRam(
+            long sessionPtr,
+            long symRemapsAddr,
+            long symDescsAddr,
+            int symCount,
+            int targetColCount,
+            int partCount,
+            long partsAddr,
+            ObjList<DirectUtf8Sink> partDirSinks,
+            ObjList<DirectUtf8Sink> partParquetPathSinks,
+            long resultsAddr,
+            @Nullable PartitionIndexStreamBuilder.Factory indexFactory,
+            long compressionCodec,
+            boolean isStatisticsEnabled,
+            boolean isRawArrayEncoding,
+            long rowGroupSize,
+            long rowGroupMaxBytes,
+            long dataPageSize,
+            int parquetVersion,
+            double bloomFilterFpp,
+            double minCompressionRatio,
+            long seqTxn,
+            long maxWindowBytes,
+            CopyImportParallelRunner runner,
+            int effectiveWorkers,
+            @Nullable ExecutionCircuitBreaker circuitBreaker,
+            long cancelFlagAddr
+    ) throws TextImportException {
+        final long colDescBytes = (long) targetColCount * PartitionIndexStreamBuilder.COL_DESC_STRIDE_BYTES;
+        long mergePlanPtr = 0;
+        long reusableColDescAddr = 0;
         try {
-            while (!CsvNativeDecoder.copyIngestJobPoll(jobPtr, JOB_POLL_WAIT_MS)) {
-                if (!isCancelled && circuitBreaker != null && circuitBreaker.checkIfTripped()) {
-                    isCancelled = true;
-                    if (cancelFlagAddr != 0) {
-                        Unsafe.getUnsafe().putByteVolatile(null, cancelFlagAddr, (byte) 1);
+            mergePlanPtr = CsvNativeDecoder.copyIngestCreateMergePlan(
+                    sessionPtr,
+                    symRemapsAddr,
+                    symCount,
+                    targetColCount
+            );
+            final int planParts = ParquetPartitionSink.nativeGetMergePlanPartitionCount(mergePlanPtr);
+            if (planParts != partCount) {
+                throw CairoException.nonCritical()
+                        .put("merge plan partition count mismatch [expected=").put(partCount)
+                        .put(", actual=").put(planParts).put(']');
+            }
+
+            final long finalMergePlanPtr = mergePlanPtr;
+            if (partCount >= effectiveWorkers) {
+                final Thread callerThread = Thread.currentThread();
+                runParallelPhase(
+                        runner,
+                        partCount,
+                        effectiveWorkers,
+                        partIdx -> {
+                            final ExecutionCircuitBreaker workerBreaker =
+                                    Thread.currentThread() == callerThread ? circuitBreaker : null;
+                            final long partRows = Unsafe.getLong(partsAddr + (long) partIdx * 16L + 8L);
+                            long colDescLocal = 0;
+                            long encSessionPtr = 0;
+                            boolean isEncSessionConsumed = false;
+                            try (Path partDirPath = new Path()) {
+                                ParquetPartitionSink.nativeMergePlanMergePartition(finalMergePlanPtr, partIdx, true, cancelFlagAddr);
+                                if (indexFactory != null) {
+                                    colDescLocal = Unsafe.malloc(colDescBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
+                                    ParquetPartitionSink.nativeMergePlanFillColDescs(finalMergePlanPtr, partIdx, colDescLocal, targetColCount);
+                                    partDirPath.of(partDirSinks.getQuick(partIdx));
+                                }
+                                final DirectUtf8Sink pqPathSink = partParquetPathSinks.getQuick(partIdx);
+                                encSessionPtr = ParquetPartitionSink.nativeMergePlanOpenEncodeSession(
+                                        finalMergePlanPtr,
+                                        partIdx,
+                                        pqPathSink.ptr(),
+                                        pqPathSink.size(),
+                                        CsvNativeDecoder.META_FD_CREATE_BESIDE_DATA,
+                                        symDescsAddr,
+                                        symCount,
+                                        compressionCodec,
+                                        isStatisticsEnabled,
+                                        isRawArrayEncoding,
+                                        rowGroupSize,
+                                        rowGroupMaxBytes,
+                                        dataPageSize,
+                                        parquetVersion,
+                                        bloomFilterFpp,
+                                        minCompressionRatio,
+                                        seqTxn,
+                                        1
+                                );
+                                isEncSessionConsumed = true;
+                                ParquetWindowEncodeScheduler.runEncodeSession(
+                                        encSessionPtr,
+                                        targetColCount,
+                                        indexFactory != null ? partDirPath.$() : null,
+                                        partRows,
+                                        colDescLocal,
+                                        indexFactory,
+                                        true,
+                                        runner,
+                                        1,
+                                        workerBreaker,
+                                        cancelFlagAddr,
+                                        resultsAddr + (long) partIdx * CsvNativeDecoder.COPY_PARTITION_RESULT_BYTES
+                                );
+                            } finally {
+                                if (encSessionPtr != 0 && !isEncSessionConsumed) {
+                                    ParquetPartitionSink.nativeDestroyEncodeSession(encSessionPtr);
+                                }
+                                if (colDescLocal != 0) {
+                                    Unsafe.free(colDescLocal, colDescBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
+                                }
+                                ParquetPartitionSink.nativeMergePlanReleasePartition(finalMergePlanPtr, partIdx);
+                            }
+                        },
+                        circuitBreaker,
+                        cancelFlagAddr,
+                        CopyImportTask.PHASE_MOVE_PARTITIONS
+                );
+            } else {
+                if (indexFactory != null) {
+                    reusableColDescAddr = Unsafe.malloc(colDescBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
+                }
+                try (Path partDirPath = new Path()) {
+                    for (int partIdx = 0; partIdx < partCount; partIdx++) {
+                        checkCancelled(circuitBreaker, CopyImportTask.PHASE_MOVE_PARTITIONS);
+                        final long partRows = Unsafe.getLong(partsAddr + (long) partIdx * 16L + 8L);
+                        long encSessionPtr = 0;
+                        boolean isEncSessionConsumed = false;
+                        try {
+                            try {
+                                ParquetPartitionSink.nativeMergePlanMergePartition(finalMergePlanPtr, partIdx, false, cancelFlagAddr);
+                                if (ParquetPartitionSink.nativeMergePlanPrepareSort(finalMergePlanPtr, partIdx, cancelFlagAddr) != 0) {
+                                    final int pIdx = partIdx;
+                                    runParallelPhase(
+                                            runner,
+                                            targetColCount,
+                                            effectiveWorkers,
+                                            colIdx -> ParquetPartitionSink.nativeMergePlanPermuteColumn(
+                                                    finalMergePlanPtr,
+                                                    pIdx,
+                                                    colIdx,
+                                                    cancelFlagAddr
+                                            ),
+                                            circuitBreaker,
+                                            cancelFlagAddr,
+                                            CopyImportTask.PHASE_MOVE_PARTITIONS
+                                    );
+                                    ParquetPartitionSink.nativeMergePlanFinishSort(finalMergePlanPtr, partIdx);
+                                }
+                                if (indexFactory != null) {
+                                    ParquetPartitionSink.nativeMergePlanFillColDescs(
+                                            finalMergePlanPtr,
+                                            partIdx,
+                                            reusableColDescAddr,
+                                            targetColCount
+                                    );
+                                    partDirPath.of(partDirSinks.getQuick(partIdx));
+                                }
+                                final int windowRgs = ParquetWindowEncodeScheduler.computeWindowRgs(
+                                        effectiveWorkers,
+                                        targetColCount,
+                                        partRows,
+                                        rowGroupSize,
+                                        maxWindowBytes
+                                );
+                                final DirectUtf8Sink pqPathSink = partParquetPathSinks.getQuick(partIdx);
+                                encSessionPtr = ParquetPartitionSink.nativeMergePlanOpenEncodeSession(
+                                        finalMergePlanPtr,
+                                        partIdx,
+                                        pqPathSink.ptr(),
+                                        pqPathSink.size(),
+                                        CsvNativeDecoder.META_FD_CREATE_BESIDE_DATA,
+                                        symDescsAddr,
+                                        symCount,
+                                        compressionCodec,
+                                        isStatisticsEnabled,
+                                        isRawArrayEncoding,
+                                        rowGroupSize,
+                                        rowGroupMaxBytes,
+                                        dataPageSize,
+                                        parquetVersion,
+                                        bloomFilterFpp,
+                                        minCompressionRatio,
+                                        seqTxn,
+                                        windowRgs
+                                );
+                                isEncSessionConsumed = true;
+                                ParquetWindowEncodeScheduler.runEncodeSession(
+                                        encSessionPtr,
+                                        targetColCount,
+                                        indexFactory != null ? partDirPath.$() : null,
+                                        partRows,
+                                        reusableColDescAddr,
+                                        indexFactory,
+                                        false,
+                                        runner,
+                                        effectiveWorkers,
+                                        circuitBreaker,
+                                        cancelFlagAddr,
+                                        resultsAddr + (long) partIdx * CsvNativeDecoder.COPY_PARTITION_RESULT_BYTES
+                                );
+                            } catch (CairoException e) {
+                                rethrowOrCancel(e, circuitBreaker, cancelFlagAddr, CopyImportTask.PHASE_MOVE_PARTITIONS);
+                            }
+                        } finally {
+                            if (encSessionPtr != 0 && !isEncSessionConsumed) {
+                                ParquetPartitionSink.nativeDestroyEncodeSession(encSessionPtr);
+                            }
+                            ParquetPartitionSink.nativeMergePlanReleasePartition(finalMergePlanPtr, partIdx);
+                        }
                     }
                 }
             }
-            if (!isCancelled && circuitBreaker != null && circuitBreaker.checkIfTripped()) {
-                isCancelled = true;
+        } finally {
+            if (reusableColDescAddr != 0) {
+                Unsafe.free(reusableColDescAddr, colDescBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
             }
-            return isCancelled;
-        } catch (Throwable t) {
-            if (cancelFlagAddr != 0) {
-                Unsafe.getUnsafe().putByteVolatile(null, cancelFlagAddr, (byte) 1);
+            if (mergePlanPtr != 0) {
+                ParquetPartitionSink.nativeMergePlanDestroy(mergePlanPtr);
             }
-            CsvNativeDecoder.copyIngestJobAbort(jobPtr);
-            throw t;
+        }
+    }
+
+    private static void encodeParquetSpilled(
+            long sessionPtr,
+            long symRemapsAddr,
+            long symDescsAddr,
+            int symCount,
+            int targetColCount,
+            int partCount,
+            long partsAddr,
+            ObjList<DirectUtf8Sink> partDirSinks,
+            ObjList<DirectUtf8Sink> partParquetPathSinks,
+            long resultsAddr,
+            @Nullable PartitionIndexStreamBuilder.Factory indexFactory,
+            long compressionCodec,
+            boolean isStatisticsEnabled,
+            boolean isRawArrayEncoding,
+            long rowGroupSize,
+            long rowGroupMaxBytes,
+            long dataPageSize,
+            int parquetVersion,
+            double bloomFilterFpp,
+            double minCompressionRatio,
+            long seqTxn,
+            CopyImportParallelRunner runner,
+            int effectiveWorkers,
+            @Nullable ExecutionCircuitBreaker circuitBreaker,
+            long cancelFlagAddr
+    ) throws TextImportException {
+        final int ingestWorkerCount = CsvNativeDecoder.copyIngestGetWorkerCount(sessionPtr);
+        if (ingestWorkerCount > 0) {
+            runParallelPhase(
+                    runner,
+                    ingestWorkerCount,
+                    effectiveWorkers,
+                    w -> CsvNativeDecoder.copyIngestFlushWorkerToSpill(sessionPtr, w, cancelFlagAddr),
+                    circuitBreaker,
+                    cancelFlagAddr,
+                    CopyImportTask.PHASE_MOVE_PARTITIONS
+            );
+        }
+
+        final long colDescLongs = (long) targetColCount * PartitionIndexStreamBuilder.COL_DESC_STRIDE_LONGS;
+        long runSetPtr = 0;
+        try {
+            try {
+                runSetPtr = CsvNativeDecoder.copyIngestCreateSpillRunSet(
+                        sessionPtr,
+                        symRemapsAddr,
+                        symCount,
+                        targetColCount,
+                        cancelFlagAddr
+                );
+            } catch (CairoException e) {
+                rethrowOrCancel(e, circuitBreaker, cancelFlagAddr, CopyImportTask.PHASE_MOVE_PARTITIONS);
+            }
+            final int runSetParts = ParquetPartitionSink.nativeGetSpillRunSetPartitionCount(runSetPtr);
+            if (runSetParts != partCount) {
+                throw CairoException.nonCritical()
+                        .put("spill run set partition count mismatch [expected=").put(partCount)
+                        .put(", actual=").put(runSetParts).put(']');
+            }
+            ParquetPartitionSink.nativeGetSpillRunSetPartitions(runSetPtr, partsAddr, partCount);
+
+            final long finalRunSetPtr = runSetPtr;
+            if (partCount >= effectiveWorkers) {
+                final Thread callerThread = Thread.currentThread();
+                runParallelPhase(
+                        runner,
+                        partCount,
+                        effectiveWorkers,
+                        partIdx -> {
+                            final ExecutionCircuitBreaker workerBreaker =
+                                    Thread.currentThread() == callerThread ? circuitBreaker : null;
+                            final long partTs = Unsafe.getLong(partsAddr + (long) partIdx * 16L);
+                            final DirectUtf8Sink pqPathSink = partParquetPathSinks.getQuick(partIdx);
+                            long mergerPtr = 0;
+                            boolean isMergerConsumed = false;
+                            try (DirectLongList colDescScratch = new DirectLongList(colDescLongs, MemoryTag.NATIVE_PARALLEL_IMPORT, true);
+                                 Path partDirPath = new Path()) {
+                                if (indexFactory != null) {
+                                    colDescScratch.reopen();
+                                    colDescScratch.setPos(colDescLongs);
+                                    partDirPath.of(partDirSinks.getQuick(partIdx));
+                                }
+                                mergerPtr = ParquetPartitionSink.nativeOpenSpilledParquetMerger(
+                                        finalRunSetPtr,
+                                        partTs,
+                                        pqPathSink.ptr(),
+                                        pqPathSink.size(),
+                                        CsvNativeDecoder.META_FD_CREATE_BESIDE_DATA,
+                                        symDescsAddr,
+                                        symCount,
+                                        compressionCodec,
+                                        isStatisticsEnabled,
+                                        isRawArrayEncoding,
+                                        rowGroupSize,
+                                        rowGroupMaxBytes,
+                                        dataPageSize,
+                                        parquetVersion,
+                                        bloomFilterFpp,
+                                        minCompressionRatio,
+                                        seqTxn,
+                                        cancelFlagAddr
+                                );
+                                isMergerConsumed = true;
+                                ParquetWindowEncodeScheduler.runSpilledParquetMerger(
+                                        mergerPtr,
+                                        targetColCount,
+                                        indexFactory != null ? partDirPath.$() : null,
+                                        indexFactory,
+                                        true,
+                                        runner,
+                                        1,
+                                        workerBreaker,
+                                        cancelFlagAddr,
+                                        resultsAddr + (long) partIdx * CsvNativeDecoder.COPY_PARTITION_RESULT_BYTES,
+                                        colDescScratch
+                                );
+                            } finally {
+                                if (mergerPtr != 0 && !isMergerConsumed) {
+                                    ParquetPartitionSink.nativeDestroySpilledParquetMerger(mergerPtr);
+                                }
+                            }
+                        },
+                        circuitBreaker,
+                        cancelFlagAddr,
+                        CopyImportTask.PHASE_MOVE_PARTITIONS
+                );
+            } else {
+                try (DirectLongList colDescScratch = new DirectLongList(colDescLongs, MemoryTag.NATIVE_PARALLEL_IMPORT, true);
+                     Path partDirPath = new Path()) {
+                    if (indexFactory != null) {
+                        colDescScratch.reopen();
+                        colDescScratch.setPos(colDescLongs);
+                    }
+                    for (int partIdx = 0; partIdx < partCount; partIdx++) {
+                        checkCancelled(circuitBreaker, CopyImportTask.PHASE_MOVE_PARTITIONS);
+                        final long partTs = Unsafe.getLong(partsAddr + (long) partIdx * 16L);
+                        final DirectUtf8Sink pqPathSink = partParquetPathSinks.getQuick(partIdx);
+                        if (indexFactory != null) {
+                            partDirPath.of(partDirSinks.getQuick(partIdx));
+                        }
+                        long mergerPtr = 0;
+                        boolean isMergerConsumed = false;
+                        try {
+                            try {
+                                mergerPtr = ParquetPartitionSink.nativeOpenSpilledParquetMerger(
+                                        finalRunSetPtr,
+                                        partTs,
+                                        pqPathSink.ptr(),
+                                        pqPathSink.size(),
+                                        CsvNativeDecoder.META_FD_CREATE_BESIDE_DATA,
+                                        symDescsAddr,
+                                        symCount,
+                                        compressionCodec,
+                                        isStatisticsEnabled,
+                                        isRawArrayEncoding,
+                                        rowGroupSize,
+                                        rowGroupMaxBytes,
+                                        dataPageSize,
+                                        parquetVersion,
+                                        bloomFilterFpp,
+                                        minCompressionRatio,
+                                        seqTxn,
+                                        cancelFlagAddr
+                                );
+                                isMergerConsumed = true;
+                                ParquetWindowEncodeScheduler.runSpilledParquetMerger(
+                                        mergerPtr,
+                                        targetColCount,
+                                        indexFactory != null ? partDirPath.$() : null,
+                                        indexFactory,
+                                        false,
+                                        runner,
+                                        effectiveWorkers,
+                                        circuitBreaker,
+                                        cancelFlagAddr,
+                                        resultsAddr + (long) partIdx * CsvNativeDecoder.COPY_PARTITION_RESULT_BYTES,
+                                        colDescScratch
+                                );
+                            } catch (CairoException e) {
+                                rethrowOrCancel(e, circuitBreaker, cancelFlagAddr, CopyImportTask.PHASE_MOVE_PARTITIONS);
+                            }
+                        } finally {
+                            if (mergerPtr != 0 && !isMergerConsumed) {
+                                ParquetPartitionSink.nativeDestroySpilledParquetMerger(mergerPtr);
+                            }
+                        }
+                    }
+                }
+            }
+        } finally {
+            if (runSetPtr != 0) {
+                ParquetPartitionSink.nativeDestroySpillRunSet(runSetPtr);
+            }
+        }
+    }
+
+    private static void fillProjectedSymbolDescs(
+            TableWriter writer,
+            IntList symColIndices,
+            IntList expectedSymbolCounts,
+            ObjList<ObjList<String>> newSymbolsToAdd,
+            BitSet symbolNullFlags,
+            long symDescsAddr,
+            LongList projectedBufAddrs,
+            LongList projectedBufSizes
+    ) {
+        final int symCount = symColIndices.size();
+        for (int s = 0; s < symCount; s++) {
+            final int targetCol = symColIndices.getQuick(s);
+            final MapWriter mapWriter = writer.getSymbolMapWriter(targetCol);
+            final int existingCount = expectedSymbolCounts.getQuick(targetCol);
+            final ObjList<String> added = newSymbolsToAdd.getQuick(targetCol);
+            final int addedCount = added != null ? added.size() : 0;
+            final int projectedCount = existingCount + addedCount;
+
+            final long projectedValsPtr;
+            final long projectedValsSize;
+            final long projectedOffsPtr;
+            if (projectedCount > 0) {
+                long existingValsBytes = 0;
+                long existingValsSrcAddr = 0;
+                long existingOffsSrcAddr = 0;
+                if (existingCount > 0) {
+                    final MemoryR offsetsMem = mapWriter.getSymbolOffsetsMemory();
+                    final MemoryR valuesMem = mapWriter.getSymbolValuesMemory();
+                    existingValsBytes = offsetsMem.getLong(SymbolMapWriter.keyToOffset(existingCount));
+                    existingValsSrcAddr = existingValsBytes > 0 ? valuesMem.addressOf(0) : 0;
+                    existingOffsSrcAddr = offsetsMem.addressOf(SymbolMapWriter.HEADER_SIZE);
+                }
+                long addedValsBytes = 0;
+                for (int i = 0; i < addedCount; i++) {
+                    addedValsBytes += Integer.BYTES + ((long) added.getQuick(i).length() << 1);
+                }
+                projectedValsSize = existingValsBytes + addedValsBytes;
+                final long offsBytes = (long) projectedCount << 3;
+                projectedOffsPtr = Unsafe.malloc(offsBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
+                projectedBufAddrs.add(projectedOffsPtr);
+                projectedBufSizes.add(offsBytes);
+                if (projectedValsSize > 0) {
+                    projectedValsPtr = Unsafe.malloc(projectedValsSize, MemoryTag.NATIVE_PARALLEL_IMPORT);
+                    projectedBufAddrs.add(projectedValsPtr);
+                    projectedBufSizes.add(projectedValsSize);
+                } else {
+                    projectedValsPtr = 0;
+                }
+
+                if (existingCount > 0) {
+                    Unsafe.getUnsafe().copyMemory(existingOffsSrcAddr, projectedOffsPtr, (long) existingCount << 3);
+                    if (existingValsBytes > 0) {
+                        Unsafe.getUnsafe().copyMemory(existingValsSrcAddr, projectedValsPtr, existingValsBytes);
+                    }
+                }
+                long curValOff = existingValsBytes;
+                for (int i = 0; i < addedCount; i++) {
+                    final String sym = added.getQuick(i);
+                    Unsafe.putLong(projectedOffsPtr + ((long) (existingCount + i) << 3), curValOff);
+                    final int len = sym.length();
+                    Unsafe.putInt(projectedValsPtr + curValOff, len);
+                    curValOff += Integer.BYTES;
+                    for (int ch = 0; ch < len; ch++) {
+                        Unsafe.putChar(projectedValsPtr + curValOff, sym.charAt(ch));
+                        curValOff += Character.BYTES;
+                    }
+                }
+            } else {
+                projectedValsPtr = 0;
+                projectedValsSize = 0;
+                projectedOffsPtr = 0;
+            }
+
+            // remapPtr = 0, remapLen = 0: PartitionMergePlan / SpillRunSet already remaps symbols to global IDs.
+            final boolean isNotNull = !mapWriter.getNullFlag() && !symbolNullFlags.get(targetCol);
+            final long base = symDescsAddr + (long) s * CsvNativeDecoder.COPY_SYMBOL_DESC_BYTES;
+            Unsafe.putInt(base, targetCol);
+            Unsafe.putInt(base + 4, isNotNull ? 1 : 0);
+            Unsafe.putLong(base + 8, projectedValsPtr);
+            Unsafe.putLong(base + 16, projectedValsSize);
+            Unsafe.putLong(base + 24, projectedOffsPtr);
+            Unsafe.putLong(base + 32, projectedCount);
+            Unsafe.putLong(base + 40, 0L);
+            Unsafe.putLong(base + 48, 0L);
+        }
+    }
+
+    private static void rethrowOrCancel(
+            CairoException e,
+            @Nullable ExecutionCircuitBreaker circuitBreaker,
+            long cancelFlagAddr,
+            byte phase
+    ) throws TextImportException {
+        if (e.isCancellation() || e.isInterruption()) {
+            throwCancelled(phase);
+        }
+        if (cancelFlagAddr != 0
+                && Unsafe.getUnsafe().getByteVolatile(null, cancelFlagAddr) != 0
+                && !e.isOutOfMemory()
+                && ((circuitBreaker != null && circuitBreaker.checkIfTripped())
+                || (e.getErrno() == 0 && Chars.contains(e.getFlyweightMessage(), "cancelled")))) {
+            throwCancelled(phase);
+        }
+        throw e;
+    }
+
+    private static void runParallelPhase(
+            CopyImportParallelRunner runner,
+            int itemCount,
+            int maxWorkers,
+            BulkParallelRunner.IndexedWork work,
+            @Nullable ExecutionCircuitBreaker circuitBreaker,
+            long cancelFlagAddr,
+            byte phase
+    ) throws TextImportException {
+        final BulkParallelRunner.IndexedWork wrappedWork = itemIdx -> {
+            try {
+                work.run(itemIdx);
+            } catch (CairoException e) {
+                ParquetWindowEncodeScheduler.checkCancelledOrRethrow(e, null, cancelFlagAddr);
+            }
+        };
+        try {
+            runner.run(itemCount, maxWorkers, wrappedWork, circuitBreaker, cancelFlagAddr);
+        } catch (CairoException e) {
+            rethrowOrCancel(e, circuitBreaker, cancelFlagAddr, phase);
+        }
+    }
+
+    private static void writeMergedNativeColumn(
+            FilesFacade ff,
+            long mergePlanPtr,
+            int partIdx,
+            int colIdx,
+            TableRecordMetadata writerMeta,
+            Path workPartPath,
+            int workPartLen,
+            long bufInfoAddr,
+            int fileOpenOpts
+    ) {
+        ParquetPartitionSink.nativeMergePlanGetColumnBuffers(mergePlanPtr, partIdx, colIdx, bufInfoAddr);
+        final long dataPtr = Unsafe.getLong(bufInfoAddr);
+        final long dataBytes = Unsafe.getLong(bufInfoAddr + 8);
+        final long auxPtr = Unsafe.getLong(bufInfoAddr + 16);
+        final long auxBytes = Unsafe.getLong(bufInfoAddr + 24);
+        final CharSequence colName = writerMeta.getColumnName(colIdx);
+
+        workPartPath.trimTo(workPartLen).concat(colName).put(".d");
+        writeNativeBufferViaFf(ff, workPartPath, dataPtr, dataBytes, fileOpenOpts);
+
+        if (ColumnType.isVarSize(writerMeta.getColumnType(colIdx))) {
+            workPartPath.trimTo(workPartLen).concat(colName).put(".i");
+            writeNativeBufferViaFf(ff, workPartPath, auxPtr, auxBytes, fileOpenOpts);
+        }
+    }
+
+    private static void writeNativeInRam(
+            long sessionPtr,
+            long symRemapsAddr,
+            int symCount,
+            int targetColCount,
+            int partCount,
+            long partsAddr,
+            ObjList<DirectUtf8Sink> workPartDirSinks,
+            TableRecordMetadata writerMeta,
+            FilesFacade ff,
+            int fileOpenOpts,
+            @Nullable PartitionIndexStreamBuilder.Factory indexFactory,
+            CopyImportParallelRunner runner,
+            int effectiveWorkers,
+            @Nullable ExecutionCircuitBreaker circuitBreaker,
+            long cancelFlagAddr
+    ) throws TextImportException {
+        final long colDescBytes = (long) targetColCount * PartitionIndexStreamBuilder.COL_DESC_STRIDE_BYTES;
+        final long bufInfoBytes = 4L * Long.BYTES;
+        long mergePlanPtr = 0;
+        long reusableColDescAddr = 0;
+        try {
+            mergePlanPtr = CsvNativeDecoder.copyIngestCreateMergePlan(
+                    sessionPtr,
+                    symRemapsAddr,
+                    symCount,
+                    targetColCount
+            );
+            final int planParts = ParquetPartitionSink.nativeGetMergePlanPartitionCount(mergePlanPtr);
+            if (planParts != partCount) {
+                throw CairoException.nonCritical()
+                        .put("merge plan partition count mismatch [expected=").put(partCount)
+                        .put(", actual=").put(planParts).put(']');
+            }
+
+            final long finalMergePlanPtr = mergePlanPtr;
+            if (partCount >= effectiveWorkers) {
+                final Thread callerThread = Thread.currentThread();
+                runParallelPhase(
+                        runner,
+                        partCount,
+                        effectiveWorkers,
+                        partIdx -> {
+                            final ExecutionCircuitBreaker workerBreaker =
+                                    Thread.currentThread() == callerThread ? circuitBreaker : null;
+                            final long partRows = Unsafe.getLong(partsAddr + (long) partIdx * 16L + 8L);
+                            long bufInfoLocal = 0;
+                            long colDescLocal = 0;
+                            try (Path localWorkPath = new Path()) {
+                                localWorkPath.of(workPartDirSinks.getQuick(partIdx));
+                                final int workPartLen = localWorkPath.size();
+
+                                ParquetPartitionSink.nativeMergePlanMergePartition(finalMergePlanPtr, partIdx, true, cancelFlagAddr);
+
+                                bufInfoLocal = Unsafe.malloc(bufInfoBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
+                                for (int c = 0; c < targetColCount; c++) {
+                                    checkWorkerCancelled(workerBreaker, cancelFlagAddr);
+                                    writeMergedNativeColumn(
+                                            ff,
+                                            finalMergePlanPtr,
+                                            partIdx,
+                                            c,
+                                            writerMeta,
+                                            localWorkPath,
+                                            workPartLen,
+                                            bufInfoLocal,
+                                            fileOpenOpts
+                                    );
+                                }
+
+                                if (indexFactory != null) {
+                                    checkWorkerCancelled(workerBreaker, cancelFlagAddr);
+                                    colDescLocal = Unsafe.malloc(colDescBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
+                                    ParquetPartitionSink.nativeMergePlanFillColDescs(
+                                            finalMergePlanPtr,
+                                            partIdx,
+                                            colDescLocal,
+                                            targetColCount
+                                    );
+                                    localWorkPath.trimTo(workPartLen);
+                                    indexFactory.buildSingleBatch(localWorkPath.$(), partRows, colDescLocal, targetColCount);
+                                }
+                            } finally {
+                                if (colDescLocal != 0) {
+                                    Unsafe.free(colDescLocal, colDescBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
+                                }
+                                if (bufInfoLocal != 0) {
+                                    Unsafe.free(bufInfoLocal, bufInfoBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
+                                }
+                                ParquetPartitionSink.nativeMergePlanReleasePartition(finalMergePlanPtr, partIdx);
+                            }
+                        },
+                        circuitBreaker,
+                        cancelFlagAddr,
+                        CopyImportTask.PHASE_MOVE_PARTITIONS
+                );
+            } else {
+                if (indexFactory != null) {
+                    reusableColDescAddr = Unsafe.malloc(colDescBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
+                }
+                final int idxCount = indexFactory != null ? indexFactory.getBuilderCount() : 0;
+                final long finalColDescAddr = reusableColDescAddr;
+                for (int partIdx = 0; partIdx < partCount; partIdx++) {
+                    checkCancelled(circuitBreaker, CopyImportTask.PHASE_MOVE_PARTITIONS);
+                    final long partRows = Unsafe.getLong(partsAddr + (long) partIdx * 16L + 8L);
+                    final DirectUtf8Sink workPartDirSink = workPartDirSinks.getQuick(partIdx);
+                    final int pIdx = partIdx;
+                    try {
+                        try {
+                            ParquetPartitionSink.nativeMergePlanMergePartition(finalMergePlanPtr, pIdx, false, cancelFlagAddr);
+                            if (ParquetPartitionSink.nativeMergePlanPrepareSort(finalMergePlanPtr, pIdx, cancelFlagAddr) != 0) {
+                                runParallelPhase(
+                                        runner,
+                                        targetColCount,
+                                        effectiveWorkers,
+                                        colIdx -> ParquetPartitionSink.nativeMergePlanPermuteColumn(
+                                                finalMergePlanPtr,
+                                                pIdx,
+                                                colIdx,
+                                                cancelFlagAddr
+                                        ),
+                                        circuitBreaker,
+                                        cancelFlagAddr,
+                                        CopyImportTask.PHASE_MOVE_PARTITIONS
+                                );
+                                ParquetPartitionSink.nativeMergePlanFinishSort(finalMergePlanPtr, pIdx);
+                            }
+                            if (indexFactory != null) {
+                                ParquetPartitionSink.nativeMergePlanFillColDescs(
+                                        finalMergePlanPtr,
+                                        pIdx,
+                                        finalColDescAddr,
+                                        targetColCount
+                                );
+                            }
+                            // Overlap K single-shot dense index column builds with C native column file writes.
+                            runParallelPhase(
+                                    runner,
+                                    idxCount + targetColCount,
+                                    effectiveWorkers,
+                                    taskIdx -> {
+                                        if (taskIdx < idxCount) {
+                                            try (Path localDir = new Path()) {
+                                                localDir.of(workPartDirSink);
+                                                indexFactory.buildSingleBatchForColumn(
+                                                        taskIdx,
+                                                        localDir.$(),
+                                                        partRows,
+                                                        finalColDescAddr,
+                                                        targetColCount
+                                                );
+                                            }
+                                        } else {
+                                            final int colIdx = taskIdx - idxCount;
+                                            long bufInfoLocal = 0;
+                                            try (Path localWorkPath = new Path()) {
+                                                localWorkPath.of(workPartDirSink);
+                                                final int workPartLen = localWorkPath.size();
+                                                bufInfoLocal = Unsafe.malloc(bufInfoBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
+                                                writeMergedNativeColumn(
+                                                        ff,
+                                                        finalMergePlanPtr,
+                                                        pIdx,
+                                                        colIdx,
+                                                        writerMeta,
+                                                        localWorkPath,
+                                                        workPartLen,
+                                                        bufInfoLocal,
+                                                        fileOpenOpts
+                                                );
+                                            } finally {
+                                                if (bufInfoLocal != 0) {
+                                                    Unsafe.free(bufInfoLocal, bufInfoBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
+                                                }
+                                            }
+                                        }
+                                    },
+                                    circuitBreaker,
+                                    cancelFlagAddr,
+                                    CopyImportTask.PHASE_MOVE_PARTITIONS
+                            );
+                        } catch (CairoException e) {
+                            rethrowOrCancel(e, circuitBreaker, cancelFlagAddr, CopyImportTask.PHASE_MOVE_PARTITIONS);
+                        }
+                    } finally {
+                        ParquetPartitionSink.nativeMergePlanReleasePartition(finalMergePlanPtr, pIdx);
+                    }
+                }
+            }
+        } finally {
+            if (reusableColDescAddr != 0) {
+                Unsafe.free(reusableColDescAddr, colDescBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
+            }
+            if (mergePlanPtr != 0) {
+                ParquetPartitionSink.nativeMergePlanDestroy(mergePlanPtr);
+            }
+        }
+    }
+
+    private static void writeNativeSpilled(
+            long sessionPtr,
+            long symRemapsAddr,
+            int symCount,
+            int targetColCount,
+            int partCount,
+            long partsAddr,
+            ObjList<DirectUtf8Sink> workPartDirSinks,
+            @Nullable PartitionIndexStreamBuilder.Factory indexFactory,
+            CopyImportParallelRunner runner,
+            int effectiveWorkers,
+            @Nullable ExecutionCircuitBreaker circuitBreaker,
+            long cancelFlagAddr
+    ) throws TextImportException {
+        final int ingestWorkerCount = CsvNativeDecoder.copyIngestGetWorkerCount(sessionPtr);
+        if (ingestWorkerCount > 0) {
+            runParallelPhase(
+                    runner,
+                    ingestWorkerCount,
+                    effectiveWorkers,
+                    w -> CsvNativeDecoder.copyIngestFlushWorkerToSpill(sessionPtr, w, cancelFlagAddr),
+                    circuitBreaker,
+                    cancelFlagAddr,
+                    CopyImportTask.PHASE_MOVE_PARTITIONS
+            );
+        }
+
+        final long colDescBytes = (long) targetColCount * PartitionIndexStreamBuilder.COL_DESC_STRIDE_BYTES;
+        long runSetPtr = 0;
+        long reusableColDescAddr = 0;
+        try {
+            try {
+                runSetPtr = CsvNativeDecoder.copyIngestCreateSpillRunSet(
+                        sessionPtr,
+                        symRemapsAddr,
+                        symCount,
+                        targetColCount,
+                        cancelFlagAddr
+                );
+            } catch (CairoException e) {
+                rethrowOrCancel(e, circuitBreaker, cancelFlagAddr, CopyImportTask.PHASE_MOVE_PARTITIONS);
+            }
+            final int runSetParts = ParquetPartitionSink.nativeGetSpillRunSetPartitionCount(runSetPtr);
+            if (runSetParts != partCount) {
+                throw CairoException.nonCritical()
+                        .put("spill run set partition count mismatch [expected=").put(partCount)
+                        .put(", actual=").put(runSetParts).put(']');
+            }
+            ParquetPartitionSink.nativeGetSpillRunSetPartitions(runSetPtr, partsAddr, partCount);
+
+            final long finalRunSetPtr = runSetPtr;
+            if (partCount >= effectiveWorkers) {
+                final Thread callerThread = Thread.currentThread();
+                runParallelPhase(
+                        runner,
+                        partCount,
+                        effectiveWorkers,
+                        partIdx -> {
+                            final ExecutionCircuitBreaker workerBreaker =
+                                    Thread.currentThread() == callerThread ? circuitBreaker : null;
+                            final long partTs = Unsafe.getLong(partsAddr + (long) partIdx * 16L);
+                            final DirectUtf8Sink dirSink = workPartDirSinks.getQuick(partIdx);
+                            long mergerPtr = 0;
+                            boolean isMergerFinished = false;
+                            long colDescLocal = 0;
+                            PartitionIndexStreamBuilder idxBuilder = null;
+                            boolean isIdxFinished = false;
+                            try (Path localDirPath = new Path()) {
+                                mergerPtr = CsvNativeDecoder.copyIngestOpenSpilledNativeMerger(
+                                        finalRunSetPtr,
+                                        partTs,
+                                        dirSink.ptr(),
+                                        dirSink.size(),
+                                        cancelFlagAddr
+                                );
+                                if (indexFactory != null) {
+                                    colDescLocal = Unsafe.malloc(colDescBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
+                                    localDirPath.of(dirSink);
+                                    idxBuilder = indexFactory.openPartition(localDirPath.$(), false);
+                                }
+                                long rowOffset = 0;
+                                int chunkRows;
+                                while ((chunkRows = CsvNativeDecoder.copyIngestNextSpilledNativeChunk(mergerPtr, cancelFlagAddr)) > 0) {
+                                    for (int c = 0; c < targetColCount; c++) {
+                                        checkWorkerCancelled(workerBreaker, cancelFlagAddr);
+                                        CsvNativeDecoder.copyIngestMaterializeAndWriteSpilledNativeColumn(mergerPtr, c, cancelFlagAddr);
+                                    }
+                                    if (idxBuilder != null) {
+                                        checkWorkerCancelled(workerBreaker, cancelFlagAddr);
+                                        CsvNativeDecoder.copyIngestFillSpilledNativeColDescs(mergerPtr, colDescLocal, targetColCount);
+                                        idxBuilder.pushBatch(rowOffset, chunkRows, colDescLocal, targetColCount);
+                                    }
+                                    CsvNativeDecoder.copyIngestCommitSpilledNativeChunk(mergerPtr);
+                                    rowOffset += chunkRows;
+                                }
+                                isMergerFinished = true;
+                                final long totalWritten = CsvNativeDecoder.copyIngestFinishSpilledNativeMerger(mergerPtr);
+                                mergerPtr = 0;
+                                if (idxBuilder != null) {
+                                    idxBuilder.finish(totalWritten);
+                                    isIdxFinished = true;
+                                }
+                            } catch (Throwable th) {
+                                if (idxBuilder != null && !isIdxFinished) {
+                                    idxBuilder.abort();
+                                }
+                                throw th;
+                            } finally {
+                                if (idxBuilder != null) {
+                                    idxBuilder.close();
+                                }
+                                if (colDescLocal != 0) {
+                                    Unsafe.free(colDescLocal, colDescBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
+                                }
+                                if (mergerPtr != 0 && !isMergerFinished) {
+                                    CsvNativeDecoder.copyIngestDestroySpilledNativeMerger(mergerPtr);
+                                }
+                            }
+                        },
+                        circuitBreaker,
+                        cancelFlagAddr,
+                        CopyImportTask.PHASE_MOVE_PARTITIONS
+                );
+            } else {
+                if (indexFactory != null) {
+                    reusableColDescAddr = Unsafe.malloc(colDescBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
+                }
+                final int idxCount = indexFactory != null ? indexFactory.getBuilderCount() : 0;
+                final long finalColDescAddr = reusableColDescAddr;
+                try (Path localDirPath = new Path()) {
+                    for (int partIdx = 0; partIdx < partCount; partIdx++) {
+                        checkCancelled(circuitBreaker, CopyImportTask.PHASE_MOVE_PARTITIONS);
+                        final long partTs = Unsafe.getLong(partsAddr + (long) partIdx * 16L);
+                        final DirectUtf8Sink dirSink = workPartDirSinks.getQuick(partIdx);
+                        long mergerPtr = 0;
+                        boolean isMergerFinished = false;
+                        PartitionIndexStreamBuilder idxBuilder = null;
+                        boolean isIdxFinished = false;
+                        try {
+                            try {
+                                mergerPtr = CsvNativeDecoder.copyIngestOpenSpilledNativeMerger(
+                                        finalRunSetPtr,
+                                        partTs,
+                                        dirSink.ptr(),
+                                        dirSink.size(),
+                                        cancelFlagAddr
+                                );
+                                if (indexFactory != null) {
+                                    localDirPath.of(dirSink);
+                                    idxBuilder = indexFactory.openPartition(localDirPath.$(), false);
+                                }
+                                final long finalMergerPtr = mergerPtr;
+                                final PartitionIndexStreamBuilder finalIdxBuilder = idxBuilder;
+                                long rowOffset = 0;
+                                int chunkRows;
+                                while ((chunkRows = CsvNativeDecoder.copyIngestNextSpilledNativeChunk(mergerPtr, cancelFlagAddr)) > 0) {
+                                    runParallelPhase(
+                                            runner,
+                                            targetColCount,
+                                            effectiveWorkers,
+                                            colIdx -> CsvNativeDecoder.copyIngestMaterializeAndWriteSpilledNativeColumn(
+                                                    finalMergerPtr,
+                                                    colIdx,
+                                                    cancelFlagAddr
+                                            ),
+                                            circuitBreaker,
+                                            cancelFlagAddr,
+                                            CopyImportTask.PHASE_MOVE_PARTITIONS
+                                    );
+                                    if (finalIdxBuilder != null) {
+                                        CsvNativeDecoder.copyIngestFillSpilledNativeColDescs(
+                                                mergerPtr,
+                                                finalColDescAddr,
+                                                targetColCount
+                                        );
+                                        final long batchRowOffset = rowOffset;
+                                        final int batchRowCount = chunkRows;
+                                        if (idxCount > 1) {
+                                            runParallelPhase(
+                                                    runner,
+                                                    idxCount,
+                                                    effectiveWorkers,
+                                                    bIdx -> finalIdxBuilder.pushBatchForColumn(
+                                                            bIdx,
+                                                            batchRowOffset,
+                                                            batchRowCount,
+                                                            finalColDescAddr,
+                                                            targetColCount
+                                                    ),
+                                                    circuitBreaker,
+                                                    cancelFlagAddr,
+                                                    CopyImportTask.PHASE_MOVE_PARTITIONS
+                                            );
+                                        } else {
+                                            finalIdxBuilder.pushBatch(
+                                                    batchRowOffset,
+                                                    batchRowCount,
+                                                    finalColDescAddr,
+                                                    targetColCount
+                                            );
+                                        }
+                                    }
+                                    CsvNativeDecoder.copyIngestCommitSpilledNativeChunk(mergerPtr);
+                                    rowOffset += chunkRows;
+                                }
+                                isMergerFinished = true;
+                                final long totalWritten = CsvNativeDecoder.copyIngestFinishSpilledNativeMerger(mergerPtr);
+                                mergerPtr = 0;
+                                if (finalIdxBuilder != null) {
+                                    if (idxCount > 1) {
+                                        runParallelPhase(
+                                                runner,
+                                                idxCount,
+                                                effectiveWorkers,
+                                                bIdx -> finalIdxBuilder.finishForColumn(bIdx, totalWritten),
+                                                circuitBreaker,
+                                                cancelFlagAddr,
+                                                CopyImportTask.PHASE_MOVE_PARTITIONS
+                                        );
+                                    }
+                                    finalIdxBuilder.finish(totalWritten);
+                                    isIdxFinished = true;
+                                }
+                            } catch (CairoException e) {
+                                rethrowOrCancel(e, circuitBreaker, cancelFlagAddr, CopyImportTask.PHASE_MOVE_PARTITIONS);
+                            }
+                        } catch (Throwable th) {
+                            if (idxBuilder != null && !isIdxFinished) {
+                                idxBuilder.abort();
+                            }
+                            throw th;
+                        } finally {
+                            if (idxBuilder != null) {
+                                idxBuilder.close();
+                            }
+                            if (mergerPtr != 0 && !isMergerFinished) {
+                                CsvNativeDecoder.copyIngestDestroySpilledNativeMerger(mergerPtr);
+                            }
+                        }
+                    }
+                }
+            }
+        } finally {
+            if (reusableColDescAddr != 0) {
+                Unsafe.free(reusableColDescAddr, colDescBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
+            }
+            if (runSetPtr != 0) {
+                ParquetPartitionSink.nativeDestroySpillRunSet(runSetPtr);
+            }
         }
     }
 

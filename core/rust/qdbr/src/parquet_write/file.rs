@@ -5,16 +5,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::parquet::error::fmt_err;
+use parquet2::bloom_filter::BloomFilterBuilder;
 use parquet2::compression::{
     compress as compress_page_bytes, BrotliLevel, CompressionOptions, GzipLevel, ZstdLevel,
 };
 use parquet2::encoding::Encoding;
 use parquet2::metadata::{KeyValue, SchemaDescriptor, SortingColumn};
-use parquet2::page::{DataPage, DataPageHeader, Page};
+use parquet2::page::{CompressedPage, DataPage, DataPageHeader, Page};
 use parquet2::schema::types::{ParquetType, PhysicalType};
 use parquet2::write::{
-    Compressor, DynIter, DynStreamingIterator, FileWriter, RowGroupIter, Version,
-    WriteOptions as FileWriteOptions,
+    compress_all_pages, Compressor, DynIter, DynStreamingIterator, FileWriter, RowGroupIter,
+    Version, WriteOptions as FileWriteOptions,
 };
 use qdb_core::col_type::ColumnTypeTag;
 use qdb_parquet_meta::convert::QUESTDB_CREATED_BY;
@@ -702,6 +703,272 @@ impl<W: Write> ChunkedWriter<W> {
     pub fn take_bloom_bitsets(&mut self) -> Vec<Vec<Option<Vec<u8>>>> {
         self.writer.take_bloom_bitsets()
     }
+
+    /// Extracts an immutable [`ColumnEncodeConfig`] matching this `ChunkedWriter`'s exact
+    /// schema, encodings, compression policy, Bloom filter settings, adaptive encoding toggle,
+    /// and ASCII tracking flag.
+    pub fn column_encode_config(&self) -> ColumnEncodeConfig {
+        ColumnEncodeConfig {
+            parquet_schema: self.parquet_schema.clone(),
+            encodings: self.encodings.clone(),
+            global_compression: self.global_compression,
+            per_column_compressions: self.per_column_compressions.clone(),
+            write_options: self.options,
+            bloom_filter_columns: self.bloom_filter_columns.clone(),
+            adaptive_encoding: self.adaptive_encoding,
+            check_ascii: self.chunk_ascii.is_some(),
+        }
+    }
+
+    /// Sequentially writes ONE row group of pre-encoded, pre-compressed, Bloom-materialized
+    /// [`EncodedColumnChunk`]s to the underlying writer, updates `chunk_ascii` if enabled, and
+    /// immediately frees all compressed page buffers.
+    ///
+    /// `encoded` must contain one chunk per schema column in column index order
+    /// (`encoded[i].column_index == i`).
+    pub fn write_encoded_row_group(
+        &mut self,
+        encoded: Vec<EncodedColumnChunk>,
+    ) -> ParquetResult<()> {
+        let expected_cols = self.parquet_schema.fields().len();
+        if encoded.len() != expected_cols {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "write_encoded_row_group: column count {} != schema column count {}",
+                encoded.len(),
+                expected_cols
+            ));
+        }
+
+        let mut col_iters: Vec<DynStreamingIterator<'static, CompressedPage, ParquetError>> =
+            Vec::with_capacity(expected_cols);
+        let mut bloom_hashes: BloomHashes = Vec::with_capacity(expected_cols);
+        let mut is_chunk_ascii: Vec<bool> = Vec::with_capacity(expected_cols);
+
+        for (expected_idx, chunk) in encoded.into_iter().enumerate() {
+            if chunk.column_index != expected_idx {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "write_encoded_row_group: chunk column_index {} != expected {}",
+                    chunk.column_index,
+                    expected_idx
+                ));
+            }
+            col_iters.push(DynStreamingIterator::new(VecCompressedPageIter::new(
+                chunk.pages,
+            )));
+            bloom_hashes.push(chunk.bloom.map(|b| Arc::new(Mutex::new(b))));
+            is_chunk_ascii.push(chunk.is_ascii);
+        }
+
+        let row_group: RowGroupIter<'static, ParquetError> =
+            DynIter::new(col_iters.into_iter().map(Ok));
+        self.writer.write(row_group, &bloom_hashes)?;
+        if let Some(chunk_ascii) = self.chunk_ascii.as_mut() {
+            chunk_ascii.push(is_chunk_ascii);
+        }
+        Ok(())
+    }
+}
+
+/// Pre-encoded, pre-compressed, Bloom-materialized output of ONE `(row_group, column)`.
+///
+/// Produced by [`encode_single_column_chunk`] on a single worker thread and consumed by
+/// [`ChunkedWriter::write_encoded_row_group`].
+pub struct EncodedColumnChunk {
+    pub pages: Vec<CompressedPage>,
+    pub bloom: Option<BloomFilterBuilder>,
+    pub is_ascii: bool,
+    pub column_index: usize,
+}
+
+/// Immutable per-column encoding configuration shared (`&ColumnEncodeConfig`) across
+/// external worker threads with zero shared mutable state.
+#[derive(Clone)]
+pub struct ColumnEncodeConfig {
+    pub parquet_schema: SchemaDescriptor,
+    pub encodings: Vec<Encoding>,
+    pub global_compression: WriterCompression,
+    pub per_column_compressions: Vec<Option<WriterCompression>>,
+    pub write_options: WriteOptions,
+    pub bloom_filter_columns: HashSet<usize>,
+    pub adaptive_encoding: bool,
+    pub check_ascii: bool,
+}
+
+const _: () = {
+    fn assert_send_sync<T: Send + Sync>() {}
+    fn assert_send<T: Send>() {}
+    let _ = assert_send_sync::<ColumnEncodeConfig>;
+    let _ = assert_send::<EncodedColumnChunk>;
+};
+
+/// Computes the exact `[row_lo, row_hi)` row-group boundaries for `partition`, identical to
+/// [`ChunkedWriter::write_chunk`].
+pub fn compute_row_group_ranges(
+    partition: &Partition,
+    row_group_size: Option<usize>,
+    row_group_max_bytes: Option<usize>,
+) -> Vec<(usize, usize)> {
+    if partition.columns.is_empty() {
+        return Vec::new();
+    }
+    let rg_size = row_group_size.unwrap_or(DEFAULT_ROW_GROUP_SIZE).max(1);
+    let max_bytes = normalize_max_bytes(row_group_max_bytes);
+    let partition_length = partition.columns[0].row_count;
+    let mut ranges = Vec::new();
+    let mut offset = 0usize;
+    while offset < partition_length {
+        let end = next_row_group_end(partition, offset, partition_length, rg_size, max_bytes);
+        ranges.push((offset, end));
+        offset = end;
+    }
+    ranges
+}
+
+/// Pure single-threaded kernel: encodes, eagerly compresses (honoring [`WriterCompression::Auto`]
+/// and `min_compression_ratio`), and eagerly materializes the Split-Block Bloom filter for ONE
+/// column slice `[row_lo..row_hi)` of `partition`.
+///
+/// Uses ZERO `crate::POOL` / Rayon threads and mutates NO shared state, so external schedulers
+/// (such as QuestDB's Java `WorkerPool`) can invoke it concurrently across distinct
+/// `(row_group, col_idx)` pairs over the same immutable `&Partition` and `&ColumnEncodeConfig`.
+pub fn encode_single_column_chunk(
+    partition: &Partition,
+    col_idx: usize,
+    row_lo: usize,
+    row_hi: usize,
+    cfg: &ColumnEncodeConfig,
+) -> ParquetResult<EncodedColumnChunk> {
+    if col_idx >= partition.columns.len()
+        || col_idx >= cfg.parquet_schema.fields().len()
+        || col_idx >= cfg.encodings.len()
+    {
+        return Err(fmt_err!(
+            InvalidLayout,
+            "encode_single_column_chunk: col_idx {col_idx} out of bounds (cols={}, fields={}, encodings={})",
+            partition.columns.len(),
+            cfg.parquet_schema.fields().len(),
+            cfg.encodings.len()
+        ));
+    }
+
+    let column_type = &cfg.parquet_schema.fields()[col_idx];
+    let col_encoding = cfg.encodings[col_idx];
+    let first_partition_column = partition.columns[col_idx];
+    if row_lo > row_hi || row_hi > first_partition_column.row_count {
+        return Err(fmt_err!(
+            InvalidLayout,
+            "encode_single_column_chunk: invalid row range [{}..{}) for column '{}' with {} rows",
+            row_lo,
+            row_hi,
+            first_partition_column.name,
+            first_partition_column.row_count
+        ));
+    }
+    let col_policy = column_compression(
+        &cfg.per_column_compressions,
+        cfg.global_compression,
+        col_idx,
+    );
+    let pre_encode = pre_encode_compression(col_policy);
+
+    let col_options = if first_partition_column.designated_timestamp {
+        WriteOptions {
+            write_statistics: true,
+            compression: pre_encode,
+            ..cfg.write_options
+        }
+    } else {
+        WriteOptions { compression: pre_encode, ..cfg.write_options }
+    };
+
+    let mut col = first_partition_column;
+    if col.strided_timestamp_16 {
+        col = col.strided_row_group_slice(row_lo, row_hi)?;
+    }
+
+    let is_adaptive = cfg.adaptive_encoding
+        && first_partition_column
+            .parquet_encoding_config
+            .encoding()
+            .is_none()
+        && !first_partition_column.designated_timestamp
+        && col_encoding == encoding_map(first_partition_column.data_type)
+        && rle_dictionary::is_adaptive_dict_type(first_partition_column.data_type.tag());
+
+    let bloom_arc = cfg
+        .bloom_filter_columns
+        .contains(&col_idx)
+        .then(|| Arc::new(Mutex::new(BloomFilterBuilder::new())));
+
+    let (pages, is_ascii) = encode_column_chunk_adaptive_checking_ascii(
+        col_encoding,
+        column_type,
+        &[col],
+        row_lo,
+        row_hi,
+        col_options,
+        bloom_arc.clone(),
+        cfg.check_ascii,
+        is_adaptive,
+    )?;
+
+    let col_compression = resolve_column_chunk_compression(
+        col_policy,
+        column_type,
+        first_partition_column.data_type.tag(),
+        &pages,
+        col_options.min_compression_ratio,
+    );
+    let compressed_pages =
+        compress_all_pages(pages, col_compression, col_options.min_compression_ratio)?;
+
+    let bloom = bloom_arc.map(|arc| {
+        let mut builder = Arc::try_unwrap(arc)
+            .ok()
+            .expect("sole owner of column BloomFilterBuilder")
+            .into_inner()
+            .expect("unpoisoned column BloomFilterBuilder mutex");
+        builder.materialize_in_place(col_options.bloom_filter_fpp);
+        builder
+    });
+
+    Ok(EncodedColumnChunk {
+        pages: compressed_pages,
+        bloom,
+        is_ascii,
+        column_index: col_idx,
+    })
+}
+
+/// Tiny zero-copy `FallibleStreamingIterator` owning a `Vec<CompressedPage>`.
+struct VecCompressedPageIter {
+    pages: std::vec::IntoIter<CompressedPage>,
+    current: Option<CompressedPage>,
+}
+
+impl VecCompressedPageIter {
+    #[inline]
+    fn new(pages: Vec<CompressedPage>) -> Self {
+        Self { pages: pages.into_iter(), current: None }
+    }
+}
+
+impl parquet2::FallibleStreamingIterator for VecCompressedPageIter {
+    type Item = CompressedPage;
+    type Error = ParquetError;
+
+    #[inline]
+    fn advance(&mut self) -> ParquetResult<()> {
+        self.current = self.pages.next();
+        Ok(())
+    }
+
+    #[inline]
+    fn get(&self) -> Option<&Self::Item> {
+        self.current.as_ref()
+    }
 }
 
 pub type BloomHashes = Vec<Option<Arc<Mutex<parquet2::bloom_filter::BloomFilterBuilder>>>>;
@@ -1117,5 +1384,516 @@ mod tests {
         let meta = read_metadata(&mut Cursor::new(&buf)).unwrap();
         let sizes: Vec<usize> = meta.row_groups.iter().map(|rg| rg.num_rows()).collect();
         assert_eq!(sizes, vec![250, 250, 250, 250]);
+    }
+
+    fn make_varchar_col(
+        name: &'static str,
+        id: i32,
+        values: &[Option<&[u8]>],
+    ) -> (Vec<u8>, Vec<u8>, Column) {
+        use crate::parquet_write::varchar::{
+            HEADER_FLAGS_WIDTH, HEADER_FLAG_ASCII, HEADER_FLAG_INLINED, HEADER_FLAG_NULL,
+            VARCHAR_MAX_BYTES_FULLY_INLINED,
+        };
+        let mut aux = Vec::with_capacity(values.len() * 16);
+        let mut data = Vec::new();
+        for val in values {
+            let mut entry = [0u8; 16];
+            let offset = data.len() as u64;
+            match val {
+                None => {
+                    entry[0] = HEADER_FLAG_NULL;
+                    entry[10..16].copy_from_slice(&offset.to_le_bytes()[0..6]);
+                }
+                Some(bytes) => {
+                    let is_ascii = bytes.iter().all(u8::is_ascii);
+                    if bytes.len() <= VARCHAR_MAX_BYTES_FULLY_INLINED {
+                        let mut flags = HEADER_FLAG_INLINED;
+                        if is_ascii || bytes.is_empty() {
+                            flags |= HEADER_FLAG_ASCII;
+                        }
+                        entry[0] = ((bytes.len() as u8) << HEADER_FLAGS_WIDTH) | flags;
+                        entry[1..1 + bytes.len()].copy_from_slice(bytes);
+                        entry[10..16].copy_from_slice(&offset.to_le_bytes()[0..6]);
+                    } else {
+                        data.extend_from_slice(bytes);
+                        let mut flags = 0u32;
+                        if is_ascii {
+                            flags |= HEADER_FLAG_ASCII as u32;
+                        }
+                        let header = ((bytes.len() as u32) << HEADER_FLAGS_WIDTH) | flags;
+                        entry[0..4].copy_from_slice(&header.to_le_bytes());
+                        entry[4..10].copy_from_slice(&bytes[..6]);
+                        entry[10..16].copy_from_slice(&offset.to_le_bytes()[0..6]);
+                    }
+                }
+            }
+            aux.extend_from_slice(&entry);
+        }
+        let col = Column {
+            id,
+            name,
+            data_type: ColumnType::new(ColumnTypeTag::Varchar, 0),
+            row_count: values.len(),
+            column_top: 0,
+            primary_data: unsafe { std::mem::transmute::<&[u8], &'static [u8]>(data.as_slice()) },
+            secondary_data: unsafe { std::mem::transmute::<&[u8], &'static [u8]>(aux.as_slice()) },
+            symbol_offsets: &[],
+            designated_timestamp: false,
+            not_null_hint: false,
+            strided_timestamp_16: false,
+            designated_timestamp_ascending: true,
+            parquet_encoding_config: ParquetEncodingConfig::from_raw(0),
+            dense_symbol_dictionary: false,
+        };
+        (data, aux, col)
+    }
+
+    #[test]
+    fn test_encode_single_column_chunk_bit_identical_to_chunked_writer() {
+        // Multi-RG dataset covering:
+        // - col 0: designated TIMESTAMP (forces statistics on, ascending)
+        // - col 1: Zipf LONG (AUTO -> ZSTD upgrade + dict bloom filter)
+        // - col 2: uniform high-entropy LONG (AUTO + min_compression_ratio -> UNCOMPRESSED + buffered bloom filter)
+        // - col 3: low-cardinality LONG (AUTO -> LZ4_RAW)
+        // - col 4: VARCHAR (RG 0 pure ASCII, RG 1 non-ASCII UTF-8 -> verifies chunk_ascii tracking + AUTO ZSTD + bloom filter)
+        let n = 40_000usize;
+        let rg_size = 20_000usize;
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let ts_vals: Vec<i64> = (0..n as i64)
+            .map(|i| 1_700_000_000_000_000 + i * 1000)
+            .collect();
+        let zipf_pool: Vec<i64> = (0..1_000)
+            .map(|_| (next_u64() as i64).max(i64::MIN + 1))
+            .collect();
+        let mut zipf_vals = Vec::with_capacity(n);
+        let mut high_ent_vals = Vec::with_capacity(n);
+        let mut low_vals = Vec::with_capacity(n);
+        let mut vc_storage: Vec<Vec<u8>> = Vec::with_capacity(n);
+        for i in 0..n {
+            let r = (next_u64() % 1000) as usize;
+            let z_idx = if r < 650 {
+                (next_u64() % 8) as usize
+            } else if r < 850 {
+                8 + (next_u64() % 64) as usize
+            } else {
+                72 + (next_u64() as usize) % (zipf_pool.len() - 72)
+            };
+            zipf_vals.push(zipf_pool[z_idx]);
+            high_ent_vals.push((next_u64() as i64).max(i64::MIN + 1));
+            low_vals.push((i / 32 % 4) as i64);
+            if i < rg_size {
+                vc_storage.push(format!("ascii_val_{:05}_payload_padding", i % 500).into_bytes());
+            } else {
+                vc_storage.push(format!("utf8_val_é_{:05}_payload_padding", i % 500).into_bytes());
+            }
+        }
+        let vc_refs: Vec<Option<&[u8]>> = vc_storage
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                if i % 97 == 0 {
+                    None
+                } else {
+                    Some(s.as_slice())
+                }
+            })
+            .collect();
+        let (_vc_data, _vc_aux, vc_col) = make_varchar_col("vc", 4, &vc_refs);
+
+        let mut ts_col = make_long_col("ts", &ts_vals);
+        ts_col.id = 0;
+        ts_col.data_type = ColumnType::new(ColumnTypeTag::Timestamp, 0);
+        ts_col.designated_timestamp = true;
+
+        let mut zipf_col = make_long_col("zipf_id", &zipf_vals);
+        zipf_col.id = 1;
+        let mut ent_col = make_long_col("high_ent", &high_ent_vals);
+        ent_col.id = 2;
+        let mut low_col = make_long_col("low_card", &low_vals);
+        low_col.id = 3;
+
+        let partition = Partition {
+            table: "bit_identical_test".to_string(),
+            columns: vec![ts_col, zipf_col, ent_col, low_col, vc_col],
+        };
+
+        let bloom_cols: HashSet<usize> = [1, 2, 4].into_iter().collect();
+        let configs = [
+            (
+                Version::V1,
+                WriterCompression::Auto(ZstdLevel::try_new(1).unwrap()),
+                1.2,
+            ),
+            (
+                Version::V2,
+                WriterCompression::Auto(ZstdLevel::try_new(1).unwrap()),
+                1.2,
+            ),
+            (
+                Version::V1,
+                WriterCompression::Explicit(CompressionOptions::Zstd(Some(
+                    ZstdLevel::try_new(1).unwrap(),
+                ))),
+                0.0,
+            ),
+            (
+                Version::V2,
+                WriterCompression::Explicit(CompressionOptions::Uncompressed),
+                0.0,
+            ),
+        ];
+
+        for (version, compression, min_ratio) in configs {
+            let (schema, additional_meta) =
+                to_parquet_schema(&partition, false, -1, SeqTxn::new(42)).unwrap();
+            let encodings = to_encodings(&partition);
+            let compressions = to_compressions(&partition);
+
+            // Reference path: existing ChunkedWriter::write_chunk.
+            let mut buf_ref = Vec::new();
+            let mut chunked_ref = ParquetWriter::new(&mut buf_ref)
+                .with_version(version)
+                .with_compression(compression)
+                .with_statistics(true)
+                .with_row_group_size(Some(rg_size))
+                .with_row_group_max_bytes(None)
+                .with_bloom_filter_columns(bloom_cols.clone())
+                .with_bloom_filter_fpp(0.01)
+                .with_min_compression_ratio(min_ratio)
+                .with_seq_txn(SeqTxn::new(42))
+                .chunked_with_compressions(schema.clone(), encodings.clone(), compressions.clone())
+                .unwrap();
+            chunked_ref.track_chunk_ascii();
+            chunked_ref.write_chunk(&partition).unwrap();
+            let size_ref = chunked_ref.finish(additional_meta.clone()).unwrap();
+
+            // New single-threaded eager path: encode_single_column_chunk + write_encoded_row_group.
+            let mut buf_new = Vec::new();
+            let mut chunked_new = ParquetWriter::new(&mut buf_new)
+                .with_version(version)
+                .with_compression(compression)
+                .with_statistics(true)
+                .with_row_group_size(Some(rg_size))
+                .with_row_group_max_bytes(None)
+                .with_bloom_filter_columns(bloom_cols.clone())
+                .with_bloom_filter_fpp(0.01)
+                .with_min_compression_ratio(min_ratio)
+                .with_seq_txn(SeqTxn::new(42))
+                .chunked_with_compressions(schema, encodings, compressions)
+                .unwrap();
+            chunked_new.track_chunk_ascii();
+            let cfg = chunked_new.column_encode_config();
+            let ranges = compute_row_group_ranges(&partition, Some(rg_size), None);
+            assert_eq!(ranges, vec![(0, rg_size), (rg_size, n)]);
+            for (lo, hi) in ranges {
+                let encoded: Vec<EncodedColumnChunk> = (0..partition.columns.len())
+                    .map(|c| encode_single_column_chunk(&partition, c, lo, hi, &cfg).unwrap())
+                    .collect();
+                chunked_new.write_encoded_row_group(encoded).unwrap();
+            }
+            let size_new = chunked_new.finish(additional_meta).unwrap();
+
+            assert_eq!(size_new, size_ref);
+            assert_eq!(
+                chunked_new.parquet_footer_offset(),
+                chunked_ref.parquet_footer_offset()
+            );
+            assert_eq!(chunked_new.chunk_ascii(), chunked_ref.chunk_ascii());
+            // RG 0 VARCHAR is pure ASCII; RG 1 VARCHAR contains non-ASCII UTF-8.
+            assert!(chunked_new.chunk_ascii()[0][4]);
+            assert!(!chunked_new.chunk_ascii()[1][4]);
+            assert_eq!(chunked_new.bloom_bitsets(), chunked_ref.bloom_bitsets());
+            assert!(chunked_new.bloom_bitsets()[0][1].is_some());
+            assert!(chunked_new.bloom_bitsets()[0][2].is_some());
+            assert!(chunked_new.bloom_bitsets()[0][4].is_some());
+            assert_eq!(
+                buf_new, buf_ref,
+                "Parquet bytes must be bit-identical for version={version:?}, compression={compression:?}, min_ratio={min_ratio}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_bloom_materialize_in_place_and_compress_all_pages_parity() {
+        use parquet2::bloom_filter::{hash_native, is_in_set};
+        use parquet2::metadata::Descriptor;
+        use parquet2::page::{DataPageHeaderV1, DataPageHeaderV2, DictPage};
+        use parquet2::schema::types::PrimitiveType;
+        // 1. BloomFilterBuilder::materialize_in_place matches finish(fpp) bit-for-bit across
+        //    small buffered, large HLL buffered, high-duplication buffered, reserved-empty, empty,
+        //    and already-prebuilt states.
+        let fpp = 0.01;
+        let small: Vec<u64> = (0..500i64).chain(0..250i64).map(hash_native).collect();
+        let mut ref_b = BloomFilterBuilder::new();
+        let mut mat_b = BloomFilterBuilder::new();
+        ref_b.extend(small.iter().copied());
+        mat_b.extend(small.iter().copied());
+        mat_b.materialize_in_place(fpp);
+        mat_b.materialize_in_place(fpp);
+        assert_eq!(mat_b.len(), 500);
+        let expected = ref_b.finish(fpp).unwrap();
+        let actual = mat_b.finish(fpp).unwrap();
+        assert_eq!(actual, expected);
+        for &h in &small {
+            assert!(is_in_set(&actual, h));
+        }
+
+        let large: Vec<u64> = (0..20_000i64).map(hash_native).collect();
+        let mut ref_l = BloomFilterBuilder::new();
+        let mut mat_l = BloomFilterBuilder::new();
+        ref_l.extend(large.iter().copied());
+        mat_l.extend(large.iter().copied());
+        mat_l.materialize_in_place(fpp);
+        assert_eq!(mat_l.finish(fpp), ref_l.finish(fpp));
+
+        let mut res_empty = BloomFilterBuilder::new();
+        res_empty.reserve(4096);
+        res_empty.materialize_in_place(fpp);
+        assert!(res_empty.is_empty());
+        assert_eq!(res_empty.finish(fpp), None);
+
+        // 2. compress_all_pages matches Compressor bit-for-bit across codecs, ratios, V1/V2,
+        //    Page-0 short-circuit, small-page aggregate keep/fallback, and DictPage + DataPage.
+        assert!(compress_all_pages(vec![], CompressionOptions::Lz4Raw, 1.2)
+            .unwrap()
+            .is_empty());
+        let prim_type = PrimitiveType::from_physical("c".to_string(), PhysicalType::Int32);
+        let desc = Descriptor {
+            primitive_type: prim_type.clone(),
+            max_def_level: 0,
+            max_rep_level: 0,
+        };
+        let high_ent = |seed: u64, len: usize| -> Vec<u8> {
+            let mut s = seed;
+            let mut out = Vec::with_capacity(len);
+            while out.len() < len {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                out.extend_from_slice(&s.to_le_bytes());
+            }
+            out.truncate(len);
+            out
+        };
+        let make_page = |buf: Vec<u8>, is_v2: bool| -> Page {
+            let nvals = (buf.len() / 4) as i32;
+            let header = if is_v2 {
+                DataPageHeader::V2(DataPageHeaderV2 {
+                    num_values: nvals,
+                    num_nulls: 0,
+                    num_rows: nvals,
+                    encoding: Encoding::Plain.into(),
+                    definition_levels_byte_length: 0,
+                    repetition_levels_byte_length: 0,
+                    is_compressed: Some(true),
+                    statistics: None,
+                })
+            } else {
+                DataPageHeader::V1(DataPageHeaderV1 {
+                    num_values: nvals,
+                    encoding: Encoding::Plain.into(),
+                    definition_level_encoding: Encoding::Rle.into(),
+                    repetition_level_encoding: Encoding::Rle.into(),
+                    statistics: None,
+                })
+            };
+            Page::Data(DataPage::new(
+                header,
+                buf,
+                desc.clone(),
+                Some(nvals as usize),
+            ))
+        };
+
+        let write_single_col_parquet = |pages: Vec<CompressedPage>, is_v2: bool| -> Vec<u8> {
+            let schema = SchemaDescriptor::new(
+                "t".to_string(),
+                vec![ParquetType::PrimitiveType(prim_type.clone())],
+            );
+            let options = FileWriteOptions {
+                write_statistics: false,
+                version: if is_v2 { Version::V2 } else { Version::V1 },
+                bloom_filter_fpp: 0.01,
+            };
+            let mut out = Cursor::new(Vec::new());
+            let mut writer = FileWriter::new(&mut out, schema, options, None);
+            let dyn_iter: DynStreamingIterator<'static, CompressedPage, ParquetError> =
+                DynStreamingIterator::new(VecCompressedPageIter::new(pages));
+            let rg_iter: RowGroupIter<'static, ParquetError> =
+                DynIter::new(std::iter::once(Ok(dyn_iter)));
+            writer.write(rg_iter, &[None]).unwrap();
+            writer.end(None).unwrap();
+            out.into_inner()
+        };
+
+        let write_with_compressor = |pages: Vec<Page>,
+                                     codec: CompressionOptions,
+                                     ratio: f64,
+                                     is_v2: bool|
+         -> Vec<u8> {
+            let schema = SchemaDescriptor::new(
+                "t".to_string(),
+                vec![ParquetType::PrimitiveType(prim_type.clone())],
+            );
+            let options = FileWriteOptions {
+                write_statistics: false,
+                version: if is_v2 { Version::V2 } else { Version::V1 },
+                bloom_filter_fpp: 0.01,
+            };
+            let mut out = Cursor::new(Vec::new());
+            let mut writer = FileWriter::new(&mut out, schema, options, None);
+            let comp =
+                Compressor::<ParquetError, _>::new(pages.into_iter().map(Ok), codec, vec![], ratio);
+            let dyn_iter: DynStreamingIterator<'static, CompressedPage, ParquetError> =
+                DynStreamingIterator::new(comp);
+            let rg_iter: RowGroupIter<'static, ParquetError> =
+                DynIter::new(std::iter::once(Ok(dyn_iter)));
+            writer.write(rg_iter, &[None]).unwrap();
+            writer.end(None).unwrap();
+            out.into_inner()
+        };
+
+        let codecs = [
+            CompressionOptions::Uncompressed,
+            CompressionOptions::Lz4Raw,
+            CompressionOptions::Snappy,
+            CompressionOptions::Zstd(Some(ZstdLevel::try_new(1).unwrap())),
+        ];
+        for codec in codecs {
+            for ratio in [0.0, 1.2] {
+                for is_v2 in [false, true] {
+                    // Page-0 short-circuit (>= 32 KiB high-entropy).
+                    let bufs: Vec<Vec<u8>> =
+                        (0..3).map(|i| high_ent(10 + i as u64, 48 * 1024)).collect();
+                    let p_ref: Vec<Page> =
+                        bufs.iter().cloned().map(|b| make_page(b, is_v2)).collect();
+                    let p_new: Vec<Page> =
+                        bufs.iter().cloned().map(|b| make_page(b, is_v2)).collect();
+                    let bytes_ref = write_with_compressor(p_ref, codec, ratio, is_v2);
+                    let eager = compress_all_pages(p_new, codec, ratio).unwrap();
+                    assert_eq!(eager.len(), 3);
+                    let bytes_new = write_single_col_parquet(eager, is_v2);
+                    assert_eq!(
+                        bytes_new, bytes_ref,
+                        "page-0 short-circuit mismatch for codec={codec:?}, ratio={ratio}, v2={is_v2}"
+                    );
+
+                    // Small Page 0 (16 KiB) + compressible pages -> aggregate keep.
+                    let mix_bufs = [
+                        high_ent(77, 16 * 1024),
+                        vec![0u8; 48 * 1024],
+                        vec![7u8; 48 * 1024],
+                    ];
+                    let m_ref: Vec<Page> = mix_bufs
+                        .iter()
+                        .cloned()
+                        .map(|b| make_page(b, is_v2))
+                        .collect();
+                    let m_new: Vec<Page> = mix_bufs
+                        .iter()
+                        .cloned()
+                        .map(|b| make_page(b, is_v2))
+                        .collect();
+                    let m_bytes_ref = write_with_compressor(m_ref, codec, ratio, is_v2);
+                    let eager_m = compress_all_pages(m_new, codec, ratio).unwrap();
+                    let m_bytes_new = write_single_col_parquet(eager_m, is_v2);
+                    assert_eq!(
+                        m_bytes_new, m_bytes_ref,
+                        "small-page aggregate keep mismatch for codec={codec:?}, ratio={ratio}, v2={is_v2}"
+                    );
+
+                    // Small high-entropy pages (16 KiB x2) -> aggregate fallback.
+                    let small_bufs = [high_ent(11, 16 * 1024), high_ent(22, 16 * 1024)];
+                    let s_ref: Vec<Page> = small_bufs
+                        .iter()
+                        .cloned()
+                        .map(|b| make_page(b, is_v2))
+                        .collect();
+                    let s_new: Vec<Page> = small_bufs
+                        .iter()
+                        .cloned()
+                        .map(|b| make_page(b, is_v2))
+                        .collect();
+                    let s_bytes_ref = write_with_compressor(s_ref, codec, ratio, is_v2);
+                    let eager_s = compress_all_pages(s_new, codec, ratio).unwrap();
+                    let s_bytes_new = write_single_col_parquet(eager_s, is_v2);
+                    assert_eq!(
+                        s_bytes_new, s_bytes_ref,
+                        "small-page aggregate fallback mismatch for codec={codec:?}, ratio={ratio}, v2={is_v2}"
+                    );
+
+                    // Dict + Data aggregate fallback.
+                    let d_buf = high_ent(91, 40 * 1024);
+                    let v_buf = high_ent(92, 40 * 1024);
+                    let dp_ref = vec![
+                        Page::Dict(DictPage::new(d_buf.clone(), 10_240, false)),
+                        make_page(v_buf.clone(), is_v2),
+                    ];
+                    let dp_new = vec![
+                        Page::Dict(DictPage::new(d_buf, 10_240, false)),
+                        make_page(v_buf, is_v2),
+                    ];
+                    let d_bytes_ref = write_with_compressor(dp_ref, codec, ratio, is_v2);
+                    let eager_d = compress_all_pages(dp_new, codec, ratio).unwrap();
+                    assert_eq!(eager_d.len(), 2);
+                    let d_bytes_new = write_single_col_parquet(eager_d, is_v2);
+                    assert_eq!(
+                        d_bytes_new, d_bytes_ref,
+                        "dict+data aggregate mismatch for codec={codec:?}, ratio={ratio}, v2={is_v2}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_encode_single_column_chunk_rejects_invalid_row_range() {
+        let vals: [i64; 4] = [10, 20, 30, 40];
+        let prim =
+            unsafe { std::slice::from_raw_parts(vals.as_ptr() as *const u8, vals.len() * 8) };
+        let col = Column::from_raw_data(
+            0,
+            "ts",
+            ColumnType::new(ColumnTypeTag::Timestamp, 0).code(),
+            0,
+            vals.len(),
+            prim.as_ptr(),
+            prim.len(),
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            true,
+            false,
+            0,
+        )
+        .unwrap();
+        let part = Partition { table: "t".into(), columns: vec![col] };
+        let mut cursor = std::io::Cursor::new(Vec::<u8>::new());
+        let (schema, _) = to_parquet_schema(&part, false, -1, SeqTxn::new(0)).unwrap();
+        let encodings = to_encodings(&part);
+        let compressions = to_compressions(&part);
+        let chunked = ParquetWriter::new(&mut cursor)
+            .with_parallel(false)
+            .chunked_with_compressions(schema, encodings, compressions)
+            .unwrap();
+        let cfg = chunked.column_encode_config();
+
+        // Inverted range (row_lo > row_hi) must error cleanly.
+        assert!(encode_single_column_chunk(&part, 0, 3, 2, &cfg).is_err());
+        // Out-of-bounds end (row_hi > row_count) must error cleanly.
+        assert!(encode_single_column_chunk(&part, 0, 0, 5, &cfg).is_err());
+        // Out-of-bounds col_idx must error cleanly.
+        assert!(encode_single_column_chunk(&part, 1, 0, 4, &cfg).is_err());
+        // Valid slice succeeds.
+        assert!(encode_single_column_chunk(&part, 0, 0, 4, &cfg).is_ok());
     }
 }

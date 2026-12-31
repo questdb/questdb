@@ -35,7 +35,6 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.str.DirectUtf8String;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
-import org.jetbrains.annotations.Nullable;
 
 /**
  * JNI bindings for the Rust SIMD-vectorized CSV/TSV reader in {@code qdbr::csv_read}.
@@ -50,9 +49,7 @@ public final class CsvNativeDecoder {
     public static final int COPY_ERR_OOM = 4;
     public static final int COPY_ERR_TS_OOB = 2;
     public static final int COPY_ERR_TS_PARSE = 1;
-    public static final int COPY_PART_DIR_DESC_BYTES = 16;
     public static final int COPY_PARTITION_RESULT_BYTES = 40;
-    public static final int COPY_PARTITION_TARGET_BYTES = 24;
     public static final int COPY_STATS_LONGS = 9;
     public static final int COPY_SYMBOL_DESC_BYTES = 56;
     public static final int COPY_SYMBOL_REMAP_BYTES = 24;
@@ -97,37 +94,39 @@ public final class CsvNativeDecoder {
     private CsvNativeDecoder() {
     }
 
-    public static native void copyIngestDestroy(long sessionPtr);
+    public static native void copyIngestCommitSpilledNativeChunk(long mergerPtr) throws CairoException;
 
-    public static native boolean copyIngestFinalizeParquetFinish(
-            long jobPtr,
-            long resultsOutPtr
+    public static native long copyIngestCreateMergePlan(
+            long sessionPtr,
+            long symRemapsPtr,
+            int symRemapCount,
+            int targetColCount
     ) throws CairoException;
 
-    public static native long copyIngestFinalizeParquetStart(
+    public static native long copyIngestCreateSpillRunSet(
             long sessionPtr,
-            long targetsPtr,
-            int targetCount,
-            long symbolDescsPtr,
-            int symbolDescCount,
-            long compressionCodec,
-            boolean isStatisticsEnabled,
-            boolean isRawArrayEncoding,
-            long rowGroupSize,
-            long rowGroupMaxBytes,
-            long dataPageSize,
-            int version,
-            double bloomFilterFpp,
-            double minCompressionRatio,
-            long seqTxn,
+            long symRemapsPtr,
+            int symRemapCount,
+            int targetColCount,
             long cancelFlagAddr
     ) throws CairoException;
 
-    public static native void copyIngestGetMergedColumnBuffers(
+    public static native void copyIngestDestroy(long sessionPtr);
+
+    public static native void copyIngestDestroySpilledNativeMerger(long mergerPtr);
+
+    public static native void copyIngestFillSpilledNativeColDescs(
+            long mergerPtr,
+            long outDescsPtr,
+            int colCount
+    ) throws CairoException;
+
+    public static native long copyIngestFinishSpilledNativeMerger(long mergerPtr) throws CairoException;
+
+    public static native void copyIngestFlushWorkerToSpill(
             long sessionPtr,
-            int partIdx,
-            int colIdx,
-            long outBufInfoAddr
+            int workerIdx,
+            long cancelFlagAddr
     ) throws CairoException;
 
     public static native int copyIngestGetPartitions(
@@ -140,30 +139,36 @@ public final class CsvNativeDecoder {
 
     public static native long copyIngestGetSymbolsPtr(long sessionPtr);
 
+    public static native int copyIngestGetWorkerCount(long sessionPtr);
+
     public static native boolean copyIngestHasSpilled(long sessionPtr);
 
-    public static native void copyIngestJobAbort(long jobPtr);
-
-    public static native boolean copyIngestJobPoll(long jobPtr, long waitMs);
-
-    public static native boolean copyIngestPrepareNativeFinish(long jobPtr) throws CairoException;
-
-    public static native long copyIngestPrepareNativeStart(
-            long sessionPtr,
-            long symRemapsPtr,
-            int symRemapCount,
-            int targetColCount,
+    public static native void copyIngestMaterializeAndWriteSpilledNativeColumn(
+            long mergerPtr,
+            int colIdx,
             long cancelFlagAddr
     ) throws CairoException;
 
-    public static native void copyIngestReleaseMergedPartition(long sessionPtr, int partIdx);
-
-    public static native long copyIngestStageFinish(
-            long jobPtr,
-            long outStatsAddr
+    public static native int copyIngestNextSpilledNativeChunk(
+            long mergerPtr,
+            long cancelFlagAddr
     ) throws CairoException;
 
-    public static native long copyIngestStageStart(
+    public static native long copyIngestOpenSpilledNativeMerger(
+            long runSetPtr,
+            long partTs,
+            long destDirPtr,
+            int destDirLen,
+            long cancelFlagAddr
+    ) throws CairoException;
+
+    public static native void copyIngestParseSlice(
+            long planPtr,
+            int sliceIdx,
+            long cancelFlagAddr
+    ) throws CairoException;
+
+    public static native long copyIngestPlanCreate(
             long allocatorPtr,
             long tableNamePtr,
             int tableNameLen,
@@ -187,19 +192,16 @@ public final class CsvNativeDecoder {
             long spillDirPtr,
             int spillDirLen,
             long spillBudgetBytes,
-            long ramSpillBudgetBytes,
-            long cancelFlagAddr
+            long ramSpillBudgetBytes
     ) throws CairoException;
 
-    public static native boolean copyIngestWriteNativeSpilledFinish(long jobPtr) throws CairoException;
+    public static native void copyIngestPlanDestroy(long planPtr);
 
-    public static native long copyIngestWriteNativeSpilledStart(
-            long sessionPtr,
-            long symRemapsPtr,
-            int symRemapCount,
-            int targetColCount,
-            long partDirsPtr,
-            int partDirCount,
+    public static native int copyIngestPlanGetSliceCount(long planPtr);
+
+    public static native long copyIngestReconcileSlices(
+            long planPtr,
+            long outStatsAddr,
             long cancelFlagAddr
     ) throws CairoException;
 

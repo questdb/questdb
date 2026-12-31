@@ -26,24 +26,18 @@ package io.questdb.griffin.batch.join;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.RecordMetadata;
-import io.questdb.griffin.SqlException;
-import io.questdb.griffin.batch.ExecutionScope;
-import io.questdb.griffin.batch.expr.ExpressionPlanData;
-import io.questdb.griffin.batch.expr.NativePredicate;
-import io.questdb.griffin.plan.logical.BoundExpression;
-import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.IntList;
-import io.questdb.std.Misc;
-import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.Nullable;
 
 /**
  * Plan-time specification for an indexed {@code ASOF} or {@code LT} join in the batch engine
  * ({@code ASOF_INDEX} hint): identifies the indexed right SYMBOL column, left/right timestamp
- * and key coordinates, optional covering sidecar mapping, and optional right-side filter predicate.
+ * and key coordinates, optional covering sidecar mapping, and whether the right scan has a
+ * residual filter predicate (evaluated through {@link FrameReader}).
  */
-public final class AsofIndexSpec implements QuietCloseable {
+public final class AsofIndexSpec {
     private final int checkColumn;
+    private final boolean hasSlaveFilter;
     private final boolean isCoveringIndex;
     private final boolean isLt;
     private final int leftKeyCol;
@@ -58,11 +52,8 @@ public final class AsofIndexSpec implements QuietCloseable {
     private final IntList rightOutputColumns;
     private final int rightTimeCol;
     private final int rightTimeType;
-    private final @Nullable BoundExpression slaveFilter;
-    private final @Nullable OutputSchema slaveFilterInput;
     private final long tolerance;
     private final int tsCoverInclude;
-    private @Nullable ExpressionPlanData slaveFilterPlanData;
 
     private AsofIndexSpec(
             int rightKeyTableCol,
@@ -82,9 +73,7 @@ public final class AsofIndexSpec implements QuietCloseable {
             @Nullable int[] outputCoveringMapping,
             int tsCoverInclude,
             @Nullable int[] requiredIncludes,
-            @Nullable BoundExpression slaveFilter,
-            @Nullable OutputSchema slaveFilterInput,
-            @Nullable ExpressionPlanData slaveFilterPlanData
+            boolean hasSlaveFilter
     ) {
         this.rightKeyTableCol = rightKeyTableCol;
         this.rightKeyScanCol = rightKeyScanCol;
@@ -103,9 +92,7 @@ public final class AsofIndexSpec implements QuietCloseable {
         this.outputCoveringMapping = outputCoveringMapping;
         this.tsCoverInclude = tsCoverInclude;
         this.requiredIncludes = requiredIncludes;
-        this.slaveFilter = slaveFilter;
-        this.slaveFilterInput = slaveFilterInput;
-        this.slaveFilterPlanData = slaveFilterPlanData;
+        this.hasSlaveFilter = hasSlaveFilter;
     }
 
     public static AsofIndexSpec of(
@@ -126,25 +113,12 @@ public final class AsofIndexSpec implements QuietCloseable {
             @Nullable int[] outputCoveringMapping,
             int tsCoverInclude,
             @Nullable int[] requiredIncludes,
-            @Nullable BoundExpression slaveFilter,
-            @Nullable OutputSchema slaveFilterInput,
-            ExecutionScope scope
-    ) throws SqlException {
+            boolean hasSlaveFilter
+    ) {
         assert rightKeyTableCol >= 0 && rightKeyScanCol >= 0;
         assert rightTimeCol >= 0 && leftKeyCol >= 0 && leftTimeCol >= 0;
         assert ColumnType.isTimestamp(leftTimeType) && ColumnType.isTimestamp(rightTimeType);
         assert ColumnType.isSymbol(rightMetadata.getColumnType(rightKeyScanCol));
-        ExpressionPlanData planData = null;
-        if (slaveFilter != null) {
-            assert slaveFilterInput != null;
-            planData = new ExpressionPlanData();
-            try {
-                scope.planProgram(planData, NativePredicate.expressions(slaveFilter), null, slaveFilterInput);
-            } catch (Throwable th) {
-                Misc.free(planData, th);
-                throw th;
-            }
-        }
         return new AsofIndexSpec(
                 rightKeyTableCol,
                 rightKeyScanCol,
@@ -163,15 +137,8 @@ public final class AsofIndexSpec implements QuietCloseable {
                 outputCoveringMapping,
                 tsCoverInclude,
                 requiredIncludes,
-                slaveFilter,
-                slaveFilterInput,
-                planData
+                hasSlaveFilter
         );
-    }
-
-    @Override
-    public void close() {
-        slaveFilterPlanData = Misc.free(slaveFilterPlanData);
     }
 
     public boolean isCoveringIndex() {
@@ -184,6 +151,10 @@ public final class AsofIndexSpec implements QuietCloseable {
 
     int checkColumn() {
         return checkColumn;
+    }
+
+    boolean hasSlaveFilter() {
+        return hasSlaveFilter;
     }
 
     boolean isLt() {
@@ -200,16 +171,6 @@ public final class AsofIndexSpec implements QuietCloseable {
 
     int leftTimeType() {
         return leftTimeType;
-    }
-
-    @Nullable NativePredicate newSlavePredicate(ExecutionScope scope) throws SqlException {
-        if (slaveFilter == null) {
-            return null;
-        }
-        assert slaveFilterPlanData != null && slaveFilterInput != null;
-        try (QuietCloseable ignored = scope.enter(slaveFilterPlanData)) {
-            return NativePredicate.of(slaveFilter, slaveFilterInput, scope);
-        }
     }
 
     @Nullable int[] outputCoveringMapping() {

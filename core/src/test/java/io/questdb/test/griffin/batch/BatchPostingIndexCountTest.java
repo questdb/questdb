@@ -462,6 +462,25 @@ public class BatchPostingIndexCountTest extends AbstractCairoTest {
                         FROM long_sequence(600)""");
             }
 
+            // Table where partition 0 completely lacks the posting-indexed symbol column (IndexFwdNullReader)
+            execute("CREATE TABLE t_abs_plain (id LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("CREATE TABLE t_abs_cov (id LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            for (String tbl : new String[]{"t_abs_plain", "t_abs_cov"}) {
+                execute("INSERT INTO " + tbl + " SELECT x, timestamp_sequence('2024-01-01', 60_000_000L) FROM long_sequence(450)");
+                execute("ALTER TABLE " + tbl + " ADD COLUMN sym_abs SYMBOL");
+            }
+            execute("ALTER TABLE t_abs_cov ALTER COLUMN sym_abs ADD INDEX TYPE POSTING INCLUDE (id, ts)");
+            for (String tbl : new String[]{"t_abs_plain", "t_abs_cov"}) {
+                execute("INSERT INTO " + tbl + " " + """
+                        SELECT x, timestamp_sequence('2024-01-02T00:00:00.000000Z', 60_000_000L),
+                               CASE WHEN x % 8 = 0 THEN NULL ELSE ('a' || (x % 4))::SYMBOL END
+                        FROM long_sequence(500)""");
+                execute("INSERT INTO " + tbl + " " + """
+                        SELECT x, timestamp_sequence('2024-01-03T00:00:00.000000Z', 60_000_000L),
+                               CASE WHEN x % 6 = 0 THEN NULL ELSE ('a' || (x % 4))::SYMBOL END
+                        FROM long_sequence(400)""");
+            }
+
             // Empty table & subquery key table
             execute("CREATE TABLE t_empty (sym SYMBOL INDEX TYPE POSTING INCLUDE (ts), ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
             execute("CREATE TABLE filter_keys (k SYMBOL)");
@@ -525,6 +544,23 @@ public class BatchPostingIndexCountTest extends AbstractCairoTest {
                     );
                 }
 
+                // Absent-column partition table (partition 0 has sym_abs 100% absent)
+                for (String where : new String[]{
+                        "sym_abs IS NULL",
+                        "sym_abs = 'a1'",
+                        "sym_abs IN ('a1', NULL)",
+                        "sym_abs != 'a1'",
+                        "sym_abs NOT IN ('a1', 'a2')",
+                        "sym_abs IS NULL AND ts >= '2024-01-01T02:00:00.000000Z' AND ts < '2024-01-02T03:00:00.000000Z'"
+                }) {
+                    assertMatchesLegacy(
+                            compiler,
+                            sqlExecutionContext,
+                            "SELECT count() FROM t_abs_cov WHERE " + where,
+                            "SELECT count() FROM t_abs_plain WHERE " + where
+                    );
+                }
+
                 // Empty table
                 for (String sql : new String[]{
                         "SELECT count() FROM t_empty WHERE sym = 'k1'",
@@ -557,82 +593,81 @@ public class BatchPostingIndexCountTest extends AbstractCairoTest {
                 return super.openRO(name);
             }
         };
-        assertMemoryLeak(trackingFf, () -> {
-            execute("""
+        final TestWorkerPool pool = new TestWorkerPool("posting-count-zero-io", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
+        assertMemoryLeak(trackingFf, () -> TestUtils.execute(pool, (db, compiler, ctx) -> {
+            ctx.setQueryEngine(QueryEngine.LEGACY);
+            db.execute("""
                     CREATE TABLE t_zcount_cov (
                         sym SYMBOL INDEX TYPE POSTING INCLUDE (val, vc, ts),
                         val DOUBLE,
                         vc VARCHAR,
                         ts TIMESTAMP
-                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""");
-            execute("""
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""", ctx);
+            db.execute("""
                     CREATE TABLE t_zcount_noncov (
                         sym SYMBOL INDEX TYPE POSTING,
                         val DOUBLE,
                         vc VARCHAR,
                         ts TIMESTAMP
-                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""");
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""", ctx);
             for (int day = 1; day <= 5; day++) {
                 final String dayStr = String.format("2024-06-%02d", day);
                 for (String tbl : new String[]{"t_zcount_cov", "t_zcount_noncov"}) {
-                    execute("INSERT INTO " + tbl + " "
+                    db.execute("INSERT INTO " + tbl + " "
                             + "SELECT CASE WHEN x % 10 = 0 THEN NULL ELSE ('k' || (x % 6))::SYMBOL END, "
                             + "x::DOUBLE, ('vc_' || x)::VARCHAR, "
                             + "timestamp_sequence('" + dayStr + "', 60_000_000L) "
-                            + "FROM long_sequence(1_000)");
+                            + "FROM long_sequence(1_000)", ctx);
                 }
             }
 
-            // Expected counts across 5 * 1_000 = 5_000 rows:
-            // Per 1_000 rows (1..1000): x%10==0 -> 100 NULLs;
-            // k1 (x%6==1 and x%10!=0): x%6==1 in 1..1000 is 167 rows, minus x%30==10 (none, since 10%6=4) -> 167.
-            // Verify dynamically against /*+ no_index */ oracle on Legacy too.
-            try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                withQueryEngine(QueryEngine.BATCH, () -> {
-                    for (String tbl : new String[]{"t_zcount_cov", "t_zcount_noncov"}) {
-                        final StringSink plan = new StringSink();
-                        TestUtils.printSql(compiler, sqlExecutionContext, "EXPLAIN SELECT count() FROM " + tbl + " WHERE sym = 'k1'", plan);
-                        TestUtils.assertContains(plan, "counts the rows the scan reports");
-                    }
-                });
+            ctx.setQueryEngine(QueryEngine.BATCH);
+            for (String tbl : new String[]{"t_zcount_cov", "t_zcount_noncov"}) {
+                final StringSink plan = new StringSink();
+                TestUtils.printSql(compiler, ctx, "EXPLAIN SELECT count() FROM " + tbl + " WHERE sym = 'k1'", plan);
+                TestUtils.assertContains(plan, "counts the rows the scan reports");
+            }
 
-                final String[] fullCountQueries = {
-                        "SELECT count() FROM t_zcount_cov WHERE sym = 'k1'",
-                        "SELECT count() FROM t_zcount_noncov WHERE sym = 'k1'",
-                        "SELECT count() FROM t_zcount_noncov WHERE sym IN ('k1', 'k3', 'k5')",
-                        "SELECT count() FROM t_zcount_noncov WHERE sym != 'k1'",
-                        "SELECT count() FROM t_zcount_cov WHERE sym IS NULL"
-                };
-                for (String sql : fullCountQueries) {
-                    final StringSink expected = new StringSink();
-                    withQueryEngine(QueryEngine.LEGACY, () -> TestUtils.printSql(compiler, sqlExecutionContext, sql.replace("SELECT ", "SELECT /*+ no_index */ "), expected));
+            final String[] fullCountQueries = {
+                    "SELECT count() FROM t_zcount_cov WHERE sym = 'k1'",
+                    "SELECT count() FROM t_zcount_noncov WHERE sym = 'k1'",
+                    "SELECT count() FROM t_zcount_noncov WHERE sym IN ('k1', 'k3', 'k5')",
+                    "SELECT count() FROM t_zcount_noncov WHERE sym != 'k1'",
+                    "SELECT count() FROM t_zcount_cov WHERE sym IS NULL"
+            };
+            for (String sql : fullCountQueries) {
+                final StringSink expected = new StringSink();
+                ctx.setQueryEngine(QueryEngine.LEGACY);
+                TestUtils.printSql(compiler, ctx, sql.replace("SELECT ", "SELECT /*+ no_index */ "), expected);
 
-                    engine.releaseInactive();
-                    nonTsBaseOpens.set(0);
-                    tsBaseOpens.set(0);
-                    final StringSink actual = new StringSink();
-                    withQueryEngine(QueryEngine.BATCH, () -> TestUtils.printSql(compiler, sqlExecutionContext, sql, actual));
-
-                    TestUtils.assertEquals(sql, expected, actual);
-                    Assert.assertEquals("expected 0 non-ts base opens for " + sql, 0, nonTsBaseOpens.get());
-                    Assert.assertEquals("expected 0 ts.d opens for full count " + sql, 0, tsBaseOpens.get());
-                }
-
-                // Interval count: only ts.d may open for binary search; non-ts base columns remain 0
-                final String intervalSql = "SELECT count() FROM t_zcount_noncov WHERE sym = 'k1' AND ts >= '2024-06-02T04:00:00.000000Z' AND ts < '2024-06-04T10:00:00.000000Z'";
-                final StringSink expectedInterval = new StringSink();
-                withQueryEngine(QueryEngine.LEGACY, () -> TestUtils.printSql(compiler, sqlExecutionContext, intervalSql.replace("SELECT ", "SELECT /*+ no_index */ "), expectedInterval));
-
-                engine.releaseInactive();
+                db.releaseInactive();
                 nonTsBaseOpens.set(0);
                 tsBaseOpens.set(0);
-                final StringSink actualInterval = new StringSink();
-                withQueryEngine(QueryEngine.BATCH, () -> TestUtils.printSql(compiler, sqlExecutionContext, intervalSql, actualInterval));
+                final StringSink actual = new StringSink();
+                ctx.setQueryEngine(QueryEngine.BATCH);
+                TestUtils.printSql(compiler, ctx, sql, actual);
 
-                TestUtils.assertEquals(intervalSql, expectedInterval, actualInterval);
-                Assert.assertEquals("expected 0 non-ts base opens for interval count", 0, nonTsBaseOpens.get());
+                TestUtils.assertEquals(sql, expected, actual);
+                Assert.assertEquals("expected 0 non-ts base opens for " + sql, 0, nonTsBaseOpens.get());
+                Assert.assertEquals("expected 0 ts.d opens for full count " + sql, 0, tsBaseOpens.get());
             }
-        });
+
+            // Interval count: only ts.d may open for binary search; non-ts base columns remain 0
+            final String intervalSql = "SELECT count() FROM t_zcount_noncov WHERE sym = 'k1' AND ts >= '2024-06-02T04:00:00.000000Z' AND ts < '2024-06-04T10:00:00.000000Z'";
+            final StringSink expectedInterval = new StringSink();
+            ctx.setQueryEngine(QueryEngine.LEGACY);
+            TestUtils.printSql(compiler, ctx, intervalSql.replace("SELECT ", "SELECT /*+ no_index */ "), expectedInterval);
+
+            db.releaseInactive();
+            nonTsBaseOpens.set(0);
+            tsBaseOpens.set(0);
+            final StringSink actualInterval = new StringSink();
+            ctx.setQueryEngine(QueryEngine.BATCH);
+            TestUtils.printSql(compiler, ctx, intervalSql, actualInterval);
+
+            TestUtils.assertEquals(intervalSql, expectedInterval, actualInterval);
+            Assert.assertEquals("expected 0 non-ts base opens for interval count", 0, nonTsBaseOpens.get());
+        }, configuration, LOG));
     }
 
     private static void assertBindCount(RecordCursorFactory factory, String symValue, long expectedCount) throws SqlException {

@@ -106,6 +106,9 @@ public final class IndexScan implements QuietCloseable {
     public static final int KEYS_VALUES = 4;
     // the keys of a unit of a latest read, a power of two
     static final int LATEST_UNIT_SHIFT = 10;
+    static final int LATEST_REJECTED = 0;
+    static final int LATEST_NEWER = 1;
+    static final int LATEST_FIRST = 2;
     private static final int LATEST_UNIT_KEYS = 1 << LATEST_UNIT_SHIFT;
     // the partitions, and the rows in them, after which an open no longer counts the rows of the keys
     private static final int MAX_COUNTED_PARTITIONS = 64;
@@ -133,7 +136,6 @@ public final class IndexScan implements QuietCloseable {
     private final DirectIntList foundSerials = new DirectIntList(0, MemoryTag.NATIVE_DEFAULT, true);
     private final ObjList<AbstractPostingIndexReader> frozenPostingReaders = new ObjList<>();
     private final ByteList partitionModes = new ByteList(0);
-    private final DirectIntList singleKeyFilter = new DirectIntList(0, MemoryTag.NATIVE_DEFAULT, true);
     private final AtomicInteger singleUnitMissing = new AtomicInteger();
     private @Nullable SourceRowCursor activeSourceCursor;
     private int complementSymbolCount = -1;
@@ -244,7 +246,6 @@ public final class IndexScan implements QuietCloseable {
         Misc.free(foundSerials);
         Misc.free(keys);
         Misc.free(missingKeys);
-        Misc.free(singleKeyFilter);
     }
 
     /**
@@ -433,7 +434,8 @@ public final class IndexScan implements QuietCloseable {
                 }
                 final int pIdx = frame.getPartitionIndex();
                 final IndexReader r = frame.getIndexReader(keyColumnIndex, IndexReader.DIR_FORWARD);
-                if (r.isCoveringFrameMaterializationRequired()) {
+                if (!(r instanceof IndexFwdNullReader) && !(r instanceof IndexBwdNullReader)
+                        && !(r instanceof AbstractBitmapIndexReader) && r.isCoveringFrameMaterializationRequired()) {
                     return -1;
                 }
                 long rowLo = frame.getIndexRowLo();
@@ -481,20 +483,22 @@ public final class IndexScan implements QuietCloseable {
     }
 
     /**
-     * Records that the frame of {@code serial} found the key at {@code position} of a latest read, returning whether
-     * this key had not been found by any frame yet. Callers must report the count of {@code true} returns via
-     * {@link #addFound}.
+     * Atomically lowers {@code foundSerials[position]} to {@code serial} when {@code serial} is strictly
+     * newer (smaller) than the current value. Returns {@link #LATEST_REJECTED} if an equal or newer
+     * serial already won, {@link #LATEST_NEWER} if an older serial was superseded (caller must still emit
+     * the newer row without re-incrementing {@code foundCount}), or {@link #LATEST_FIRST} on the first win
+     * (caller must emit the row and report it via {@link #addFound}).
      */
-    boolean markFound(int position, int serial) {
+    int claimFound(int position, int serial) {
         if (isUsingHeapLatest) {
             final int[] serials = heapFoundSerials;
             while (true) {
                 final int current = Unsafe.arrayGetVolatile(serials, position);
                 if (current <= serial) {
-                    return false;
+                    return LATEST_REJECTED;
                 }
                 if (Unsafe.cas(serials, position, current, serial)) {
-                    return current == Integer.MAX_VALUE;
+                    return current == Integer.MAX_VALUE ? LATEST_FIRST : LATEST_NEWER;
                 }
             }
         }
@@ -502,12 +506,21 @@ public final class IndexScan implements QuietCloseable {
         while (true) {
             final int current = Unsafe.getIntVolatile(null, address);
             if (current <= serial) {
-                return false;
+                return LATEST_REJECTED;
             }
             if (Unsafe.cas(null, address, current, serial)) {
-                return current == Integer.MAX_VALUE;
+                return current == Integer.MAX_VALUE ? LATEST_FIRST : LATEST_NEWER;
             }
         }
+    }
+
+    /**
+     * Records that the frame of {@code serial} found the key at {@code position} of a latest read, returning whether
+     * this key had not been found by any frame yet. Callers must report the count of {@code true} returns via
+     * {@link #addFound}.
+     */
+    boolean markFound(int position, int serial) {
+        return claimFound(position, serial) == LATEST_FIRST;
     }
 
     /**
@@ -940,7 +953,6 @@ public final class IndexScan implements QuietCloseable {
         Misc.free(foundSerials);
         Misc.free(keys);
         Misc.free(missingKeys);
-        Misc.free(singleKeyFilter);
         if (countedFrames.size() > MAX_COUNTED_PARTITIONS * COUNTED_ENTRY_LONGS) {
             countedFrames = new LongList();
         } else {
@@ -1173,11 +1185,7 @@ public final class IndexScan implements QuietCloseable {
         final int partition = frame.getPartitionIndex();
         if (partition < partitionModes.size() && partitionModes.getQuick(partition) == PARTITION_KEY_FILTER_FALLBACK) {
             if (isKeyOrder) {
-                singleKeyFilter.setMemoryTracker(openMemoryTracker);
-                singleKeyFilter.reopen();
-                singleKeyFilter.clear();
-                singleKeyFilter.add(keys.get(keyRank));
-                target.ofKeyFilter(keyColumnIndex, singleKeyFilter, keyBits);
+                target.ofKeyFilter(keyColumnIndex, keys, keyRank, keyRank + 1, keyBits);
             } else {
                 ensureKeyBitsForFallback();
                 target.ofKeyFilter(keyColumnIndex, keys, keyBits);
@@ -1423,15 +1431,25 @@ public final class IndexScan implements QuietCloseable {
                 }
                 lastEffectiveDivisor = divisor;
                 final long earlierMatches = sampledMatches;
-                if (reader.isCoveringFrameMaterializationRequired()) {
+                if (!(reader instanceof AbstractBitmapIndexReader)
+                        && !(reader instanceof IndexFwdNullReader)
+                        && !(reader instanceof IndexBwdNullReader)
+                        && reader.isCoveringFrameMaterializationRequired()) {
                     final long tsLo = frame.getPartitionTimestampLo();
                     final long tsHi = frame.getPartitionTimestampHi();
                     long deltaRows = frame.getPartitionHi() - frame.getPartitionLo();
-                    while (!isBrief && (frame = cursor.next()) != null
-                            && frame.getPartitionIndex() == partition
-                            && frame.getPartitionTimestampLo() == tsLo
-                            && frame.getPartitionTimestampHi() == tsHi) {
-                        deltaRows += frame.getPartitionHi() - frame.getPartitionLo();
+                    final long exactDeltaRows = isBrief && tsLo == Long.MIN_VALUE && tsHi == Long.MAX_VALUE && cursor.getTableReader() != null
+                            ? cursor.getTableReader().getExactDeltaPartitionRowCount(partition)
+                            : -1;
+                    if (exactDeltaRows > 0) {
+                        deltaRows = exactDeltaRows;
+                    } else {
+                        while ((frame = cursor.next()) != null
+                                && frame.getPartitionIndex() == partition
+                                && frame.getPartitionTimestampLo() == tsLo
+                                && frame.getPartitionTimestampHi() == tsHi) {
+                            deltaRows += frame.getPartitionHi() - frame.getPartitionLo();
+                        }
                     }
                     sampledRows += deltaRows;
                     final int[] keysArr = copyKeysToScratch(0, keyCount);
@@ -1947,10 +1965,6 @@ public final class IndexScan implements QuietCloseable {
             setPartitionMode(partition, PARTITION_READY);
             return true;
         }
-        if (reader.isCoveringFrameMaterializationRequired()) {
-            setPartitionMode(partition, coveringMapping != null ? PARTITION_DELTA_COVERED : PARTITION_KEY_FILTER_FALLBACK);
-            return false;
-        }
         if (reader instanceof AbstractBitmapIndexReader bitmap) {
             if (isUsingHeapLatest) {
                 return false;
@@ -1967,6 +1981,10 @@ public final class IndexScan implements QuietCloseable {
             BitmapSnapshot.publish(null, snapshots, slot);
             setPartitionMode(partition, PARTITION_READY);
             return true;
+        }
+        if (reader.isCoveringFrameMaterializationRequired()) {
+            setPartitionMode(partition, coveringMapping != null ? PARTITION_DELTA_COVERED : PARTITION_KEY_FILTER_FALLBACK);
+            return false;
         }
         return false;
     }

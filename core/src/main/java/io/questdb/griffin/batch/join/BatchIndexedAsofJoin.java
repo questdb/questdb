@@ -44,7 +44,6 @@ import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.async.AsyncQueryErrorState;
-import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.batch.BatchMapping;
@@ -56,8 +55,6 @@ import io.questdb.griffin.batch.BufferOwner;
 import io.questdb.griffin.batch.ColumnBuffer;
 import io.questdb.griffin.batch.ColumnView;
 import io.questdb.griffin.batch.PlanAnalysis;
-import io.questdb.griffin.batch.expr.NativeExpressionState;
-import io.questdb.griffin.batch.expr.NativePredicate;
 import io.questdb.griffin.batch.kernel.NativeExpressions;
 import io.questdb.griffin.batch.kernel.NativeTimeJoins;
 import io.questdb.griffin.engine.functions.constants.ArrayConstant;
@@ -97,16 +94,18 @@ final class BatchIndexedAsofJoin implements BatchOperator {
     private static final int MATCHED_COVERED = -2;
     private static final int MATCHED_NONE = -1;
     private static final int MAX_SYM_KEY_CACHE_SIZE = 1 << 20;
+    private static final int PHASE_GATHER = 2;
+    private static final int PHASE_IDLE = 0;
+    private static final int PHASE_PROBE = 1;
+    private static final int PHASE_THROW_DEFERRED_ERROR = 3;
     private static final int SYM_KEY_UNCACHED = Integer.MIN_VALUE;
 
-    private final @Nullable BatchView candidateBatch;
     private final CoveredValues coveredValues = new CoveredValues();
     private final AsyncQueryErrorState error = new AsyncQueryErrorState();
-    private final AsyncQueryErrorState filterError = new AsyncQueryErrorState();
-    private final ColumnView filterResultCol = new ColumnView();
     private final ColumnView frameColView = new ColumnView();
     private final FrameReader frameReader;
     private final FrameTable frameTable;
+    private final boolean hasSlaveFilter;
     private final boolean isLeftNano;
     private final boolean isRightNano;
     private final IntList masterColumns;
@@ -115,9 +114,6 @@ final class BatchIndexedAsofJoin implements BatchOperator {
     private final int[] rightOutputTags;
     private final int[] rightOutputTypes;
     private final JoinedColumns slaveColumns;
-    private final @Nullable IntList slaveFilterCols;
-    private final @Nullable JoinedColumns slaveFilterSymbols;
-    private final @Nullable NativePredicate slavePredicate;
     private final AsofIndexSpec spec;
     private final IntList symKeyCache = new IntList();
     private final IntHashSet tsColSet = new IntHashSet(1);
@@ -125,9 +121,10 @@ final class BatchIndexedAsofJoin implements BatchOperator {
     private @Nullable BitmapBwdProber bitmapProber;
     private @Nullable SymbolTable cachedLeftSymbols;
     private SqlExecutionCircuitBreaker circuitBreaker;
+    private int completedRows;
     private @Nullable CairoConfiguration configuration;
-    private int deferredCompletedRows = -1;
     private int denseCount;
+    private boolean hasDeferredError;
     private SymbolTableSource input;
     private boolean isTsPoolOpen;
     private int[] matchedDensePos = new int[0];
@@ -140,6 +137,10 @@ final class BatchIndexedAsofJoin implements BatchOperator {
     private long openFramePassingBits;
     private int openFrameRowCount;
     private int openPredicateFrame = -1;
+    private int phase = PHASE_IDLE;
+    private int phaseBCount;
+    private boolean phaseBHasUnmatched;
+    private int phaseBIndex;
     private long reportedTsDecodes;
     private int resumeRow;
     private @Nullable SymbolTable rightKeyOwnedSymbols;
@@ -151,14 +152,13 @@ final class BatchIndexedAsofJoin implements BatchOperator {
             FrameTable frameTable,
             FrameReader frameReader,
             AsofIndexSpec spec,
-            @Nullable NativePredicate slavePredicate,
             IntList masterColumns,
             JoinedColumns slaveColumns
     ) {
         this.frameTable = frameTable;
         this.frameReader = frameReader;
         this.spec = spec;
-        this.slavePredicate = slavePredicate;
+        this.hasSlaveFilter = spec.hasSlaveFilter();
         this.masterColumns = masterColumns;
         this.slaveColumns = slaveColumns;
         this.isLeftNano = ColumnType.isTimestampNano(spec.leftTimeType());
@@ -174,28 +174,6 @@ final class BatchIndexedAsofJoin implements BatchOperator {
             rightOutputTags[i] = ColumnType.tagOf(type);
         }
         this.tsColSet.add(spec.rightTimeCol());
-        if (slavePredicate != null) {
-            this.slaveFilterSymbols = new JoinedColumns(rightMeta);
-            this.candidateBatch = new BatchView(rightMeta.getColumnCount());
-            final IntHashSet readCols = new IntHashSet();
-            if (slavePredicate.addReadColumns(readCols)) {
-                final IntList cols = new IntList(readCols.size());
-                for (int i = 0, n = readCols.size(); i < n; i++) {
-                    cols.add(readCols.get(i));
-                }
-                this.slaveFilterCols = cols;
-            } else {
-                final IntList cols = new IntList(rightMeta.getColumnCount());
-                for (int i = 0, n = rightMeta.getColumnCount(); i < n; i++) {
-                    cols.add(i);
-                }
-                this.slaveFilterCols = cols;
-            }
-        } else {
-            this.slaveFilterSymbols = null;
-            this.candidateBatch = null;
-            this.slaveFilterCols = null;
-        }
     }
 
     @Override
@@ -208,23 +186,25 @@ final class BatchIndexedAsofJoin implements BatchOperator {
         this.configuration = executionContext.getCairoEngine().getConfiguration();
         this.cachedLeftSymbols = null;
         this.symKeyCache.clear();
+        this.phase = PHASE_IDLE;
         this.resumeRow = 0;
+        this.completedRows = 0;
+        this.phaseBCount = 0;
+        this.phaseBIndex = 0;
+        this.phaseBHasUnmatched = false;
+        this.hasDeferredError = false;
         this.denseCount = 0;
-        this.deferredCompletedRows = -1;
         this.openPredicateFrame = -1;
         this.isTsPoolOpen = false;
         this.reportedTsDecodes = 0;
+        this.error.clear();
         frameReader.open(open);
+        assert !hasSlaveFilter || frameReader.hasFilter() : "expected compiled filter on FrameReader";
         slaveColumns.open(frameReader.getSymbols(), frameReader.getRecords(), input);
         assert !slaveColumns.hasWrappedKeys() : "indexed SYMBOL right key must be static";
         rightKeyOwnedSymbols = frameTable.newSymbolTable(spec.rightKeyScanCol());
         rightKeySymbols = rightKeyOwnedSymbols.getStaticSymbolTable();
         assert rightKeySymbols != null : "indexed SYMBOL column must expose a StaticSymbolTable";
-        if (slavePredicate != null) {
-            assert slaveFilterSymbols != null;
-            slaveFilterSymbols.open(frameTable, null);
-            slavePredicate.open(frameTable, executionContext);
-        }
     }
 
     @Override
@@ -233,30 +213,35 @@ final class BatchIndexedAsofJoin implements BatchOperator {
         failure = Misc.freeBestEffort(failure, tsPool);
         tsPool = null;
         failure = Misc.freeBestEffort(failure, postingCursor);
-        failure = Misc.freeBestEffort(failure, slavePredicate);
         failure = Misc.freeBestEffort(failure, frameReader);
         CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override
     public Progress execute(BatchView batch, BatchView output) {
-        if (error.hasError()) {
+        if (phase == PHASE_THROW_DEFERRED_ERROR) {
+            phase = PHASE_IDLE;
+            hasDeferredError = false;
             error.throwError();
         }
         final int rowCount = batch.getRowCount();
         final int masterCount = masterColumns.size();
         final int rightOutCount = rightOutputTypes.length;
         if (rowCount == 0) {
+            assert phase == PHASE_IDLE;
             publishEmptyBatch(batch, output, masterCount, rightOutCount);
             return Progress.NEED_INPUT;
         }
-        ensureBatchScratch(rowCount);
-        if (resumeRow == 0) {
+        if (phase == PHASE_IDLE) {
+            ensureBatchScratch(rowCount);
             for (int c = 0; c < rightOutCount; c++) {
                 output.getBuffer(masterCount + c, rightOutputTypes[c], rowCount).clear();
             }
             denseCount = 0;
-            deferredCompletedRows = -1;
+            resumeRow = 0;
+            completedRows = rowCount;
+            hasDeferredError = false;
+            phase = PHASE_PROBE;
         }
 
         frameReader.enterStep();
@@ -274,118 +259,128 @@ final class BatchIndexedAsofJoin implements BatchOperator {
             final DirectIntList framePartitions = frames.getFramePartitionIndexes();
             final DirectLongList frameRowCounts = frames.getFrameRowCounts();
 
-            final ColumnView leftTimeCol = batch.getColumn(spec.leftTimeCol());
-            final ColumnView leftKeyCol = batch.getColumn(spec.leftKeyCol());
-            final ColumnView checkCol = spec.checkColumn() >= 0 ? batch.getColumn(spec.checkColumn()) : null;
-            final boolean hasLeftTimeErrors = leftTimeCol.hasRowErrors();
-            final boolean hasLeftKeyErrors = leftKeyCol.hasRowErrors();
-            final boolean hasCheckErrors = checkCol != null && checkCol.hasRowErrors();
+            if (phase == PHASE_PROBE) {
+                final ColumnView leftTimeCol = batch.getColumn(spec.leftTimeCol());
+                final ColumnView leftKeyCol = batch.getColumn(spec.leftKeyCol());
+                final ColumnView checkCol = spec.checkColumn() >= 0 ? batch.getColumn(spec.checkColumn()) : null;
+                final boolean hasLeftTimeErrors = leftTimeCol.hasRowErrors();
+                final boolean hasLeftKeyErrors = leftKeyCol.hasRowErrors();
+                final boolean hasCheckErrors = checkCol != null && checkCol.hasRowErrors();
 
-            final SymbolTable batchLeftSymbols = leftKeyCol.getSymbolTable();
-            if (batchLeftSymbols != cachedLeftSymbols) {
-                cachedLeftSymbols = batchLeftSymbols;
-                symKeyCache.clear();
-            }
-            final boolean isLeftStaticSym = batchLeftSymbols instanceof StaticSymbolTable;
-
-            // Phase A: resolve each master row to either MATCHED_COVERED, a non-covered (frame, row), or MATCHED_NONE.
-            for (int r = resumeRow; r < rowCount; r++) {
-                resumeRow = r;
-                if ((r & CIRCUIT_BREAKER_MASK) == 0) {
-                    circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                final SymbolTable batchLeftSymbols = leftKeyCol.getSymbolTable();
+                if (batchLeftSymbols != cachedLeftSymbols) {
+                    cachedLeftSymbols = batchLeftSymbols;
+                    symKeyCache.clear();
                 }
-                if (hasLeftTimeErrors) {
-                    final long err = leftTimeCol.errorAddress(r);
-                    if (err != 0) {
-                        BatchOperator.deferRowError(error, r, NativeExpressions.cellError(err));
-                        deferredCompletedRows = r;
-                        break;
+                final boolean isLeftStaticSym = batchLeftSymbols instanceof StaticSymbolTable;
+
+                // Phase A: resolve each master row to either MATCHED_COVERED, a non-covered (frame, row), or MATCHED_NONE.
+                for (int r = resumeRow; r < rowCount; r++) {
+                    resumeRow = r;
+                    if ((r & CIRCUIT_BREAKER_MASK) == 0) {
+                        circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
                     }
-                }
-                final long leftTs = leftTimeCol.getLayout() == ColumnView.LAYOUT_ABSENT
-                        ? Numbers.LONG_NULL
-                        : Unsafe.getLong(leftTimeCol.fixedAddress(r, 3));
-
-                boolean isCheckPassed = true;
-                if (checkCol != null) {
-                    if (hasCheckErrors) {
-                        final long err = checkCol.errorAddress(r);
+                    if (hasLeftTimeErrors) {
+                        final long err = leftTimeCol.errorAddress(r);
                         if (err != 0) {
                             BatchOperator.deferRowError(error, r, NativeExpressions.cellError(err));
-                            deferredCompletedRows = r;
+                            completedRows = r;
+                            hasDeferredError = true;
                             break;
                         }
                     }
-                    isCheckPassed = checkCol.getLayout() != ColumnView.LAYOUT_ABSENT
-                            && Unsafe.getByte(checkCol.fixedAddress(r, 0)) != 0;
+                    final long leftTs = leftTimeCol.getLayout() == ColumnView.LAYOUT_ABSENT
+                            ? Numbers.LONG_NULL
+                            : Unsafe.getLong(leftTimeCol.fixedAddress(r, 3));
+
+                    boolean isCheckPassed = true;
+                    if (checkCol != null) {
+                        if (hasCheckErrors) {
+                            final long err = checkCol.errorAddress(r);
+                            if (err != 0) {
+                                BatchOperator.deferRowError(error, r, NativeExpressions.cellError(err));
+                                completedRows = r;
+                                hasDeferredError = true;
+                                break;
+                            }
+                        }
+                        isCheckPassed = checkCol.getLayout() != ColumnView.LAYOUT_ABSENT
+                                && Unsafe.getByte(checkCol.fixedAddress(r, 0)) != 0;
+                    }
+
+                    if (hasLeftKeyErrors) {
+                        final long err = leftKeyCol.errorAddress(r);
+                        if (err != 0) {
+                            BatchOperator.deferRowError(error, r, NativeExpressions.cellError(err));
+                            completedRows = r;
+                            hasDeferredError = true;
+                            break;
+                        }
+                    }
+
+                    if (leftTs == Numbers.LONG_NULL || !isCheckPassed || frameCount == 0) {
+                        matchedFrame[r] = MATCHED_NONE;
+                        resumeRow = r + 1;
+                        continue;
+                    }
+
+                    final int slaveIndexKey = resolveSlaveIndexKey(leftKeyCol, batchLeftSymbols, isLeftStaticSym, r);
+                    if (slaveIndexKey < 0) {
+                        matchedFrame[r] = MATCHED_NONE;
+                        resumeRow = r + 1;
+                        continue;
+                    }
+
+                    final long targetRightTs = computeTargetRightTs(leftTs);
+                    final long afterRightTs = computeAfterRightTs(leftTs);
+                    if (targetRightTs == Numbers.LONG_NULL || targetRightTs <= afterRightTs) {
+                        matchedFrame[r] = MATCHED_NONE;
+                        resumeRow = r + 1;
+                        continue;
+                    }
+
+                    findMatchForRow(
+                            r,
+                            slaveIndexKey,
+                            targetRightTs,
+                            afterRightTs,
+                            addresses,
+                            framePartitions,
+                            frameRowCounts,
+                            output,
+                            masterCount
+                    );
+                    resumeRow = r + 1;
                 }
 
-                if (hasLeftKeyErrors) {
-                    final long err = leftKeyCol.errorAddress(r);
-                    if (err != 0) {
-                        BatchOperator.deferRowError(error, r, NativeExpressions.cellError(err));
-                        deferredCompletedRows = r;
-                        break;
+                // Transition once from Phase A to Phase B: partition & sort non-covered matched rows by (frame, row).
+                int nonCoveredCount = 0;
+                boolean hasUnmatched = false;
+                for (int r = 0; r < completedRows; r++) {
+                    final int mf = matchedFrame[r];
+                    if (mf >= 0) {
+                        nonCoveredOrder[nonCoveredCount++] = r;
+                    } else if (mf == MATCHED_NONE) {
+                        hasUnmatched = true;
                     }
                 }
-
-                if (leftTs == Numbers.LONG_NULL || !isCheckPassed || frameCount == 0) {
-                    matchedFrame[r] = MATCHED_NONE;
-                    continue;
+                if (nonCoveredCount > 1 && rightOutCount > 0) {
+                    sortByMatchedFrameAndRow(nonCoveredOrder, 0, nonCoveredCount - 1);
                 }
-
-                final int slaveIndexKey = resolveSlaveIndexKey(leftKeyCol, batchLeftSymbols, isLeftStaticSym, r);
-                if (slaveIndexKey < 0) {
-                    matchedFrame[r] = MATCHED_NONE;
-                    continue;
-                }
-
-                final long targetRightTs = computeTargetRightTs(leftTs);
-                final long afterRightTs = computeAfterRightTs(leftTs);
-                if (targetRightTs == Numbers.LONG_NULL || targetRightTs <= afterRightTs) {
-                    matchedFrame[r] = MATCHED_NONE;
-                    continue;
-                }
-
-                findMatchForRow(
-                        r,
-                        slaveIndexKey,
-                        targetRightTs,
-                        afterRightTs,
-                        addresses,
-                        framePartitions,
-                        frameRowCounts,
-                        output,
-                        masterCount
-                );
+                phaseBCount = nonCoveredCount;
+                phaseBIndex = 0;
+                phaseBHasUnmatched = hasUnmatched;
+                phase = PHASE_GATHER;
             }
 
-            final int completedRows = deferredCompletedRows >= 0 ? deferredCompletedRows : rowCount;
-            final boolean hasDeferredError = deferredCompletedRows >= 0;
-            resumeRow = 0;
-
-            // Phase B: group non-covered matched rows by frame index and gather projected right columns once per frame.
-            int nonCoveredCount = 0;
-            boolean hasUnmatched = false;
-            for (int r = 0; r < completedRows; r++) {
-                final int mf = matchedFrame[r];
-                if (mf >= 0) {
-                    nonCoveredOrder[nonCoveredCount++] = r;
-                } else if (mf == MATCHED_NONE) {
-                    hasUnmatched = true;
-                }
-            }
-
-            if (nonCoveredCount > 0) {
+            // Phase B: gather projected right columns once per frame group (resumable at phaseBIndex on QueryPendingException).
+            if (phaseBCount > 0) {
                 if (rightOutCount > 0) {
-                    if (nonCoveredCount > 1) {
-                        sortByMatchedFrameAndRow(nonCoveredOrder, 0, nonCoveredCount - 1);
-                    }
-                    int g = 0;
-                    while (g < nonCoveredCount) {
+                    while (phaseBIndex < phaseBCount) {
+                        final int g = phaseBIndex;
                         final int frameIdx = matchedFrame[nonCoveredOrder[g]];
                         int gEnd = g + 1;
-                        while (gEnd < nonCoveredCount && matchedFrame[nonCoveredOrder[gEnd]] == frameIdx) {
+                        while (gEnd < phaseBCount && matchedFrame[nonCoveredOrder[gEnd]] == frameIdx) {
                             gEnd++;
                         }
                         frameTable.ensurePartitionOpenedForIndex(framePartitions.get(frameIdx));
@@ -408,16 +403,17 @@ final class BatchIndexedAsofJoin implements BatchOperator {
                         for (int i = g; i < gEnd; i++) {
                             matchedDensePos[nonCoveredOrder[i]] = denseCount++;
                         }
-                        g = gEnd;
+                        phaseBIndex = gEnd;
                     }
                 } else {
-                    for (int i = 0; i < nonCoveredCount; i++) {
+                    for (int i = phaseBIndex; i < phaseBCount; i++) {
                         matchedDensePos[nonCoveredOrder[i]] = denseCount++;
                     }
+                    phaseBIndex = phaseBCount;
                 }
             }
 
-            if (hasUnmatched && rightOutCount > 0) {
+            if (phaseBHasUnmatched && rightOutCount > 0) {
                 final int nullDensePos = denseCount++;
                 for (int c = 0; c < rightOutCount; c++) {
                     output.getBuffer(masterCount + c, rightOutputTypes[c], completedRows).appendNull();
@@ -467,7 +463,13 @@ final class BatchIndexedAsofJoin implements BatchOperator {
             }
             output.setRowCount(completedRows);
             reportTsDecodes();
-            return hasDeferredError ? Progress.HAVE_MORE_OUTPUT : Progress.NEED_INPUT;
+            final boolean emitThenError = hasDeferredError;
+            resumeRow = 0;
+            phaseBCount = 0;
+            phaseBIndex = 0;
+            phaseBHasUnmatched = false;
+            phase = emitThenError ? PHASE_THROW_DEFERRED_ERROR : PHASE_IDLE;
+            return emitThenError ? Progress.HAVE_MORE_OUTPUT : Progress.NEED_INPUT;
         } finally {
             frameReader.exitStep();
         }
@@ -513,16 +515,20 @@ final class BatchIndexedAsofJoin implements BatchOperator {
     @Override
     public @Nullable Throwable release(@Nullable Throwable failure) {
         reportTsDecodes();
+        phase = PHASE_IDLE;
         resumeRow = 0;
+        completedRows = 0;
+        phaseBCount = 0;
+        phaseBIndex = 0;
+        phaseBHasUnmatched = false;
+        hasDeferredError = false;
         denseCount = 0;
-        deferredCompletedRows = -1;
         openPredicateFrame = -1;
         isTsPoolOpen = false;
         reportedTsDecodes = 0;
         cachedLeftSymbols = null;
         symKeyCache.clear();
         error.clear();
-        filterError.clear();
         input = null;
         tracker = null;
         metrics = null;
@@ -537,12 +543,6 @@ final class BatchIndexedAsofJoin implements BatchOperator {
             } catch (Throwable th) {
                 failure = Misc.foldCleanupFailure(failure, th);
             }
-        }
-        if (slavePredicate != null) {
-            failure = slavePredicate.getState().release(failure);
-        }
-        if (slaveFilterSymbols != null) {
-            failure = slaveFilterSymbols.release(failure);
         }
         failure = slaveColumns.release(failure);
         return frameReader.release(failure);
@@ -599,10 +599,14 @@ final class BatchIndexedAsofJoin implements BatchOperator {
         return lo;
     }
 
+    private static int toSymbolKey(int indexKey) {
+        return indexKey == 0 ? SymbolTable.VALUE_IS_NULL : indexKey - 1;
+    }
+
     private void appendCoveredRow(BatchView output, int masterCount, int expectedRows, CoveringRowCursor cursor, int slaveIndexKey) {
         final int[] coveringMapping = spec.outputCoveringMapping();
         assert coveringMapping != null;
-        final int symbolKey = slaveIndexKey - 1;
+        final int symbolKey = toSymbolKey(slaveIndexKey);
         for (int c = 0, n = coveringMapping.length; c < n; c++) {
             final ColumnBuffer buf = output.getBuffer(masterCount + c, rightOutputTypes[c], expectedRows);
             final int include = coveringMapping[c];
@@ -619,8 +623,9 @@ final class BatchIndexedAsofJoin implements BatchOperator {
             } else {
                 final long addr = buf.appendFixedRows(1);
                 cursor.positionInRun(0);
-                final boolean written = CoveredColumnDecoder.writeFixedWidthCovered(addr, 0, rightOutputTags[c], cursor, include);
-                assert written : "unsupported fixed-width covered type: " + ColumnType.nameOf(type);
+                if (!CoveredColumnDecoder.writeFixedWidthCovered(addr, 0, rightOutputTags[c], cursor, include)) {
+                    throw CairoException.critical(0).put("unsupported fixed-width covered type: ").put(ColumnType.nameOf(type));
+                }
             }
         }
     }
@@ -718,7 +723,7 @@ final class BatchIndexedAsofJoin implements BatchOperator {
      * filtering eliminated the entire frame so the caller can skip the rest of {@code frameIdx}.
      */
     private int evaluateSlavePredicate(int frameIdx, int localRow) {
-        assert slavePredicate != null && slaveFilterSymbols != null && candidateBatch != null && slaveFilterCols != null;
+        assert hasSlaveFilter;
         if (openPredicateFrame != frameIdx) {
             final long openAddr = frameReader.openFrame(frameIdx);
             openFrameRowCount = Unsafe.getInt(openAddr + NativeTimeJoins.OPEN_FRAME_ROWS_OFFSET);
@@ -739,28 +744,7 @@ final class BatchIndexedAsofJoin implements BatchOperator {
                 return 1;
             }
         }
-        for (int i = 0, n = slaveFilterCols.size(); i < n; i++) {
-            final int col = slaveFilterCols.getQuick(i);
-            final ColumnView cv = candidateBatch.getColumn(col);
-            cv.ofDescriptor(
-                    openFrameColsDesc + (long) col * NativeExpressions.COLUMN_DESC_SIZE,
-                    null,
-                    slaveFilterSymbols.getSymbolTable(col)
-            );
-            cv.mapIdentity(localRow, 1);
-        }
-        candidateBatch.setRowCount(1);
-        filterError.clear();
-        final NativeExpressionState state = slavePredicate.getState();
-        final int completed = state.evaluate(candidateBatch, 1, filterError);
-        if (filterError.hasError()) {
-            filterError.throwError();
-        }
-        if (completed == 0) {
-            return 0;
-        }
-        state.publish(0, completed, filterResultCol);
-        return Unsafe.getByte(filterResultCol.getDataAddress() + filterResultCol.physicalRow(0)) == 1 ? 1 : 0;
+        return frameReader.evaluateOpenFrameRow(openFrameColsDesc, localRow) ? 1 : 0;
     }
 
     private void findMatchForRow(
@@ -818,7 +802,7 @@ final class BatchIndexedAsofJoin implements BatchOperator {
             // posting index that also covers the timestamp column (and has no slave filter), find the
             // newest matching row <= targetRightTs directly via binary search on the covering cursor.
             if (!isCustom
-                    && slavePredicate == null
+                    && !hasSlaveFilter
                     && spec.outputCoveringMapping() != null
                     && spec.tsCoverInclude() >= 0
                     && addresses.getFrameFormat(startFrame) == PartitionFormat.PARQUET) {
@@ -875,7 +859,7 @@ final class BatchIndexedAsofJoin implements BatchOperator {
         final int[] requiredIncludes = spec.requiredIncludes();
         final boolean hasCoveringSpec = spec.outputCoveringMapping() != null;
         final int tsCoverInclude = spec.tsCoverInclude();
-        final int slaveSymbolKey = slaveIndexKey - 1;
+        final int slaveSymbolKey = toSymbolKey(slaveIndexKey);
         final int expectedRows = matchedFrame.length;
 
         for (int cur = startFrame; cur >= 0; cur--) {
@@ -964,7 +948,7 @@ final class BatchIndexedAsofJoin implements BatchOperator {
                                 continue;
                             }
                         }
-                        if (slavePredicate != null) {
+                        if (hasSlaveFilter) {
                             final int pred = evaluateSlavePredicate(cur, localRow);
                             if (pred < 0) {
                                 break;
@@ -1007,7 +991,7 @@ final class BatchIndexedAsofJoin implements BatchOperator {
                                 continue;
                             }
                         }
-                        if (slavePredicate != null) {
+                        if (hasSlaveFilter) {
                             final int pred = evaluateSlavePredicate(cur, localRow);
                             if (pred < 0) {
                                 break;
@@ -1037,7 +1021,7 @@ final class BatchIndexedAsofJoin implements BatchOperator {
                                 continue;
                             }
                         }
-                        if (slavePredicate != null) {
+                        if (hasSlaveFilter) {
                             final int pred = evaluateSlavePredicate(cur, localRow);
                             if (pred < 0) {
                                 break;
@@ -1088,7 +1072,7 @@ final class BatchIndexedAsofJoin implements BatchOperator {
                         if (rowKey != slaveSymbolKey) {
                             continue;
                         }
-                        if (slavePredicate != null) {
+                        if (hasSlaveFilter) {
                             final int pred = evaluateSlavePredicate(cur, localRow);
                             if (pred < 0) {
                                 break;

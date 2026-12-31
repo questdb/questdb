@@ -4892,9 +4892,6 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                               0 - values: [count(), sum(price)]
                               1 - keys: sym = 'A'
                                   covering index: sym
-                            
-                            Note
-                              - operation 0 merges the partial states of the morsels in scan order
                             """)
                     .returns("count\tsum\n400\t80200.0\n");
             assertQuery("SELECT count(), sum(price) FROM t_o3_reseal WHERE sym = 'B'")
@@ -4919,9 +4916,6 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                               0 - values: [count(), sum(price)]
                               1 - keys: sym = 'B'
                                   covering index: sym
-                            
-                            Note
-                              - operation 0 merges the partial states of the morsels in scan order
                             """)
                     .returns("count\tsum\n3\t-6.0\n");
         });
@@ -5008,9 +5002,6 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                               0 - values: [count() AS rows, sum(price) AS sum_price, first(tag) AS first_tag]
                               1 - keys: sym = 'A'
                                   covering index: sym
-                            
-                            Note
-                              - operation 0 merges the partial states of the morsels in scan order
                             """)
                     .returns("rows\tsum_price\tfirst_tag\n210\t30155.0\tTA\n");
             // The O3-inserted 'B' rows live in the rewritten parquet partition; their
@@ -5037,9 +5028,6 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                               0 - values: [count() AS rows, sum(price) AS sum_price, first(tag) AS first_tag]
                               1 - keys: sym = 'B'
                                   covering index: sym
-                            
-                            Note
-                              - operation 0 merges the partial states of the morsels in scan order
                             """)
                     .returns("rows\tsum_price\tfirst_tag\n2\t-3.0\tTB\n");
         });
@@ -5991,12 +5979,23 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                             ('2024-02-03T00:%1$d:00.500000Z', 'A', 1.0)
                             """.formatted(minute));
                 }
+                // Rewritten Parquet partitions build their covering index in a single pass inside the
+                // unpublished rewrite directory and prune transient value files before commit, so only
+                // the native active partition (2024-02-03) reseals in place and queues superseded .pv files.
                 for (String day : days) {
                     final long partitionTimestamp = MicrosFormatUtils.parseTimestamp(day + "T00:00:00.000000Z");
-                    Assert.assertTrue(
-                            "the O3 commits must leave superseded value files in " + day,
-                            countPostingValueFiles("t_held", "sym", partitionTimestamp) > 1
-                    );
+                    if ("2024-02-03".equals(day)) {
+                        Assert.assertTrue(
+                                "the O3 commits must leave superseded value files in native partition " + day,
+                                countPostingValueFiles("t_held", "sym", partitionTimestamp) > 1
+                        );
+                    } else {
+                        Assert.assertEquals(
+                                "single-pass O3 Parquet covering build must prune transient value files before publish in " + day,
+                                1,
+                                countPostingValueFiles("t_held", "sym", partitionTimestamp)
+                        );
+                    }
                 }
 
                 releaseAndDrainPostingSealPurges();
@@ -12019,9 +12018,6 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                               0 - values: [count(), sum(price)]
                               1 - keys: sym = 'A'
                                   covering index: sym
-                            
-                            Note
-                              - operation 0 merges the partial states of the morsels in scan order
                             """)
                     .returns("count\tsum\n401\t1080200.0\n");
         });
@@ -12117,9 +12113,6 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                               0 - values: [count(), sum(price)]
                               1 - keys: sym = 'A'
                                   covering index: sym
-                            
-                            Note
-                              - operation 0 merges the partial states of the morsels in scan order
                             """)
                     .returns("count\tsum\n2001\t3001000.0\n");
         });
@@ -12595,9 +12588,6 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                               0 - values: [count(), sum(price)]
                               1 - keys: sym = 'A'
                                   covering index: sym
-                            
-                            Note
-                              - operation 0 merges the partial states of the morsels in scan order
                             """)
                     .returns("count\tsum\n401\t1080200.0\n");
         });
@@ -12811,9 +12801,6 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                               0 - values: [count(), sum(price)]
                               1 - keys: sym = 'A'
                                   covering index: sym
-                            
-                            Note
-                              - operation 0 merges the partial states of the morsels in scan order
                             """)
                     .returns("count\tsum\n401\t1080200.0\n");
         });

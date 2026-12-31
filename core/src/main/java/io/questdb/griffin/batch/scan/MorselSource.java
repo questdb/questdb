@@ -884,6 +884,11 @@ public final class MorselSource extends MorselReaderBase {
         selection = keySelections().keyFilter.of(keyColumnIndex, keys, keyBits);
     }
 
+    void ofKeyFilter(int keyColumnIndex, DirectIntList keys, int keyLo, int keyHi, DirectLongList keyBits) {
+        ensureStoragesOpen();
+        selection = keySelections().keyFilter.of(keyColumnIndex, keys, keyLo, keyHi, keyBits);
+    }
+
     /**
      * Reads the latest candidates of the claimed rows of keys {@code [keyLo, keyHi)} of {@code keys}, the keys of the
      * latest read {@code latest}, from the published bitmap index snapshot at {@code slot} of {@code snapshots} when the

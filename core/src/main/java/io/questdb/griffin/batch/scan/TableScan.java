@@ -212,6 +212,14 @@ public final class TableScan extends AbstractTableScan {
     public TableScan(ReadPathPolicy.ReadPath readPath, RecordMetadata metadata, PartitionFrameCursorFactory partitionFrames, IntList columnIndexes,
                      IntList columnSizeShifts, boolean isBackward, @Nullable IndexScan index, @Nullable TableToken liveView, boolean isUpdate,
                      boolean isOpenWaiting, boolean isFrameSplitFixed, boolean isCountOnly, boolean isTailSnapshotRequired) {
+        this(readPath, metadata, partitionFrames, columnIndexes, columnSizeShifts, isBackward, index, liveView, isUpdate,
+                isOpenWaiting, isFrameSplitFixed, isCountOnly, isTailSnapshotRequired, false);
+    }
+
+    public TableScan(ReadPathPolicy.ReadPath readPath, RecordMetadata metadata, PartitionFrameCursorFactory partitionFrames, IntList columnIndexes,
+                     IntList columnSizeShifts, boolean isBackward, @Nullable IndexScan index, @Nullable TableToken liveView, boolean isUpdate,
+                     boolean isOpenWaiting, boolean isFrameSplitFixed, boolean isCountOnly, boolean isTailSnapshotRequired,
+                     boolean isPrivateReaderRequired) {
         super(metadata, columnIndexes, isBackward, isFrameSplitFixed);
         readPath.onBuild(ReadPathPolicy.Path.MAPPED);
         assert liveView == null || index == null;
@@ -225,7 +233,7 @@ public final class TableScan extends AbstractTableScan {
         this.liveView = liveView;
         this.partitionFrames = partitionFrames;
         if (partitionFrames instanceof AbstractPartitionFrameCursorFactory factory && !factory.getTableToken().isLiveView()) {
-            factory.setSnapshotColumns(columnIndexes, index == null && !isUpdate);
+            factory.setSnapshotColumns(columnIndexes, index == null && !isUpdate && !isPrivateReaderRequired);
             if (index != null && !isUpdate && isTailSnapshotRequired) {
                 factory.requireSnapshot();
             }
@@ -1196,6 +1204,10 @@ public final class TableScan extends AbstractTableScan {
             }
         }
         if (hasMoreKeyUnits) {
+            if (isDeltaCovered && index.isLatest()) {
+                assert retainer == null;
+                frameSerial++;
+            }
             // the next morsel reads the same rows
             return true;
         }

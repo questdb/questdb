@@ -29,6 +29,7 @@ import io.questdb.Telemetry;
 import io.questdb.TelemetryEvent;
 import io.questdb.TelemetryOrigin;
 import io.questdb.cairo.file.BlockFileWriter;
+import io.questdb.cairo.idx.BitmapIndexUtils;
 import io.questdb.cairo.idx.PostingIndexUtils;
 import io.questdb.cairo.lv.LiveViewDefinition;
 import io.questdb.cairo.lv.LiveViewState;
@@ -64,6 +65,7 @@ import io.questdb.mp.MPSequence;
 import io.questdb.std.Chars;
 import io.questdb.std.Decimals;
 import io.questdb.std.DirectIntList;
+import io.questdb.std.FiberLocal;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
@@ -383,6 +385,7 @@ public final class TableUtils {
     // a full hash on the commit path even from code that bypasses TxWriter.
     @TestOnly
     private static long txnBodyPartitionTableHashTermCount;
+    private static final FiberLocal<PostingFileFsyncVisitor> tlPostingFileFsyncVisitor = new FiberLocal<>(PostingFileFsyncVisitor::new);
 
     private TableUtils() {
     }
@@ -2507,6 +2510,112 @@ public final class TableUtils {
         ff.fsyncAndClose(fd);
     }
 
+    /**
+     * Fsyncs a staged Parquet partition directory (index files, {@code data.parquet}, {@code _pm},
+     * and the directory itself) before atomic publish under {@code commitMode}.
+     */
+    public static void fsyncStagedParquetPartitionDir(
+            FilesFacade ff,
+            Path partitionDir,
+            @Nullable RecordMetadata meta,
+            @Nullable long[] colNameTxns,
+            int commitMode
+    ) {
+        fsyncStagedParquetPartitionDir(ff, partitionDir, meta, colNameTxns, commitMode, true);
+    }
+
+    /**
+     * Fsyncs a staged or freshly updated Parquet partition directory under {@code commitMode}.
+     * <ul>
+     *   <li>{@link CommitMode#NOSYNC}: no-op.</li>
+     *   <li>{@link CommitMode#isPowerLossDurable(int)} ({@link CommitMode#SYNC} / durable
+     *       {@link CommitMode#ADAPTIVE}): fsyncs index value/sidecar files ({@code .v},
+     *       {@code .pv.*}, {@code .pc*.*}, {@code .pci}) strictly before index key files
+     *       ({@code .k}, {@code .pk}), then {@code data.parquet} before {@code _pm} when
+     *       {@code syncDataAndMeta} is true, then the partition directory itself.</li>
+     *   <li>{@link CommitMode#ASYNC}: fsyncs index key files ({@code .k}, {@code .pk}),
+     *       {@code _pm} when {@code syncDataAndMeta} is true, and the partition directory.</li>
+     * </ul>
+     */
+    public static void fsyncStagedParquetPartitionDir(
+            FilesFacade ff,
+            Path partitionDir,
+            @Nullable RecordMetadata meta,
+            @Nullable long[] colNameTxns,
+            int commitMode,
+            boolean syncDataAndMeta
+    ) {
+        if (commitMode == CommitMode.NOSYNC) {
+            return;
+        }
+        final boolean isPowerLossDurable = CommitMode.isPowerLossDurable(commitMode);
+        final int dirLen = partitionDir.size();
+        try {
+            if (meta != null) {
+                PostingFileFsyncVisitor postingVisitor = null;
+                for (int i = 0, n = meta.getColumnCount(); i < n; i++) {
+                    final int colType = meta.getColumnType(i);
+                    if (colType <= 0 || !ColumnType.isSymbol(colType) || !meta.isColumnIndexed(i)) {
+                        continue;
+                    }
+                    final int rawWriterIdx = meta.getWriterIndex(i);
+                    final int writerIdx = rawWriterIdx >= 0 ? rawWriterIdx : i;
+                    final long colNameTxn = colNameTxns != null && writerIdx < colNameTxns.length
+                            ? colNameTxns[writerIdx]
+                            : COLUMN_NAME_TXN_NONE;
+                    final CharSequence colName = meta.getColumnName(i);
+                    final byte indexType = meta.getColumnIndexType(i);
+
+                    if (indexType == IndexType.BITMAP) {
+                        if (isPowerLossDurable) {
+                            final LPSZ valueFile = BitmapIndexUtils.valueFileName(partitionDir.trimTo(dirLen), colName, colNameTxn);
+                            if (ff.exists(valueFile)) {
+                                fsyncFileDurable(ff, valueFile);
+                            }
+                        }
+                        final LPSZ keyFile = BitmapIndexUtils.keyFileName(partitionDir.trimTo(dirLen), colName, colNameTxn);
+                        if (ff.exists(keyFile)) {
+                            fsyncFileDurable(ff, keyFile);
+                        }
+                    } else if (IndexType.isPosting(indexType)) {
+                        if (isPowerLossDurable) {
+                            if (postingVisitor == null) {
+                                postingVisitor = tlPostingFileFsyncVisitor.get();
+                            }
+                            postingVisitor.fsyncSealedFiles(ff, partitionDir, dirLen, colName, colNameTxn);
+                            final LPSZ pciFile = PostingIndexUtils.coverInfoFileName(partitionDir.trimTo(dirLen), colName, colNameTxn);
+                            if (ff.exists(pciFile)) {
+                                fsyncFileDurable(ff, pciFile);
+                            }
+                        }
+                        final LPSZ keyFile = PostingIndexUtils.keyFileName(partitionDir.trimTo(dirLen), colName, colNameTxn);
+                        if (ff.exists(keyFile)) {
+                            fsyncFileDurable(ff, keyFile);
+                        }
+                    }
+                    partitionDir.trimTo(dirLen);
+                }
+            }
+
+            if (syncDataAndMeta) {
+                if (isPowerLossDurable) {
+                    final LPSZ parquetFile = partitionDir.trimTo(dirLen).concat(PARQUET_PARTITION_NAME).$();
+                    if (ff.exists(parquetFile)) {
+                        fsyncFileDurable(ff, parquetFile);
+                    }
+                }
+                final LPSZ metaFile = partitionDir.trimTo(dirLen).concat(PARQUET_METADATA_FILE_NAME).$();
+                if (ff.exists(metaFile)) {
+                    fsyncFileDurable(ff, metaFile);
+                }
+            }
+
+            fsyncDirDurable(ff, partitionDir.trimTo(dirLen).$());
+        } finally {
+            partitionDir.trimTo(dirLen);
+        }
+    }
+
     public static long openRONoCache(FilesFacade ff, LPSZ path, Log log) {
         final long fd = ff.openRONoCache(path);
         if (fd > -1) {
@@ -4258,6 +4367,66 @@ public final class TableUtils {
 
         public void of(TableWriter writer) {
             this.writer = writer;
+        }
+    }
+
+    private static final class PostingFileFsyncVisitor implements PostingIndexUtils.SealedFileVisitor {
+        private CharSequence columnName;
+        private long columnNameTxn;
+        private Path dir;
+        private int dirLen;
+        private FilesFacade ff;
+
+        @Override
+        public void onCoverDataFile(int includeIdx, long coveredColumnNameTxn, long sealTxn) {
+            fsyncFileDurable(
+                    ff,
+                    PostingIndexUtils.coverDataFileName(
+                            dir.trimTo(dirLen),
+                            columnName,
+                            includeIdx,
+                            columnNameTxn,
+                            coveredColumnNameTxn,
+                            sealTxn
+                    )
+            );
+            dir.trimTo(dirLen);
+        }
+
+        @Override
+        public void onValueFile(long sealTxn) {
+            fsyncFileDurable(
+                    ff,
+                    PostingIndexUtils.valueFileName(
+                            dir.trimTo(dirLen),
+                            columnName,
+                            columnNameTxn,
+                            sealTxn
+                    )
+            );
+            dir.trimTo(dirLen);
+        }
+
+        void fsyncSealedFiles(
+                FilesFacade ff,
+                Path dir,
+                int dirLen,
+                CharSequence columnName,
+                long columnNameTxn
+        ) {
+            this.ff = ff;
+            this.dir = dir;
+            this.dirLen = dirLen;
+            this.columnName = columnName;
+            this.columnNameTxn = columnNameTxn;
+            try {
+                PostingIndexUtils.scanSealedFiles(ff, dir, dirLen, columnName, columnNameTxn, this);
+            } finally {
+                this.ff = null;
+                this.dir = null;
+                this.columnName = null;
+                dir.trimTo(dirLen);
+            }
         }
     }
 

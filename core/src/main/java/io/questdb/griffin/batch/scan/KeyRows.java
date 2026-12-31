@@ -242,11 +242,17 @@ final class KeyRows implements QuietCloseable {
      * {@link NativeKeyRows#MAX_COMPARED_KEYS}.
      */
     void beginSymbols(long symbols, DirectIntList keys, DirectLongList bits, int lo, int hi, boolean isBackward) {
+        beginSymbols(symbols, keys, 0, (int) keys.size(), bits, lo, hi, isBackward);
+    }
+
+    void beginSymbols(long symbols, DirectIntList keys, int keyLo, int keyHi, DirectLongList bits, int lo, int hi, boolean isBackward) {
         beginSpan(lo, hi, isBackward);
-        putKeys(keys.getAddress(), keys.size());
+        final int keyCount = keyHi - keyLo;
+        putKeys(keyCount > 0 ? keys.getAddress() + ((long) keyLo << 2) : 0, keyCount);
         Unsafe.putLong(kernel + NativeKeyRows.SPAN_SYMBOLS_OFFSET, symbols);
-        Unsafe.putLong(kernel + NativeKeyRows.SPAN_BITS_OFFSET, bits.getAddress());
-        Unsafe.putLong(kernel + NativeKeyRows.SPAN_BITS_SIZE_OFFSET, bits.size());
+        final boolean useBits = keyCount > NativeKeyRows.MAX_COMPARED_KEYS;
+        Unsafe.putLong(kernel + NativeKeyRows.SPAN_BITS_OFFSET, useBits ? bits.getAddress() : 0);
+        Unsafe.putLong(kernel + NativeKeyRows.SPAN_BITS_SIZE_OFFSET, useBits ? bits.size() : 0);
         NativeKeyRows.beginSymbols(kernel);
     }
 

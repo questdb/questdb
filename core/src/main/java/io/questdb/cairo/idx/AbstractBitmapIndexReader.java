@@ -110,6 +110,11 @@ public abstract class AbstractBitmapIndexReader implements IndexReader {
         Misc.free(valueMem);
     }
 
+    @Override
+    public boolean isCoveringFrameMaterializationRequired() {
+        return false;
+    }
+
     /**
      * The exact number of rows {@code key} matches within {@code [minValue, maxValue]} -- the same
      * count the cursor from {@link #getCursor(int, long, long)} yields over that range, read from

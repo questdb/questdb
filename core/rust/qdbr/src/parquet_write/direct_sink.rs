@@ -32,7 +32,7 @@
 //! intermediate WAL double-write.
 
 use std::alloc::AllocError;
-use std::any::Any;
+use std::cell::UnsafeCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -44,13 +44,11 @@ use std::simd::num::SimdInt;
 use std::simd::{i64x8, u64x8, Select};
 use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::sync::Arc;
 
 use parquet2::metadata::{KeyValue, SortingColumn};
 use qdb_core::col_type::{nulls, ColumnType, ColumnTypeTag};
 use qdb_parquet_meta::SeqTxn;
-use rayon::prelude::*;
 
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::expr::ops::division::Divisor;
@@ -62,7 +60,9 @@ use crate::kernel::sort::run::{sort_run, KeyOrder, Scratch};
 use crate::parquet::error::{fmt_err, ParquetError, ParquetErrorExt, ParquetResult};
 use crate::parquet::io::FromRawFdI32Ext;
 use crate::parquet_write::file::{
-    version_from_i32, writer_compression_from_i64, ChunkedWriter, ParquetWriter, WriterCompression,
+    compute_row_group_ranges, encode_single_column_chunk, version_from_i32,
+    writer_compression_from_i64, ChunkedWriter, ColumnEncodeConfig, EncodedColumnChunk,
+    ParquetWriter, WriterCompression,
 };
 use crate::parquet_write::schema::{
     build_column_infos_from_partition, to_compressions, to_encodings, to_parquet_schema, Column,
@@ -78,7 +78,6 @@ use crate::spill::{
     SpillColSlice, SpillError, SpillFileHandle, SpillMergeCursor, SpillRunMeta, SpillWriter,
     SPILL_MAX_BLOCK_RAW_BYTES,
 };
-use crate::POOL;
 
 // PartitionBy constants (mirrored from io.questdb.cairo.PartitionBy).
 pub const PARTITION_BY_DAY: i32 = 0;
@@ -133,87 +132,38 @@ pub const MAX_VALID_TS_NANOS: i64 = i64::MAX;
 const VARCHAR_AUX_ENTRY_BYTES: usize = 16;
 const VARCHAR_INLINED_PREFIX_BYTES: usize = 6;
 
-type AsyncJobDone = Arc<(Mutex<Option<Result<Box<dyn Any + Send>, ()>>>, Condvar)>;
-
-/// Handle for a background Rayon job polled from Java with zero Rust-to-Java JNI callbacks.
-///
-/// Cancellation is signalled strictly through a Java-owned native `AtomicBool` byte address that
-/// Rust polls while Java checks its `SqlExecutionCircuitBreaker` between `poll()` calls.
-pub struct AsyncJob {
-    done: AsyncJobDone,
+/// Exact 5-long (40-byte) column buffer descriptor matching Java
+/// `io.questdb.cairo.idx.PartitionIndexStreamBuilder`:
+/// `[data_addr, aux_addr, data_size, aux_size, col_top]`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ColBufDesc {
+    pub data_addr: i64,
+    pub aux_addr: i64,
+    pub data_size: i64,
+    pub aux_size: i64,
+    pub col_top: i64,
 }
 
-impl AsyncJob {
-    pub(crate) fn start<T, F>(work: F) -> *mut Self
-    where
-        T: Send + 'static,
-        F: FnOnce() -> T + Send + 'static,
-    {
-        let done: AsyncJobDone = Arc::new((Mutex::new(None), Condvar::new()));
-        let done_worker = Arc::clone(&done);
-        POOL.spawn(move || {
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
-                .map(|val| Box::new(val) as Box<dyn Any + Send>)
-                .map_err(|_| ());
-            let (lock, cvar) = &*done_worker;
-            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = Some(res);
-            cvar.notify_one();
-        });
-        Box::into_raw(Box::new(Self { done }))
-    }
+const _: () = assert!(std::mem::size_of::<ColBufDesc>() == 40);
 
-    pub(crate) fn poll(&self, wait_ms: u64) -> bool {
-        let (lock, cvar) = &*self.done;
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_some() {
-            return true;
-        }
-        let (guard, _) = cvar
-            .wait_timeout(guard, Duration::from_millis(wait_ms))
-            .unwrap_or_else(|e| e.into_inner());
-        guard.is_some()
-    }
-
-    /// Blocks until the worker finishes, frees the handle, and returns its typed output.
-    ///
-    /// # Safety
-    /// `job_ptr` must be a live handle returned by [`Self::start`] with the matching `T`,
-    /// and must never be used again after this call.
-    pub(crate) unsafe fn finish<T: Send + 'static>(job_ptr: *mut Self) -> Result<T, ()> {
-        let job = unsafe { Box::from_raw(job_ptr) };
-        let (lock, cvar) = &*job.done;
-        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while guard.is_none() {
-            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
-        }
-        let boxed = guard.take().unwrap()?;
-        boxed.downcast::<T>().map(|b| *b).map_err(|_| ())
-    }
-
-    /// Blocks until the worker finishes and drops both handle and result.
-    ///
-    /// # Safety
-    /// `job_ptr` must be a live handle returned by [`Self::start`] and never used again.
-    pub(crate) unsafe fn abort(job_ptr: *mut Self) {
-        if job_ptr.is_null() {
-            return;
-        }
-        let job = unsafe { Box::from_raw(job_ptr) };
-        let (lock, cvar) = &*job.done;
-        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while guard.is_none() {
-            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
-        }
-        let _ = guard.take();
-    }
+/// Per-worker, per-column symbol key remap descriptor (`worker_idx`, `col_idx`, `remap_ptr`, `remap_len`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct WorkerSymbolRemap {
+    pub worker_idx: i32,
+    pub col_idx: i32,
+    pub remap_ptr: u64,
+    pub remap_len: u64,
 }
+
+const _: () = assert!(std::mem::size_of::<WorkerSymbolRemap>() == 24);
 
 /// Interprets a Java-owned native byte address (`0` = no breaker) as `&AtomicBool`.
 ///
 /// # Safety
 /// When non-zero, `addr` must point to a live byte initialized to `0` or `1` that stays valid
-/// until the async job finishes.
+/// for the duration of the synchronous FFI call.
 #[inline]
 pub(crate) unsafe fn cancel_flag_from_addr<'a>(addr: usize) -> Option<&'a AtomicBool> {
     if addr == 0 {
@@ -221,6 +171,16 @@ pub(crate) unsafe fn cancel_flag_from_addr<'a>(addr: usize) -> Option<&'a Atomic
     } else {
         Some(unsafe { &*(addr as *const AtomicBool) })
     }
+}
+
+#[inline]
+fn check_cancelled(cancel_flag: Option<&AtomicBool>, msg: &'static str) -> ParquetResult<()> {
+    if let Some(flag) = cancel_flag {
+        if flag.load(Ordering::Relaxed) {
+            return Err(fmt_err!(Unsupported, "{}", msg));
+        }
+    }
+    Ok(())
 }
 
 // Exact 96-byte descriptor written by Java `ColumnView.describe(address, type)`.
@@ -778,10 +738,9 @@ impl ColBuffer {
                 *data = AcVec::new_in(allocator.clone());
             }
             ColBuffer::String { aux, data } | ColBuffer::Binary { aux, data } => {
-                let mut new_aux = AcVec::new_in(allocator.clone());
-                vec_push(&mut new_aux, 0i64)?;
-                *aux = new_aux;
+                *aux = AcVec::new_in(allocator.clone());
                 *data = AcVec::new_in(allocator.clone());
+                vec_push(aux, 0i64)?;
             }
         }
         Ok(())
@@ -1764,6 +1723,221 @@ struct StreamedPartitionWriter {
     col_not_null_hints: Vec<bool>,
 }
 
+/// Disjoint per-column slot inside [`PartitionBuffer`] allowing lock-free parallel
+/// column permutation or materialization across distinct column indices when orchestrated
+/// by an external scheduler (QuestDB Java `WorkerPool`).
+struct ColSlot(UnsafeCell<ColBuffer>);
+
+// SAFETY: Concurrent access through `&ColSlot` is restricted to distinct column indices
+// scheduled by the caller with a happens-before barrier before any shared read or `&mut`.
+unsafe impl Sync for ColSlot {}
+
+impl ColSlot {
+    #[inline]
+    fn new(buf: ColBuffer) -> Self {
+        Self(UnsafeCell::new(buf))
+    }
+
+    #[inline]
+    fn get_mut(&mut self) -> &mut ColBuffer {
+        self.0.get_mut()
+    }
+
+    #[inline]
+    fn into_inner(self) -> ColBuffer {
+        self.0.into_inner()
+    }
+
+    /// # Safety
+    /// Caller must ensure no concurrent mutable reference exists to this column slot.
+    #[inline]
+    unsafe fn as_ref_unchecked(&self) -> &ColBuffer {
+        unsafe { &*self.0.get() }
+    }
+
+    /// # Safety
+    /// Caller must ensure exclusive access to this column slot.
+    #[inline]
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn as_mut_unchecked(&self) -> &mut ColBuffer {
+        unsafe { &mut *self.0.get() }
+    }
+}
+
+/// Disjoint per-partition slot inside [`DirectParquetSink`] allowing lock-free parallel
+/// per-partition sort, symbol remap, and encode across distinct partition indices.
+struct PartitionSlot(UnsafeCell<PartitionBuffer>);
+
+// SAFETY: Concurrent access through `&PartitionSlot` is restricted to distinct partition
+// indices (or distinct column slots within one partition) scheduled by the caller.
+unsafe impl Sync for PartitionSlot {}
+
+impl PartitionSlot {
+    #[inline]
+    fn new(part: PartitionBuffer) -> Self {
+        Self(UnsafeCell::new(part))
+    }
+
+    #[inline]
+    fn get_mut(&mut self) -> &mut PartitionBuffer {
+        self.0.get_mut()
+    }
+
+    #[inline]
+    fn into_inner(self) -> PartitionBuffer {
+        self.0.into_inner()
+    }
+
+    /// # Safety
+    /// Caller must ensure no concurrent mutable reference exists to this partition slot.
+    #[inline]
+    unsafe fn as_ref_unchecked(&self) -> &PartitionBuffer {
+        unsafe { &*self.0.get() }
+    }
+
+    /// # Safety
+    /// Caller must ensure exclusive access to this partition slot.
+    #[inline]
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn as_mut_unchecked(&self) -> &mut PartitionBuffer {
+        unsafe { &mut *self.0.get() }
+    }
+}
+
+/// Populates `ColBufDesc` entries (`[data_addr, aux_addr, data_size, aux_size, col_top]`)
+/// pointing directly at column buffers without copying bytes.
+///
+/// # Safety
+/// Caller must ensure no concurrent writer mutates `cols` or `remapped_syms`.
+unsafe fn fill_col_buf_descs_from_slots(
+    cols: &[ColSlot],
+    remapped_syms: &[UnsafeCell<Option<AcVec<i32>>>],
+    row_count: usize,
+    row_offset: i64,
+    out: &mut [ColBufDesc],
+) {
+    for (c, dst) in out.iter_mut().enumerate() {
+        if row_count == 0 || c >= cols.len() {
+            *dst = ColBufDesc {
+                data_addr: 0,
+                aux_addr: 0,
+                data_size: 0,
+                aux_size: 0,
+                col_top: i64::MAX,
+            };
+            continue;
+        }
+        let col = unsafe { cols[c].as_ref_unchecked() };
+        *dst = match col {
+            ColBuffer::Timestamps(ts) => {
+                if ts.is_empty() {
+                    ColBufDesc {
+                        data_addr: 0,
+                        aux_addr: 0,
+                        data_size: 0,
+                        aux_size: 0,
+                        col_top: i64::MAX,
+                    }
+                } else {
+                    ColBufDesc {
+                        data_addr: ts.as_ptr() as i64,
+                        aux_addr: 0,
+                        data_size: (ts.len() * std::mem::size_of::<i64>()) as i64,
+                        aux_size: 0,
+                        col_top: row_offset,
+                    }
+                }
+            }
+            ColBuffer::Fixed { data, .. } => {
+                let remapped = remapped_syms
+                    .get(c)
+                    .and_then(|cell| unsafe { (&*cell.get()).as_ref() });
+                if let Some(rm) = remapped {
+                    if rm.is_empty() {
+                        ColBufDesc {
+                            data_addr: 0,
+                            aux_addr: 0,
+                            data_size: 0,
+                            aux_size: 0,
+                            col_top: i64::MAX,
+                        }
+                    } else {
+                        ColBufDesc {
+                            data_addr: rm.as_ptr() as i64,
+                            aux_addr: 0,
+                            data_size: (rm.len() * std::mem::size_of::<i32>()) as i64,
+                            aux_size: 0,
+                            col_top: row_offset,
+                        }
+                    }
+                } else if data.is_empty() {
+                    ColBufDesc {
+                        data_addr: 0,
+                        aux_addr: 0,
+                        data_size: 0,
+                        aux_size: 0,
+                        col_top: i64::MAX,
+                    }
+                } else {
+                    ColBufDesc {
+                        data_addr: data.as_ptr() as i64,
+                        aux_addr: 0,
+                        data_size: data.len() as i64,
+                        aux_size: 0,
+                        col_top: row_offset,
+                    }
+                }
+            }
+            ColBuffer::Varchar { aux, data } => {
+                if aux.is_empty() {
+                    ColBufDesc {
+                        data_addr: 0,
+                        aux_addr: 0,
+                        data_size: 0,
+                        aux_size: 0,
+                        col_top: i64::MAX,
+                    }
+                } else {
+                    ColBufDesc {
+                        data_addr: if data.is_empty() {
+                            0
+                        } else {
+                            data.as_ptr() as i64
+                        },
+                        aux_addr: aux.as_ptr() as i64,
+                        data_size: data.len() as i64,
+                        aux_size: aux.len() as i64,
+                        col_top: row_offset,
+                    }
+                }
+            }
+            ColBuffer::String { aux, data } | ColBuffer::Binary { aux, data } => {
+                if aux.len() <= 1 {
+                    ColBufDesc {
+                        data_addr: 0,
+                        aux_addr: 0,
+                        data_size: 0,
+                        aux_size: 0,
+                        col_top: i64::MAX,
+                    }
+                } else {
+                    ColBufDesc {
+                        data_addr: if data.is_empty() {
+                            0
+                        } else {
+                            data.as_ptr() as i64
+                        },
+                        aux_addr: aux.as_ptr() as i64,
+                        data_size: data.len() as i64,
+                        aux_size: (aux.len() * std::mem::size_of::<i64>()) as i64,
+                        col_top: row_offset,
+                    }
+                }
+            }
+        };
+    }
+}
+
 struct PartitionBuffer {
     partition_ts: i64,
     row_count: usize,
@@ -1775,17 +1949,30 @@ struct PartitionBuffer {
     last_ts: i64,
     flushed_max_ts: i64,
     is_sorted: bool,
-    cols: Vec<ColBuffer>,
+    cols: Vec<ColSlot>,
+    /// Temporary sort permutation computed by `prepare_sort` and consumed by parallel
+    /// `permute_column_disjoint` calls before being released in `finish_sort`.
+    sort_order: Option<AcVec<u32>>,
+    /// Disjoint per-column globally-remapped SYMBOL buffers (keeping `cols[c]` intact with
+    /// local symbol IDs so fallback WAL draining remains safe if atomic commit declines).
+    remapped_syms: Vec<UnsafeCell<Option<AcVec<i32>>>>,
     stream_writer: Option<StreamedPartitionWriter>,
     is_finalized: bool,
+    is_stream_corrupted: bool,
     finalized_file_size: u64,
 }
+
+// SAFETY: `cols` (`ColSlot`) and `remapped_syms` (`UnsafeCell`) are only accessed concurrently
+// at disjoint column indices under the caller's barrier protocol.
+unsafe impl Sync for PartitionBuffer {}
 
 impl PartitionBuffer {
     fn new(partition_ts: i64, specs: &[ColSpec], allocator: &QdbAllocator) -> ParquetResult<Self> {
         let mut cols = Vec::with_capacity(specs.len());
+        let mut remapped_syms = Vec::with_capacity(specs.len());
         for spec in specs {
-            cols.push(ColBuffer::new(spec, allocator)?);
+            cols.push(ColSlot::new(ColBuffer::new(spec, allocator)?));
+            remapped_syms.push(UnsafeCell::new(None));
         }
         Ok(Self {
             partition_ts,
@@ -1799,8 +1986,11 @@ impl PartitionBuffer {
             flushed_max_ts: i64::MIN,
             is_sorted: true,
             cols,
+            sort_order: None,
+            remapped_syms,
             stream_writer: None,
             is_finalized: false,
+            is_stream_corrupted: false,
             finalized_file_size: 0,
         })
     }
@@ -1813,21 +2003,37 @@ impl PartitionBuffer {
         if self.cols.is_empty() {
             let mut cols = Vec::with_capacity(specs.len());
             for spec in specs {
-                cols.push(ColBuffer::new(spec, allocator)?);
+                cols.push(ColSlot::new(ColBuffer::new(spec, allocator)?));
             }
             self.cols = cols;
+        }
+        if self.remapped_syms.len() != specs.len() {
+            self.remapped_syms = (0..specs.len()).map(|_| UnsafeCell::new(None)).collect();
         }
         Ok(())
     }
 
+    fn clear_remapped_syms(&mut self) {
+        for slot in &mut self.remapped_syms {
+            *slot.get_mut() = None;
+        }
+    }
+
     fn buffered_bytes(&self) -> usize {
-        self.cols.iter().map(ColBuffer::buffered_bytes).sum()
+        self.cols
+            .iter()
+            .map(|c| {
+                // SAFETY: called under shared read with no concurrent column writer.
+                unsafe { c.as_ref_unchecked() }.buffered_bytes()
+            })
+            .sum()
     }
 
     fn clear_cols_for_reuse(&mut self, allocator: &QdbAllocator) -> ParquetResult<()> {
         for col in &mut self.cols {
-            col.reset_for_reuse(allocator)?;
+            col.get_mut().reset_for_reuse(allocator)?;
         }
+        self.clear_remapped_syms();
         Ok(())
     }
 
@@ -1849,34 +2055,196 @@ impl PartitionBuffer {
     }
 
     fn timestamp_slice(&self, ts_col_idx: usize) -> &[i64] {
-        match &self.cols[ts_col_idx] {
+        // SAFETY: no concurrent writer to the timestamp column during reads.
+        match unsafe { self.cols[ts_col_idx].as_ref_unchecked() } {
             ColBuffer::Timestamps(data) => data.as_slice(),
             _ => unreachable!("designated timestamp column must be ColBuffer::Timestamps"),
         }
     }
 
-    fn sort_if_needed(&mut self, ts_col_idx: usize, allocator: &QdbAllocator) -> ParquetResult<()> {
+    /// Computes the timestamp sort permutation if the buffered rows are out of order,
+    /// replacing the timestamp column immediately and storing `sort_order` for subsequent
+    /// parallel `permute_column_disjoint` calls. Returns `Ok(true)` if non-timestamp columns
+    /// must be permuted, or `Ok(false)` if already sorted.
+    fn prepare_sort(
+        &mut self,
+        ts_col_idx: usize,
+        allocator: &QdbAllocator,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> ParquetResult<bool> {
+        check_cancelled(cancel_flag, "direct parquet sort cancelled")?;
         if self.buffered_rows <= 1 || self.is_sorted {
-            return Ok(());
+            self.sort_order = None;
+            return Ok(false);
         }
-        // Double-check with SIMD is_non_decreasing_i64 in case batches were in-order despite conservative flag.
         if is_non_decreasing_ts_simd(self.timestamp_slice(ts_col_idx)) {
             self.is_sorted = true;
-            return Ok(());
+            self.sort_order = None;
+            return Ok(false);
         }
         let (sorted_ts, order) = sort_timestamps(self.timestamp_slice(ts_col_idx), allocator)?;
-        // Move sorted AcVec<i64> directly into the timestamp column with zero copy!
-        if let ColBuffer::Timestamps(data) = &mut self.cols[ts_col_idx] {
+        if let ColBuffer::Timestamps(data) = self.cols[ts_col_idx].get_mut() {
             *data = sorted_ts;
         }
-        for (col_idx, col_buf) in self.cols.iter_mut().enumerate() {
-            if col_idx == ts_col_idx {
+        self.sort_order = Some(order);
+        Ok(true)
+    }
+
+    /// Permutes a single non-timestamp column `col_idx` according to `self.sort_order`.
+    ///
+    /// # Safety
+    /// Caller must ensure `col_idx` is not accessed concurrently by any other thread and that
+    /// `self.sort_order` is immutable for the duration of the call.
+    unsafe fn permute_column_disjoint(
+        &self,
+        col_idx: usize,
+        ts_col_idx: usize,
+        allocator: &QdbAllocator,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> ParquetResult<()> {
+        check_cancelled(cancel_flag, "direct parquet sort cancelled")?;
+        if col_idx == ts_col_idx || col_idx >= self.cols.len() {
+            return Ok(());
+        }
+        let Some(order) = self.sort_order.as_deref() else {
+            return Ok(());
+        };
+        let col_buf = unsafe { self.cols[col_idx].as_mut_unchecked() };
+        permute_col_buffer(col_buf, order, allocator)
+    }
+
+    fn finish_sort(&mut self) {
+        self.sort_order = None;
+        self.is_sorted = true;
+    }
+
+    /// Remaps local symbol keys in `cols[col_idx]` into disjoint `remapped_syms[col_idx]`,
+    /// preserving original local keys in `cols[col_idx]` for fallback WAL draining.
+    ///
+    /// # Safety
+    /// Caller must ensure `col_idx` is not remapped concurrently by another thread and that
+    /// `self.cols[col_idx]` is immutable for the duration of the call.
+    unsafe fn remap_symbol_column_disjoint(
+        &self,
+        col_idx: usize,
+        remap: &[i32],
+        allocator: &QdbAllocator,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> ParquetResult<()> {
+        check_cancelled(cancel_flag, "direct parquet symbol remap cancelled")?;
+        if col_idx >= self.cols.len() || col_idx >= self.remapped_syms.len() {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "remap column index {} out of bounds ({})",
+                col_idx,
+                self.cols.len()
+            ));
+        }
+        if remap.is_empty() || self.buffered_rows == 0 {
+            unsafe {
+                *self.remapped_syms[col_idx].get() = None;
+            }
+            return Ok(());
+        }
+        let col = unsafe { self.cols[col_idx].as_ref_unchecked() };
+        let mut mapped = AcVec::new_in(allocator.clone());
+        match col {
+            ColBuffer::Fixed { data, elem_size, .. } => {
+                if *elem_size != 4 {
+                    return Err(fmt_err!(
+                        InvalidLayout,
+                        "symbol column {} has unexpected fixed elem_size {} (expected 4)",
+                        col_idx,
+                        *elem_size
+                    ));
+                }
+                let expected_bytes = self.buffered_rows.checked_mul(4).ok_or_else(oom_err)?;
+                if data.len() != expected_bytes {
+                    return Err(fmt_err!(
+                        InvalidLayout,
+                        "symbol column {} byte length {} does not match buffered_rows {} * 4",
+                        col_idx,
+                        data.len(),
+                        self.buffered_rows
+                    ));
+                }
+                vec_reserve(&mut mapped, self.buffered_rows)?;
+                let base_ptr = data.as_ptr();
+                for r in 0..self.buffered_rows {
+                    // SAFETY: verified `data.len() == self.buffered_rows * 4`.
+                    let k = unsafe { ptr::read_unaligned(base_ptr.add(r * 4) as *const i32) };
+                    let global_k = if k >= 0 {
+                        let ku = k as usize;
+                        if ku >= remap.len() {
+                            return Err(fmt_err!(
+                                InvalidLayout,
+                                "symbol local key {} out of remap bounds {}",
+                                ku,
+                                remap.len()
+                            ));
+                        }
+                        remap[ku]
+                    } else {
+                        k
+                    };
+                    mapped.push(global_k).map_err(|_| oom_err())?;
+                }
+            }
+            _ => {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "column {} is not a fixed-width SYMBOL buffer",
+                    col_idx
+                ));
+            }
+        }
+        unsafe {
+            *self.remapped_syms[col_idx].get() = Some(mapped);
+        }
+        Ok(())
+    }
+
+    fn sort_if_needed(&mut self, ts_col_idx: usize, allocator: &QdbAllocator) -> ParquetResult<()> {
+        if !self.prepare_sort(ts_col_idx, allocator, None)? {
+            return Ok(());
+        }
+        let num_cols = self.cols.len();
+        for c in 0..num_cols {
+            if c == ts_col_idx {
                 continue;
             }
-            permute_col_buffer(col_buf, &order, allocator)?;
+            // SAFETY: exclusive `&mut self` access.
+            unsafe { self.permute_column_disjoint(c, ts_col_idx, allocator, None)? };
         }
-        self.is_sorted = true;
+        self.finish_sort();
         Ok(())
+    }
+
+    fn column_buffer_ptrs(&self, col_idx: usize) -> Option<[u64; 4]> {
+        let slot = self.cols.get(col_idx)?;
+        // SAFETY: read-only access under caller synchronization.
+        let col = unsafe { slot.as_ref_unchecked() };
+        Some(match col {
+            ColBuffer::Timestamps(data) => [
+                data.as_ptr() as u64,
+                (data.len() * std::mem::size_of::<i64>()) as u64,
+                0,
+                0,
+            ],
+            ColBuffer::Fixed { data, .. } => [data.as_ptr() as u64, data.len() as u64, 0, 0],
+            ColBuffer::Varchar { aux, data } => [
+                data.as_ptr() as u64,
+                data.len() as u64,
+                aux.as_ptr() as u64,
+                aux.len() as u64,
+            ],
+            ColBuffer::String { aux, data } | ColBuffer::Binary { aux, data } => [
+                data.as_ptr() as u64,
+                data.len() as u64,
+                aux.as_ptr() as u64,
+                (aux.len() * std::mem::size_of::<i64>()) as u64,
+            ],
+        })
     }
 }
 
@@ -1937,14 +2305,12 @@ pub struct DirectParquetSink {
     table_name: String,
     specs: Vec<ColSpec>,
     ts_col_idx: usize,
-    partition_by: i32,
-    is_nano_ts: bool,
     buckets: Option<Buckets>,
     max_valid_ts: i64,
     ts_scale_mode: i32,
     existing_partitions: HashSet<i64>,
     partition_map: HashMap<i64, usize>,
-    partitions: Vec<PartitionBuffer>,
+    partitions: Vec<PartitionSlot>,
     last_part_ts: i64,
     last_part_idx: usize,
     max_seen_part_ts: i64,
@@ -2036,8 +2402,6 @@ impl DirectParquetSink {
             table_name,
             specs,
             ts_col_idx,
-            partition_by,
-            is_nano_ts,
             buckets,
             max_valid_ts,
             ts_scale_mode,
@@ -2122,7 +2486,10 @@ impl DirectParquetSink {
                 "spill_all_buffered_partitions called without configured spill_dir"
             ));
         };
-        let any_buffered = self.partitions.iter().any(|p| p.buffered_rows > 0);
+        let any_buffered = self
+            .partitions
+            .iter_mut()
+            .any(|p| p.get_mut().buffered_rows > 0);
         if !any_buffered {
             return Ok(());
         }
@@ -2146,7 +2513,8 @@ impl DirectParquetSink {
         let specs_len = self.specs.len();
         let has_spilled = &mut self.has_spilled;
 
-        for part in &mut self.partitions {
+        for slot in &mut self.partitions {
+            let part = slot.get_mut();
             if part.buffered_rows == 0 {
                 continue;
             }
@@ -2172,7 +2540,9 @@ impl DirectParquetSink {
             };
             {
                 let mut col_slices: Vec<SpillColSlice<'_>> = Vec::with_capacity(specs_len);
-                for col in &part.cols {
+                for col_slot in &part.cols {
+                    // SAFETY: exclusive `&mut self` access to `part`.
+                    let col = unsafe { col_slot.as_ref_unchecked() };
                     let slice = match col {
                         ColBuffer::Timestamps(ts) => SpillColSlice::from_i64(ts.as_slice()),
                         ColBuffer::Fixed { data, elem_size, .. } => {
@@ -2204,10 +2574,22 @@ impl DirectParquetSink {
             part.buffered_rows = 0;
             part.is_sorted = true;
             part.last_ts = i64::MIN;
+            part.sort_order = None;
+            part.clear_remapped_syms();
             // Release all column AcVec allocations immediately back to QdbAllocator.
             part.cols = Vec::new();
         }
         Ok(())
+    }
+
+    pub(crate) fn clear_batch_scratch(&mut self) {
+        self.scratch_ts = AcVec::new_in(self.allocator.clone());
+        self.scratch_part_ts = AcVec::new_in(self.allocator.clone());
+        self.scratch_indices = AcVec::new_in(self.allocator.clone());
+        self.scratch_counts = AcVec::new_in(self.allocator.clone());
+        self.scratch_offsets = AcVec::new_in(self.allocator.clone());
+        self.scratch_cursors = AcVec::new_in(self.allocator.clone());
+        self.scratch_part_ids = AcVec::new_in(self.allocator.clone());
     }
 
     pub(crate) fn finish_spill_writer(
@@ -2226,7 +2608,10 @@ impl DirectParquetSink {
     pub fn total_buffered_bytes(&self) -> usize {
         self.partitions
             .iter()
-            .map(PartitionBuffer::buffered_bytes)
+            .map(|p| {
+                // SAFETY: called outside concurrent partition mutations.
+                unsafe { p.as_ref_unchecked() }.buffered_bytes()
+            })
             .sum()
     }
 
@@ -2235,9 +2620,11 @@ impl DirectParquetSink {
     }
 
     pub fn partition_summary(&self, idx: usize) -> Option<(i64, usize, i64, i64)> {
-        self.partitions
-            .get(idx)
-            .map(|p| (p.partition_ts, p.row_count, p.min_ts, p.max_ts))
+        self.partitions.get(idx).map(|slot| {
+            // SAFETY: called outside concurrent mutations of partition `idx`.
+            let p = unsafe { slot.as_ref_unchecked() };
+            (p.partition_ts, p.row_count, p.min_ts, p.max_ts)
+        })
     }
 
     pub fn partition_stream_state(&self, idx: usize) -> Option<(usize, usize, usize, i64)> {
@@ -2246,7 +2633,9 @@ impl DirectParquetSink {
         } else {
             0
         };
-        self.partitions.get(idx).map(|p| {
+        self.partitions.get(idx).map(|slot| {
+            // SAFETY: called outside concurrent mutations of partition `idx`.
+            let p = unsafe { slot.as_ref_unchecked() };
             (
                 p.flushed_rows,
                 p.buffered_rows,
@@ -2259,48 +2648,30 @@ impl DirectParquetSink {
     /// Returns raw buffer pointers for fallback draining to `WalWriter` if a later batch overlaps.
     /// Layout written into `out` (4 longs): `[data_ptr, data_len, aux_ptr, aux_len]`.
     pub fn column_buffer_ptrs(&self, part_idx: usize, col_idx: usize) -> Option<[u64; 4]> {
-        let part = self.partitions.get(part_idx)?;
-        let col = part.cols.get(col_idx)?;
-        Some(match col {
-            ColBuffer::Timestamps(data) => [
-                data.as_ptr() as u64,
-                (data.len() * std::mem::size_of::<i64>()) as u64,
-                0,
-                0,
-            ],
-            ColBuffer::Fixed { data, .. } => [data.as_ptr() as u64, data.len() as u64, 0, 0],
-            ColBuffer::Varchar { aux, data } => [
-                data.as_ptr() as u64,
-                data.len() as u64,
-                aux.as_ptr() as u64,
-                aux.len() as u64,
-            ],
-            ColBuffer::String { aux, data } | ColBuffer::Binary { aux, data } => [
-                data.as_ptr() as u64,
-                data.len() as u64,
-                aux.as_ptr() as u64,
-                (aux.len() * std::mem::size_of::<i64>()) as u64,
-            ],
-        })
+        let slot = self.partitions.get(part_idx)?;
+        // SAFETY: called outside concurrent mutations of `(part_idx, col_idx)`.
+        unsafe { slot.as_ref_unchecked() }.column_buffer_ptrs(col_idx)
     }
 
     fn get_or_create_partition(&mut self, part_ts: i64) -> ParquetResult<usize> {
         if part_ts == self.last_part_ts && self.last_part_idx < self.partitions.len() {
             let idx = self.last_part_idx;
-            if self.partitions[idx].cols.is_empty() {
-                self.partitions[idx].ensure_cols_initialized(&self.specs, &self.allocator)?;
+            let part = self.partitions[idx].get_mut();
+            if part.cols.is_empty() {
+                part.ensure_cols_initialized(&self.specs, &self.allocator)?;
             }
             return Ok(idx);
         }
         let idx = if let Some(&existing) = self.partition_map.get(&part_ts) {
-            if self.partitions[existing].cols.is_empty() {
-                self.partitions[existing].ensure_cols_initialized(&self.specs, &self.allocator)?;
+            let part = self.partitions[existing].get_mut();
+            if part.cols.is_empty() {
+                part.ensure_cols_initialized(&self.specs, &self.allocator)?;
             }
             existing
         } else {
             let idx = self.partitions.len();
             let buf = PartitionBuffer::new(part_ts, &self.specs, &self.allocator)?;
-            self.partitions.push(buf);
+            self.partitions.push(PartitionSlot::new(buf));
             self.partition_map.insert(part_ts, idx);
             idx
         };
@@ -2456,7 +2827,7 @@ impl DirectParquetSink {
             }
             if self.has_any_streamed {
                 if let Some(&existing_idx) = self.partition_map.get(&p_lo) {
-                    let existing = &self.partitions[existing_idx];
+                    let existing = self.partitions[existing_idx].get_mut();
                     if existing.is_finalized
                         || (existing.flushed_rows > 0 && scan.min < existing.flushed_max_ts)
                     {
@@ -2472,16 +2843,16 @@ impl DirectParquetSink {
             }
             let first_ts = ts_slice[0];
             let last_ts = ts_slice[row_count - 1];
-            let part = &mut self.partitions[part_idx];
+            let part = self.partitions[part_idx].get_mut();
             // Write timestamp column (use scaled ts_slice directly!)
-            if let ColBuffer::Timestamps(data) = &mut part.cols[self.ts_col_idx] {
+            if let ColBuffer::Timestamps(data) = part.cols[self.ts_col_idx].get_mut() {
                 vec_extend_slice(data, ts_slice)?;
             }
             for (c, desc) in descs.iter().enumerate() {
                 if c == self.ts_col_idx {
                     continue;
                 }
-                append_col_range(&mut part.cols[c], desc, 0, row_count)?;
+                append_col_range(part.cols[c].get_mut(), desc, 0, row_count)?;
             }
             if part.buffered_rows > 0 && first_ts < part.last_ts {
                 part.is_sorted = false;
@@ -2519,7 +2890,7 @@ impl DirectParquetSink {
             for i in 0..row_count {
                 let p = self.scratch_part_ts[i];
                 if let Some(&existing_idx) = self.partition_map.get(&p) {
-                    let existing = &self.partitions[existing_idx];
+                    let existing = self.partitions[existing_idx].get_mut();
                     if existing.is_finalized
                         || (existing.flushed_rows > 0 && ts_slice[i] < existing.flushed_max_ts)
                     {
@@ -2558,15 +2929,15 @@ impl DirectParquetSink {
                 }
                 let run_ts = &ts_slice[run_lo..run_hi];
                 let run_scan = scan_timestamps_simd(run_ts, self.max_valid_ts);
-                let part = &mut self.partitions[part_idx];
-                if let ColBuffer::Timestamps(data) = &mut part.cols[self.ts_col_idx] {
+                let part = self.partitions[part_idx].get_mut();
+                if let ColBuffer::Timestamps(data) = part.cols[self.ts_col_idx].get_mut() {
                     vec_extend_slice(data, run_ts)?;
                 }
                 for (c, desc) in descs.iter().enumerate() {
                     if c == self.ts_col_idx {
                         continue;
                     }
-                    append_col_range(&mut part.cols[c], desc, run_lo, run_hi)?;
+                    append_col_range(part.cols[c].get_mut(), desc, run_lo, run_hi)?;
                 }
                 if part.buffered_rows > 0 && run_ts[0] < part.last_ts {
                     part.is_sorted = false;
@@ -2656,7 +3027,7 @@ impl DirectParquetSink {
             }
             let off = self.scratch_offsets[pid] as usize;
             let rows = &self.scratch_indices[off..off + cnt];
-            let part = &mut self.partitions[pid];
+            let part = self.partitions[pid].get_mut();
 
             // Gather timestamps for this partition and track min/max/sorted.
             let mut p_min = i64::MAX;
@@ -2667,7 +3038,7 @@ impl DirectParquetSink {
             } else {
                 i64::MIN
             };
-            if let ColBuffer::Timestamps(data) = &mut part.cols[self.ts_col_idx] {
+            if let ColBuffer::Timestamps(data) = part.cols[self.ts_col_idx].get_mut() {
                 vec_reserve(data, cnt)?;
                 for &r in rows {
                     let t = ts_slice[r as usize];
@@ -2688,7 +3059,7 @@ impl DirectParquetSink {
                 if c == self.ts_col_idx {
                     continue;
                 }
-                append_col_indexed(&mut part.cols[c], desc, rows)?;
+                append_col_indexed(part.cols[c].get_mut(), desc, rows)?;
             }
             part.is_sorted &= p_sorted;
             part.row_count += cnt;
@@ -2706,20 +3077,199 @@ impl DirectParquetSink {
         Ok(APPEND_OK)
     }
 
-    /// Streams currently buffered rows of `part_idx` into its Parquet `ChunkedWriter<File>` and
-    /// immediately frees the buffered column memory back to `QdbAllocator`. When `finalize` is
-    /// `true`, finishes the Parquet footer and writes `_pm` (marking the partition finalized).
+    // -----------------------------------------------------------------------
+    // Mode 1 (In-RAM Single-Sink) Single-Threaded Kernels (ZERO Rayon)
+    // -----------------------------------------------------------------------
+
+    /// Checks whether partition `part_idx` is already sorted; if unsorted, radix-sorts its
+    /// timestamp column in place and stores `sort_order` for subsequent per-column
+    /// [`Self::permute_column`] calls. Returns `Ok(true)` if non-timestamp columns must be
+    /// permuted, or `Ok(false)` if already sorted.
+    ///
+    /// Thread-safe across distinct `part_idx` values once batch ingestion has completed.
+    pub fn prepare_sort(
+        &self,
+        part_idx: usize,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> ParquetResult<bool> {
+        let slot = self
+            .partitions
+            .get(part_idx)
+            .ok_or_else(|| fmt_err!(InvalidLayout, "partition_idx {} out of range", part_idx))?;
+        // SAFETY: caller schedules at most one thread on `part_idx` during `prepare_sort`.
+        let part = unsafe { slot.as_mut_unchecked() };
+        part.prepare_sort(self.ts_col_idx, &self.allocator, cancel_flag)
+    }
+
+    /// Permutes column `col_idx` of partition `part_idx` using `part.sort_order`.
+    /// No-op when `col_idx == ts_col_idx` or `sort_order` is `None`.
+    ///
+    /// Thread-safe across distinct `(part_idx, col_idx)` pairs.
+    pub fn permute_column(
+        &self,
+        part_idx: usize,
+        col_idx: usize,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> ParquetResult<()> {
+        let slot = self
+            .partitions
+            .get(part_idx)
+            .ok_or_else(|| fmt_err!(InvalidLayout, "partition_idx {} out of range", part_idx))?;
+        // SAFETY: caller schedules distinct `(part_idx, col_idx)` pairs after `prepare_sort`.
+        let part = unsafe { slot.as_ref_unchecked() };
+        unsafe {
+            part.permute_column_disjoint(col_idx, self.ts_col_idx, &self.allocator, cancel_flag)
+        }
+    }
+
+    /// Releases `sort_order` and marks partition `part_idx` sorted.
+    ///
+    /// Thread-safe across distinct `part_idx` values after all `permute_column` calls finish.
+    pub fn finish_sort(&self, part_idx: usize) -> ParquetResult<()> {
+        let slot = self
+            .partitions
+            .get(part_idx)
+            .ok_or_else(|| fmt_err!(InvalidLayout, "partition_idx {} out of range", part_idx))?;
+        // SAFETY: caller runs `finish_sort` after the `permute_column` barrier for `part_idx`.
+        let part = unsafe { slot.as_mut_unchecked() };
+        part.finish_sort();
+        Ok(())
+    }
+
+    /// Remaps local symbol keys in `cols[col_idx]` of partition `part_idx` into disjoint
+    /// `remapped_syms[col_idx]` using `remap`, preserving original local keys in `cols[col_idx]`
+    /// so fallback WAL draining remains safe if atomic commit declines.
+    ///
+    /// Thread-safe across distinct `(part_idx, col_idx)` pairs.
+    pub fn remap_symbol_column(
+        &self,
+        part_idx: usize,
+        col_idx: usize,
+        remap: &[i32],
+        cancel_flag: Option<&AtomicBool>,
+    ) -> ParquetResult<()> {
+        let spec = self.specs.get(col_idx).ok_or_else(|| {
+            fmt_err!(
+                InvalidLayout,
+                "remap column index {} out of range ({})",
+                col_idx,
+                self.specs.len()
+            )
+        })?;
+        if spec.col_type.tag() != ColumnTypeTag::Symbol {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "remap column index {} ('{}') is not a SYMBOL column",
+                col_idx,
+                spec.name
+            ));
+        }
+        let slot = self
+            .partitions
+            .get(part_idx)
+            .ok_or_else(|| fmt_err!(InvalidLayout, "partition_idx {} out of range", part_idx))?;
+        // SAFETY: caller schedules distinct `(part_idx, col_idx)` pairs over immutable `cols[col_idx]`.
+        let part = unsafe { slot.as_ref_unchecked() };
+        unsafe { part.remap_symbol_column_disjoint(col_idx, remap, &self.allocator, cancel_flag) }
+    }
+
+    /// Releases temporary globally-remapped symbol buffers for `part_idx` once Parquet encoding
+    /// and index building for that partition have completed.
+    ///
+    /// Thread-safe across distinct `part_idx` values outside active encode/index readers.
+    pub fn release_remapped_symbols(&self, part_idx: usize) {
+        if let Some(slot) = self.partitions.get(part_idx) {
+            // SAFETY: caller ensures no active reader borrows `part_idx`'s remapped symbols.
+            unsafe { slot.as_mut_unchecked() }.clear_remapped_syms();
+        }
+    }
+
+    /// Populates `ColBufDesc` entries (5 longs / 40 bytes each) pointing directly at partition
+    /// `part_idx`'s sorted, globally-remapped buffers (zero copy, `col_top = 0`).
+    pub fn fill_col_descs(&self, part_idx: usize, out: &mut [ColBufDesc]) -> ParquetResult<()> {
+        let slot = self
+            .partitions
+            .get(part_idx)
+            .ok_or_else(|| fmt_err!(InvalidLayout, "partition_idx {} out of range", part_idx))?;
+        // SAFETY: caller ensures sort & symbol remap completed for `part_idx`.
+        let part = unsafe { slot.as_ref_unchecked() };
+        unsafe {
+            fill_col_buf_descs_from_slots(
+                &part.cols,
+                &part.remapped_syms,
+                part.buffered_rows,
+                0,
+                out,
+            );
+        }
+        Ok(())
+    }
+
+    /// Opens a single-threaded, bounded-window [`PartitionEncodeSession`] for Mode 1 partition
+    /// `part_idx`. Thread-safe across distinct `part_idx` values.
     #[allow(clippy::too_many_arguments)]
-    pub fn flush_partition_chunk(
+    pub fn open_encode_session(
+        &self,
+        part_idx: usize,
+        dest_path: &str,
+        parquet_meta_fd: i32,
+        symbol_descs: &[SymbolEncodeDesc],
+        opts: DirectEncodeOptions,
+        window_rgs: usize,
+    ) -> ParquetResult<Box<PartitionEncodeSession>> {
+        if self.has_spilled {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "cannot open in-RAM encode session after spill mode has started"
+            ));
+        }
+        let slot = self
+            .partitions
+            .get(part_idx)
+            .ok_or_else(|| fmt_err!(InvalidLayout, "partition_idx {} out of range", part_idx))?;
+        // SAFETY: caller invokes `open_encode_session` once per `part_idx` after sort/remap.
+        let part = unsafe { slot.as_mut_unchecked() };
+        if part.is_finalized || part.stream_writer.is_some() || part.is_stream_corrupted {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "partition {} is already streamed, corrupted, or finalized; use stream flush API",
+                part_idx
+            ));
+        }
+        PartitionEncodeSession::open_for_part(
+            part,
+            &self.table_name,
+            &self.specs,
+            self.ts_col_idx,
+            &self.allocator,
+            dest_path,
+            parquet_meta_fd,
+            symbol_descs,
+            opts,
+            window_rgs,
+        )
+    }
+
+    // -----------------------------------------------------------------------
+    // Mode 2 (Ordered Streaming) Single-Threaded Kernels (ZERO Rayon)
+    // -----------------------------------------------------------------------
+
+    /// Prepares ONE Mode-2 streaming chunk flush for `part_idx`: sorts buffered rows if needed,
+    /// verifies monotonic timestamp order, remaps buffered symbol columns (preserving `part.cols`
+    /// intact until commit), opens the streaming `ChunkedWriter` on first flush, computes exact
+    /// row-group ranges, and returns a [`StreamFlushContext`] ready for parallel column-chunk
+    /// encoding and concurrent `PartitionIndexStreamBuilder.pushBatch`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_stream_flush(
         &mut self,
         part_idx: usize,
         dest_path: &str,
         parquet_meta_fd: i32,
         symbol_descs: &[SymbolEncodeDesc],
         opts: DirectEncodeOptions,
-        finalize: bool,
+        window_rgs: usize,
         cancel_flag: Option<&AtomicBool>,
-    ) -> ParquetResult<PartitionEncodeResult> {
+    ) -> ParquetResult<Box<StreamFlushContext>> {
         if part_idx >= self.partitions.len() {
             return Err(fmt_err!(
                 InvalidLayout,
@@ -2735,30 +3285,47 @@ impl DirectParquetSink {
                 part_idx
             ));
         }
-        if self.partitions[part_idx].is_finalized {
-            let part = &self.partitions[part_idx];
-            return Ok(PartitionEncodeResult {
-                partition_ts: part.partition_ts,
-                row_count: part.row_count as i64,
-                min_ts: part.min_ts,
-                max_ts: part.max_ts,
-                parquet_file_size: part.finalized_file_size as i64,
-            });
-        }
-        if let Some(flag) = cancel_flag {
-            if flag.load(Ordering::Relaxed) {
-                return Err(fmt_err!(
-                    Unsupported,
-                    "direct parquet stream flush cancelled"
-                ));
-            }
-        }
-
+        check_cancelled(cancel_flag, "direct parquet stream flush cancelled")?;
         if self.has_spilled {
             return Err(fmt_err!(
                 InvalidLayout,
                 "cannot stream chunked flush after unsorted spill mode has started"
             ));
+        }
+
+        let num_cols = self.specs.len();
+        {
+            let part = self.partitions[part_idx].get_mut();
+            if part.is_stream_corrupted {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "partition {} streaming state was corrupted by a previous aborted partial flush",
+                    part_idx
+                ));
+            }
+            if part.is_finalized {
+                let prev_flushed_rows = part.row_count;
+                let chunk_last_ts = part.flushed_max_ts;
+                let sink_ptr: *mut DirectParquetSink = self;
+                return Ok(Box::new(StreamFlushContext {
+                    partition: None,
+                    sink_ptr,
+                    part_idx,
+                    prev_flushed_rows,
+                    chunk_rows: 0,
+                    chunk_last_ts,
+                    is_already_finalized: true,
+                    committed: false,
+                    stream_writer: None,
+                    rgs_written: 0,
+                    remapped_syms: Vec::new(),
+                    col_cfg: None,
+                    rg_ranges: Vec::new(),
+                    slots: Vec::new(),
+                    num_cols,
+                    window_rgs: 0,
+                }));
+            }
         }
 
         let compression = writer_compression_from_i64(opts.compression_codec)
@@ -2767,89 +3334,181 @@ impl DirectParquetSink {
         let bloom_filter_cols = collect_bloom_filter_cols(&self.specs);
         let sym_by_col = validate_symbol_descs(&self.specs, symbol_descs)?;
 
-        let part = &mut self.partitions[part_idx];
         let ts_col_idx = self.ts_col_idx;
-        let allocator = &self.allocator;
+        let allocator = self.allocator.clone();
 
-        if part.buffered_rows > 0 {
-            part.sort_if_needed(ts_col_idx, allocator)?;
-            let first_ts = part.timestamp_slice(ts_col_idx)[0];
-            let last_ts = *part.timestamp_slice(ts_col_idx).last().unwrap();
-            if part.flushed_rows > 0 && first_ts < part.flushed_max_ts {
-                return Err(fmt_err!(
-                    InvalidLayout,
-                    "streaming flush out of order: first_ts {} < flushed_max_ts {}",
-                    first_ts,
-                    part.flushed_max_ts
-                ));
+        let (prev_flushed_rows, chunk_rows, chunk_last_ts, existing_sw, remapped_syms) = {
+            let part = self.partitions[part_idx].get_mut();
+            let prev_flushed_rows = part.flushed_rows;
+            let chunk_rows = part.buffered_rows;
+            if chunk_rows == 0 {
+                let existing_sw = part.stream_writer.take();
+                let chunk_last_ts = part.flushed_max_ts;
+                (prev_flushed_rows, 0, chunk_last_ts, existing_sw, Vec::new())
+            } else {
+                part.sort_if_needed(ts_col_idx, &allocator)?;
+                let first_ts = part.timestamp_slice(ts_col_idx)[0];
+                let last_ts = *part.timestamp_slice(ts_col_idx).last().unwrap();
+                if part.flushed_rows > 0 && first_ts < part.flushed_max_ts {
+                    return Err(fmt_err!(
+                        InvalidLayout,
+                        "streaming flush out of order: first_ts {} < flushed_max_ts {}",
+                        first_ts,
+                        part.flushed_max_ts
+                    ));
+                }
+                let remapped_syms = build_remapped_symbol_cells(part, &sym_by_col, &allocator)?;
+                let existing_sw = part.stream_writer.take();
+                (
+                    prev_flushed_rows,
+                    chunk_rows,
+                    last_ts,
+                    existing_sw,
+                    remapped_syms,
+                )
             }
-            let remapped_syms = build_remapped_symbols(part, &sym_by_col, allocator)?;
-            let partition = build_partition_view(
-                &self.table_name,
-                &self.specs,
-                part,
+        };
+
+        // Create `sink_ptr` AFTER all `&mut self` accesses finish so it stays valid under
+        // Stacked Borrows; `StreamFlushContext` never creates `&mut *sink_ptr` while `partition`
+        // is alive.
+        let sink_ptr: *mut DirectParquetSink = self;
+
+        if chunk_rows == 0 {
+            return Ok(Box::new(StreamFlushContext {
+                partition: None,
+                sink_ptr,
+                part_idx,
+                prev_flushed_rows,
+                chunk_rows: 0,
+                chunk_last_ts,
+                is_already_finalized: false,
+                committed: false,
+                stream_writer: existing_sw,
+                rgs_written: 0,
+                remapped_syms: Vec::new(),
+                col_cfg: None,
+                rg_ranges: Vec::new(),
+                slots: Vec::new(),
+                num_cols,
+                window_rgs: 0,
+            }));
+        }
+
+        // House `remapped_syms` and `existing_sw` inside `Box<StreamFlushContext>` BEFORE building
+        // `partition`, so on any error below `Drop` restores `existing_sw` back to `part`.
+        let mut ctx = Box::new(StreamFlushContext {
+            partition: None,
+            sink_ptr,
+            part_idx,
+            prev_flushed_rows,
+            chunk_rows,
+            chunk_last_ts,
+            is_already_finalized: false,
+            committed: false,
+            stream_writer: existing_sw,
+            rgs_written: 0,
+            remapped_syms,
+            col_cfg: None,
+            rg_ranges: Vec::new(),
+            slots: Vec::new(),
+            num_cols,
+            window_rgs: 0,
+        });
+
+        // SAFETY: `DirectParquetSink::{table_name, specs}` and `part.cols` are immutable until
+        // `commit` or `Drop` (after `ctx.partition` is dropped). Only shared `&` reads occur here.
+        let partition = unsafe {
+            let sink_ref = &*sink_ptr;
+            let part_ref = sink_ref.partitions[part_idx].as_ref_unchecked();
+            build_partition_view_from_slots(
+                &sink_ref.table_name,
+                &sink_ref.specs,
+                &part_ref.cols,
+                &ctx.remapped_syms,
+                chunk_rows,
                 ts_col_idx,
                 &sym_by_col,
-                &remapped_syms,
                 true,
+            )?
+        };
+
+        if ctx.stream_writer.is_none() {
+            let sw = open_streamed_partition_writer(
+                &partition,
+                dest_path,
+                parquet_meta_fd,
+                ts_col_idx,
+                compression,
+                version,
+                &bloom_filter_cols,
+                opts,
             )?;
-
-            if part.stream_writer.is_none() {
-                let sw = open_streamed_partition_writer(
-                    &partition,
-                    dest_path,
-                    parquet_meta_fd,
-                    ts_col_idx,
-                    compression,
-                    version,
-                    &bloom_filter_cols,
-                    opts,
-                    true,
-                )?;
-                part.stream_writer = Some(sw);
-            }
-
-            let sw = part.stream_writer.as_mut().unwrap();
-            sw.chunked
-                .write_chunk_cancellable(&partition, cancel_flag)?;
-            part.flushed_max_ts = last_ts;
-            part.flushed_rows += part.buffered_rows;
-            part.buffered_rows = 0;
-            part.is_sorted = true;
-            part.last_ts = i64::MIN;
-            self.has_any_streamed = true;
-
-            if finalize {
-                part.cols = Vec::new();
-            } else {
-                part.clear_cols_for_reuse(allocator)?;
-            }
+            ctx.stream_writer = Some(sw);
         }
 
-        let mut file_size = part.finalized_file_size;
-        if finalize {
-            if let Some(sw) = part.stream_writer.take() {
-                file_size = finish_streamed_writer(
-                    sw,
-                    &self.table_name,
-                    &self.specs,
-                    ts_col_idx,
-                    part.row_count,
-                    cancel_flag,
-                )?;
-                part.is_finalized = true;
-                part.finalized_file_size = file_size;
-                part.cols = Vec::new();
-            }
-        }
+        let col_cfg = ctx
+            .stream_writer
+            .as_ref()
+            .unwrap()
+            .chunked
+            .column_encode_config();
+        let rg_ranges =
+            compute_row_group_ranges(&partition, opts.row_group_size, opts.row_group_max_bytes);
+        let win = if window_rgs == 0 {
+            rg_ranges.len().max(1)
+        } else {
+            window_rgs.min(rg_ranges.len().max(1))
+        };
+        let slot_count = win.checked_mul(num_cols).ok_or_else(oom_err)?;
+        let slots: Vec<UnsafeCell<Option<EncodedColumnChunk>>> =
+            (0..slot_count).map(|_| UnsafeCell::new(None)).collect();
 
-        Ok(PartitionEncodeResult {
-            partition_ts: part.partition_ts,
-            row_count: part.row_count as i64,
-            min_ts: part.min_ts,
-            max_ts: part.max_ts,
-            parquet_file_size: file_size as i64,
-        })
+        ctx.partition = Some(partition);
+        ctx.col_cfg = Some(col_cfg);
+        ctx.rg_ranges = rg_ranges;
+        ctx.slots = slots;
+        ctx.window_rgs = win;
+        Ok(ctx)
+    }
+
+    /// Streams currently buffered rows of `part_idx` into its Parquet `ChunkedWriter<File>` and
+    /// immediately frees the buffered column memory back to `QdbAllocator`. When `finalize` is
+    /// `true`, finishes the Parquet footer and writes `_pm` (marking the partition finalized).
+    ///
+    /// Pure single-threaded convenience driver over [`Self::prepare_stream_flush`] ->
+    /// [`StreamFlushContext::encode_column_chunk`] -> [`StreamFlushContext::write_window`] ->
+    /// [`StreamFlushContext::commit`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn flush_partition_chunk(
+        &mut self,
+        part_idx: usize,
+        dest_path: &str,
+        parquet_meta_fd: i32,
+        symbol_descs: &[SymbolEncodeDesc],
+        opts: DirectEncodeOptions,
+        finalize: bool,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> ParquetResult<PartitionEncodeResult> {
+        let num_cols = self.specs.len();
+        let mut ctx = self.prepare_stream_flush(
+            part_idx,
+            dest_path,
+            parquet_meta_fd,
+            symbol_descs,
+            opts,
+            1,
+            cancel_flag,
+        )?;
+        let info = ctx.info();
+        let rg_count = info[0] as usize;
+        for rg_idx in 0..rg_count {
+            for col_idx in 0..num_cols {
+                ctx.encode_column_chunk(rg_idx, col_idx, col_idx, cancel_flag)?;
+            }
+            ctx.write_window(1, cancel_flag)?;
+        }
+        ctx.commit(finalize, cancel_flag)
     }
 
     /// Closes any open streaming `ChunkedWriter<File>` handles into valid, readable Parquet files
@@ -2859,7 +3518,14 @@ impl DirectParquetSink {
         let ts_col_idx = self.ts_col_idx;
         let table_name = &self.table_name;
         let specs = &self.specs;
-        for part in &mut self.partitions {
+        let mut had_corrupted = false;
+        for slot in &mut self.partitions {
+            let part = slot.get_mut();
+            if part.is_stream_corrupted {
+                had_corrupted = true;
+                part.stream_writer = None;
+                continue;
+            }
             if let Some(sw) = part.stream_writer.take() {
                 let size = finish_streamed_writer(
                     sw,
@@ -2873,12 +3539,20 @@ impl DirectParquetSink {
                 part.finalized_file_size = size;
             }
         }
+        if had_corrupted {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "cannot finalize streaming parquet after aborted partial chunk write"
+            ));
+        }
         Ok(())
     }
 
-    /// Sorts (when out-of-order) and encodes all buffered partitions in parallel to `data.parquet` + `_pm`.
-    /// Preserves un-streamed `self.partitions` buffers and original local SYMBOL keys intact so callers
-    /// can safely fall back to WAL draining if the atomic commit declines after encoding.
+    /// Sorts (when out-of-order) and encodes all buffered partitions sequentially (ZERO Rayon)
+    /// to `data.parquet` + `_pm`, delegating to [`PartitionEncodeSession`] / [`StreamFlushContext`]
+    /// / [`SpilledParquetPartitionMerger`].
+    /// Preserves un-streamed `self.partitions` buffers and original local SYMBOL keys intact so
+    /// callers can safely fall back to WAL draining if the atomic commit declines after encoding.
     pub fn encode_all_partitions(
         &mut self,
         targets: &[PartitionEncodeTarget],
@@ -2895,261 +3569,112 @@ impl DirectParquetSink {
             ));
         }
 
-        // Release batch scratch buffers before parallel encoding to keep peak RSS minimal.
-        self.scratch_ts = AcVec::new_in(self.allocator.clone());
-        self.scratch_part_ts = AcVec::new_in(self.allocator.clone());
-        self.scratch_indices = AcVec::new_in(self.allocator.clone());
-        self.scratch_counts = AcVec::new_in(self.allocator.clone());
-        self.scratch_offsets = AcVec::new_in(self.allocator.clone());
-        self.scratch_cursors = AcVec::new_in(self.allocator.clone());
-        self.scratch_part_ids = AcVec::new_in(self.allocator.clone());
+        self.clear_batch_scratch();
+
+        let num_parts = self.partitions.len();
+        let target_specs = validate_encode_targets(targets, num_parts)?;
 
         if self.has_spilled {
-            self.spill_all_buffered_partitions(cancel_flag)?;
-            let mut handles = Vec::new();
-            let mut by_part_ts: SpillRunsByPartition = BTreeMap::new();
-            if let Some((handle, runs)) = self.finish_spill_writer()? {
-                handles.push(handle);
-                for run in runs {
-                    by_part_ts.entry(run.group_key).or_default().push((0, run));
-                }
-            }
-            let part_ts_order: Vec<i64> = self.partitions.iter().map(|p| p.partition_ts).collect();
-            let is_tight_budget =
-                self.spill_threshold_bytes > 0 && self.spill_threshold_bytes < 8 * 1024 * 1024;
-            let results = encode_spilled_runs_parquet(
-                &self.allocator,
-                &self.table_name,
-                &self.specs,
-                self.ts_col_idx,
-                &handles,
-                by_part_ts,
-                &part_ts_order,
-                None,
-                targets,
-                symbol_descs,
-                opts,
-                is_tight_budget,
-                cancel_flag,
-            )?;
-            for part in &mut self.partitions {
+            let part_ts_order: Vec<i64> = self
+                .partitions
+                .iter_mut()
+                .map(|p| p.get_mut().partition_ts)
+                .collect();
+            let run_set = SpillRunSet::from_workers(slice::from_mut(self), None, cancel_flag)?;
+            let mut results = vec![PartitionEncodeResult::default(); num_parts];
+            for (p_idx, target_opt) in target_specs.into_iter().enumerate() {
+                let (out_pos, dest_path, meta_fd) = target_opt.unwrap();
+                let res = run_spilled_parquet_partition_serial(
+                    &run_set,
+                    part_ts_order[p_idx],
+                    &dest_path,
+                    meta_fd,
+                    symbol_descs,
+                    opts,
+                    cancel_flag,
+                )?;
+                let part = self.partitions[p_idx].get_mut();
                 part.is_finalized = true;
                 part.flushed_rows = part.row_count;
                 part.buffered_rows = 0;
                 part.spilled_rows = 0;
                 part.cols = Vec::new();
-            }
-            for (t_pos, t) in targets.iter().enumerate() {
-                self.partitions[t.partition_idx as usize].finalized_file_size =
-                    results[t_pos].parquet_file_size.max(0) as u64;
+                part.finalized_file_size = res.parquet_file_size.max(0) as u64;
+                results[out_pos] = res;
             }
             self.has_any_streamed = true;
             return Ok(results);
         }
 
-        let compression = writer_compression_from_i64(opts.compression_codec)
+        // Validate compression, version, and symbol descriptors upfront before writing files.
+        let _ = writer_compression_from_i64(opts.compression_codec)
             .with_context(|_| "CompressionCodec".to_string())?;
-        let version = version_from_i32(opts.version)?;
-        let bloom_filter_cols = collect_bloom_filter_cols(&self.specs);
-        let sym_by_col = validate_symbol_descs(&self.specs, symbol_descs)?;
+        let _ = version_from_i32(opts.version)?;
+        let _ = validate_symbol_descs(&self.specs, symbol_descs)?;
 
-        // Validate all targets before touching any partitions or files.
-        let num_parts = self.partitions.len();
-        let mut target_for_part: Vec<Option<(usize, String, i32)>> = vec![None; num_parts];
-        for (out_pos, t) in targets.iter().enumerate() {
-            if t.partition_idx < 0 || (t.partition_idx as usize) >= num_parts {
-                return Err(fmt_err!(
-                    InvalidLayout,
-                    "partition_idx {} out of range",
-                    t.partition_idx
-                ));
-            }
-            let idx = t.partition_idx as usize;
-            if target_for_part[idx].is_some() {
-                return Err(fmt_err!(InvalidLayout, "duplicate partition_idx {}", idx));
-            }
-            if t.dest_path_ptr == 0 || t.dest_path_len <= 0 {
-                return Err(fmt_err!(
-                    InvalidLayout,
-                    "invalid destination path for partition {}",
-                    idx
-                ));
-            }
-            if t.parquet_meta_fd < META_FD_CREATE_BESIDE_DATA {
-                return Err(fmt_err!(
-                    InvalidLayout,
-                    "invalid parquet_meta_fd {} for partition {}",
-                    t.parquet_meta_fd,
-                    idx
-                ));
-            }
-            // SAFETY: Java passes valid UTF-8 path bytes for the duration of the JNI call.
-            let path_bytes = unsafe {
-                slice::from_raw_parts(t.dest_path_ptr as *const u8, t.dest_path_len as usize)
-            };
-            let dest_path = std::str::from_utf8(path_bytes)
-                .map_err(|e| fmt_err!(InvalidLayout, "invalid utf8 dest path: {}", e))?
-                .to_string();
-            target_for_part[idx] = Some((out_pos, dest_path, t.parquet_meta_fd));
-        }
+        let num_cols = self.specs.len();
+        let mut results = vec![PartitionEncodeResult::default(); num_parts];
 
-        let ts_col_idx = self.ts_col_idx;
-        let allocator = &self.allocator;
-
-        // Step 1: Sort any out-of-order buffered chunks in place (lossless; local symbol keys stay intact).
-        let sort_one = |part: &mut PartitionBuffer| -> ParquetResult<()> {
-            if let Some(flag) = cancel_flag {
-                if flag.load(Ordering::Relaxed) {
-                    return Err(fmt_err!(Unsupported, "direct parquet encode cancelled"));
-                }
-            }
-            part.sort_if_needed(ts_col_idx, allocator)
-        };
-        if num_parts >= 2 {
-            POOL.install(|| self.partitions.par_iter_mut().try_for_each(sort_one))?;
-        } else {
-            self.partitions.iter_mut().try_for_each(sort_one)?;
-        }
-
-        // Step 2: Encode / finish every partition in parallel.
-        let num_threads = POOL.current_num_threads().max(1);
-        let inner_parallel = num_parts < num_threads;
-        let specs = &self.specs;
-        let table_name = &self.table_name;
-
-        let encode_one = |(part, target_opt): (
-            &mut PartitionBuffer,
-            Option<(usize, String, i32)>,
-        )|
-         -> ParquetResult<(usize, PartitionEncodeResult)> {
+        for (p_idx, target_opt) in target_specs.into_iter().enumerate() {
             let (out_pos, dest_path, meta_fd) = target_opt.unwrap();
-            if let Some(flag) = cancel_flag {
-                if flag.load(Ordering::Relaxed) {
-                    return Err(fmt_err!(Unsupported, "direct parquet encode cancelled"));
-                }
-            }
-            if part.is_finalized {
-                return Ok((
-                    out_pos,
+            check_cancelled(cancel_flag, "direct parquet encode cancelled")?;
+            let (is_finalized, has_stream, cached_res) = {
+                let p = self.partitions[p_idx].get_mut();
+                (
+                    p.is_finalized,
+                    p.stream_writer.is_some(),
                     PartitionEncodeResult {
-                        partition_ts: part.partition_ts,
-                        row_count: part.row_count as i64,
-                        min_ts: part.min_ts,
-                        max_ts: part.max_ts,
-                        parquet_file_size: part.finalized_file_size as i64,
+                        partition_ts: p.partition_ts,
+                        row_count: p.row_count as i64,
+                        min_ts: p.min_ts,
+                        max_ts: p.max_ts,
+                        parquet_file_size: p.finalized_file_size as i64,
                     },
-                ));
+                )
+            };
+            if is_finalized {
+                results[out_pos] = cached_res;
+                continue;
             }
-            if part.stream_writer.is_some() {
-                if part.buffered_rows > 0 {
-                    let remapped_syms = build_remapped_symbols(part, &sym_by_col, allocator)?;
-                    let partition = build_partition_view(
-                        table_name,
-                        specs,
-                        part,
-                        ts_col_idx,
-                        &sym_by_col,
-                        &remapped_syms,
-                        true,
-                    )?;
-                    let sw = part.stream_writer.as_mut().unwrap();
-                    sw.chunked
-                        .write_chunk_cancellable(&partition, cancel_flag)?;
-                    part.flushed_max_ts = *part.timestamp_slice(ts_col_idx).last().unwrap();
-                    part.flushed_rows += part.buffered_rows;
-                    part.buffered_rows = 0;
-                }
-                let sw = part.stream_writer.take().unwrap();
-                let parquet_file_size = finish_streamed_writer(
-                    sw,
-                    table_name,
-                    specs,
-                    ts_col_idx,
-                    part.row_count,
+            if has_stream {
+                results[out_pos] = self.flush_partition_chunk(
+                    p_idx,
+                    &dest_path,
+                    meta_fd,
+                    symbol_descs,
+                    opts,
+                    true,
                     cancel_flag,
                 )?;
-                part.is_finalized = true;
-                part.finalized_file_size = parquet_file_size;
-                part.cols = Vec::new();
-                return Ok((
-                    out_pos,
-                    PartitionEncodeResult {
-                        partition_ts: part.partition_ts,
-                        row_count: part.row_count as i64,
-                        min_ts: part.min_ts,
-                        max_ts: part.max_ts,
-                        parquet_file_size: parquet_file_size as i64,
-                    },
-                ));
+                continue;
             }
 
-            // Non-streamed partition: remap SYMBOL columns into temporary buffers so `part.cols[c]`
-            // retains its original local symbol IDs in case fallback draining runs after encode.
-            let remapped_syms = build_remapped_symbols(part, &sym_by_col, allocator)?;
-            if let Some(flag) = cancel_flag {
-                if flag.load(Ordering::Relaxed) {
-                    return Err(fmt_err!(Unsupported, "direct parquet encode cancelled"));
+            if self.prepare_sort(p_idx, cancel_flag)? {
+                for c in 0..num_cols {
+                    self.permute_column(p_idx, c, cancel_flag)?;
                 }
+                self.finish_sort(p_idx)?;
             }
 
-            let parquet_file_size = write_sorted_partition_parquet(
-                part,
-                table_name,
-                specs,
-                ts_col_idx,
-                &sym_by_col,
-                &remapped_syms,
-                Path::new(&dest_path),
-                meta_fd,
-                compression,
-                version,
-                &bloom_filter_cols,
-                opts,
-                inner_parallel,
-                cancel_flag,
-            )?;
-
-            Ok((
-                out_pos,
-                PartitionEncodeResult {
-                    partition_ts: part.partition_ts,
-                    row_count: part.row_count as i64,
-                    min_ts: part.min_ts,
-                    max_ts: part.max_ts,
-                    parquet_file_size: parquet_file_size as i64,
-                },
-            ))
-        };
-
-        let paired: Vec<(usize, PartitionEncodeResult)> = if num_parts >= 2 {
-            POOL.install(|| {
-                self.partitions
-                    .par_iter_mut()
-                    .zip(target_for_part.into_par_iter())
-                    .map(encode_one)
-                    .collect::<ParquetResult<Vec<_>>>()
-            })?
-        } else {
-            self.partitions
-                .iter_mut()
-                .zip(target_for_part)
-                .map(encode_one)
-                .collect::<ParquetResult<Vec<_>>>()?
-        };
-
-        let mut results = vec![PartitionEncodeResult::default(); num_parts];
-        for (out_pos, res) in paired {
+            let mut session =
+                self.open_encode_session(p_idx, &dest_path, meta_fd, symbol_descs, opts, 1)?;
+            let rg_count = session.rg_count();
+            for rg_idx in 0..rg_count {
+                for col_idx in 0..num_cols {
+                    session.encode_column_chunk(rg_idx, col_idx, col_idx, cancel_flag)?;
+                }
+                session.write_encoded_window(1, cancel_flag)?;
+            }
+            let res = session.finish(cancel_flag)?;
+            self.release_remapped_symbols(p_idx);
             results[out_pos] = res;
         }
+
         Ok(results)
     }
 
-    /// Merges multiple per-worker `DirectParquetSink` instances (produced by parallel CSV chunks)
-    /// into a single `DirectParquetSink` with partitions sorted ascending by `partition_ts`.
-    ///
-    /// For each worker `w` and column `c`, if `worker_sym_remaps[w][c]` is `Some(remap)`,
-    /// every non-negative local symbol key is remapped to its final global key during copy
-    /// (or in-place when only one worker contributed to a partition).
+    /// Single-threaded multi-worker merge helper (used by Rust tests; delegates to [`PartitionMergePlan`]).
+    #[cfg(test)]
     pub(crate) fn merge_worker_sinks(
         mut workers: Vec<DirectParquetSink>,
         worker_sym_remaps: &[Vec<Option<AcVec<i32>>>],
@@ -3158,334 +3683,49 @@ impl DirectParquetSink {
         if workers.is_empty() {
             return Err(fmt_err!(InvalidLayout, "cannot merge zero worker sinks"));
         }
-        if let Some(flag) = cancel_flag {
-            if flag.load(Ordering::Relaxed) {
-                return Err(fmt_err!(Unsupported, "worker sink merge cancelled"));
-            }
-        }
-
-        // Release batch scratch buffers on all workers before merging.
-        for w in &mut workers {
-            w.scratch_ts = AcVec::new_in(w.allocator.clone());
-            w.scratch_part_ts = AcVec::new_in(w.allocator.clone());
-            w.scratch_indices = AcVec::new_in(w.allocator.clone());
-            w.scratch_counts = AcVec::new_in(w.allocator.clone());
-            w.scratch_offsets = AcVec::new_in(w.allocator.clone());
-            w.scratch_cursors = AcVec::new_in(w.allocator.clone());
-            w.scratch_part_ids = AcVec::new_in(w.allocator.clone());
-        }
-
-        let allocator = workers[0].allocator.clone();
-        let table_name = workers[0].table_name.clone();
-        let specs = workers[0].specs.clone();
-        let ts_col_idx = workers[0].ts_col_idx;
-        let partition_by = workers[0].partition_by;
-        let is_nano_ts = workers[0].is_nano_ts;
+        let buckets = workers[0].buckets.take();
         let max_valid_ts = workers[0].max_valid_ts;
         let ts_scale_mode = workers[0].ts_scale_mode;
-
-        // Collect all distinct partition timestamps and group worker PartitionBuffers in worker order.
-        let mut by_ts: HashMap<i64, Vec<(usize, PartitionBuffer)>> = HashMap::new();
-        for (w_idx, mut sink) in workers.into_iter().enumerate() {
-            for part in sink.partitions.drain(..) {
-                if part.row_count > 0 {
-                    by_ts
-                        .entry(part.partition_ts)
-                        .or_default()
-                        .push((w_idx, part));
-                }
-            }
+        let cloned_remaps = clone_worker_sym_remaps(worker_sym_remaps)?;
+        let plan = PartitionMergePlan::from_workers(workers, cloned_remaps)?;
+        for p in 0..plan.partition_count() {
+            plan.merge_partition(p, false, cancel_flag)?;
         }
-
-        let mut part_groups: Vec<(i64, Vec<(usize, PartitionBuffer)>)> =
-            by_ts.into_iter().collect();
-        part_groups.sort_unstable_by_key(|(ts, _)| *ts);
-
-        let merge_one = |(part_ts, mut contributors): (i64, Vec<(usize, PartitionBuffer)>)|
-            -> ParquetResult<PartitionBuffer> {
-            if let Some(flag) = cancel_flag {
-                if flag.load(Ordering::Relaxed) {
-                    return Err(fmt_err!(Unsupported, "worker sink merge cancelled"));
-                }
-            }
-            if contributors.len() == 1 {
-                let (w_idx, mut part) = contributors.pop().unwrap();
-                remap_partition_symbols_in_place(&mut part, &worker_sym_remaps[w_idx])?;
-                return Ok(part);
-            }
-
-            let total_rows: usize = contributors.iter().map(|(_, p)| p.row_count).sum();
-            let mut merged = PartitionBuffer::new(part_ts, &specs, &allocator)?;
-
-            // Pre-reserve exact capacity per column across all contributing workers.
-            for c in 0..specs.len() {
-                match &mut merged.cols[c] {
-                    ColBuffer::Timestamps(dst) => {
-                        vec_reserve(dst, total_rows)?;
-                    }
-                    ColBuffer::Fixed { data, elem_size, .. } => {
-                        vec_reserve(data, total_rows * *elem_size)?;
-                    }
-                    ColBuffer::Varchar { aux, data } => {
-                        let total_data: usize = contributors
-                            .iter()
-                            .map(|(_, p)| match &p.cols[c] {
-                                ColBuffer::Varchar { data: d, .. } => d.len(),
-                                _ => 0,
-                            })
-                            .sum();
-                        if total_data >= VARCHAR_MAX_COLUMN_SIZE {
-                            return Err(fmt_err!(
-                                InvalidLayout,
-                                "varchar column data size exceeds 48-bit limit"
-                            ));
-                        }
-                        vec_reserve(aux, total_rows * VARCHAR_AUX_ENTRY_BYTES)?;
-                        vec_reserve(data, total_data)?;
-                    }
-                    ColBuffer::String { aux, data } | ColBuffer::Binary { aux, data } => {
-                        let total_data: usize = contributors
-                            .iter()
-                            .map(|(_, p)| match &p.cols[c] {
-                                ColBuffer::String { data: d, .. }
-                                | ColBuffer::Binary { data: d, .. } => d.len(),
-                                _ => 0,
-                            })
-                            .sum();
-                        vec_reserve(aux, total_rows)?;
-                        vec_reserve(data, total_data)?;
-                    }
-                }
-            }
-
-            for (w_idx, part) in contributors {
-                if let Some(flag) = cancel_flag {
-                    if flag.load(Ordering::Relaxed) {
-                        return Err(fmt_err!(Unsupported, "worker sink merge cancelled"));
-                    }
-                }
-                let first_ts = match &part.cols[ts_col_idx] {
-                    ColBuffer::Timestamps(ts) => ts[0],
-                    _ => part.min_ts,
-                };
-                if merged.row_count > 0 && first_ts < merged.last_ts {
-                    merged.is_sorted = false;
-                }
-                merged.is_sorted &= part.is_sorted;
-                if part.min_ts < merged.min_ts {
-                    merged.min_ts = part.min_ts;
-                }
-                if part.max_ts > merged.max_ts {
-                    merged.max_ts = part.max_ts;
-                }
-                merged.last_ts = part.last_ts;
-                merged.row_count += part.row_count;
-                merged.buffered_rows += part.row_count;
-
-                let sym_remaps = &worker_sym_remaps[w_idx];
-                for (c, src_col) in part.cols.into_iter().enumerate() {
-                    match (&mut merged.cols[c], src_col) {
-                        (ColBuffer::Timestamps(dst), ColBuffer::Timestamps(src)) => {
-                            vec_extend_slice(dst, &src)?;
-                        }
-                        (
-                            ColBuffer::Fixed { data: dst, .. },
-                            ColBuffer::Fixed { data: src, .. },
-                        ) => {
-                            if let Some(Some(remap)) = sym_remaps.get(c) {
-                                let count = src.len() / 4;
-                                let old_len = dst.len();
-                                vec_reserve(dst, src.len())?;
-                                // SAFETY: reserved `src.len()` bytes; `src` has `count` i32 keys.
-                                unsafe {
-                                    let sp = src.as_ptr();
-                                    let dp = dst.as_mut_ptr().add(old_len);
-                                    for r in 0..count {
-                                        let k = ptr::read_unaligned(sp.add(r * 4) as *const i32);
-                                        let out_k = if k >= 0 {
-                                            let ku = k as usize;
-                                            if ku >= remap.len() {
-                                                return Err(fmt_err!(
-                                                    InvalidLayout,
-                                                    "symbol local key {} out of remap bounds {}",
-                                                    ku,
-                                                    remap.len()
-                                                ));
-                                            }
-                                            remap[ku]
-                                        } else {
-                                            k
-                                        };
-                                        ptr::write_unaligned(dp.add(r * 4) as *mut i32, out_k);
-                                    }
-                                    dst.set_len(old_len + src.len());
-                                }
-                            } else {
-                                vec_extend_slice(dst, &src)?;
-                            }
-                        }
-                        (
-                            ColBuffer::Varchar { aux: dst_aux, data: dst_data },
-                            ColBuffer::Varchar { aux: src_aux, data: src_data },
-                        ) => {
-                            let dst_data_base = dst_data.len() as i64;
-                            if !src_data.is_empty() {
-                                vec_extend_slice(dst_data, &src_data)?;
-                            }
-                            let aux_bytes = src_aux.len();
-                            let old_aux_len = dst_aux.len();
-                            vec_reserve(dst_aux, aux_bytes)?;
-                            // SAFETY: reserved `aux_bytes`.
-                            unsafe {
-                                dst_aux.set_len(old_aux_len + aux_bytes);
-                                shift_copy_varchar_aux(
-                                    &src_aux,
-                                    &mut dst_aux[old_aux_len..old_aux_len + aux_bytes],
-                                    dst_data_base,
-                                );
-                            }
-                        }
-                        (
-                            ColBuffer::String { aux: dst_aux, data: dst_data },
-                            ColBuffer::String { aux: src_aux, data: src_data },
-                        )
-                        | (
-                            ColBuffer::Binary { aux: dst_aux, data: dst_data },
-                            ColBuffer::Binary { aux: src_aux, data: src_data },
-                        ) => {
-                            let dst_data_base = dst_data.len() as i64;
-                            if !src_data.is_empty() {
-                                vec_extend_slice(dst_data, &src_data)?;
-                            }
-                            let row_n = src_aux.len().saturating_sub(1);
-                            let old_aux_len = dst_aux.len();
-                            vec_reserve(dst_aux, row_n)?;
-                            // SAFETY: reserved `row_n` entries; `src_aux.len() == row_n + 1`.
-                            unsafe {
-                                dst_aux.set_len(old_aux_len + row_n);
-                                shift_copy_i64_aux(
-                                    &src_aux[1..],
-                                    &mut dst_aux[old_aux_len..old_aux_len + row_n],
-                                    dst_data_base,
-                                );
-                            }
-                        }
-                        _ => {
-                            return Err(fmt_err!(
-                                InvalidLayout,
-                                "mismatched column buffer variants during worker merge"
-                            ));
-                        }
-                    }
-                }
-            }
-
-            Ok(merged)
-        };
-
-        let merged_parts: Vec<PartitionBuffer> = if part_groups.len() >= 2 {
-            POOL.install(|| {
-                part_groups
-                    .into_par_iter()
-                    .map(merge_one)
-                    .collect::<ParquetResult<Vec<_>>>()
-            })?
-        } else {
-            part_groups
-                .into_iter()
-                .map(merge_one)
-                .collect::<ParquetResult<Vec<_>>>()?
-        };
-
-        let mut partition_map = HashMap::with_capacity(merged_parts.len());
-        let mut total_rows = 0usize;
-        for (idx, p) in merged_parts.iter().enumerate() {
-            partition_map.insert(p.partition_ts, idx);
-            total_rows += p.row_count;
-        }
-
-        Ok(DirectParquetSink {
-            allocator: allocator.clone(),
-            table_name,
-            specs,
-            ts_col_idx,
-            partition_by,
-            is_nano_ts,
-            buckets: partition_buckets(partition_by, is_nano_ts),
-            max_valid_ts,
-            ts_scale_mode,
-            existing_partitions: HashSet::new(),
-            partition_map,
-            partitions: merged_parts,
-            last_part_ts: i64::MIN,
-            last_part_idx: usize::MAX,
-            max_seen_part_ts: i64::MIN,
-            has_cross_partition_ooo: false,
-            total_rows,
-            has_any_streamed: false,
-            spill_dir: None,
-            spill_threshold_bytes: 0,
-            spill_ram_budget: None,
-            spill_worker_id: 0,
-            spill_writer: None,
-            has_spilled: false,
-            scratch_ts: AcVec::new_in(allocator.clone()),
-            scratch_part_ts: AcVec::new_in(allocator.clone()),
-            scratch_indices: AcVec::new_in(allocator.clone()),
-            scratch_counts: AcVec::new_in(allocator.clone()),
-            scratch_offsets: AcVec::new_in(allocator.clone()),
-            scratch_cursors: AcVec::new_in(allocator.clone()),
-            scratch_part_ids: AcVec::new_in(allocator),
-        })
+        plan.into_direct_sink(buckets, max_valid_ts, ts_scale_mode)
     }
 
-    /// Sorts all buffered partitions in place (in parallel when >= 2 partitions)
-    /// and drops per-batch scratch buffers so Java can stream the sorted native
-    /// column buffers to `.attachable` files via `FilesFacade`.
+    /// Single-threaded partition sort helper (used by Rust tests).
+    #[cfg(test)]
     pub(crate) fn sort_all_partitions(
         &mut self,
         cancel_flag: Option<&AtomicBool>,
     ) -> ParquetResult<()> {
-        self.scratch_ts = AcVec::new_in(self.allocator.clone());
-        self.scratch_part_ts = AcVec::new_in(self.allocator.clone());
-        self.scratch_indices = AcVec::new_in(self.allocator.clone());
-        self.scratch_counts = AcVec::new_in(self.allocator.clone());
-        self.scratch_offsets = AcVec::new_in(self.allocator.clone());
-        self.scratch_cursors = AcVec::new_in(self.allocator.clone());
-        self.scratch_part_ids = AcVec::new_in(self.allocator.clone());
-
-        let num_parts = self.partitions.len();
-        if num_parts == 0 {
-            return Ok(());
-        }
-        let ts_col_idx = self.ts_col_idx;
-        let allocator = &self.allocator;
-
-        let sort_one = |part: &mut PartitionBuffer| -> ParquetResult<()> {
-            if let Some(flag) = cancel_flag {
-                if flag.load(Ordering::Relaxed) {
-                    return Err(fmt_err!(Unsupported, "native partition sort cancelled"));
+        self.clear_batch_scratch();
+        let num_cols = self.specs.len();
+        for p in 0..self.partitions.len() {
+            if self.prepare_sort(p, cancel_flag)? {
+                for c in 0..num_cols {
+                    self.permute_column(p, c, cancel_flag)?;
                 }
+                self.finish_sort(p)?;
             }
-            part.sort_if_needed(ts_col_idx, allocator)
-        };
-
-        if num_parts >= 2 {
-            POOL.install(|| self.partitions.par_iter_mut().try_for_each(sort_one))
-        } else {
-            self.partitions.iter_mut().try_for_each(sort_one)
         }
+        Ok(())
     }
 
     /// Releases all column buffers for `part_idx` back to `QdbAllocator` once written.
+    #[cfg(test)]
     pub(crate) fn release_partition_buffers(&mut self, part_idx: usize) {
-        if let Some(part) = self.partitions.get_mut(part_idx) {
+        if let Some(slot) = self.partitions.get_mut(part_idx) {
+            let part = slot.get_mut();
             part.cols = Vec::new();
+            part.clear_remapped_syms();
         }
     }
 
-    /// Streams K-way merged sorted Row Groups across spilled per-worker sinks directly
-    /// into `data.parquet` + `_pm` files in parallel using bounded per-partition RAM (~90 MiB).
+    /// Single-threaded spilled Parquet merge helper (used by Rust tests; delegates to
+    /// [`SpillRunSet`] + [`SpilledParquetPartitionMerger`]).
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_merged_spilled_parquet(
         mut workers: Vec<DirectParquetSink>,
@@ -3499,36 +3739,29 @@ impl DirectParquetSink {
         if workers.is_empty() {
             return Ok(Vec::new());
         }
-        let allocator = workers[0].allocator.clone();
-        let table_name = workers[0].table_name.clone();
-        let specs = workers[0].specs.clone();
-        let ts_col_idx = workers[0].ts_col_idx;
-        let is_tight_budget = workers[0].spill_threshold_bytes > 0
-            && workers[0].spill_threshold_bytes < 8 * 1024 * 1024;
-        let (handles, by_part_ts) = finalize_workers_to_spill_runs(&mut workers, cancel_flag)?;
+        let target_specs = validate_encode_targets(targets, part_ts_order.len())?;
+        let run_set =
+            SpillRunSet::from_workers(&mut workers, Some(worker_sym_remaps), cancel_flag)?;
         drop(workers);
-
-        encode_spilled_runs_parquet(
-            &allocator,
-            &table_name,
-            &specs,
-            ts_col_idx,
-            &handles,
-            by_part_ts,
-            part_ts_order,
-            Some(worker_sym_remaps),
-            targets,
-            symbol_descs,
-            opts,
-            is_tight_budget,
-            cancel_flag,
-        )
+        let mut results = vec![PartitionEncodeResult::default(); part_ts_order.len()];
+        for (p_idx, target_opt) in target_specs.into_iter().enumerate() {
+            let (out_pos, dest_path, meta_fd) = target_opt.unwrap();
+            results[out_pos] = run_spilled_parquet_partition_serial(
+                &run_set,
+                part_ts_order[p_idx],
+                &dest_path,
+                meta_fd,
+                symbol_descs,
+                opts,
+                cancel_flag,
+            )?;
+        }
+        Ok(results)
     }
 
-    /// Streams K-way merged sorted chunks across spilled per-worker sinks directly into
-    /// native `.attachable` column files (`<col>.d` and `<col>.i`) in parallel across both
-    /// partitions (LPT-ordered) and columns, holding at most 1 open output FD per active Rayon
-    /// worker thread (`<= num_threads` output FDs total, independent of column count).
+    /// Single-threaded spilled Native merge helper (used by Rust tests; delegates to
+    /// [`SpillRunSet`] + [`SpilledNativePartitionMerger`]).
+    #[cfg(test)]
     pub(crate) fn write_merged_spilled_native(
         mut workers: Vec<DirectParquetSink>,
         worker_sym_remaps: &[Vec<Option<AcVec<i32>>>],
@@ -3547,278 +3780,2373 @@ impl DirectParquetSink {
                 part_ts_order.len()
             ));
         }
-        let allocator = workers[0].allocator.clone();
-        let specs = workers[0].specs.clone();
-        let ts_col_idx = workers[0].ts_col_idx;
-        let spill_threshold = workers[0].spill_threshold_bytes;
-        let (handles, mut by_part_ts) = finalize_workers_to_spill_runs(&mut workers, cancel_flag)?;
+        let run_set =
+            SpillRunSet::from_workers(&mut workers, Some(worker_sym_remaps), cancel_flag)?;
         drop(workers);
-
-        let num_cols = specs.len();
-        let col_kinds: Vec<SpillColKind> = specs.iter().map(spill_col_kind_of).collect();
-        let col_remaps = transpose_worker_sym_remaps(worker_sym_remaps, num_cols)?;
-        let is_tight_budget = spill_threshold > 0 && spill_threshold < 8 * 1024 * 1024;
-        let parallel_cols = !is_tight_budget && num_cols >= 2;
-
-        struct NativeSpillWorkItem {
-            dest_dir: PathBuf,
-            runs: Vec<(usize, SpillRunMeta)>,
-            total_rows: usize,
-        }
-
-        struct NativeColWorkerScratch {
-            out_data: AcVec<u8>,
-            out_aux: AcVec<u8>,
-            out_aux_i64: AcVec<i64>,
-            scratch: MergeColScratch,
-            shifted_i64_buf: AcVec<u8>,
-        }
-
-        impl NativeColWorkerScratch {
-            fn new(allocator: &QdbAllocator) -> Self {
-                Self {
-                    out_data: AcVec::new_in(allocator.clone()),
-                    out_aux: AcVec::new_in(allocator.clone()),
-                    out_aux_i64: AcVec::new_in(allocator.clone()),
-                    scratch: MergeColScratch::new(allocator.clone()),
-                    shifted_i64_buf: AcVec::new_in(allocator.clone()),
-                }
-            }
-        }
-
-        let mut work_items: Vec<NativeSpillWorkItem> = Vec::with_capacity(part_ts_order.len());
         for (&part_ts, dest_dir) in part_ts_order.iter().zip(part_dest_dirs.iter()) {
-            let runs = by_part_ts.remove(&part_ts).unwrap_or_default();
-            let total_rows: usize = runs.iter().map(|(_, r)| r.total_rows).sum();
-            work_items.push(NativeSpillWorkItem { dest_dir: dest_dir.clone(), runs, total_rows });
-        }
-        // LPT (Longest Processing Time first): launch the heaviest partitions first so skewed
-        // workloads start them at t=0 and avoid single-partition tail stragglers.
-        work_items.sort_by_key(|a| std::cmp::Reverse(a.total_rows));
-
-        let write_one = |item: NativeSpillWorkItem| -> ParquetResult<()> {
-            if let Some(flag) = cancel_flag {
-                if flag.load(Ordering::Relaxed) {
-                    return Err(fmt_err!(Unsupported, "native spill write cancelled"));
-                }
-            }
-            let total_rows = item.total_rows;
-            if total_rows == 0 {
-                return Ok(());
-            }
-            const NATIVE_STREAM_CHUNK_ROWS: usize = 65_536;
-            let part_chunk_rows = total_rows.min(NATIVE_STREAM_CHUNK_ROWS);
-            let mut cursor = SpillMergeCursor::new(
-                &handles,
-                num_cols,
-                I64AscKey { col_idx: ts_col_idx },
-                item.runs,
-                allocator.clone(),
+            let mut merger = SpilledNativePartitionMerger::open(
+                &run_set,
+                part_ts,
+                dest_dir.clone(),
+                cancel_flag,
             )?;
-            let col_d_paths: Vec<PathBuf> = specs
-                .iter()
-                .map(|s| item.dest_dir.join(format!("{}.d", s.name)))
-                .collect();
-            let col_i_paths: Vec<Option<PathBuf>> = specs
-                .iter()
-                .zip(col_kinds.iter())
-                .map(|(s, kind)| match kind {
-                    SpillColKind::Varchar
-                    | SpillColKind::String
-                    | SpillColKind::Binary
-                    | SpillColKind::Array => Some(item.dest_dir.join(format!("{}.i", s.name))),
-                    SpillColKind::Fixed { .. } => None,
-                })
-                .collect();
-            let mut out_ts = AcVec::new_in(allocator.clone());
-            let mut picks: Vec<RowPick> = Vec::new();
-            let mut active_slices: Vec<ActiveBlockSlice> = Vec::new();
-            let mut grouped_picks = GroupedPicks::new();
-            let mut seq_scratch = if !parallel_cols {
-                Some(NativeColWorkerScratch::new(&allocator))
-            } else {
-                None
-            };
-            let mut cum_data_offsets = vec![0u64; num_cols];
-            let mut chunk_idx = 0usize;
-            let mut remaining = total_rows;
-
-            loop {
-                let req = remaining.min(part_chunk_rows);
-                out_ts.clear();
-                out_ts.reserve(req).map_err(|_| oom_err())?;
-                let got = cursor.next_chunk_with(
-                    req,
-                    &mut picks,
-                    &mut active_slices,
-                    cancel_flag,
-                    |ts_block, row| {
-                        out_ts
-                            .push(ts_block[row])
-                            .map_err(|_| SpillError::out_of_memory())
-                    },
-                )?;
-                if got == 0 {
-                    break;
+            let num_cols = run_set.specs.len();
+            while merger.next_chunk(cancel_flag)? > 0 {
+                for c in 0..num_cols {
+                    merger.materialize_and_write_column(c, cancel_flag)?;
                 }
-                remaining = remaining.saturating_sub(got);
-
-                // Write designated timestamp column `.d`.
-                {
-                    let mut f = open_append_or_create(&col_d_paths[ts_col_idx], chunk_idx == 0)?;
-                    // SAFETY: `[i64]` is a contiguous POD byte slice.
-                    let ts_bytes = unsafe {
-                        slice::from_raw_parts(
-                            out_ts.as_ptr() as *const u8,
-                            out_ts.len() * std::mem::size_of::<i64>(),
-                        )
-                    };
-                    f.write_all(ts_bytes).map_err(ParquetError::from)?;
-                }
-
-                // Group row picks ONCE per chunk and share read-only across all columns.
-                grouped_picks.build(&picks, &active_slices)?;
-
-                let write_one_col = |c: usize,
-                                     cum_off: &mut u64,
-                                     ws: &mut NativeColWorkerScratch|
-                 -> ParquetResult<()> {
-                    if c == ts_col_idx {
-                        return Ok(());
-                    }
-                    if let Some(flag) = cancel_flag {
-                        if flag.load(Ordering::Relaxed) {
-                            return Err(fmt_err!(Unsupported, "native spill write cancelled"));
-                        }
-                    }
-                    let remaps_for_col = col_remaps[c].as_deref();
-                    cursor.materialize_column(
-                        c,
-                        col_kinds[c],
-                        &grouped_picks,
-                        &active_slices,
-                        remaps_for_col,
-                        &mut ws.out_data,
-                        &mut ws.out_aux,
-                        &mut ws.out_aux_i64,
-                        &mut ws.scratch,
-                        cancel_flag,
-                    )?;
-
-                    let mut df = open_append_or_create(&col_d_paths[c], chunk_idx == 0)?;
-                    if !ws.out_data.is_empty() {
-                        let prev_off = *cum_off;
-                        df.write_all(&ws.out_data).map_err(ParquetError::from)?;
-                        if ws.out_data.len() >= 16 * 1024 * 1024 {
-                            advise_async_writeback(&df, prev_off, ws.out_data.len() as u64);
-                        }
-                    }
-                    drop(df);
-
-                    match col_kinds[c] {
-                        SpillColKind::Varchar => {
-                            let base_off = *cum_off;
-                            if base_off > 0 {
-                                shift_varchar_aux_in_place(&mut ws.out_aux, base_off)?;
-                            }
-                            let i_path = col_i_paths[c].as_deref().unwrap();
-                            let mut inf = open_append_or_create(i_path, chunk_idx == 0)?;
-                            if !ws.out_aux.is_empty() {
-                                inf.write_all(&ws.out_aux).map_err(ParquetError::from)?;
-                            }
-                            *cum_off = base_off.checked_add(ws.out_data.len() as u64).ok_or_else(
-                                || fmt_err!(InvalidLayout, "varchar data offset overflow"),
-                            )?;
-                            if *cum_off >= VARCHAR_MAX_COLUMN_SIZE as u64 {
-                                return Err(fmt_err!(
-                                    InvalidLayout,
-                                    "varchar column data size exceeds 48-bit limit"
-                                ));
-                            }
-                        }
-                        SpillColKind::String | SpillColKind::Binary => {
-                            let base_off = i64::try_from(*cum_off).map_err(|_| {
-                                fmt_err!(InvalidLayout, "varlen data offset overflow")
-                            })?;
-                            let i_path = col_i_paths[c].as_deref().unwrap();
-                            let mut inf = open_append_or_create(i_path, chunk_idx == 0)?;
-                            ws.shifted_i64_buf.clear();
-                            let out_entries = if chunk_idx == 0 {
-                                ws.out_aux_i64.len()
-                            } else {
-                                ws.out_aux_i64.len().saturating_sub(1)
-                            };
-                            ws.shifted_i64_buf
-                                .reserve(out_entries * std::mem::size_of::<i64>())
-                                .map_err(|_| oom_err())?;
-                            if chunk_idx == 0 {
-                                ws.shifted_i64_buf
-                                    .extend_from_slice(&0i64.to_le_bytes())
-                                    .map_err(|_| oom_err())?;
-                            }
-                            for &off in ws.out_aux_i64.iter().skip(1) {
-                                let shifted = off.checked_add(base_off).ok_or_else(|| {
-                                    fmt_err!(InvalidLayout, "varlen data offset overflow")
-                                })?;
-                                ws.shifted_i64_buf
-                                    .extend_from_slice(&shifted.to_le_bytes())
-                                    .map_err(|_| oom_err())?;
-                            }
-                            inf.write_all(&ws.shifted_i64_buf)
-                                .map_err(ParquetError::from)?;
-                            *cum_off = (*cum_off)
-                                .checked_add(ws.out_data.len() as u64)
-                                .ok_or_else(|| {
-                                    fmt_err!(InvalidLayout, "varlen data offset overflow")
-                                })?;
-                        }
-                        SpillColKind::Fixed { .. } => {
-                            *cum_off = cum_off.saturating_add(ws.out_data.len() as u64);
-                        }
-                        SpillColKind::Array => {
-                            return Err(fmt_err!(
-                                Unsupported,
-                                "direct native spill does not support Array columns"
-                            ));
-                        }
-                    }
-                    Ok(())
-                };
-
-                if parallel_cols {
-                    // Already running inside `POOL.install`; Rayon steals idle threads across
-                    // columns for both 1-partition tables and skewed multi-partition tails.
-                    cum_data_offsets
-                        .par_iter_mut()
-                        .enumerate()
-                        .try_for_each_init(
-                            || NativeColWorkerScratch::new(&allocator),
-                            |ws, (c, cum_off)| write_one_col(c, cum_off, ws),
-                        )?;
-                } else {
-                    let ws = seq_scratch.as_mut().unwrap();
-                    for (c, cum_off) in cum_data_offsets.iter_mut().enumerate() {
-                        write_one_col(c, cum_off, ws)?;
-                    }
-                }
-                chunk_idx += 1;
+                merger.commit_chunk()?;
             }
-            Ok(())
+            merger.finish()?;
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PartitionEncodeSession (Mode 1 & PartitionMergePlan Bounded-Window Encoder)
+// ---------------------------------------------------------------------------
+
+/// Single-threaded, lock-free bounded-window Parquet encoding session for ONE sorted partition.
+///
+/// External schedulers (QuestDB Java `WorkerPool`) invoke [`Self::encode_column_chunk`] concurrently
+/// across distinct `slot_idx` values in `[0, window_rgs * num_cols)` while reading immutable
+/// `&self.partition` and `&self.col_cfg`, then call [`Self::write_encoded_window`] sequentially
+/// after each window barrier, freeing compressed page buffers immediately.
+pub struct PartitionEncodeSession {
+    partition_ts: i64,
+    row_count: usize,
+    min_ts: i64,
+    max_ts: i64,
+    /// Borrowed `Partition` view pointing at immutable parent `PartitionBuffer`, `remapped_syms`,
+    /// `self._specs`, and Java `SymbolEncodeDesc` dictionaries.
+    /// Declared BEFORE `_specs` so Rust's declaration-order Drop drops `partition` first.
+    partition: Partition,
+    _specs: Vec<ColSpec>,
+    ts_col_idx: usize,
+    col_cfg: ColumnEncodeConfig,
+    rg_ranges: Vec<(usize, usize)>,
+    rgs_written: usize,
+    writer: ChunkedWriter<SyncRangeWriter>,
+    additional_meta: Vec<KeyValue>,
+    sorting_columns: Option<Vec<SortingColumn>>,
+    dest_path: PathBuf,
+    parquet_meta_fd: i32,
+    seq_txn: SeqTxn,
+    /// Disjoint pre-allocated slots (`window_rgs * num_cols`).
+    slots: Vec<UnsafeCell<Option<EncodedColumnChunk>>>,
+    num_cols: usize,
+    window_rgs: usize,
+}
+
+// SAFETY: `encode_column_chunk(&self, rg_idx, col_idx, slot_idx, ...)` reads immutable
+// `&self.partition`, `&self.col_cfg`, `&self.rg_ranges` and writes ONLY to disjoint
+// `self.slots[slot_idx]`. Java's `BulkParallelRunner` enforces unique `slot_idx` ownership
+// and a happens-before barrier before `&mut self` methods (`write_encoded_window`, `finish`).
+unsafe impl Send for PartitionEncodeSession {}
+unsafe impl Sync for PartitionEncodeSession {}
+
+const _: () = {
+    fn assert_send_sync<T: Send + Sync>() {}
+    let _ = assert_send_sync::<PartitionEncodeSession>;
+};
+
+impl PartitionEncodeSession {
+    #[allow(clippy::too_many_arguments)]
+    fn open_for_part(
+        part: &mut PartitionBuffer,
+        table_name: &str,
+        specs: &[ColSpec],
+        ts_col_idx: usize,
+        allocator: &QdbAllocator,
+        dest_path: &str,
+        parquet_meta_fd: i32,
+        symbol_descs: &[SymbolEncodeDesc],
+        opts: DirectEncodeOptions,
+        window_rgs: usize,
+    ) -> ParquetResult<Box<Self>> {
+        if parquet_meta_fd < META_FD_CREATE_BESIDE_DATA {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "invalid parquet_meta_fd {}",
+                parquet_meta_fd
+            ));
+        }
+        if part.cols.len() != specs.len() {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "partition column buffer count {} does not match schema {}",
+                part.cols.len(),
+                specs.len()
+            ));
+        }
+        let compression = writer_compression_from_i64(opts.compression_codec)
+            .with_context(|_| "CompressionCodec".to_string())?;
+        let version = version_from_i32(opts.version)?;
+        let bloom_filter_cols = collect_bloom_filter_cols(specs);
+        let sym_by_col = validate_symbol_descs(specs, symbol_descs)?;
+
+        // Ensure any symbol column with an explicit remap in `symbol_descs` has been remapped
+        // into `part.remapped_syms[c]` (no-op if caller already ran `remap_symbol_column`).
+        for (c, sd_opt) in sym_by_col.iter().enumerate() {
+            if let Some(sd) = sd_opt {
+                if sd.remap_ptr != 0
+                    && sd.remap_len > 0
+                    && part
+                        .remapped_syms
+                        .get(c)
+                        .is_some_and(|cell| unsafe { (&*cell.get()).is_none() })
+                {
+                    // SAFETY: Java keeps remap slice valid for this call.
+                    let remap = unsafe {
+                        slice::from_raw_parts(sd.remap_ptr as *const i32, sd.remap_len as usize)
+                    };
+                    unsafe { part.remap_symbol_column_disjoint(c, remap, allocator, None)? };
+                }
+            }
+        }
+
+        let owned_specs = specs.to_vec();
+        let partition = unsafe {
+            build_partition_view_from_slots(
+                table_name,
+                &owned_specs,
+                &part.cols,
+                &part.remapped_syms,
+                part.buffered_rows,
+                ts_col_idx,
+                &sym_by_col,
+                false,
+            )?
         };
 
-        if !is_tight_budget && !work_items.is_empty() {
-            POOL.install(|| {
-                if work_items.len() >= 2 {
-                    work_items.into_par_iter().try_for_each(write_one)
-                } else {
-                    work_items.into_iter().try_for_each(write_one)
+        let path = PathBuf::from(dest_path);
+        let file = File::create(&path)
+            .map_err(ParquetError::from)
+            .with_context(|_| format!("could not create parquet file {}", path.display()))?;
+        let sorting_columns = Some(vec![SortingColumn::new(ts_col_idx as i32, false, false)]);
+        let seq_txn = SeqTxn::new(opts.seq_txn);
+
+        let writer_builder = ParquetWriter::new(SyncRangeWriter::new(file))
+            .with_version(version)
+            .with_compression(compression)
+            .with_statistics(opts.statistics_enabled)
+            .with_raw_array_encoding(opts.raw_array_encoding)
+            .with_row_group_size(opts.row_group_size)
+            .with_row_group_max_bytes(opts.row_group_max_bytes)
+            .with_data_page_size(opts.data_page_size)
+            .with_sorting_columns(sorting_columns.clone())
+            .with_parallel(false)
+            .with_bloom_filter_columns(bloom_filter_cols)
+            .with_bloom_filter_fpp(opts.bloom_filter_fpp)
+            .with_min_compression_ratio(opts.min_compression_ratio)
+            .with_squash_tracker(-1)
+            .with_seq_txn(seq_txn);
+
+        let (schema, additional_meta) =
+            to_parquet_schema(&partition, opts.raw_array_encoding, -1, seq_txn)?;
+        let encodings = to_encodings(&partition);
+        let compressions = to_compressions(&partition);
+        let mut chunked =
+            writer_builder.chunked_with_compressions(schema, encodings, compressions)?;
+        if parquet_meta_fd >= 0 || parquet_meta_fd == META_FD_CREATE_BESIDE_DATA {
+            chunked.track_chunk_ascii();
+        }
+        let col_cfg = chunked.column_encode_config();
+        let rg_ranges =
+            compute_row_group_ranges(&partition, opts.row_group_size, opts.row_group_max_bytes);
+        let num_cols = owned_specs.len();
+        let win = window_rgs.max(1).min(rg_ranges.len().max(1));
+        let slot_count = win.checked_mul(num_cols).ok_or_else(oom_err)?;
+        let slots: Vec<UnsafeCell<Option<EncodedColumnChunk>>> =
+            (0..slot_count).map(|_| UnsafeCell::new(None)).collect();
+
+        Ok(Box::new(Self {
+            partition_ts: part.partition_ts,
+            row_count: part.row_count,
+            min_ts: part.min_ts,
+            max_ts: part.max_ts,
+            partition,
+            _specs: owned_specs,
+            ts_col_idx,
+            col_cfg,
+            rg_ranges,
+            rgs_written: 0,
+            writer: chunked,
+            additional_meta,
+            sorting_columns,
+            dest_path: path,
+            parquet_meta_fd,
+            seq_txn,
+            slots,
+            num_cols,
+            window_rgs: win,
+        }))
+    }
+
+    #[inline]
+    pub fn rg_count(&self) -> usize {
+        self.rg_ranges.len()
+    }
+
+    #[inline]
+    pub fn window_rgs(&self) -> usize {
+        self.window_rgs
+    }
+
+    /// Pure single-threaded kernel: encodes, compresses, and materializes the Bloom filter for
+    /// `(rg_idx, col_idx)` into disjoint `self.slots[slot_idx]`.
+    pub fn encode_column_chunk(
+        &self,
+        rg_idx: usize,
+        col_idx: usize,
+        slot_idx: usize,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> ParquetResult<()> {
+        check_cancelled(cancel_flag, "direct parquet encode cancelled")?;
+        if rg_idx >= self.rg_ranges.len() {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "encode_column_chunk: rg_idx {} out of bounds ({})",
+                rg_idx,
+                self.rg_ranges.len()
+            ));
+        }
+        if col_idx >= self.num_cols {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "encode_column_chunk: col_idx {} out of bounds ({})",
+                col_idx,
+                self.num_cols
+            ));
+        }
+        if slot_idx >= self.slots.len() {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "encode_column_chunk: slot_idx {} out of bounds ({})",
+                slot_idx,
+                self.slots.len()
+            ));
+        }
+        let (row_lo, row_hi) = self.rg_ranges[rg_idx];
+        let chunk =
+            encode_single_column_chunk(&self.partition, col_idx, row_lo, row_hi, &self.col_cfg)?;
+        check_cancelled(cancel_flag, "direct parquet encode cancelled")?;
+        // SAFETY: caller guarantees unique `slot_idx` ownership across concurrent workers.
+        unsafe {
+            *self.slots[slot_idx].get() = Some(chunk);
+        }
+        Ok(())
+    }
+
+    /// Sequentially writes `rg_count_in_window` pre-encoded row groups from `self.slots` to disk,
+    /// immediately freeing compressed page buffers.
+    pub fn write_encoded_window(
+        &mut self,
+        rg_count_in_window: usize,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> ParquetResult<()> {
+        if rg_count_in_window > self.window_rgs {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "write_encoded_window: rg_count {} > window_rgs {}",
+                rg_count_in_window,
+                self.window_rgs
+            ));
+        }
+        let next_written = self
+            .rgs_written
+            .checked_add(rg_count_in_window)
+            .ok_or_else(|| fmt_err!(InvalidLayout, "write_encoded_window row-group overflow"))?;
+        if next_written > self.rg_ranges.len() {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "write_encoded_window: writing {} RGs past total {} (already written {})",
+                rg_count_in_window,
+                self.rg_ranges.len(),
+                self.rgs_written
+            ));
+        }
+        for rg_off in 0..rg_count_in_window {
+            check_cancelled(cancel_flag, "direct parquet encode cancelled")?;
+            let mut row_group = Vec::with_capacity(self.num_cols);
+            let base = rg_off * self.num_cols;
+            for c in 0..self.num_cols {
+                let chunk = self.slots[base + c].get_mut().take().ok_or_else(|| {
+                    fmt_err!(
+                        InvalidLayout,
+                        "write_encoded_window: missing encoded chunk at rg_off={}, col={}",
+                        rg_off,
+                        c
+                    )
+                })?;
+                row_group.push(chunk);
+            }
+            self.writer.write_encoded_row_group(row_group)?;
+            self.rgs_written += 1;
+        }
+        Ok(())
+    }
+
+    /// Finishes the Parquet footer + `_pm` metadata file and consumes the session.
+    pub fn finish(
+        mut self: Box<Self>,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> ParquetResult<PartitionEncodeResult> {
+        if self.rgs_written != self.rg_ranges.len() {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "encode session finished early: wrote {} of {} row groups",
+                self.rgs_written,
+                self.rg_ranges.len()
+            ));
+        }
+        let parquet_file_size = self
+            .writer
+            .finish(self.additional_meta)
+            .with_context(|_| "ParquetWriter::finish failed".to_string())?;
+        check_cancelled(cancel_flag, "direct parquet encode cancelled")?;
+
+        if self.parquet_meta_fd >= 0 || self.parquet_meta_fd == META_FD_CREATE_BESIDE_DATA {
+            write_parquet_metadata_file(
+                self.parquet_meta_fd,
+                &self.dest_path,
+                &self.partition,
+                &self.writer,
+                self.sorting_columns.as_deref(),
+                self.ts_col_idx,
+                self.seq_txn,
+                parquet_file_size,
+            )?;
+        }
+
+        Ok(PartitionEncodeResult {
+            partition_ts: self.partition_ts,
+            row_count: self.row_count as i64,
+            min_ts: self.min_ts,
+            max_ts: self.max_ts,
+            parquet_file_size: parquet_file_size as i64,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// StreamFlushContext (Mode 2 Ordered Streaming Bounded-Window Encoder)
+// ---------------------------------------------------------------------------
+
+/// Holds state for ONE Mode-2 streaming chunk flush of `DirectParquetSink::partitions[part_idx]`.
+///
+/// While alive, `part.cols` and `self.remapped_syms` are immutable so Java can concurrently run
+/// `encode_column_chunk` AND `PartitionIndexStreamBuilder.pushBatchForColumn` over the exact same
+/// RAM buffers with zero Parquet decode and zero byte copies.
+///
+/// Owns `stream_writer` directly while active so `write_window` never dereferences `sink_ptr`
+/// (zero aliasing with `self.partition`). On `commit` or `Drop`, `self.partition` is dropped
+/// before `sink_ptr` is ever accessed mutably.
+pub struct StreamFlushContext {
+    /// Declared FIRST so `partition` always drops before `remapped_syms` and `Drop` touches `sink_ptr`!
+    partition: Option<Partition>,
+    sink_ptr: *mut DirectParquetSink,
+    part_idx: usize,
+    prev_flushed_rows: usize,
+    chunk_rows: usize,
+    chunk_last_ts: i64,
+    is_already_finalized: bool,
+    committed: bool,
+    stream_writer: Option<StreamedPartitionWriter>,
+    rgs_written: usize,
+    remapped_syms: Vec<UnsafeCell<Option<AcVec<i32>>>>,
+    col_cfg: Option<ColumnEncodeConfig>,
+    rg_ranges: Vec<(usize, usize)>,
+    slots: Vec<UnsafeCell<Option<EncodedColumnChunk>>>,
+    num_cols: usize,
+    window_rgs: usize,
+}
+
+// SAFETY: `encode_column_chunk(&self, ...)` reads immutable `&self.partition`/`&self.col_cfg` and
+// writes ONLY to disjoint `self.slots[slot_idx]`; caller enforces unique slot ownership and
+// happens-before barrier before `write_window`/`commit`/`drop`.
+unsafe impl Send for StreamFlushContext {}
+unsafe impl Sync for StreamFlushContext {}
+
+const _: () = {
+    fn assert_send_sync<T: Send + Sync>() {}
+    let _ = assert_send_sync::<StreamFlushContext>;
+};
+
+impl Drop for StreamFlushContext {
+    fn drop(&mut self) {
+        // Drop borrowed `Partition` view BEFORE mutably touching `self.sink_ptr`!
+        self.partition = None;
+        self.remapped_syms.clear();
+        self.slots.clear();
+        if self.committed || self.sink_ptr.is_null() {
+            return;
+        }
+        // SAFETY: `self.partition` is dropped above, so no borrows into `sink_ptr` exist.
+        let sink = unsafe { &mut *self.sink_ptr };
+        if let Some(slot) = sink.partitions.get_mut(self.part_idx) {
+            let part = slot.get_mut();
+            if self.rgs_written == 0 {
+                if let Some(sw) = self.stream_writer.take() {
+                    part.stream_writer = Some(sw);
                 }
-            })
-        } else {
-            work_items.into_iter().try_for_each(write_one)
+            } else {
+                // Partial chunk was written before abort without commit: drop the torn writer and
+                // poison this partition so `abort_streaming_to_readable_parquet` and future flushes
+                // fail loudly rather than writing a corrupt `_pm`.
+                self.stream_writer = None;
+                part.is_stream_corrupted = true;
+            }
         }
     }
 }
+
+impl StreamFlushContext {
+    /// Returns `[rg_count, window_rgs, chunk_rows, prev_flushed_rows]`.
+    #[inline]
+    pub fn info(&self) -> [i64; 4] {
+        [
+            self.rg_ranges.len() as i64,
+            self.window_rgs as i64,
+            self.chunk_rows as i64,
+            self.prev_flushed_rows as i64,
+        ]
+    }
+
+    /// Populates `ColBufDesc` entries with `col_top = prev_flushed_rows` pointing directly at the
+    /// sorted, globally-remapped chunk buffers for `PartitionIndexStreamBuilder.pushBatch`.
+    pub fn fill_col_descs(&self, out: &mut [ColBufDesc]) {
+        if self.chunk_rows == 0 || self.is_already_finalized {
+            for dst in out.iter_mut() {
+                *dst = ColBufDesc {
+                    data_addr: 0,
+                    aux_addr: 0,
+                    data_size: 0,
+                    aux_size: 0,
+                    col_top: i64::MAX,
+                };
+            }
+            return;
+        }
+        // SAFETY: `sink_ptr` is exclusively owned by `StreamFlushContext`, no `&mut *sink_ptr`
+        // exists while `partition` is alive, and `part.cols` + `self.remapped_syms` are immutable.
+        unsafe {
+            let sink = &*self.sink_ptr;
+            let part = sink.partitions[self.part_idx].as_ref_unchecked();
+            fill_col_buf_descs_from_slots(
+                &part.cols,
+                &self.remapped_syms,
+                self.chunk_rows,
+                self.prev_flushed_rows as i64,
+                out,
+            );
+        }
+    }
+
+    /// Encodes `(rg_idx, col_idx)` of the current streaming chunk into disjoint `slots[slot_idx]`.
+    pub fn encode_column_chunk(
+        &self,
+        rg_idx: usize,
+        col_idx: usize,
+        slot_idx: usize,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> ParquetResult<()> {
+        check_cancelled(cancel_flag, "direct parquet stream flush cancelled")?;
+        let Some(partition) = self.partition.as_ref() else {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "encode_column_chunk called on empty stream flush"
+            ));
+        };
+        let col_cfg = self.col_cfg.as_ref().unwrap();
+        if rg_idx >= self.rg_ranges.len()
+            || col_idx >= self.num_cols
+            || slot_idx >= self.slots.len()
+        {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "stream encode indices out of bounds (rg={}, col={}, slot={})",
+                rg_idx,
+                col_idx,
+                slot_idx
+            ));
+        }
+        let (row_lo, row_hi) = self.rg_ranges[rg_idx];
+        let chunk = encode_single_column_chunk(partition, col_idx, row_lo, row_hi, col_cfg)?;
+        check_cancelled(cancel_flag, "direct parquet stream flush cancelled")?;
+        // SAFETY: caller guarantees unique `slot_idx` ownership across concurrent workers.
+        unsafe {
+            *self.slots[slot_idx].get() = Some(chunk);
+        }
+        Ok(())
+    }
+
+    /// Sequentially writes `rg_count_in_window` pre-encoded row groups to `self.stream_writer`,
+    /// freeing compressed page buffers immediately (never touches `self.sink_ptr`).
+    pub fn write_window(
+        &mut self,
+        rg_count_in_window: usize,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> ParquetResult<()> {
+        if rg_count_in_window == 0 {
+            return Ok(());
+        }
+        if rg_count_in_window > self.window_rgs {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "stream write_window: rg_count {} > window_rgs {}",
+                rg_count_in_window,
+                self.window_rgs
+            ));
+        }
+        let next_written = self
+            .rgs_written
+            .checked_add(rg_count_in_window)
+            .ok_or_else(|| fmt_err!(InvalidLayout, "stream write_window row-group overflow"))?;
+        if next_written > self.rg_ranges.len() {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "stream write_window: writing {} RGs past total {} (already written {})",
+                rg_count_in_window,
+                self.rg_ranges.len(),
+                self.rgs_written
+            ));
+        }
+        let sw = self
+            .stream_writer
+            .as_mut()
+            .ok_or_else(|| fmt_err!(InvalidLayout, "stream_writer not open during write_window"))?;
+        for rg_off in 0..rg_count_in_window {
+            check_cancelled(cancel_flag, "direct parquet stream flush cancelled")?;
+            let mut row_group = Vec::with_capacity(self.num_cols);
+            let base = rg_off * self.num_cols;
+            for c in 0..self.num_cols {
+                let chunk = self.slots[base + c].get_mut().take().ok_or_else(|| {
+                    fmt_err!(
+                        InvalidLayout,
+                        "stream write_window: missing encoded chunk at rg_off={}, col={}",
+                        rg_off,
+                        c
+                    )
+                })?;
+                row_group.push(chunk);
+            }
+            sw.chunked.write_encoded_row_group(row_group)?;
+            self.rgs_written += 1;
+        }
+        Ok(())
+    }
+
+    /// Commits this chunk flush: verifies all row groups were written, updates flushed counters,
+    /// clears `part.cols` buffers (reclaiming RAM immediately), and either restores `stream_writer`
+    /// or finishes the Parquet footer + `_pm` when `finalize == true`.
+    pub fn commit(
+        mut self: Box<Self>,
+        finalize: bool,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> ParquetResult<PartitionEncodeResult> {
+        if !self.is_already_finalized && self.rgs_written != self.rg_ranges.len() {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "stream flush committed early: wrote {} of {} row groups",
+                self.rgs_written,
+                self.rg_ranges.len()
+            ));
+        }
+
+        // Drop `Partition` view and remapped symbols BEFORE touching `self.sink_ptr`!
+        self.partition = None;
+        self.remapped_syms.clear();
+        self.slots.clear();
+        self.committed = true;
+        let mut sw_opt = self.stream_writer.take();
+
+        // SAFETY: `self.partition` is dropped above; no borrows into `sink_ptr` remain.
+        let sink = unsafe { &mut *self.sink_ptr };
+        let ts_col_idx = sink.ts_col_idx;
+        let allocator = sink.allocator.clone();
+        let table_name = &sink.table_name;
+        let specs = &sink.specs;
+        let part = sink.partitions[self.part_idx].get_mut();
+
+        if self.is_already_finalized {
+            return Ok(PartitionEncodeResult {
+                partition_ts: part.partition_ts,
+                row_count: part.row_count as i64,
+                min_ts: part.min_ts,
+                max_ts: part.max_ts,
+                parquet_file_size: part.finalized_file_size as i64,
+            });
+        }
+
+        // Restore `stream_writer` before any fallible allocation (e.g. `clear_cols_for_reuse`)
+        // so an OOM error cannot drop an unfinalized Parquet writer while leaving
+        // `part.is_stream_corrupted == false`.
+        if !finalize {
+            if let Some(sw) = sw_opt.take() {
+                part.stream_writer = Some(sw);
+            }
+        }
+
+        if self.chunk_rows > 0 {
+            part.flushed_max_ts = self.chunk_last_ts;
+            part.flushed_rows += self.chunk_rows;
+            part.buffered_rows = 0;
+            part.is_sorted = true;
+            part.last_ts = i64::MIN;
+            part.sort_order = None;
+            sink.has_any_streamed = true;
+            if finalize {
+                part.cols = Vec::new();
+                part.clear_remapped_syms();
+            } else {
+                part.clear_cols_for_reuse(&allocator)?;
+            }
+        }
+
+        let mut file_size = part.finalized_file_size;
+        if finalize {
+            if let Some(sw) = sw_opt {
+                match finish_streamed_writer(
+                    sw,
+                    table_name,
+                    specs,
+                    ts_col_idx,
+                    part.row_count,
+                    cancel_flag,
+                ) {
+                    Ok(sz) => {
+                        file_size = sz;
+                        part.is_finalized = true;
+                        part.finalized_file_size = file_size;
+                        part.cols = Vec::new();
+                        part.clear_remapped_syms();
+                    }
+                    Err(e) => {
+                        part.is_stream_corrupted = true;
+                        return Err(e);
+                    }
+                }
+            }
+        }
+
+        Ok(PartitionEncodeResult {
+            partition_ts: part.partition_ts,
+            row_count: part.row_count as i64,
+            min_ts: part.min_ts,
+            max_ts: part.max_ts,
+            parquet_file_size: file_size as i64,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PartitionMergePlan (Lock-Free Multi-Worker In-RAM Merge, Shared by CTAS & COPY)
+// ---------------------------------------------------------------------------
+
+/// Lock-free multi-worker in-RAM partition merge plan.
+///
+/// Upfront extraction moves every worker's `PartitionBuffer` into disjoint `by_part[p]` slots
+/// sorted ascending by `partition_ts`. Java `WorkerPool` threads then call [`Self::merge_partition`],
+/// sort/permute kernels, [`Self::fill_col_descs`], [`Self::column_buffer_ptrs`],
+/// [`Self::open_encode_session`], and [`Self::release_partition`] on distinct `part_idx` slots
+/// completely lock-free.
+pub struct PartitionMergePlan {
+    allocator: QdbAllocator,
+    table_name: String,
+    specs: Vec<ColSpec>,
+    ts_col_idx: usize,
+    partition_summaries: Vec<(i64, usize, i64, i64)>,
+    worker_remaps: Vec<Vec<Option<AcVec<i32>>>>,
+    by_part: Vec<UnsafeCell<Vec<(usize, PartitionBuffer)>>>,
+    merged: Vec<UnsafeCell<Option<PartitionBuffer>>>,
+}
+
+// SAFETY: `by_part[p]` and `merged[p]` are disjoint per-partition slots accessed under caller
+// synchronization (unique `part_idx`, or unique `(part_idx, col_idx)` during column permutation).
+unsafe impl Send for PartitionMergePlan {}
+unsafe impl Sync for PartitionMergePlan {}
+
+const _: () = {
+    fn assert_send_sync<T: Send + Sync>() {}
+    let _ = assert_send_sync::<PartitionMergePlan>;
+};
+
+fn validate_worker_schemas_match(workers: &[&mut DirectParquetSink]) -> ParquetResult<()> {
+    let base = &workers[0];
+    for (idx, w) in workers.iter().enumerate().skip(1) {
+        if w.ts_col_idx != base.ts_col_idx || w.specs.len() != base.specs.len() {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "worker {} schema mismatch (ts_col_idx={} vs {}, cols={} vs {})",
+                idx,
+                w.ts_col_idx,
+                base.ts_col_idx,
+                w.specs.len(),
+                base.specs.len()
+            ));
+        }
+        for (c, (a, b)) in base.specs.iter().zip(w.specs.iter()).enumerate() {
+            if a.col_type != b.col_type
+                || a.fixed_size != b.fixed_size
+                || a.is_designated_timestamp != b.is_designated_timestamp
+                || a.col_id != b.col_id
+                || a.name != b.name
+            {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "worker {} column {} schema mismatch ('{}' {:?} vs '{}' {:?})",
+                    idx,
+                    c,
+                    b.name,
+                    b.col_type,
+                    a.name,
+                    a.col_type
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+impl PartitionMergePlan {
+    pub(crate) fn from_workers(
+        mut workers: Vec<DirectParquetSink>,
+        worker_remaps: Vec<Vec<Option<AcVec<i32>>>>,
+    ) -> ParquetResult<Self> {
+        let mut refs: Vec<&mut DirectParquetSink> = workers.iter_mut().collect();
+        Self::from_sink_slices(&mut refs, worker_remaps)
+    }
+
+    pub(crate) fn from_sink_slices(
+        workers: &mut [&mut DirectParquetSink],
+        worker_remaps: Vec<Vec<Option<AcVec<i32>>>>,
+    ) -> ParquetResult<Self> {
+        if workers.is_empty() {
+            return Err(fmt_err!(InvalidLayout, "cannot merge zero worker sinks"));
+        }
+        validate_worker_schemas_match(workers)?;
+        for w in workers.iter_mut() {
+            w.clear_batch_scratch();
+        }
+        let allocator = workers[0].allocator.clone();
+        let table_name = workers[0].table_name.clone();
+        let specs = workers[0].specs.clone();
+        let ts_col_idx = workers[0].ts_col_idx;
+
+        let mut by_ts: HashMap<i64, Vec<(usize, PartitionBuffer)>> = HashMap::new();
+        for (w_idx, sink) in workers.iter_mut().enumerate() {
+            sink.partition_map.clear();
+            sink.last_part_ts = i64::MIN;
+            sink.last_part_idx = usize::MAX;
+            for slot in sink.partitions.drain(..) {
+                let part = slot.into_inner();
+                if part.row_count > 0 {
+                    by_ts
+                        .entry(part.partition_ts)
+                        .or_default()
+                        .push((w_idx, part));
+                }
+            }
+        }
+
+        let mut groups: Vec<(i64, Vec<(usize, PartitionBuffer)>)> = by_ts.into_iter().collect();
+        groups.sort_unstable_by_key(|(ts, _)| *ts);
+
+        let mut partition_summaries = Vec::with_capacity(groups.len());
+        let mut by_part = Vec::with_capacity(groups.len());
+        let mut merged = Vec::with_capacity(groups.len());
+        for (part_ts, contributors) in groups {
+            let mut total_rows = 0usize;
+            let mut min_ts = i64::MAX;
+            let mut max_ts = i64::MIN;
+            for (_, p) in &contributors {
+                total_rows += p.row_count;
+                if p.min_ts < min_ts {
+                    min_ts = p.min_ts;
+                }
+                if p.max_ts > max_ts {
+                    max_ts = p.max_ts;
+                }
+            }
+            partition_summaries.push((part_ts, total_rows, min_ts, max_ts));
+            by_part.push(UnsafeCell::new(contributors));
+            merged.push(UnsafeCell::new(None));
+        }
+
+        Ok(Self {
+            allocator,
+            table_name,
+            specs,
+            ts_col_idx,
+            partition_summaries,
+            worker_remaps,
+            by_part,
+            merged,
+        })
+    }
+
+    #[inline]
+    pub fn partition_count(&self) -> usize {
+        self.partition_summaries.len()
+    }
+
+    #[inline]
+    pub fn partition_summaries(&self) -> &[(i64, usize, i64, i64)] {
+        &self.partition_summaries
+    }
+
+    /// Merges all worker contributors for `part_idx` (remapping per-worker local symbol keys to
+    /// global symbol IDs) and optionally sorts in place (`sort_now == true`).
+    /// Frees contributor buffers immediately back to `QdbAllocator`.
+    ///
+    /// Thread-safe across distinct `part_idx` values.
+    pub fn merge_partition(
+        &self,
+        part_idx: usize,
+        sort_now: bool,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> ParquetResult<()> {
+        if part_idx >= self.by_part.len() {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "merge_partition: part_idx {} out of range ({})",
+                part_idx,
+                self.by_part.len()
+            ));
+        }
+        check_cancelled(cancel_flag, "worker sink merge cancelled")?;
+        // SAFETY: caller schedules at most one thread on `part_idx`.
+        let mut contributors = unsafe { std::mem::take(&mut *self.by_part[part_idx].get()) };
+        if contributors.is_empty() {
+            return Ok(());
+        }
+        let part_ts = self.partition_summaries[part_idx].0;
+        let mut part = if contributors.len() == 1 {
+            let (w_idx, mut single) = contributors.pop().unwrap();
+            if let Some(remaps) = self.worker_remaps.get(w_idx) {
+                remap_partition_symbols_in_place(&mut single, &self.specs, remaps)?;
+            }
+            single
+        } else {
+            merge_contributors_into_partition(
+                part_ts,
+                contributors,
+                &self.specs,
+                self.ts_col_idx,
+                &self.worker_remaps,
+                &self.allocator,
+                cancel_flag,
+            )?
+        };
+        if sort_now {
+            check_cancelled(cancel_flag, "worker sink sort cancelled")?;
+            part.sort_if_needed(self.ts_col_idx, &self.allocator)?;
+        }
+        // SAFETY: exclusive ownership of `merged[part_idx]`.
+        unsafe {
+            *self.merged[part_idx].get() = Some(part);
+        }
+        Ok(())
+    }
+
+    pub fn prepare_sort(
+        &self,
+        part_idx: usize,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> ParquetResult<bool> {
+        let cell = self.merged.get(part_idx).ok_or_else(|| {
+            fmt_err!(
+                InvalidLayout,
+                "merge plan part_idx {} out of range",
+                part_idx
+            )
+        })?;
+        // SAFETY: caller schedules exclusive access to `merged[part_idx]`.
+        let part = unsafe { (&mut *cell.get()).as_mut() }
+            .ok_or_else(|| fmt_err!(InvalidLayout, "partition {} not merged yet", part_idx))?;
+        part.prepare_sort(self.ts_col_idx, &self.allocator, cancel_flag)
+    }
+
+    pub fn permute_column(
+        &self,
+        part_idx: usize,
+        col_idx: usize,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> ParquetResult<()> {
+        let cell = self.merged.get(part_idx).ok_or_else(|| {
+            fmt_err!(
+                InvalidLayout,
+                "merge plan part_idx {} out of range",
+                part_idx
+            )
+        })?;
+        // SAFETY: caller schedules distinct `(part_idx, col_idx)` after `prepare_sort`.
+        let part = unsafe { (&*cell.get()).as_ref() }
+            .ok_or_else(|| fmt_err!(InvalidLayout, "partition {} not merged yet", part_idx))?;
+        unsafe {
+            part.permute_column_disjoint(col_idx, self.ts_col_idx, &self.allocator, cancel_flag)
+        }
+    }
+
+    pub fn finish_sort(&self, part_idx: usize) -> ParquetResult<()> {
+        let cell = self.merged.get(part_idx).ok_or_else(|| {
+            fmt_err!(
+                InvalidLayout,
+                "merge plan part_idx {} out of range",
+                part_idx
+            )
+        })?;
+        // SAFETY: caller runs `finish_sort` after the `permute_column` barrier.
+        let part = unsafe { (&mut *cell.get()).as_mut() }
+            .ok_or_else(|| fmt_err!(InvalidLayout, "partition {} not merged yet", part_idx))?;
+        part.finish_sort();
+        Ok(())
+    }
+
+    pub fn fill_col_descs(&self, part_idx: usize, out: &mut [ColBufDesc]) -> ParquetResult<()> {
+        let cell = self.merged.get(part_idx).ok_or_else(|| {
+            fmt_err!(
+                InvalidLayout,
+                "merge plan part_idx {} out of range",
+                part_idx
+            )
+        })?;
+        // SAFETY: caller ensures `merged[part_idx]` is immutable during read.
+        let part = unsafe { (&*cell.get()).as_ref() }.ok_or_else(|| {
+            fmt_err!(
+                InvalidLayout,
+                "partition {} not merged or already released",
+                part_idx
+            )
+        })?;
+        unsafe {
+            fill_col_buf_descs_from_slots(
+                &part.cols,
+                &part.remapped_syms,
+                part.buffered_rows,
+                0,
+                out,
+            );
+        }
+        Ok(())
+    }
+
+    pub fn column_buffer_ptrs(&self, part_idx: usize, col_idx: usize) -> Option<[u64; 4]> {
+        let cell = self.merged.get(part_idx)?;
+        // SAFETY: caller ensures `merged[part_idx]` is immutable during read.
+        let part = unsafe { (&*cell.get()).as_ref() }?;
+        part.column_buffer_ptrs(col_idx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_encode_session(
+        &self,
+        part_idx: usize,
+        dest_path: &str,
+        parquet_meta_fd: i32,
+        symbol_descs: &[SymbolEncodeDesc],
+        opts: DirectEncodeOptions,
+        window_rgs: usize,
+    ) -> ParquetResult<Box<PartitionEncodeSession>> {
+        let cell = self.merged.get(part_idx).ok_or_else(|| {
+            fmt_err!(
+                InvalidLayout,
+                "merge plan part_idx {} out of range",
+                part_idx
+            )
+        })?;
+        // SAFETY: caller invokes `open_encode_session` once per `part_idx` after merge+sort.
+        let part = unsafe { (&mut *cell.get()).as_mut() }.ok_or_else(|| {
+            fmt_err!(
+                InvalidLayout,
+                "partition {} not merged or already released",
+                part_idx
+            )
+        })?;
+        PartitionEncodeSession::open_for_part(
+            part,
+            &self.table_name,
+            &self.specs,
+            self.ts_col_idx,
+            &self.allocator,
+            dest_path,
+            parquet_meta_fd,
+            symbol_descs,
+            opts,
+            window_rgs,
+        )
+    }
+
+    /// Releases `merged[part_idx]` back to `QdbAllocator` immediately after writing.
+    /// Thread-safe across distinct `part_idx` values.
+    pub fn release_partition(&self, part_idx: usize) {
+        if let Some(cell) = self.merged.get(part_idx) {
+            // SAFETY: caller ensures all readers/sessions for `part_idx` have finished.
+            unsafe {
+                *cell.get() = None;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn into_direct_sink(
+        self,
+        buckets: Option<Buckets>,
+        max_valid_ts: i64,
+        ts_scale_mode: i32,
+    ) -> ParquetResult<DirectParquetSink> {
+        let mut merged_parts = Vec::with_capacity(self.merged.len());
+        let mut partition_map = HashMap::with_capacity(self.merged.len());
+        let mut total_rows = 0usize;
+        for cell in self.merged {
+            if let Some(p) = cell.into_inner() {
+                let idx = merged_parts.len();
+                partition_map.insert(p.partition_ts, idx);
+                total_rows += p.row_count;
+                merged_parts.push(PartitionSlot::new(p));
+            }
+        }
+        Ok(DirectParquetSink {
+            allocator: self.allocator.clone(),
+            table_name: self.table_name,
+            specs: self.specs,
+            ts_col_idx: self.ts_col_idx,
+            buckets,
+            max_valid_ts,
+            ts_scale_mode,
+            existing_partitions: HashSet::new(),
+            partition_map,
+            partitions: merged_parts,
+            last_part_ts: i64::MIN,
+            last_part_idx: usize::MAX,
+            max_seen_part_ts: i64::MIN,
+            has_cross_partition_ooo: false,
+            total_rows,
+            has_any_streamed: false,
+            spill_dir: None,
+            spill_threshold_bytes: 0,
+            spill_ram_budget: None,
+            spill_worker_id: 0,
+            spill_writer: None,
+            has_spilled: false,
+            scratch_ts: AcVec::new_in(self.allocator.clone()),
+            scratch_part_ts: AcVec::new_in(self.allocator.clone()),
+            scratch_indices: AcVec::new_in(self.allocator.clone()),
+            scratch_counts: AcVec::new_in(self.allocator.clone()),
+            scratch_offsets: AcVec::new_in(self.allocator.clone()),
+            scratch_cursors: AcVec::new_in(self.allocator.clone()),
+            scratch_part_ids: AcVec::new_in(self.allocator),
+        })
+    }
+}
+
+fn merge_contributors_into_partition(
+    part_ts: i64,
+    contributors: Vec<(usize, PartitionBuffer)>,
+    specs: &[ColSpec],
+    ts_col_idx: usize,
+    worker_sym_remaps: &[Vec<Option<AcVec<i32>>>],
+    allocator: &QdbAllocator,
+    cancel_flag: Option<&AtomicBool>,
+) -> ParquetResult<PartitionBuffer> {
+    let total_rows: usize = contributors.iter().map(|(_, p)| p.row_count).sum();
+    let mut merged = PartitionBuffer::new(part_ts, specs, allocator)?;
+
+    // Pre-reserve exact capacity per column across all contributing workers.
+    for c in 0..specs.len() {
+        match merged.cols[c].get_mut() {
+            ColBuffer::Timestamps(dst) => {
+                vec_reserve(dst, total_rows)?;
+            }
+            ColBuffer::Fixed { data, elem_size, .. } => {
+                vec_reserve(data, total_rows * *elem_size)?;
+            }
+            ColBuffer::Varchar { aux, data } => {
+                let total_data: usize = contributors
+                    .iter()
+                    .map(|(_, p)| match unsafe { p.cols[c].as_ref_unchecked() } {
+                        ColBuffer::Varchar { data: d, .. } => d.len(),
+                        _ => 0,
+                    })
+                    .sum();
+                if total_data >= VARCHAR_MAX_COLUMN_SIZE {
+                    return Err(fmt_err!(
+                        InvalidLayout,
+                        "varchar column data size exceeds 48-bit limit"
+                    ));
+                }
+                vec_reserve(aux, total_rows * VARCHAR_AUX_ENTRY_BYTES)?;
+                vec_reserve(data, total_data)?;
+            }
+            ColBuffer::String { aux, data } | ColBuffer::Binary { aux, data } => {
+                let total_data: usize = contributors
+                    .iter()
+                    .map(|(_, p)| match unsafe { p.cols[c].as_ref_unchecked() } {
+                        ColBuffer::String { data: d, .. } | ColBuffer::Binary { data: d, .. } => {
+                            d.len()
+                        }
+                        _ => 0,
+                    })
+                    .sum();
+                vec_reserve(aux, total_rows)?;
+                vec_reserve(data, total_data)?;
+            }
+        }
+    }
+
+    for (w_idx, part) in contributors {
+        check_cancelled(cancel_flag, "worker sink merge cancelled")?;
+        let first_ts = match unsafe { part.cols[ts_col_idx].as_ref_unchecked() } {
+            ColBuffer::Timestamps(ts) => ts[0],
+            _ => part.min_ts,
+        };
+        if merged.row_count > 0 && first_ts < merged.last_ts {
+            merged.is_sorted = false;
+        }
+        merged.is_sorted &= part.is_sorted;
+        if part.min_ts < merged.min_ts {
+            merged.min_ts = part.min_ts;
+        }
+        if part.max_ts > merged.max_ts {
+            merged.max_ts = part.max_ts;
+        }
+        merged.last_ts = part.last_ts;
+        merged.row_count += part.row_count;
+        merged.buffered_rows += part.row_count;
+
+        let sym_remaps = worker_sym_remaps.get(w_idx);
+        for (c, src_slot) in part.cols.into_iter().enumerate() {
+            let src_col = src_slot.into_inner();
+            match (merged.cols[c].get_mut(), src_col) {
+                (ColBuffer::Timestamps(dst), ColBuffer::Timestamps(src)) => {
+                    vec_extend_slice(dst, &src)?;
+                }
+                (
+                    ColBuffer::Fixed { data: dst, elem_size: dst_elem_size, .. },
+                    ColBuffer::Fixed { data: src, elem_size: src_elem_size, .. },
+                ) => {
+                    if let Some(remap) = sym_remaps.and_then(|r| r.get(c)).and_then(|o| o.as_ref())
+                    {
+                        if specs[c].col_type.tag() != ColumnTypeTag::Symbol
+                            || *dst_elem_size != 4
+                            || src_elem_size != 4
+                        {
+                            return Err(fmt_err!(
+                                InvalidLayout,
+                                "symbol remap supplied for non-SYMBOL column {} (elem_sizes={}, {})",
+                                c,
+                                *dst_elem_size,
+                                src_elem_size
+                            ));
+                        }
+                        let expected_bytes =
+                            part.buffered_rows.checked_mul(4).ok_or_else(oom_err)?;
+                        if src.len() != expected_bytes || src.len() % 4 != 0 {
+                            return Err(fmt_err!(
+                                InvalidLayout,
+                                "symbol column {} source byte length {} does not match buffered_rows {} * 4",
+                                c,
+                                src.len(),
+                                part.buffered_rows
+                            ));
+                        }
+                        let count = src.len() / 4;
+                        let old_len = dst.len();
+                        vec_reserve(dst, src.len())?;
+                        // SAFETY: reserved `src.len() == count * 4` bytes; `src` has `count` i32 keys.
+                        unsafe {
+                            let sp = src.as_ptr();
+                            let dp = dst.as_mut_ptr().add(old_len);
+                            for r in 0..count {
+                                let k = ptr::read_unaligned(sp.add(r * 4) as *const i32);
+                                let out_k = if k >= 0 {
+                                    let ku = k as usize;
+                                    if ku >= remap.len() {
+                                        return Err(fmt_err!(
+                                            InvalidLayout,
+                                            "symbol local key {} out of remap bounds {}",
+                                            ku,
+                                            remap.len()
+                                        ));
+                                    }
+                                    remap[ku]
+                                } else {
+                                    k
+                                };
+                                ptr::write_unaligned(dp.add(r * 4) as *mut i32, out_k);
+                            }
+                            dst.set_len(old_len + src.len());
+                        }
+                    } else {
+                        vec_extend_slice(dst, &src)?;
+                    }
+                }
+                (
+                    ColBuffer::Varchar { aux: dst_aux, data: dst_data },
+                    ColBuffer::Varchar { aux: src_aux, data: src_data },
+                ) => {
+                    let dst_data_base = dst_data.len() as i64;
+                    if !src_data.is_empty() {
+                        vec_extend_slice(dst_data, &src_data)?;
+                    }
+                    let aux_bytes = src_aux.len();
+                    let old_aux_len = dst_aux.len();
+                    vec_reserve(dst_aux, aux_bytes)?;
+                    // SAFETY: reserved `aux_bytes`.
+                    unsafe {
+                        dst_aux.set_len(old_aux_len + aux_bytes);
+                        shift_copy_varchar_aux(
+                            &src_aux,
+                            &mut dst_aux[old_aux_len..old_aux_len + aux_bytes],
+                            dst_data_base,
+                        );
+                    }
+                }
+                (
+                    ColBuffer::String { aux: dst_aux, data: dst_data },
+                    ColBuffer::String { aux: src_aux, data: src_data },
+                )
+                | (
+                    ColBuffer::Binary { aux: dst_aux, data: dst_data },
+                    ColBuffer::Binary { aux: src_aux, data: src_data },
+                ) => {
+                    let dst_data_base = dst_data.len() as i64;
+                    if !src_data.is_empty() {
+                        vec_extend_slice(dst_data, &src_data)?;
+                    }
+                    let row_n = src_aux.len().saturating_sub(1);
+                    let old_aux_len = dst_aux.len();
+                    vec_reserve(dst_aux, row_n)?;
+                    // SAFETY: reserved `row_n` entries; `src_aux.len() == row_n + 1`.
+                    unsafe {
+                        dst_aux.set_len(old_aux_len + row_n);
+                        shift_copy_i64_aux(
+                            &src_aux[1..],
+                            &mut dst_aux[old_aux_len..old_aux_len + row_n],
+                            dst_data_base,
+                        );
+                    }
+                }
+                _ => {
+                    return Err(fmt_err!(
+                        InvalidLayout,
+                        "mismatched column buffer variants during worker merge"
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(merged)
+}
+
+// ---------------------------------------------------------------------------
+// Mode 3: SpillRunSet, SpilledParquetPartitionMerger & SpilledNativePartitionMerger
+// ---------------------------------------------------------------------------
+
+type ColRemaps = Vec<Option<Vec<Option<AcVec<i32>>>>>;
+type SpillRunsByPartition = BTreeMap<i64, Vec<(usize, SpillRunMeta)>>;
+
+/// Immutable, `Send + Sync` catalog of finalized spill files & run metadata across `1..=D` sinks.
+///
+/// Created once on the coordinator thread after all worker sinks finish spilling, then shared
+/// read-only across Java `WorkerPool` threads opening [`SpilledParquetPartitionMerger`] or
+/// [`SpilledNativePartitionMerger`] instances concurrently for distinct partitions with ZERO locks.
+pub struct SpillRunSet {
+    pub(crate) allocator: QdbAllocator,
+    pub(crate) table_name: String,
+    pub(crate) specs: Vec<ColSpec>,
+    pub(crate) ts_col_idx: usize,
+    handles: Arc<Vec<SpillFileHandle>>,
+    by_part_ts: SpillRunsByPartition,
+    part_summaries: Vec<(i64, usize)>,
+    col_remaps: Option<Arc<ColRemaps>>,
+}
+
+const _: () = {
+    fn assert_send_sync<T: Send + Sync>() {}
+    let _ = assert_send_sync::<SpillRunSet>;
+};
+
+impl SpillRunSet {
+    pub(crate) fn from_workers(
+        workers: &mut [DirectParquetSink],
+        worker_sym_remaps: Option<&[Vec<Option<AcVec<i32>>>]>,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> ParquetResult<Self> {
+        let mut refs: Vec<&mut DirectParquetSink> = workers.iter_mut().collect();
+        Self::from_sink_slices(&mut refs, worker_sym_remaps, cancel_flag)
+    }
+
+    pub(crate) fn from_sink_slices(
+        workers: &mut [&mut DirectParquetSink],
+        worker_sym_remaps: Option<&[Vec<Option<AcVec<i32>>>]>,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> ParquetResult<Self> {
+        if workers.is_empty() {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "cannot create SpillRunSet from zero sinks"
+            ));
+        }
+        validate_worker_schemas_match(workers)?;
+        if let Some(remaps) = worker_sym_remaps {
+            if remaps.len() != workers.len() {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "worker_sym_remaps count {} does not match worker count {}",
+                    remaps.len(),
+                    workers.len()
+                ));
+            }
+        }
+        let allocator = workers[0].allocator.clone();
+        let table_name = workers[0].table_name.clone();
+        let specs = workers[0].specs.clone();
+        let ts_col_idx = workers[0].ts_col_idx;
+
+        // Flush any remaining buffered rows (no-op if caller already flushed workers in parallel).
+        for w in workers.iter_mut() {
+            check_cancelled(cancel_flag, "direct sink spill cancelled")?;
+            w.clear_batch_scratch();
+            w.spill_all_buffered_partitions(cancel_flag)?;
+        }
+
+        let mut handles = Vec::with_capacity(workers.len());
+        let mut by_part_ts: SpillRunsByPartition = BTreeMap::new();
+        for (w_idx, w) in workers.iter_mut().enumerate() {
+            let normalized_worker_id = u32::try_from(w_idx)
+                .map_err(|_| fmt_err!(InvalidLayout, "worker index {} exceeds u32::MAX", w_idx))?;
+            if let Some((handle, runs)) = w.finish_spill_writer()? {
+                let file_idx = handles.len();
+                handles.push(handle);
+                for mut run in runs {
+                    // Normalize `run.worker_id` to `workers` slice index `w_idx` so it unconditionally
+                    // aligns with `worker_sym_remaps[w_idx]` regardless of each sink's `spill_worker_id`.
+                    run.worker_id = normalized_worker_id;
+                    by_part_ts
+                        .entry(run.group_key)
+                        .or_default()
+                        .push((file_idx, run));
+                }
+            }
+            for slot in &mut w.partitions {
+                let p = slot.get_mut();
+                p.buffered_rows = 0;
+                p.spilled_rows = 0;
+                p.cols = Vec::new();
+                p.clear_remapped_syms();
+            }
+            w.has_any_streamed = true;
+        }
+
+        let part_summaries: Vec<(i64, usize)> = by_part_ts
+            .iter()
+            .map(|(&pts, runs)| (pts, runs.iter().map(|(_, r)| r.total_rows).sum()))
+            .collect();
+
+        let col_remaps = match worker_sym_remaps {
+            Some(w) => Some(Arc::new(transpose_worker_sym_remaps(w, specs.len())?)),
+            None => None,
+        };
+
+        Ok(Self {
+            allocator,
+            table_name,
+            specs,
+            ts_col_idx,
+            handles: Arc::new(handles),
+            by_part_ts,
+            part_summaries,
+            col_remaps,
+        })
+    }
+
+    #[inline]
+    pub fn partition_count(&self) -> usize {
+        self.part_summaries.len()
+    }
+
+    #[inline]
+    pub fn partition_summaries(&self) -> &[(i64, usize)] {
+        &self.part_summaries
+    }
+}
+
+struct ParquetMergeColScratch {
+    scratch: MergeColScratch,
+    dummy_aux: AcVec<u8>,
+    dummy_aux_i64: AcVec<i64>,
+}
+
+impl ParquetMergeColScratch {
+    fn new(allocator: &QdbAllocator) -> Self {
+        Self {
+            scratch: MergeColScratch::new(allocator.clone()),
+            dummy_aux: AcVec::new_in(allocator.clone()),
+            dummy_aux_i64: AcVec::new_in(allocator.clone()),
+        }
+    }
+}
+
+/// Single-threaded, lock-free K-way pull merger for ONE spilled partition -> Parquet + Symbol Index.
+///
+/// Pull cycle driven by Java `WorkerPool`:
+/// 1. `next_chunk(cancel_flag) -> chunk_rows` (`0` at EOF): runs L1 loser-tree timestamp merge +
+///    `GroupedPicks::build`.
+/// 2. `materialize_column(col_idx, cancel_flag)` (parallelizable across `0..C` on 1-partition
+///    tables!): decompresses LZ4 spill blocks, scatters into disjoint `chunk_part.cols[col_idx]`,
+///    and remaps symbol columns to global IDs.
+/// 3. `prepare_chunk_encode() -> rg_count`: opens `ChunkedWriter` on chunk 0 and computes `rg_ranges`.
+/// 4. `fill_col_descs(out)`: exposes `chunk_part.cols` directly with `col_top = total_rows_written`
+///    for `PartitionIndexStreamBuilder.pushBatch`.
+/// 5. `encode_column(rg_idx, col_idx, slot_idx, cancel_flag)` (parallelizable across `(rg, col)` AND
+///    concurrent with `PartitionIndexStreamBuilder.pushBatchForColumn`!).
+/// 6. `write_chunk(cancel_flag)`: sequentially writes all encoded row groups and clears `chunk_part`.
+/// 7. `finish(cancel_flag) -> PartitionEncodeResult`: writes Parquet footer + `_pm` and frees merger.
+pub struct SpilledParquetPartitionMerger {
+    /// Borrowed `Partition` view into `self.specs` and `self.chunk_part`.
+    /// Declared FIRST so Rust's declaration-order Drop drops `chunk_partition` before `specs` and `chunk_part`!
+    chunk_partition: Option<Partition>,
+    allocator: QdbAllocator,
+    table_name: String,
+    specs: Vec<ColSpec>,
+    ts_col_idx: usize,
+    part_ts: i64,
+    dest_path: String,
+    parquet_meta_fd: i32,
+    opts: DirectEncodeOptions,
+    compression: WriterCompression,
+    version: parquet2::write::Version,
+    bloom_filter_cols: HashSet<usize>,
+    sym_by_col: Vec<Option<SymbolEncodeDesc>>,
+    col_kinds: Vec<SpillColKind>,
+    worker_col_remaps: Option<Arc<ColRemaps>>,
+    /// Single-sink symbol remap copied from `SymbolEncodeDesc` when `worker_col_remaps` is `None`.
+    single_sink_remaps: Vec<Option<AcVec<i32>>>,
+    cursor: Option<SpillMergeCursor<I64AscKey>>,
+    total_rows_expected: usize,
+    remaining: usize,
+    part_chunk_rows: usize,
+    picks: Vec<RowPick>,
+    active_slices: Vec<ActiveBlockSlice>,
+    grouped_picks: GroupedPicks,
+    chunk_part: PartitionBuffer,
+    col_scratches: Vec<UnsafeCell<ParquetMergeColScratch>>,
+    sw_opt: Option<StreamedPartitionWriter>,
+    col_cfg: Option<ColumnEncodeConfig>,
+    rg_ranges: Vec<(usize, usize)>,
+    slots: Vec<UnsafeCell<Option<EncodedColumnChunk>>>,
+    current_chunk_rows: usize,
+    total_rows_written: usize,
+    min_ts: i64,
+    max_ts: i64,
+}
+
+// SAFETY: `materialize_column` and `encode_column` write ONLY to disjoint per-column/per-slot
+// `UnsafeCell`s while reading immutable `cursor`/`grouped_picks`/`active_slices`/`chunk_partition`.
+// Java enforces unique indices and a happens-before barrier before `&mut self` methods.
+unsafe impl Send for SpilledParquetPartitionMerger {}
+unsafe impl Sync for SpilledParquetPartitionMerger {}
+
+const _: () = {
+    fn assert_send_sync<T: Send + Sync>() {}
+    let _ = assert_send_sync::<SpilledParquetPartitionMerger>;
+};
+
+impl SpilledParquetPartitionMerger {
+    #[allow(clippy::too_many_arguments)]
+    pub fn open(
+        run_set: &SpillRunSet,
+        part_ts: i64,
+        dest_path: &str,
+        parquet_meta_fd: i32,
+        symbol_descs: &[SymbolEncodeDesc],
+        opts: DirectEncodeOptions,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> ParquetResult<Box<Self>> {
+        check_cancelled(cancel_flag, "direct parquet spill encode cancelled")?;
+        if parquet_meta_fd < META_FD_CREATE_BESIDE_DATA {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "invalid parquet_meta_fd {}",
+                parquet_meta_fd
+            ));
+        }
+        let compression = writer_compression_from_i64(opts.compression_codec)
+            .with_context(|_| "CompressionCodec".to_string())?;
+        let version = version_from_i32(opts.version)?;
+        let bloom_filter_cols = collect_bloom_filter_cols(&run_set.specs);
+        let sym_by_col = validate_symbol_descs(&run_set.specs, symbol_descs)?;
+        let num_cols = run_set.specs.len();
+        let col_kinds: Vec<SpillColKind> = run_set.specs.iter().map(spill_col_kind_of).collect();
+
+        // For 1-sink Mode 3 (no multi-worker remaps), copy any explicit remap from `symbol_descs`
+        // so `materialize_column` applies global symbol IDs directly into `chunk_part.cols[c]`.
+        let mut single_sink_remaps: Vec<Option<AcVec<i32>>> = (0..num_cols).map(|_| None).collect();
+        if run_set.col_remaps.is_none() {
+            for (c, sd_opt) in sym_by_col.iter().enumerate() {
+                if let Some(sd) = sd_opt {
+                    if sd.remap_ptr != 0 && sd.remap_len > 0 {
+                        // SAFETY: caller keeps remap slice alive for `open`.
+                        let src = unsafe {
+                            slice::from_raw_parts(sd.remap_ptr as *const i32, sd.remap_len as usize)
+                        };
+                        let mut copy = AcVec::new_in(run_set.allocator.clone());
+                        vec_extend_slice(&mut copy, src)?;
+                        single_sink_remaps[c] = Some(copy);
+                    }
+                }
+            }
+        }
+
+        let runs = run_set
+            .by_part_ts
+            .get(&part_ts)
+            .cloned()
+            .unwrap_or_default();
+        let total_rows: usize = runs.iter().map(|(_, r)| r.total_rows).sum();
+        let total_raw_bytes: u64 = runs
+            .iter()
+            .fold(0u64, |acc, (_, r)| acc.saturating_add(r.raw_bytes));
+
+        let max_rg_rows = opts
+            .row_group_size
+            .unwrap_or(crate::parquet_write::DEFAULT_ROW_GROUP_SIZE)
+            .max(1);
+        let max_rg_bytes = normalize_max_bytes(opts.row_group_max_bytes);
+        let part_chunk_rows = if total_rows == 0 {
+            0
+        } else {
+            total_rows.min(compute_spill_chunk_rows(
+                total_rows,
+                total_raw_bytes,
+                max_rg_rows,
+                max_rg_bytes,
+            ))
+        };
+
+        let cursor = if total_rows > 0 {
+            Some(SpillMergeCursor::new(
+                Arc::clone(&run_set.handles),
+                num_cols,
+                I64AscKey { col_idx: run_set.ts_col_idx },
+                runs,
+                run_set.allocator.clone(),
+            )?)
+        } else {
+            None
+        };
+
+        let chunk_part = PartitionBuffer::new(part_ts, &run_set.specs, &run_set.allocator)?;
+        let col_scratches: Vec<UnsafeCell<ParquetMergeColScratch>> = (0..num_cols)
+            .map(|_| UnsafeCell::new(ParquetMergeColScratch::new(&run_set.allocator)))
+            .collect();
+
+        Ok(Box::new(Self {
+            allocator: run_set.allocator.clone(),
+            table_name: run_set.table_name.clone(),
+            specs: run_set.specs.clone(),
+            ts_col_idx: run_set.ts_col_idx,
+            part_ts,
+            dest_path: dest_path.to_string(),
+            parquet_meta_fd,
+            opts,
+            compression,
+            version,
+            bloom_filter_cols,
+            sym_by_col,
+            col_kinds,
+            worker_col_remaps: run_set.col_remaps.clone(),
+            single_sink_remaps,
+            cursor,
+            total_rows_expected: total_rows,
+            remaining: total_rows,
+            part_chunk_rows,
+            picks: Vec::new(),
+            active_slices: Vec::new(),
+            grouped_picks: GroupedPicks::new(),
+            chunk_partition: None,
+            chunk_part,
+            col_scratches,
+            sw_opt: None,
+            col_cfg: None,
+            rg_ranges: Vec::new(),
+            slots: Vec::new(),
+            current_chunk_rows: 0,
+            total_rows_written: 0,
+            min_ts: i64::MAX,
+            max_ts: i64::MIN,
+        }))
+    }
+
+    /// Pulls the next sorted timestamp chunk from the K-way tournament tree and builds
+    /// `grouped_picks`. Returns `0` at EOF.
+    pub fn next_chunk(&mut self, cancel_flag: Option<&AtomicBool>) -> ParquetResult<usize> {
+        check_cancelled(cancel_flag, "direct parquet spill encode cancelled")?;
+        self.chunk_partition = None;
+        let Some(cursor) = self.cursor.as_mut() else {
+            self.current_chunk_rows = 0;
+            return Ok(0);
+        };
+        if self.remaining == 0 {
+            self.current_chunk_rows = 0;
+            return Ok(0);
+        }
+        let req = self.remaining.min(self.part_chunk_rows);
+        let mut out_ts = match self.chunk_part.cols[self.ts_col_idx].get_mut() {
+            ColBuffer::Timestamps(v) => std::mem::replace(v, AcVec::new_in(self.allocator.clone())),
+            _ => unreachable!("designated timestamp column must be ColBuffer::Timestamps"),
+        };
+        out_ts.clear();
+        out_ts.reserve(req).map_err(|_| oom_err())?;
+        let got = cursor.next_chunk_with(
+            req,
+            &mut self.picks,
+            &mut self.active_slices,
+            cancel_flag,
+            |ts_block, row| {
+                out_ts
+                    .push(ts_block[row])
+                    .map_err(|_| SpillError::out_of_memory())
+            },
+        )?;
+        if got > 0 {
+            if self.min_ts == i64::MAX {
+                self.min_ts = out_ts[0];
+            }
+            self.max_ts = *out_ts.last().unwrap();
+        }
+        if let ColBuffer::Timestamps(v) = self.chunk_part.cols[self.ts_col_idx].get_mut() {
+            *v = out_ts;
+        }
+        self.current_chunk_rows = got;
+        if got == 0 {
+            return Ok(0);
+        }
+        self.remaining = self.remaining.saturating_sub(got);
+        self.grouped_picks.build(&self.picks, &self.active_slices)?;
+        self.chunk_part.row_count = got;
+        self.chunk_part.buffered_rows = got;
+        self.chunk_part.is_sorted = true;
+        Ok(got)
+    }
+
+    /// Materializes column `col_idx` for the current chunk (including global symbol remapping)
+    /// into disjoint `chunk_part.cols[col_idx]`. No-op for `col_idx == ts_col_idx`.
+    ///
+    /// Thread-safe across distinct `col_idx` values!
+    pub fn materialize_column(
+        &self,
+        col_idx: usize,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> ParquetResult<()> {
+        check_cancelled(cancel_flag, "direct parquet spill encode cancelled")?;
+        if col_idx >= self.specs.len() {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "materialize_column: col_idx {} out of bounds ({})",
+                col_idx,
+                self.specs.len()
+            ));
+        }
+        if col_idx == self.ts_col_idx || self.current_chunk_rows == 0 {
+            return Ok(());
+        }
+        let cursor = self.cursor.as_ref().unwrap();
+        let remaps_for_col = self
+            .worker_col_remaps
+            .as_ref()
+            .and_then(|cr| cr[col_idx].as_deref());
+        // SAFETY: caller schedules distinct `col_idx` values across concurrent workers.
+        let col_buf = unsafe { self.chunk_part.cols[col_idx].as_mut_unchecked() };
+        let ws = unsafe { &mut *self.col_scratches[col_idx].get() };
+        match col_buf {
+            ColBuffer::Fixed { data, .. } => {
+                cursor.materialize_column(
+                    col_idx,
+                    self.col_kinds[col_idx],
+                    &self.grouped_picks,
+                    &self.active_slices,
+                    remaps_for_col,
+                    data,
+                    &mut ws.dummy_aux,
+                    &mut ws.dummy_aux_i64,
+                    &mut ws.scratch,
+                    cancel_flag,
+                )?;
+                if let Some(remap) = self.single_sink_remaps[col_idx].as_deref() {
+                    remap_fixed_i32_in_place(data, self.current_chunk_rows, remap)?;
+                }
+            }
+            ColBuffer::Varchar { aux, data } => {
+                cursor.materialize_column(
+                    col_idx,
+                    self.col_kinds[col_idx],
+                    &self.grouped_picks,
+                    &self.active_slices,
+                    None,
+                    data,
+                    aux,
+                    &mut ws.dummy_aux_i64,
+                    &mut ws.scratch,
+                    cancel_flag,
+                )?;
+            }
+            ColBuffer::String { aux, data } | ColBuffer::Binary { aux, data } => {
+                cursor.materialize_column(
+                    col_idx,
+                    self.col_kinds[col_idx],
+                    &self.grouped_picks,
+                    &self.active_slices,
+                    None,
+                    data,
+                    &mut ws.dummy_aux,
+                    aux,
+                    &mut ws.scratch,
+                    cancel_flag,
+                )?;
+            }
+            ColBuffer::Timestamps(_) => unreachable!(),
+        }
+        Ok(())
+    }
+
+    /// Prepares the materialized chunk for Parquet encoding (opens the Parquet writer on chunk 0,
+    /// computes `rg_ranges`, and resizes `slots`). Returns `rg_count` (typically 1).
+    pub fn prepare_chunk_encode(&mut self) -> ParquetResult<usize> {
+        if self.current_chunk_rows == 0 {
+            self.rg_ranges.clear();
+            return Ok(0);
+        }
+        let partition = unsafe {
+            build_partition_view_from_slots(
+                &self.table_name,
+                &self.specs,
+                &self.chunk_part.cols,
+                &self.chunk_part.remapped_syms,
+                self.current_chunk_rows,
+                self.ts_col_idx,
+                &self.sym_by_col,
+                true,
+            )?
+        };
+        if self.sw_opt.is_none() {
+            let sw = open_streamed_partition_writer(
+                &partition,
+                &self.dest_path,
+                self.parquet_meta_fd,
+                self.ts_col_idx,
+                self.compression,
+                self.version,
+                &self.bloom_filter_cols,
+                self.opts,
+            )?;
+            self.col_cfg = Some(sw.chunked.column_encode_config());
+            self.sw_opt = Some(sw);
+        }
+        let rg_ranges = compute_row_group_ranges(
+            &partition,
+            self.opts.row_group_size,
+            self.opts.row_group_max_bytes,
+        );
+        let needed_slots = rg_ranges
+            .len()
+            .checked_mul(self.specs.len())
+            .ok_or_else(oom_err)?;
+        if self.slots.len() < needed_slots {
+            self.slots
+                .resize_with(needed_slots, || UnsafeCell::new(None));
+        }
+        self.rg_ranges = rg_ranges;
+        self.chunk_partition = Some(partition);
+        Ok(self.rg_ranges.len())
+    }
+
+    /// Populates `ColBufDesc` entries with `col_top = total_rows_written` pointing directly at the
+    /// materialized, globally-remapped chunk buffers for `PartitionIndexStreamBuilder.pushBatch`.
+    pub fn fill_col_descs(&self, out: &mut [ColBufDesc]) {
+        unsafe {
+            fill_col_buf_descs_from_slots(
+                &self.chunk_part.cols,
+                &self.chunk_part.remapped_syms,
+                self.current_chunk_rows,
+                self.total_rows_written as i64,
+                out,
+            );
+        }
+    }
+
+    /// Encodes `(rg_idx, col_idx)` of the current materialized chunk into disjoint `slots[slot_idx]`.
+    pub fn encode_column(
+        &self,
+        rg_idx: usize,
+        col_idx: usize,
+        slot_idx: usize,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> ParquetResult<()> {
+        check_cancelled(cancel_flag, "direct parquet spill encode cancelled")?;
+        let Some(partition) = self.chunk_partition.as_ref() else {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "encode_column called before prepare_chunk_encode"
+            ));
+        };
+        let col_cfg = self.col_cfg.as_ref().unwrap();
+        if rg_idx >= self.rg_ranges.len()
+            || col_idx >= self.specs.len()
+            || slot_idx >= self.slots.len()
+        {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "spilled encode indices out of bounds (rg={}, col={}, slot={})",
+                rg_idx,
+                col_idx,
+                slot_idx
+            ));
+        }
+        let (row_lo, row_hi) = self.rg_ranges[rg_idx];
+        let chunk = encode_single_column_chunk(partition, col_idx, row_lo, row_hi, col_cfg)?;
+        check_cancelled(cancel_flag, "direct parquet spill encode cancelled")?;
+        // SAFETY: caller guarantees unique `slot_idx` ownership across concurrent workers.
+        unsafe {
+            *self.slots[slot_idx].get() = Some(chunk);
+        }
+        Ok(())
+    }
+
+    /// Sequentially writes all encoded row groups of the current chunk to the Parquet writer,
+    /// releases chunk buffers for reuse, and advances `total_rows_written`.
+    pub fn write_chunk(&mut self, cancel_flag: Option<&AtomicBool>) -> ParquetResult<()> {
+        let num_cols = self.specs.len();
+        let rg_count = self.rg_ranges.len();
+        if rg_count > 0 {
+            let sw = self.sw_opt.as_mut().ok_or_else(|| {
+                fmt_err!(InvalidLayout, "write_chunk called before writer opened")
+            })?;
+            for rg_off in 0..rg_count {
+                check_cancelled(cancel_flag, "direct parquet spill encode cancelled")?;
+                let mut row_group = Vec::with_capacity(num_cols);
+                let base = rg_off * num_cols;
+                for c in 0..num_cols {
+                    let chunk = self.slots[base + c].get_mut().take().ok_or_else(|| {
+                        fmt_err!(
+                            InvalidLayout,
+                            "spilled write_chunk: missing encoded chunk at rg_off={}, col={}",
+                            rg_off,
+                            c
+                        )
+                    })?;
+                    row_group.push(chunk);
+                }
+                sw.chunked.write_encoded_row_group(row_group)?;
+            }
+        }
+        self.chunk_partition = None;
+        self.rg_ranges.clear();
+        self.chunk_part.clear_cols_for_reuse(&self.allocator)?;
+        self.total_rows_written += self.current_chunk_rows;
+        self.current_chunk_rows = 0;
+        Ok(())
+    }
+
+    /// Finishes the Parquet footer + `_pm` metadata file and consumes the merger.
+    pub fn finish(
+        mut self: Box<Self>,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> ParquetResult<PartitionEncodeResult> {
+        self.chunk_partition = None;
+        if self.total_rows_written != self.total_rows_expected {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "spilled parquet merger finished early: wrote {} of {} expected rows",
+                self.total_rows_written,
+                self.total_rows_expected
+            ));
+        }
+        let total_rows = self.total_rows_written;
+        let parquet_file_size = if let Some(sw) = self.sw_opt.take() {
+            finish_streamed_writer(
+                sw,
+                &self.table_name,
+                &self.specs,
+                self.ts_col_idx,
+                total_rows,
+                cancel_flag,
+            )?
+        } else {
+            0
+        };
+        Ok(PartitionEncodeResult {
+            partition_ts: self.part_ts,
+            row_count: total_rows as i64,
+            min_ts: self.min_ts,
+            max_ts: self.max_ts,
+            parquet_file_size: parquet_file_size as i64,
+        })
+    }
+}
+
+fn run_spilled_parquet_partition_serial(
+    run_set: &SpillRunSet,
+    part_ts: i64,
+    dest_path: &str,
+    meta_fd: i32,
+    symbol_descs: &[SymbolEncodeDesc],
+    opts: DirectEncodeOptions,
+    cancel_flag: Option<&AtomicBool>,
+) -> ParquetResult<PartitionEncodeResult> {
+    let num_cols = run_set.specs.len();
+    let mut merger = SpilledParquetPartitionMerger::open(
+        run_set,
+        part_ts,
+        dest_path,
+        meta_fd,
+        symbol_descs,
+        opts,
+        cancel_flag,
+    )?;
+    while merger.next_chunk(cancel_flag)? > 0 {
+        for c in 0..num_cols {
+            merger.materialize_column(c, cancel_flag)?;
+        }
+        let rg_count = merger.prepare_chunk_encode()?;
+        for rg in 0..rg_count {
+            for c in 0..num_cols {
+                merger.encode_column(rg, c, rg * num_cols + c, cancel_flag)?;
+            }
+        }
+        merger.write_chunk(cancel_flag)?;
+    }
+    merger.finish(cancel_flag)
+}
+
+struct NativeMergeColScratch {
+    scratch: MergeColScratch,
+    dummy_aux: AcVec<u8>,
+    dummy_aux_i64: AcVec<i64>,
+    shifted_aux_buf: AcVec<u8>,
+    shifted_i64_buf: AcVec<u8>,
+}
+
+impl NativeMergeColScratch {
+    fn new(allocator: &QdbAllocator) -> Self {
+        Self {
+            scratch: MergeColScratch::new(allocator.clone()),
+            dummy_aux: AcVec::new_in(allocator.clone()),
+            dummy_aux_i64: AcVec::new_in(allocator.clone()),
+            shifted_aux_buf: AcVec::new_in(allocator.clone()),
+            shifted_i64_buf: AcVec::new_in(allocator.clone()),
+        }
+    }
+}
+
+/// Single-threaded, lock-free K-way pull merger for ONE spilled partition -> Native `.d`/`.i`
+/// column files + Symbol Index (ZERO disk readback!).
+///
+/// Each chunk keeps 0-based column buffers inside `chunk_part` while writing cumulative-shifted
+/// `.i` files to disk via per-column scratch, so `fill_col_descs` feeds `PartitionIndexStreamBuilder`
+/// directly from RAM with `col_top = total_rows_written`!
+pub struct SpilledNativePartitionMerger {
+    allocator: QdbAllocator,
+    specs: Vec<ColSpec>,
+    ts_col_idx: usize,
+    col_kinds: Vec<SpillColKind>,
+    worker_col_remaps: Option<Arc<ColRemaps>>,
+    col_d_paths: Vec<PathBuf>,
+    col_i_paths: Vec<Option<PathBuf>>,
+    cursor: Option<SpillMergeCursor<I64AscKey>>,
+    remaining: usize,
+    part_chunk_rows: usize,
+    picks: Vec<RowPick>,
+    active_slices: Vec<ActiveBlockSlice>,
+    grouped_picks: GroupedPicks,
+    chunk_part: PartitionBuffer,
+    col_scratches: Vec<UnsafeCell<NativeMergeColScratch>>,
+    cum_data_offsets: Vec<UnsafeCell<u64>>,
+    chunk_idx: usize,
+    current_chunk_rows: usize,
+    total_rows_written: usize,
+}
+
+// SAFETY: `materialize_and_write_column(col_idx)` writes ONLY to disjoint `chunk_part.cols[col_idx]`,
+// `col_scratches[col_idx]`, `cum_data_offsets[col_idx]`, and `<col_idx>.d/.i` files.
+unsafe impl Send for SpilledNativePartitionMerger {}
+unsafe impl Sync for SpilledNativePartitionMerger {}
+
+const _: () = {
+    fn assert_send_sync<T: Send + Sync>() {}
+    let _ = assert_send_sync::<SpilledNativePartitionMerger>;
+};
+
+impl SpilledNativePartitionMerger {
+    pub fn open(
+        run_set: &SpillRunSet,
+        part_ts: i64,
+        dest_dir: PathBuf,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> ParquetResult<Box<Self>> {
+        check_cancelled(cancel_flag, "native spill write cancelled")?;
+        const NATIVE_STREAM_CHUNK_ROWS: usize = 65_536;
+        let num_cols = run_set.specs.len();
+        let col_kinds: Vec<SpillColKind> = run_set.specs.iter().map(spill_col_kind_of).collect();
+        for (idx, kind) in col_kinds.iter().enumerate() {
+            if matches!(kind, SpillColKind::Array) {
+                return Err(fmt_err!(
+                    Unsupported,
+                    "direct native spill does not support Array column '{}'",
+                    run_set.specs[idx].name
+                ));
+            }
+        }
+        let runs = run_set
+            .by_part_ts
+            .get(&part_ts)
+            .cloned()
+            .unwrap_or_default();
+        let total_rows: usize = runs.iter().map(|(_, r)| r.total_rows).sum();
+        let part_chunk_rows = total_rows.min(NATIVE_STREAM_CHUNK_ROWS);
+
+        let cursor = if total_rows > 0 {
+            Some(SpillMergeCursor::new(
+                Arc::clone(&run_set.handles),
+                num_cols,
+                I64AscKey { col_idx: run_set.ts_col_idx },
+                runs,
+                run_set.allocator.clone(),
+            )?)
+        } else {
+            None
+        };
+
+        let col_d_paths: Vec<PathBuf> = run_set
+            .specs
+            .iter()
+            .map(|s| dest_dir.join(format!("{}.d", s.name)))
+            .collect();
+        let col_i_paths: Vec<Option<PathBuf>> = run_set
+            .specs
+            .iter()
+            .zip(col_kinds.iter())
+            .map(|(s, kind)| match kind {
+                SpillColKind::Varchar
+                | SpillColKind::String
+                | SpillColKind::Binary
+                | SpillColKind::Array => Some(dest_dir.join(format!("{}.i", s.name))),
+                SpillColKind::Fixed { .. } => None,
+            })
+            .collect();
+
+        let chunk_part = PartitionBuffer::new(part_ts, &run_set.specs, &run_set.allocator)?;
+        let col_scratches: Vec<UnsafeCell<NativeMergeColScratch>> = (0..num_cols)
+            .map(|_| UnsafeCell::new(NativeMergeColScratch::new(&run_set.allocator)))
+            .collect();
+        let cum_data_offsets: Vec<UnsafeCell<u64>> =
+            (0..num_cols).map(|_| UnsafeCell::new(0u64)).collect();
+
+        Ok(Box::new(Self {
+            allocator: run_set.allocator.clone(),
+            specs: run_set.specs.clone(),
+            ts_col_idx: run_set.ts_col_idx,
+            col_kinds,
+            worker_col_remaps: run_set.col_remaps.clone(),
+            col_d_paths,
+            col_i_paths,
+            cursor,
+            remaining: total_rows,
+            part_chunk_rows,
+            picks: Vec::new(),
+            active_slices: Vec::new(),
+            grouped_picks: GroupedPicks::new(),
+            chunk_part,
+            col_scratches,
+            cum_data_offsets,
+            chunk_idx: 0,
+            current_chunk_rows: 0,
+            total_rows_written: 0,
+        }))
+    }
+
+    /// Pulls the next sorted timestamp chunk (`<= 65_536` rows) and builds `grouped_picks`.
+    /// Returns `0` at EOF.
+    pub fn next_chunk(&mut self, cancel_flag: Option<&AtomicBool>) -> ParquetResult<usize> {
+        check_cancelled(cancel_flag, "native spill write cancelled")?;
+        let Some(cursor) = self.cursor.as_mut() else {
+            self.current_chunk_rows = 0;
+            return Ok(0);
+        };
+        if self.remaining == 0 {
+            self.current_chunk_rows = 0;
+            return Ok(0);
+        }
+        let req = self.remaining.min(self.part_chunk_rows);
+        let mut out_ts = match self.chunk_part.cols[self.ts_col_idx].get_mut() {
+            ColBuffer::Timestamps(v) => std::mem::replace(v, AcVec::new_in(self.allocator.clone())),
+            _ => unreachable!("designated timestamp column must be ColBuffer::Timestamps"),
+        };
+        out_ts.clear();
+        out_ts.reserve(req).map_err(|_| oom_err())?;
+        let got = cursor.next_chunk_with(
+            req,
+            &mut self.picks,
+            &mut self.active_slices,
+            cancel_flag,
+            |ts_block, row| {
+                out_ts
+                    .push(ts_block[row])
+                    .map_err(|_| SpillError::out_of_memory())
+            },
+        )?;
+        if let ColBuffer::Timestamps(v) = self.chunk_part.cols[self.ts_col_idx].get_mut() {
+            *v = out_ts;
+        }
+        self.current_chunk_rows = got;
+        if got == 0 {
+            return Ok(0);
+        }
+        self.remaining = self.remaining.saturating_sub(got);
+        self.grouped_picks.build(&self.picks, &self.active_slices)?;
+        self.chunk_part.row_count = got;
+        self.chunk_part.buffered_rows = got;
+        self.chunk_part.is_sorted = true;
+        Ok(got)
+    }
+
+    /// Materializes column `col_idx` into disjoint `chunk_part.cols[col_idx]` (keeping 0-based
+    /// offsets in RAM for `fill_col_descs`!) AND appends `<col>.d` / cumulative-shifted `<col>.i`
+    /// to disk, closing file descriptors before returning.
+    ///
+    /// Thread-safe across distinct `col_idx` values!
+    pub fn materialize_and_write_column(
+        &self,
+        col_idx: usize,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> ParquetResult<()> {
+        check_cancelled(cancel_flag, "native spill write cancelled")?;
+        if col_idx >= self.specs.len() {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "native spill col_idx {} out of bounds ({})",
+                col_idx,
+                self.specs.len()
+            ));
+        }
+        if self.current_chunk_rows == 0 {
+            return Ok(());
+        }
+        if matches!(self.col_kinds[col_idx], SpillColKind::Array) {
+            return Err(fmt_err!(
+                Unsupported,
+                "direct native spill does not support Array columns"
+            ));
+        }
+        let is_first = self.chunk_idx == 0;
+        // SAFETY: caller schedules distinct `col_idx` values across concurrent workers.
+        let cum_off = unsafe { &mut *self.cum_data_offsets[col_idx].get() };
+
+        if col_idx == self.ts_col_idx {
+            let ts = match unsafe { self.chunk_part.cols[col_idx].as_ref_unchecked() } {
+                ColBuffer::Timestamps(v) => v,
+                _ => unreachable!("designated timestamp column must be ColBuffer::Timestamps"),
+            };
+            let mut f = open_append_or_create(&self.col_d_paths[col_idx], is_first)?;
+            // SAFETY: `[i64]` is contiguous POD bytes.
+            let ts_bytes = unsafe {
+                slice::from_raw_parts(
+                    ts.as_ptr() as *const u8,
+                    ts.len() * std::mem::size_of::<i64>(),
+                )
+            };
+            f.write_all(ts_bytes).map_err(ParquetError::from)?;
+            *cum_off = cum_off.saturating_add(ts_bytes.len() as u64);
+            return Ok(());
+        }
+
+        let cursor = self.cursor.as_ref().unwrap();
+        let remaps_for_col = self
+            .worker_col_remaps
+            .as_ref()
+            .and_then(|cr| cr[col_idx].as_deref());
+        let col_buf = unsafe { self.chunk_part.cols[col_idx].as_mut_unchecked() };
+        let ws = unsafe { &mut *self.col_scratches[col_idx].get() };
+
+        match col_buf {
+            ColBuffer::Fixed { data, .. } => {
+                cursor.materialize_column(
+                    col_idx,
+                    self.col_kinds[col_idx],
+                    &self.grouped_picks,
+                    &self.active_slices,
+                    remaps_for_col,
+                    data,
+                    &mut ws.dummy_aux,
+                    &mut ws.dummy_aux_i64,
+                    &mut ws.scratch,
+                    cancel_flag,
+                )?;
+                let mut df = open_append_or_create(&self.col_d_paths[col_idx], is_first)?;
+                if !data.is_empty() {
+                    let prev_off = *cum_off;
+                    df.write_all(data).map_err(ParquetError::from)?;
+                    if data.len() >= 16 * 1024 * 1024 {
+                        advise_async_writeback(&df, prev_off, data.len() as u64);
+                    }
+                }
+                *cum_off = cum_off.saturating_add(data.len() as u64);
+            }
+            ColBuffer::Varchar { aux, data } => {
+                cursor.materialize_column(
+                    col_idx,
+                    self.col_kinds[col_idx],
+                    &self.grouped_picks,
+                    &self.active_slices,
+                    None,
+                    data,
+                    aux,
+                    &mut ws.dummy_aux_i64,
+                    &mut ws.scratch,
+                    cancel_flag,
+                )?;
+                let mut df = open_append_or_create(&self.col_d_paths[col_idx], is_first)?;
+                let base_off = *cum_off;
+                if !data.is_empty() {
+                    df.write_all(data).map_err(ParquetError::from)?;
+                    if data.len() >= 16 * 1024 * 1024 {
+                        advise_async_writeback(&df, base_off, data.len() as u64);
+                    }
+                }
+                drop(df);
+
+                let new_cum = base_off
+                    .checked_add(data.len() as u64)
+                    .ok_or_else(|| fmt_err!(InvalidLayout, "varchar data offset overflow"))?;
+                if new_cum >= VARCHAR_MAX_COLUMN_SIZE as u64 {
+                    return Err(fmt_err!(
+                        InvalidLayout,
+                        "varchar column data size exceeds 48-bit limit"
+                    ));
+                }
+
+                let i_path = self.col_i_paths[col_idx].as_deref().unwrap();
+                let mut inf = open_append_or_create(i_path, is_first)?;
+                if !aux.is_empty() {
+                    if base_off == 0 {
+                        inf.write_all(aux).map_err(ParquetError::from)?;
+                    } else {
+                        // Shift into scratch buffer so `chunk_part.cols[col_idx].aux` stays
+                        // 0-based for zero-copy `PartitionIndexStreamBuilder.pushBatch`!
+                        ws.shifted_aux_buf.clear();
+                        vec_reserve(&mut ws.shifted_aux_buf, aux.len())?;
+                        // SAFETY: reserved `aux.len()` bytes above.
+                        unsafe {
+                            ws.shifted_aux_buf.set_len(aux.len());
+                        }
+                        shift_copy_varchar_aux(aux, &mut ws.shifted_aux_buf, base_off as i64);
+                        inf.write_all(&ws.shifted_aux_buf)
+                            .map_err(ParquetError::from)?;
+                    }
+                }
+                *cum_off = new_cum;
+            }
+            ColBuffer::String { aux, data } | ColBuffer::Binary { aux, data } => {
+                cursor.materialize_column(
+                    col_idx,
+                    self.col_kinds[col_idx],
+                    &self.grouped_picks,
+                    &self.active_slices,
+                    None,
+                    data,
+                    &mut ws.dummy_aux,
+                    aux,
+                    &mut ws.scratch,
+                    cancel_flag,
+                )?;
+                let mut df = open_append_or_create(&self.col_d_paths[col_idx], is_first)?;
+                let prev_off = *cum_off;
+                if !data.is_empty() {
+                    df.write_all(data).map_err(ParquetError::from)?;
+                    if data.len() >= 16 * 1024 * 1024 {
+                        advise_async_writeback(&df, prev_off, data.len() as u64);
+                    }
+                }
+                drop(df);
+
+                let base_off = i64::try_from(prev_off)
+                    .map_err(|_| fmt_err!(InvalidLayout, "varlen data offset overflow"))?;
+                let i_path = self.col_i_paths[col_idx].as_deref().unwrap();
+                let mut inf = open_append_or_create(i_path, is_first)?;
+                ws.shifted_i64_buf.clear();
+                let out_entries = if is_first {
+                    aux.len()
+                } else {
+                    aux.len().saturating_sub(1)
+                };
+                vec_reserve(
+                    &mut ws.shifted_i64_buf,
+                    out_entries * std::mem::size_of::<i64>(),
+                )?;
+                if is_first {
+                    vec_extend_slice(&mut ws.shifted_i64_buf, &0i64.to_le_bytes())?;
+                }
+                for &off in aux.iter().skip(1) {
+                    let shifted = off
+                        .checked_add(base_off)
+                        .ok_or_else(|| fmt_err!(InvalidLayout, "varlen data offset overflow"))?;
+                    vec_extend_slice(&mut ws.shifted_i64_buf, &shifted.to_le_bytes())?;
+                }
+                inf.write_all(&ws.shifted_i64_buf)
+                    .map_err(ParquetError::from)?;
+                *cum_off = prev_off
+                    .checked_add(data.len() as u64)
+                    .ok_or_else(|| fmt_err!(InvalidLayout, "varlen data offset overflow"))?;
+            }
+            ColBuffer::Timestamps(_) => unreachable!(),
+        }
+        Ok(())
+    }
+
+    /// Populates 0-based `ColBufDesc` entries with `col_top = total_rows_written` for
+    /// `PartitionIndexStreamBuilder.pushBatch` (zero disk readback!).
+    pub fn fill_col_descs(&self, out: &mut [ColBufDesc]) {
+        unsafe {
+            fill_col_buf_descs_from_slots(
+                &self.chunk_part.cols,
+                &self.chunk_part.remapped_syms,
+                self.current_chunk_rows,
+                self.total_rows_written as i64,
+                out,
+            );
+        }
+    }
+
+    /// Advances chunk counters and clears `chunk_part` buffers for the next chunk.
+    pub fn commit_chunk(&mut self) -> ParquetResult<()> {
+        self.chunk_part.clear_cols_for_reuse(&self.allocator)?;
+        self.total_rows_written += self.current_chunk_rows;
+        self.current_chunk_rows = 0;
+        self.chunk_idx += 1;
+        Ok(())
+    }
+
+    /// Consumes the merger and returns total rows written.
+    pub fn finish(self: Box<Self>) -> ParquetResult<usize> {
+        if self.remaining != 0 || self.current_chunk_rows != 0 {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "spilled native merger finished early: {} remaining, {} uncommitted chunk rows",
+                self.remaining,
+                self.current_chunk_rows
+            ));
+        }
+        Ok(self.total_rows_written)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
 
 fn spill_col_kind_of(spec: &ColSpec) -> SpillColKind {
     if spec.is_designated_timestamp {
@@ -3845,113 +6173,10 @@ fn open_append_or_create(path: &Path, is_first_chunk: bool) -> ParquetResult<Fil
         .with_context(|_| format!("could not open native column file {}", path.display()))
 }
 
-fn shift_varchar_aux_in_place(aux: &mut [u8], base_off: u64) -> ParquetResult<()> {
-    for entry in aux.as_chunks_mut::<VARCHAR_AUX_ENTRY_BYTES>().0 {
-        let mut off_bytes = [0u8; 8];
-        off_bytes[0..6].copy_from_slice(&entry[10..16]);
-        let old_off = u64::from_le_bytes(off_bytes);
-        let new_off = old_off + base_off;
-        if new_off >= VARCHAR_MAX_COLUMN_SIZE as u64 {
-            return Err(fmt_err!(
-                InvalidLayout,
-                "varchar column data size exceeds 48-bit limit"
-            ));
-        }
-        entry[10..16].copy_from_slice(&new_off.to_le_bytes()[0..6]);
-    }
-    Ok(())
-}
-
-/// Transposes `worker_sym_remaps[worker][col]` into per-column slices `out[col][worker]`
-/// (cloning only tiny `i32` symbol-table remap arrays) for lock-free column-at-a-time merge.
-#[allow(clippy::type_complexity)]
-fn transpose_worker_sym_remaps(
-    worker_sym_remaps: &[Vec<Option<AcVec<i32>>>],
-    num_cols: usize,
-) -> ParquetResult<Vec<Option<Vec<Option<AcVec<i32>>>>>> {
-    let mut out: Vec<Option<Vec<Option<AcVec<i32>>>>> = (0..num_cols).map(|_| None).collect();
-    for (c, slot) in out.iter_mut().enumerate() {
-        let has_any = worker_sym_remaps
-            .iter()
-            .any(|w| w.get(c).is_some_and(Option::is_some));
-        if !has_any {
-            continue;
-        }
-        let mut per_worker = Vec::with_capacity(worker_sym_remaps.len());
-        for w_remaps in worker_sym_remaps {
-            let cloned = match w_remaps.get(c).and_then(|o| o.as_ref()) {
-                Some(v) => {
-                    let mut copy = AcVec::new_in(v.allocator().clone());
-                    copy.extend_from_slice(v).map_err(|_| oom_err())?;
-                    Some(copy)
-                }
-                None => None,
-            };
-            per_worker.push(cloned);
-        }
-        *slot = Some(per_worker);
-    }
-    Ok(out)
-}
-
-type SpillRunsByPartition = BTreeMap<i64, Vec<(usize, SpillRunMeta)>>;
-
-fn finalize_workers_to_spill_runs(
-    workers: &mut [DirectParquetSink],
-    cancel_flag: Option<&AtomicBool>,
-) -> ParquetResult<(Vec<SpillFileHandle>, SpillRunsByPartition)> {
-    // Spill remaining buffered rows across all workers in parallel so every worker finishes
-    // with uniform sorted runs on disk and releases its AcVec memory immediately.
-    let flush_worker = |w: &mut DirectParquetSink| -> ParquetResult<()> {
-        w.scratch_ts = AcVec::new_in(w.allocator.clone());
-        w.scratch_part_ts = AcVec::new_in(w.allocator.clone());
-        w.scratch_indices = AcVec::new_in(w.allocator.clone());
-        w.scratch_counts = AcVec::new_in(w.allocator.clone());
-        w.scratch_offsets = AcVec::new_in(w.allocator.clone());
-        w.scratch_cursors = AcVec::new_in(w.allocator.clone());
-        w.scratch_part_ids = AcVec::new_in(w.allocator.clone());
-        w.spill_all_buffered_partitions(cancel_flag)
-    };
-    if workers.len() >= 2 {
-        POOL.install(|| workers.par_iter_mut().try_for_each(flush_worker))?;
-    } else {
-        workers.iter_mut().try_for_each(flush_worker)?;
-    }
-
-    let mut handles = Vec::with_capacity(workers.len());
-    let mut by_part_ts: BTreeMap<i64, Vec<(usize, SpillRunMeta)>> = BTreeMap::new();
-    for w in workers.iter_mut() {
-        if let Some((handle, runs)) = w.finish_spill_writer()? {
-            let file_idx = handles.len();
-            handles.push(handle);
-            for run in runs {
-                by_part_ts
-                    .entry(run.group_key)
-                    .or_default()
-                    .push((file_idx, run));
-            }
-        }
-    }
-    Ok((handles, by_part_ts))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn encode_spilled_runs_parquet(
-    allocator: &QdbAllocator,
-    table_name: &str,
-    specs: &[ColSpec],
-    ts_col_idx: usize,
-    handles: &[SpillFileHandle],
-    mut by_part_ts: BTreeMap<i64, Vec<(usize, SpillRunMeta)>>,
-    part_ts_order: &[i64],
-    worker_sym_remaps: Option<&[Vec<Option<AcVec<i32>>>]>,
+fn validate_encode_targets(
     targets: &[PartitionEncodeTarget],
-    symbol_descs: &[SymbolEncodeDesc],
-    opts: DirectEncodeOptions,
-    is_tight_budget: bool,
-    cancel_flag: Option<&AtomicBool>,
-) -> ParquetResult<Vec<PartitionEncodeResult>> {
-    let num_parts = part_ts_order.len();
+    num_parts: usize,
+) -> ParquetResult<Vec<Option<(usize, String, i32)>>> {
     if targets.len() != num_parts {
         return Err(fmt_err!(
             InvalidLayout,
@@ -3960,13 +6185,6 @@ fn encode_spilled_runs_parquet(
             num_parts
         ));
     }
-
-    let compression = writer_compression_from_i64(opts.compression_codec)
-        .with_context(|_| "CompressionCodec".to_string())?;
-    let version = version_from_i32(opts.version)?;
-    let bloom_filter_cols = collect_bloom_filter_cols(specs);
-    let sym_by_col = validate_symbol_descs(specs, symbol_descs)?;
-
     let mut target_for_part: Vec<Option<(usize, String, i32)>> = vec![None; num_parts];
     for (out_pos, t) in targets.iter().enumerate() {
         if t.partition_idx < 0 || (t.partition_idx as usize) >= num_parts {
@@ -4004,348 +6222,141 @@ fn encode_spilled_runs_parquet(
             .to_string();
         target_for_part[idx] = Some((out_pos, dest_path, t.parquet_meta_fd));
     }
+    Ok(target_for_part)
+}
 
-    let num_cols = specs.len();
-    let col_kinds: Vec<SpillColKind> = specs.iter().map(spill_col_kind_of).collect();
-    let col_remaps = match worker_sym_remaps {
-        Some(w) => Some(transpose_worker_sym_remaps(w, num_cols)?),
-        None => None,
-    };
-    let max_rg_rows = opts
-        .row_group_size
-        .unwrap_or(crate::parquet_write::DEFAULT_ROW_GROUP_SIZE)
-        .max(1);
-    let max_rg_bytes = normalize_max_bytes(opts.row_group_max_bytes);
-    // Enable nested column-level parallelism whenever not under a tight memory budget:
-    // Rayon's work-stealing pool naturally keeps outer partitions saturated while lending
-    // idle cores to remaining large partitions during a skewed tail (and gives 1-partition
-    // tables full-core materialization + Parquet encoding).
-    let inner_parallel = !is_tight_budget;
-    let parallel_cols = inner_parallel && num_cols >= 2;
-
-    struct ParquetSpillWorkItem {
-        part_ts: i64,
-        out_pos: usize,
-        dest_path: String,
-        meta_fd: i32,
-        runs: Vec<(usize, SpillRunMeta)>,
-        total_rows: usize,
-        total_raw_bytes: u64,
+#[cfg(test)]
+fn clone_worker_sym_remaps(
+    worker_sym_remaps: &[Vec<Option<AcVec<i32>>>],
+) -> ParquetResult<Vec<Vec<Option<AcVec<i32>>>>> {
+    let mut out = Vec::with_capacity(worker_sym_remaps.len());
+    for w in worker_sym_remaps {
+        let mut cols = Vec::with_capacity(w.len());
+        for col_opt in w {
+            let cloned = match col_opt {
+                Some(v) => {
+                    let mut copy = AcVec::new_in(v.allocator().clone());
+                    vec_extend_slice(&mut copy, v)?;
+                    Some(copy)
+                }
+                None => None,
+            };
+            cols.push(cloned);
+        }
+        out.push(cols);
     }
+    Ok(out)
+}
 
-    let mut work_items: Vec<ParquetSpillWorkItem> = Vec::with_capacity(num_parts);
-    for (p_idx, &part_ts) in part_ts_order.iter().enumerate() {
-        let (out_pos, dest_path, meta_fd) = target_for_part[p_idx].take().unwrap();
-        let runs = by_part_ts.remove(&part_ts).unwrap_or_default();
-        let total_rows: usize = runs.iter().map(|(_, r)| r.total_rows).sum();
-        let total_raw_bytes: u64 = runs
+/// Transposes `worker_sym_remaps[worker][col]` into per-column slices `out[col][worker]`
+/// (cloning only tiny `i32` symbol-table remap arrays) for lock-free column-at-a-time merge.
+fn transpose_worker_sym_remaps(
+    worker_sym_remaps: &[Vec<Option<AcVec<i32>>>],
+    num_cols: usize,
+) -> ParquetResult<ColRemaps> {
+    let mut out: ColRemaps = (0..num_cols).map(|_| None).collect();
+    for (c, slot) in out.iter_mut().enumerate() {
+        let has_any = worker_sym_remaps
             .iter()
-            .fold(0u64, |acc, (_, r)| acc.saturating_add(r.raw_bytes));
-        work_items.push(ParquetSpillWorkItem {
-            part_ts,
-            out_pos,
-            dest_path,
-            meta_fd,
-            runs,
-            total_rows,
-            total_raw_bytes,
-        });
+            .any(|w| w.get(c).is_some_and(Option::is_some));
+        if !has_any {
+            continue;
+        }
+        let mut per_worker = Vec::with_capacity(worker_sym_remaps.len());
+        for w_remaps in worker_sym_remaps {
+            let cloned = match w_remaps.get(c).and_then(|o| o.as_ref()) {
+                Some(v) => {
+                    let mut copy = AcVec::new_in(v.allocator().clone());
+                    copy.extend_from_slice(v).map_err(|_| oom_err())?;
+                    Some(copy)
+                }
+                None => None,
+            };
+            per_worker.push(cloned);
+        }
+        *slot = Some(per_worker);
     }
-    // LPT (Longest Processing Time first): start heaviest partitions at t=0 to eliminate tail
-    // stragglers; `out_pos` restores exact caller target order after parallel completion.
-    work_items.sort_by_key(|a| std::cmp::Reverse(a.total_rows));
+    Ok(out)
+}
 
-    let encode_one = |item: ParquetSpillWorkItem| -> ParquetResult<(usize, PartitionEncodeResult)> {
-        if let Some(flag) = cancel_flag {
-            if flag.load(Ordering::Relaxed) {
+fn remap_fixed_i32_in_place(
+    data: &mut AcVec<u8>,
+    row_count: usize,
+    remap: &[i32],
+) -> ParquetResult<()> {
+    let expected_bytes = row_count.checked_mul(4).ok_or_else(oom_err)?;
+    if data.len() != expected_bytes {
+        return Err(fmt_err!(
+            InvalidLayout,
+            "symbol buffer byte length {} does not match row_count {} * 4",
+            data.len(),
+            row_count
+        ));
+    }
+    let base_ptr = data.as_mut_ptr();
+    for r in 0..row_count {
+        // SAFETY: verified `data.len() == row_count * 4`.
+        let cell_ptr = unsafe { base_ptr.add(r * 4) as *mut i32 };
+        let k = unsafe { ptr::read_unaligned(cell_ptr) };
+        if k >= 0 {
+            let ku = k as usize;
+            if ku >= remap.len() {
                 return Err(fmt_err!(
-                    Unsupported,
-                    "direct parquet spill encode cancelled"
+                    InvalidLayout,
+                    "symbol local key {} out of remap bounds {}",
+                    ku,
+                    remap.len()
                 ));
             }
+            unsafe { ptr::write_unaligned(cell_ptr, remap[ku]) };
         }
-        let ParquetSpillWorkItem {
-            part_ts,
-            out_pos,
-            dest_path,
-            meta_fd,
-            runs,
-            total_rows,
-            total_raw_bytes,
-        } = item;
-        let mut min_ts = i64::MAX;
-        let mut max_ts = i64::MIN;
-        if total_rows == 0 {
-            return Ok((
-                out_pos,
-                PartitionEncodeResult {
-                    partition_ts: part_ts,
-                    row_count: 0,
-                    min_ts,
-                    max_ts,
-                    parquet_file_size: 0,
-                },
-            ));
-        }
-
-        let mut cursor = SpillMergeCursor::new(
-            handles,
-            num_cols,
-            I64AscKey { col_idx: ts_col_idx },
-            runs,
-            allocator.clone(),
-        )?;
-        let mut chunk_part = PartitionBuffer::new(part_ts, specs, allocator)?;
-        let mut picks: Vec<RowPick> = Vec::new();
-        let mut active_slices: Vec<ActiveBlockSlice> = Vec::new();
-        let mut grouped_picks = GroupedPicks::new();
-        let mut seq_scratch = if !parallel_cols {
-            Some((
-                MergeColScratch::new(allocator.clone()),
-                AcVec::new_in(allocator.clone()),
-                AcVec::new_in(allocator.clone()),
-            ))
-        } else {
-            None
-        };
-        let chunk_rows =
-            compute_spill_chunk_rows(total_rows, total_raw_bytes, max_rg_rows, max_rg_bytes);
-        let part_chunk_rows = total_rows.min(chunk_rows);
-        let mut remaining = total_rows;
-        let mut sw_opt: Option<StreamedPartitionWriter> = None;
-
-        loop {
-            let mut out_ts = match &mut chunk_part.cols[ts_col_idx] {
-                ColBuffer::Timestamps(v) => std::mem::replace(v, AcVec::new_in(allocator.clone())),
-                _ => unreachable!("designated timestamp column must be ColBuffer::Timestamps"),
-            };
-            let req = remaining.min(part_chunk_rows);
-            out_ts.clear();
-            out_ts.reserve(req).map_err(|_| oom_err())?;
-            let got = cursor.next_chunk_with(
-                req,
-                &mut picks,
-                &mut active_slices,
-                cancel_flag,
-                |ts_block, row| {
-                    out_ts
-                        .push(ts_block[row])
-                        .map_err(|_| SpillError::out_of_memory())
-                },
-            )?;
-            if got > 0 {
-                if min_ts == i64::MAX {
-                    min_ts = out_ts[0];
-                }
-                max_ts = *out_ts.last().unwrap();
-            }
-            if let ColBuffer::Timestamps(v) = &mut chunk_part.cols[ts_col_idx] {
-                *v = out_ts;
-            }
-            if got == 0 {
-                break;
-            }
-            remaining = remaining.saturating_sub(got);
-
-            // Group row picks ONCE per chunk and share read-only across all columns.
-            grouped_picks.build(&picks, &active_slices)?;
-
-            let materialize_one_col = |c: usize,
-                                       col_buf: &mut ColBuffer,
-                                       scratch: &mut MergeColScratch,
-                                       dummy_aux: &mut AcVec<u8>,
-                                       dummy_aux_i64: &mut AcVec<i64>|
-             -> ParquetResult<()> {
-                if c == ts_col_idx {
-                    return Ok(());
-                }
-                if let Some(flag) = cancel_flag {
-                    if flag.load(Ordering::Relaxed) {
-                        return Err(fmt_err!(
-                            Unsupported,
-                            "direct parquet spill encode cancelled"
-                        ));
-                    }
-                }
-                let remaps_for_col = col_remaps.as_ref().and_then(|cr| cr[c].as_deref());
-                match col_buf {
-                    ColBuffer::Fixed { data, .. } => cursor
-                        .materialize_column(
-                            c,
-                            col_kinds[c],
-                            &grouped_picks,
-                            &active_slices,
-                            remaps_for_col,
-                            data,
-                            dummy_aux,
-                            dummy_aux_i64,
-                            scratch,
-                            cancel_flag,
-                        )
-                        .map_err(ParquetError::from),
-                    ColBuffer::Varchar { aux, data } => cursor
-                        .materialize_column(
-                            c,
-                            col_kinds[c],
-                            &grouped_picks,
-                            &active_slices,
-                            None,
-                            data,
-                            aux,
-                            dummy_aux_i64,
-                            scratch,
-                            cancel_flag,
-                        )
-                        .map_err(ParquetError::from),
-                    ColBuffer::String { aux, data } | ColBuffer::Binary { aux, data } => cursor
-                        .materialize_column(
-                            c,
-                            col_kinds[c],
-                            &grouped_picks,
-                            &active_slices,
-                            None,
-                            data,
-                            dummy_aux,
-                            aux,
-                            scratch,
-                            cancel_flag,
-                        )
-                        .map_err(ParquetError::from),
-                    ColBuffer::Timestamps(_) => unreachable!(),
-                }
-            };
-
-            if parallel_cols {
-                chunk_part
-                    .cols
-                    .par_iter_mut()
-                    .enumerate()
-                    .try_for_each_init(
-                        || {
-                            (
-                                MergeColScratch::new(allocator.clone()),
-                                AcVec::new_in(allocator.clone()),
-                                AcVec::new_in(allocator.clone()),
-                            )
-                        },
-                        |(scratch, dummy_aux, dummy_aux_i64), (c, col_buf)| {
-                            materialize_one_col(c, col_buf, scratch, dummy_aux, dummy_aux_i64)
-                        },
-                    )?;
-            } else {
-                let (scratch, dummy_aux, dummy_aux_i64) = seq_scratch.as_mut().unwrap();
-                for (c, col_buf) in chunk_part.cols.iter_mut().enumerate() {
-                    materialize_one_col(c, col_buf, scratch, dummy_aux, dummy_aux_i64)?;
-                }
-            }
-
-            chunk_part.row_count = got;
-            chunk_part.buffered_rows = got;
-            chunk_part.is_sorted = true;
-
-            let remapped_syms = build_remapped_symbols(&chunk_part, &sym_by_col, allocator)?;
-            let partition = build_partition_view(
-                table_name,
-                specs,
-                &chunk_part,
-                ts_col_idx,
-                &sym_by_col,
-                &remapped_syms,
-                true,
-            )?;
-
-            if sw_opt.is_none() {
-                sw_opt = Some(open_streamed_partition_writer(
-                    &partition,
-                    &dest_path,
-                    meta_fd,
-                    ts_col_idx,
-                    compression,
-                    version,
-                    &bloom_filter_cols,
-                    opts,
-                    inner_parallel,
-                )?);
-            }
-            let sw = sw_opt.as_mut().unwrap();
-            sw.chunked
-                .write_chunk_cancellable(&partition, cancel_flag)?;
-            chunk_part.clear_cols_for_reuse(allocator)?;
-        }
-
-        let parquet_file_size = if let Some(sw) = sw_opt {
-            finish_streamed_writer(sw, table_name, specs, ts_col_idx, total_rows, cancel_flag)?
-        } else {
-            0
-        };
-
-        Ok((
-            out_pos,
-            PartitionEncodeResult {
-                partition_ts: part_ts,
-                row_count: total_rows as i64,
-                min_ts,
-                max_ts,
-                parquet_file_size: parquet_file_size as i64,
-            },
-        ))
-    };
-
-    let paired: Vec<(usize, PartitionEncodeResult)> = if !is_tight_budget && !work_items.is_empty()
-    {
-        POOL.install(|| {
-            if work_items.len() >= 2 {
-                work_items
-                    .into_par_iter()
-                    .map(encode_one)
-                    .collect::<ParquetResult<Vec<_>>>()
-            } else {
-                work_items
-                    .into_iter()
-                    .map(encode_one)
-                    .collect::<ParquetResult<Vec<_>>>()
-            }
-        })?
-    } else {
-        work_items
-            .into_iter()
-            .map(encode_one)
-            .collect::<ParquetResult<Vec<_>>>()?
-    };
-
-    let mut results = vec![PartitionEncodeResult::default(); num_parts];
-    for (out_pos, res) in paired {
-        results[out_pos] = res;
     }
-    Ok(results)
+    Ok(())
 }
 
 fn remap_partition_symbols_in_place(
     part: &mut PartitionBuffer,
+    specs: &[ColSpec],
     sym_remaps: &[Option<AcVec<i32>>],
 ) -> ParquetResult<()> {
     for (c, remap_opt) in sym_remaps.iter().enumerate() {
         let Some(remap) = remap_opt else {
             continue;
         };
-        if let ColBuffer::Fixed { data, .. } = &mut part.cols[c] {
-            let base_ptr = data.as_mut_ptr();
-            for r in 0..part.row_count {
-                // SAFETY: symbol column stores `row_count` 4-byte i32 keys.
-                let cell_ptr = unsafe { base_ptr.add(r * 4) as *mut i32 };
-                let k = unsafe { ptr::read_unaligned(cell_ptr) };
-                if k >= 0 {
-                    let ku = k as usize;
-                    if ku >= remap.len() {
-                        return Err(fmt_err!(
-                            InvalidLayout,
-                            "symbol local key {} out of remap bounds {}",
-                            ku,
-                            remap.len()
-                        ));
-                    }
-                    unsafe { ptr::write_unaligned(cell_ptr, remap[ku]) };
+        if c >= specs.len() || c >= part.cols.len() {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "symbol remap col_idx {} out of bounds ({})",
+                c,
+                specs.len()
+            ));
+        }
+        if specs[c].col_type.tag() != ColumnTypeTag::Symbol {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "symbol remap supplied for non-SYMBOL column {} ('{}')",
+                c,
+                specs[c].name
+            ));
+        }
+        match part.cols[c].get_mut() {
+            ColBuffer::Fixed { data, elem_size, .. } => {
+                if *elem_size != 4 {
+                    return Err(fmt_err!(
+                        InvalidLayout,
+                        "symbol column {} has unexpected fixed elem_size {} (expected 4)",
+                        c,
+                        *elem_size
+                    ));
                 }
+                remap_fixed_i32_in_place(data, part.buffered_rows, remap)?;
+            }
+            _ => {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "symbol column {} is not a fixed-width buffer",
+                    c
+                ));
             }
         }
     }
@@ -4375,6 +6386,14 @@ fn validate_symbol_descs(
                 sd.col_idx
             ));
         }
+        if specs[sd.col_idx as usize].col_type.tag() != ColumnTypeTag::Symbol {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "symbol desc col_idx {} ('{}') is not a SYMBOL column",
+                sd.col_idx,
+                specs[sd.col_idx as usize].name
+            ));
+        }
         if sd.values_size > 0 && sd.values_ptr == 0 {
             return Err(fmt_err!(
                 InvalidLayout,
@@ -4401,12 +6420,13 @@ fn validate_symbol_descs(
     Ok(sym_by_col)
 }
 
-fn build_remapped_symbols(
+fn build_remapped_symbol_cells(
     part: &PartitionBuffer,
     sym_by_col: &[Option<SymbolEncodeDesc>],
     allocator: &QdbAllocator,
-) -> ParquetResult<Vec<Option<AcVec<i32>>>> {
-    let mut remapped_syms: Vec<Option<AcVec<i32>>> = Vec::with_capacity(sym_by_col.len());
+) -> ParquetResult<Vec<UnsafeCell<Option<AcVec<i32>>>>> {
+    let mut remapped_syms: Vec<UnsafeCell<Option<AcVec<i32>>>> =
+        Vec::with_capacity(sym_by_col.len());
     for (c, sd_opt) in sym_by_col.iter().enumerate() {
         if let Some(sd) = sd_opt {
             if sd.remap_ptr != 0 && sd.remap_len > 0 {
@@ -4415,51 +6435,83 @@ fn build_remapped_symbols(
                     slice::from_raw_parts(sd.remap_ptr as *const i32, sd.remap_len as usize)
                 };
                 let mut mapped = AcVec::new_in(allocator.clone());
-                if let ColBuffer::Fixed { data, .. } = &part.cols[c] {
-                    vec_reserve(&mut mapped, part.buffered_rows)?;
-                    let base_ptr = data.as_ptr();
-                    for r in 0..part.buffered_rows {
-                        // SAFETY: symbol column stores buffered_rows 4-byte i32 keys.
-                        let k = unsafe { ptr::read_unaligned(base_ptr.add(r * 4) as *const i32) };
-                        let global_k = if k >= 0 {
-                            let ku = k as usize;
-                            if ku >= remap.len() {
-                                return Err(fmt_err!(
-                                    InvalidLayout,
-                                    "symbol local key {} out of remap bounds {}",
-                                    ku,
-                                    remap.len()
-                                ));
-                            }
-                            remap[ku]
-                        } else {
-                            k
-                        };
-                        mapped.push(global_k).map_err(|_| oom_err())?;
+                // SAFETY: called under exclusive `&mut` access to `part`.
+                match unsafe { part.cols[c].as_ref_unchecked() } {
+                    ColBuffer::Fixed { data, elem_size, .. } => {
+                        if *elem_size != 4 {
+                            return Err(fmt_err!(
+                                InvalidLayout,
+                                "symbol column {} has unexpected fixed elem_size {} (expected 4)",
+                                c,
+                                *elem_size
+                            ));
+                        }
+                        let expected_bytes =
+                            part.buffered_rows.checked_mul(4).ok_or_else(oom_err)?;
+                        if data.len() != expected_bytes {
+                            return Err(fmt_err!(
+                                InvalidLayout,
+                                "symbol column {} byte length {} does not match buffered_rows {} * 4",
+                                c,
+                                data.len(),
+                                part.buffered_rows
+                            ));
+                        }
+                        vec_reserve(&mut mapped, part.buffered_rows)?;
+                        let base_ptr = data.as_ptr();
+                        for r in 0..part.buffered_rows {
+                            // SAFETY: verified `data.len() == part.buffered_rows * 4`.
+                            let k =
+                                unsafe { ptr::read_unaligned(base_ptr.add(r * 4) as *const i32) };
+                            let global_k = if k >= 0 {
+                                let ku = k as usize;
+                                if ku >= remap.len() {
+                                    return Err(fmt_err!(
+                                        InvalidLayout,
+                                        "symbol local key {} out of remap bounds {}",
+                                        ku,
+                                        remap.len()
+                                    ));
+                                }
+                                remap[ku]
+                            } else {
+                                k
+                            };
+                            mapped.push(global_k).map_err(|_| oom_err())?;
+                        }
+                    }
+                    _ => {
+                        return Err(fmt_err!(
+                            InvalidLayout,
+                            "symbol column {} is not a fixed-width buffer",
+                            c
+                        ));
                     }
                 }
-                remapped_syms.push(Some(mapped));
+                remapped_syms.push(UnsafeCell::new(Some(mapped)));
                 continue;
             }
         }
-        remapped_syms.push(None);
+        remapped_syms.push(UnsafeCell::new(None));
     }
     Ok(remapped_syms)
 }
 
-fn build_partition_view(
+#[allow(clippy::too_many_arguments)]
+unsafe fn build_partition_view_from_slots(
     table_name: &str,
     specs: &[ColSpec],
-    part: &PartitionBuffer,
+    cols: &[ColSlot],
+    remapped_syms: &[UnsafeCell<Option<AcVec<i32>>>],
+    chunk_rows: usize,
     ts_col_idx: usize,
     sym_by_col: &[Option<SymbolEncodeDesc>],
-    remapped_syms: &[Option<AcVec<i32>>],
     is_streaming: bool,
 ) -> ParquetResult<Partition> {
-    let chunk_rows = part.buffered_rows;
     let mut columns = Vec::with_capacity(specs.len());
-    for (i, (spec, buf)) in specs.iter().zip(part.cols.iter()).enumerate() {
-        // SAFETY: `specs`, `part`, and `remapped_syms` outlive the `Partition` struct.
+    for (i, (spec, slot)) in specs.iter().zip(cols.iter()).enumerate() {
+        let buf = unsafe { slot.as_ref_unchecked() };
+        // SAFETY: `specs`, `cols`, `remapped_syms`, and `sym_by_col` outlive the `Partition`.
         let name_static: &'static str =
             unsafe { std::mem::transmute::<&str, &'static str>(spec.name.as_str()) };
         let (primary_data, secondary_data, symbol_offsets, not_null_hint): (
@@ -4477,16 +6529,14 @@ fn build_partition_view(
                 (prim, &[], &[], true)
             }
             ColBuffer::Fixed { data, .. } => {
-                let prim = if let Some(ref remapped) = remapped_syms[i] {
-                    if remapped.is_empty() {
+                let remapped = remapped_syms
+                    .get(i)
+                    .and_then(|cell| unsafe { (&*cell.get()).as_ref() });
+                let prim = if let Some(rm) = remapped {
+                    if rm.is_empty() {
                         &[]
                     } else {
-                        unsafe {
-                            slice::from_raw_parts(
-                                remapped.as_ptr() as *const u8,
-                                remapped.len() * 4,
-                            )
-                        }
+                        unsafe { slice::from_raw_parts(rm.as_ptr() as *const u8, rm.len() * 4) }
                     }
                 } else if data.is_empty() {
                     &[]
@@ -4580,7 +6630,6 @@ fn open_streamed_partition_writer(
     version: parquet2::write::Version,
     bloom_filter_cols: &HashSet<usize>,
     opts: DirectEncodeOptions,
-    parallel: bool,
 ) -> ParquetResult<StreamedPartitionWriter> {
     let path = Path::new(dest_path);
     let file = File::create(path)
@@ -4598,7 +6647,7 @@ fn open_streamed_partition_writer(
         .with_row_group_max_bytes(opts.row_group_max_bytes)
         .with_data_page_size(opts.data_page_size)
         .with_sorting_columns(sorting_columns.clone())
-        .with_parallel(parallel)
+        .with_parallel(false)
         .with_bloom_filter_columns(bloom_filter_cols.clone())
         .with_bloom_filter_fpp(opts.bloom_filter_fpp)
         .with_min_compression_ratio(opts.min_compression_ratio)
@@ -4637,11 +6686,7 @@ fn finish_streamed_writer(
         .chunked
         .finish(sw.additional_meta)
         .with_context(|_| "ParquetWriter::finish failed".to_string())?;
-    if let Some(flag) = cancel_flag {
-        if flag.load(Ordering::Relaxed) {
-            return Err(fmt_err!(Unsupported, "direct parquet encode cancelled"));
-        }
-    }
+    check_cancelled(cancel_flag, "direct parquet encode cancelled")?;
     if sw.parquet_meta_fd >= 0 || sw.parquet_meta_fd == META_FD_CREATE_BESIDE_DATA {
         let mut columns = Vec::with_capacity(specs.len());
         for (i, spec) in specs.iter().enumerate() {
@@ -4748,90 +6793,6 @@ fn write_parquet_metadata_file<W: Write>(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn write_sorted_partition_parquet(
-    part: &PartitionBuffer,
-    table_name: &str,
-    specs: &[ColSpec],
-    ts_col_idx: usize,
-    sym_by_col: &[Option<SymbolEncodeDesc>],
-    remapped_syms: &[Option<AcVec<i32>>],
-    dest_path: &Path,
-    parquet_meta_fd: i32,
-    compression: WriterCompression,
-    version: parquet2::write::Version,
-    bloom_filter_cols: &HashSet<usize>,
-    opts: DirectEncodeOptions,
-    parallel: bool,
-    cancel_flag: Option<&AtomicBool>,
-) -> ParquetResult<u64> {
-    let partition = build_partition_view(
-        table_name,
-        specs,
-        part,
-        ts_col_idx,
-        sym_by_col,
-        remapped_syms,
-        false,
-    )?;
-    let file = File::create(dest_path)
-        .map_err(ParquetError::from)
-        .with_context(|_| format!("could not create parquet file {}", dest_path.display()))?;
-
-    let sorting_columns = Some(vec![SortingColumn::new(ts_col_idx as i32, false, false)]);
-    let seq_txn = SeqTxn::new(opts.seq_txn);
-
-    let writer = ParquetWriter::new(SyncRangeWriter::new(file))
-        .with_version(version)
-        .with_compression(compression)
-        .with_statistics(opts.statistics_enabled)
-        .with_raw_array_encoding(opts.raw_array_encoding)
-        .with_row_group_size(opts.row_group_size)
-        .with_row_group_max_bytes(opts.row_group_max_bytes)
-        .with_data_page_size(opts.data_page_size)
-        .with_sorting_columns(sorting_columns.clone())
-        .with_parallel(parallel)
-        .with_bloom_filter_columns(bloom_filter_cols.clone())
-        .with_bloom_filter_fpp(opts.bloom_filter_fpp)
-        .with_min_compression_ratio(opts.min_compression_ratio)
-        .with_squash_tracker(-1)
-        .with_seq_txn(seq_txn);
-
-    let (schema, additional_meta) =
-        to_parquet_schema(&partition, opts.raw_array_encoding, -1, seq_txn)?;
-    let encodings = to_encodings(&partition);
-    let compressions = to_compressions(&partition);
-    let mut chunked = writer.chunked_with_compressions(schema, encodings, compressions)?;
-    if parquet_meta_fd >= 0 || parquet_meta_fd == META_FD_CREATE_BESIDE_DATA {
-        chunked.track_chunk_ascii();
-    }
-    chunked.write_chunk_cancellable(&partition, cancel_flag)?;
-    let parquet_file_size = chunked
-        .finish(additional_meta)
-        .with_context(|_| "ParquetWriter::finish failed".to_string())?;
-
-    if let Some(flag) = cancel_flag {
-        if flag.load(Ordering::Relaxed) {
-            return Err(fmt_err!(Unsupported, "direct parquet encode cancelled"));
-        }
-    }
-
-    if parquet_meta_fd >= 0 || parquet_meta_fd == META_FD_CREATE_BESIDE_DATA {
-        write_parquet_metadata_file(
-            parquet_meta_fd,
-            dest_path,
-            &partition,
-            &chunked,
-            sorting_columns.as_deref(),
-            ts_col_idx,
-            seq_txn,
-            parquet_file_size,
-        )?;
-    }
-
-    Ok(parquet_file_size)
-}
-
 // ---------------------------------------------------------------------------
 // JNI Entry Points (io.questdb.griffin.batch.ParquetPartitionSink)
 // ---------------------------------------------------------------------------
@@ -4844,7 +6805,145 @@ mod jni_bridge {
     use jni::JNIEnv;
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
+    #[allow(clippy::too_many_arguments)]
+    fn parse_encode_options(
+        compression_codec: jlong,
+        statistics_enabled: jboolean,
+        raw_array_encoding: jboolean,
+        row_group_size: jlong,
+        row_group_max_bytes: jlong,
+        data_page_size: jlong,
+        version: jint,
+        bloom_filter_fpp: jdouble,
+        min_compression_ratio: jdouble,
+        seq_txn: jlong,
+    ) -> ParquetResult<DirectEncodeOptions> {
+        if row_group_max_bytes < 0 {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "negative row_group_max_bytes {}",
+                row_group_max_bytes
+            ));
+        }
+        Ok(DirectEncodeOptions {
+            compression_codec,
+            statistics_enabled: statistics_enabled != 0,
+            raw_array_encoding: raw_array_encoding != 0,
+            row_group_size: if row_group_size > 0 {
+                Some(row_group_size as usize)
+            } else {
+                None
+            },
+            row_group_max_bytes: if row_group_max_bytes > 0 {
+                Some(row_group_max_bytes as usize)
+            } else {
+                None
+            },
+            data_page_size: if data_page_size > 0 {
+                Some(data_page_size as usize)
+            } else {
+                None
+            },
+            version,
+            bloom_filter_fpp,
+            min_compression_ratio,
+            seq_txn,
+        })
+    }
+
+    unsafe fn collect_unique_worker_sinks<'a>(
+        ptrs: &[*mut DirectParquetSink],
+        caller: &str,
+    ) -> ParquetResult<Vec<&'a mut DirectParquetSink>> {
+        let mut seen = HashSet::with_capacity(ptrs.len());
+        for &p in ptrs {
+            if p.is_null() {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "null worker sink pointer in {}",
+                    caller
+                ));
+            }
+            if !seen.insert(p as usize) {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "duplicate worker sink pointer in {}",
+                    caller
+                ));
+            }
+        }
+        let mut sinks = Vec::with_capacity(ptrs.len());
+        for &p in ptrs {
+            // SAFETY: verified non-null and pairwise distinct above; caller holds exclusive ownership.
+            sinks.push(unsafe { &mut *p });
+        }
+        Ok(sinks)
+    }
+
+    unsafe fn parse_worker_symbol_remaps(
+        worker_count: usize,
+        specs: &[ColSpec],
+        allocator: &QdbAllocator,
+        remaps_ptr: *const WorkerSymbolRemap,
+        remap_count: jint,
+    ) -> ParquetResult<Vec<Vec<Option<AcVec<i32>>>>> {
+        let num_cols = specs.len();
+        let mut out: Vec<Vec<Option<AcVec<i32>>>> = (0..worker_count)
+            .map(|_| (0..num_cols).map(|_| None).collect())
+            .collect();
+        if remap_count <= 0 {
+            return Ok(out);
+        }
+        if remaps_ptr.is_null() {
+            return Err(fmt_err!(InvalidLayout, "null worker_remaps_ptr"));
+        }
+        let descs = unsafe { slice::from_raw_parts(remaps_ptr, remap_count as usize) };
+        for r in descs {
+            if r.worker_idx < 0 || (r.worker_idx as usize) >= worker_count {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "worker_idx {} out of range ({})",
+                    r.worker_idx,
+                    worker_count
+                ));
+            }
+            if r.col_idx < 0 || (r.col_idx as usize) >= num_cols {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "col_idx {} out of range ({})",
+                    r.col_idx,
+                    num_cols
+                ));
+            }
+            if specs[r.col_idx as usize].col_type.tag() != ColumnTypeTag::Symbol {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "worker symbol remap col_idx {} ('{}') is not a SYMBOL column",
+                    r.col_idx,
+                    specs[r.col_idx as usize].name
+                ));
+            }
+            if r.remap_len > 0 && r.remap_ptr == 0 {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "null remap_ptr with non-zero remap_len {}",
+                    r.remap_len
+                ));
+            }
+            let mut copy = AcVec::new_in(allocator.clone());
+            if r.remap_len > 0 {
+                let src = unsafe {
+                    slice::from_raw_parts(r.remap_ptr as *const i32, r.remap_len as usize)
+                };
+                vec_extend_slice(&mut copy, src)?;
+            }
+            out[r.worker_idx as usize][r.col_idx as usize] = Some(copy);
+        }
+        Ok(out)
+    }
+
     #[no_mangle]
+    #[allow(clippy::too_many_arguments)]
     pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeCreate(
         mut env: JNIEnv,
         _class: JClass,
@@ -4912,8 +7011,6 @@ mod jni_bridge {
             } else {
                 unsafe { slice::from_raw_parts(col_names_ptr, col_names_len as usize) }
             };
-            // Per column, 4 i64s in col_meta_ptr: [name_byte_len, col_id, col_type, encoding_and_flags]
-            // where encoding_and_flags low 32 bits = parquetEncodingConfig, bit 32 = isBloomFilter.
             let col_meta = unsafe { slice::from_raw_parts(col_meta_ptr, (col_count as usize) * 4) };
             let mut specs = Vec::with_capacity(col_count as usize);
             let mut name_pos = 0usize;
@@ -4985,12 +7082,15 @@ mod jni_bridge {
             )
         };
 
-        match create() {
-            Ok(sink) => Box::into_raw(Box::new(sink)),
-            Err(mut err) => {
+        match catch_unwind(AssertUnwindSafe(create)) {
+            Ok(Ok(sink)) => Box::into_raw(Box::new(sink)),
+            Ok(Err(mut err)) => {
                 err.add_context("error in ParquetPartitionSink.nativeCreate");
                 err.into_cairo_exception().throw(env)
             }
+            Err(_) => fmt_err!(InvalidLayout, "panic in ParquetPartitionSink.nativeCreate")
+                .into_cairo_exception()
+                .throw(env),
         }
     }
 
@@ -5000,10 +7100,12 @@ mod jni_bridge {
         _class: JClass,
         sink_ptr: *mut DirectParquetSink,
     ) {
-        if !sink_ptr.is_null() {
-            // SAFETY: created by Box::into_raw in nativeCreate and destroyed once.
-            let _ = unsafe { Box::from_raw(sink_ptr) };
-        }
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            if !sink_ptr.is_null() {
+                // SAFETY: created by Box::into_raw in nativeCreate and destroyed once.
+                let _ = unsafe { Box::from_raw(sink_ptr) };
+            }
+        }));
     }
 
     #[no_mangle]
@@ -5016,19 +7118,29 @@ mod jni_bridge {
         row_count: jint,
     ) -> jint {
         let env = &mut env;
-        if sink_ptr.is_null() || descs_ptr.is_null() || col_count <= 0 || row_count < 0 {
-            let err = fmt_err!(InvalidLayout, "invalid arguments to nativeAppendBatch");
-            return err.into_cairo_exception().throw(env);
-        }
-        // SAFETY: Java passes valid pointers for the duration of the JNI call.
-        let sink = unsafe { &mut *sink_ptr };
-        let descs = unsafe { slice::from_raw_parts(descs_ptr, col_count as usize) };
-        match sink.append_batch(descs, row_count as usize) {
-            Ok(status) => status,
-            Err(mut err) => {
+        match catch_unwind(AssertUnwindSafe(|| -> ParquetResult<jint> {
+            if sink_ptr.is_null() || descs_ptr.is_null() || col_count <= 0 || row_count < 0 {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "invalid arguments to nativeAppendBatch"
+                ));
+            }
+            // SAFETY: Java passes valid pointers for the duration of the JNI call.
+            let sink = unsafe { &mut *sink_ptr };
+            let descs = unsafe { slice::from_raw_parts(descs_ptr, col_count as usize) };
+            sink.append_batch(descs, row_count as usize)
+        })) {
+            Ok(Ok(status)) => status,
+            Ok(Err(mut err)) => {
                 err.add_context("error in ParquetPartitionSink.nativeAppendBatch");
                 err.into_cairo_exception().throw(env)
             }
+            Err(_) => fmt_err!(
+                InvalidLayout,
+                "panic in ParquetPartitionSink.nativeAppendBatch"
+            )
+            .into_cairo_exception()
+            .throw(env),
         }
     }
 
@@ -5174,37 +7286,6 @@ mod jni_bridge {
     }
 
     #[no_mangle]
-    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeJobPoll(
-        _env: JNIEnv,
-        _class: JClass,
-        job_ptr: *const AsyncJob,
-        wait_ms: jlong,
-    ) -> jboolean {
-        if job_ptr.is_null() {
-            return JNI_TRUE;
-        }
-        // SAFETY: live handle returned by a `native*Start` entry point.
-        let done = unsafe { (*job_ptr).poll(wait_ms.max(0) as u64) };
-        if done {
-            JNI_TRUE
-        } else {
-            JNI_FALSE
-        }
-    }
-
-    #[no_mangle]
-    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeJobAbort(
-        _env: JNIEnv,
-        _class: JClass,
-        job_ptr: *mut AsyncJob,
-    ) {
-        let _ = catch_unwind(AssertUnwindSafe(|| {
-            // SAFETY: live handle owned exclusively by the caller.
-            unsafe { AsyncJob::abort(job_ptr) };
-        }));
-    }
-
-    #[no_mangle]
     pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeAbortStreaming(
         mut env: JNIEnv,
         _class: JClass,
@@ -5214,282 +7295,22 @@ mod jni_bridge {
         if sink_ptr.is_null() {
             return;
         }
-        // SAFETY: valid sink pointer exclusively owned by caller.
-        let sink = unsafe { &mut *sink_ptr };
-        if let Err(mut err) = sink.abort_streaming_to_readable_parquet() {
-            err.add_context("error in ParquetPartitionSink.nativeAbortStreaming");
-            err.into_cairo_exception().throw::<()>(env);
-        }
-    }
-
-    #[no_mangle]
-    #[allow(clippy::too_many_arguments)]
-    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeFlushPartitionStart(
-        mut env: JNIEnv,
-        _class: JClass,
-        sink_ptr: *mut DirectParquetSink,
-        part_idx: jint,
-        dest_path_ptr: *const u8,
-        dest_path_len: jint,
-        parquet_meta_fd: jint,
-        symbol_descs_ptr: *const SymbolEncodeDesc,
-        symbol_desc_count: jint,
-        compression_codec: jlong,
-        statistics_enabled: jboolean,
-        raw_array_encoding: jboolean,
-        row_group_size: jlong,
-        row_group_max_bytes: jlong,
-        data_page_size: jlong,
-        version: jint,
-        bloom_filter_fpp: jdouble,
-        min_compression_ratio: jdouble,
-        seq_txn: jlong,
-        finalize: jboolean,
-        cancel_flag_addr: jlong,
-    ) -> *mut AsyncJob {
-        let env = &mut env;
-        if sink_ptr.is_null()
-            || part_idx < 0
-            || dest_path_ptr.is_null()
-            || dest_path_len <= 0
-            || symbol_desc_count < 0
-            || row_group_max_bytes < 0
-            || (symbol_desc_count > 0 && symbol_descs_ptr.is_null())
-        {
-            let mut err = fmt_err!(
-                InvalidLayout,
-                "invalid arguments to nativeFlushPartitionStart"
-            );
-            err.add_context("error in ParquetPartitionSink.nativeFlushPartitionStart");
-            return err.into_cairo_exception().throw(env);
-        }
-        // SAFETY: caller guarantees valid UTF-8 path bytes for this call.
-        let dest_path = match std::str::from_utf8(unsafe {
-            slice::from_raw_parts(dest_path_ptr, dest_path_len as usize)
-        }) {
-            Ok(s) => s.to_string(),
-            Err(e) => {
-                let mut err = fmt_err!(InvalidLayout, "invalid utf8 dest path: {}", e);
-                err.add_context("error in ParquetPartitionSink.nativeFlushPartitionStart");
-                return err.into_cairo_exception().throw(env);
-            }
-        };
-
-        let opts = DirectEncodeOptions {
-            compression_codec,
-            statistics_enabled: statistics_enabled != 0,
-            raw_array_encoding: raw_array_encoding != 0,
-            row_group_size: if row_group_size > 0 {
-                Some(row_group_size as usize)
-            } else {
-                None
-            },
-            row_group_max_bytes: if row_group_max_bytes > 0 {
-                Some(row_group_max_bytes as usize)
-            } else {
-                None
-            },
-            data_page_size: if data_page_size > 0 {
-                Some(data_page_size as usize)
-            } else {
-                None
-            },
-            version,
-            bloom_filter_fpp,
-            min_compression_ratio,
-            seq_txn,
-        };
-
-        let sink_addr = sink_ptr as usize;
-        let sym_addr = symbol_descs_ptr as usize;
-        let s_count = symbol_desc_count as usize;
-        let p_idx = part_idx as usize;
-        let do_finalize = finalize != 0;
-        let cancel_addr = cancel_flag_addr as usize;
-
-        AsyncJob::start(move || {
-            // SAFETY: caller keeps all pointers valid until Finish/Abort returns.
-            let sink = unsafe { &mut *(sink_addr as *mut DirectParquetSink) };
-            let cancel_flag = unsafe { cancel_flag_from_addr(cancel_addr) };
-            let sym_descs = if s_count == 0 {
-                &[]
-            } else {
-                unsafe { slice::from_raw_parts(sym_addr as *const SymbolEncodeDesc, s_count) }
-            };
-            sink.flush_partition_chunk(
-                p_idx,
-                &dest_path,
-                parquet_meta_fd,
-                sym_descs,
-                opts,
-                do_finalize,
-                cancel_flag,
-            )
-        })
-    }
-
-    #[no_mangle]
-    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeFlushPartitionFinish(
-        mut env: JNIEnv,
-        _class: JClass,
-        job_ptr: *mut AsyncJob,
-        result_out_ptr: *mut PartitionEncodeResult,
-    ) -> jboolean {
-        let env = &mut env;
-        if job_ptr.is_null() {
-            let err = fmt_err!(
-                InvalidLayout,
-                "null job handle in nativeFlushPartitionFinish"
-            );
-            err.into_cairo_exception().throw::<()>(env);
-            return JNI_FALSE;
-        }
-        // SAFETY: handle returned by `nativeFlushPartitionStart`.
-        let res = unsafe { AsyncJob::finish::<ParquetResult<PartitionEncodeResult>>(job_ptr) };
-        match res {
-            Ok(Ok(enc)) => {
-                if !result_out_ptr.is_null() {
-                    // SAFETY: caller provides writable `PartitionEncodeResult`.
-                    unsafe { result_out_ptr.write_unaligned(enc) };
-                }
-                JNI_TRUE
-            }
+        match catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: valid sink pointer exclusively owned by caller.
+            unsafe { &mut *sink_ptr }.abort_streaming_to_readable_parquet()
+        })) {
+            Ok(Ok(())) => {}
             Ok(Err(mut err)) => {
-                err.add_context("error in ParquetPartitionSink.nativeFlushPartition");
+                err.add_context("error in ParquetPartitionSink.nativeAbortStreaming");
                 err.into_cairo_exception().throw::<()>(env);
-                JNI_FALSE
             }
-            Err(()) => {
-                let err = fmt_err!(
+            Err(_) => {
+                fmt_err!(
                     InvalidLayout,
-                    "panic inside direct parquet stream flush worker"
-                );
-                err.into_cairo_exception().throw::<()>(env);
-                JNI_FALSE
-            }
-        }
-    }
-
-    #[no_mangle]
-    #[allow(clippy::too_many_arguments)]
-    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeEncodeAllStart(
-        mut env: JNIEnv,
-        _class: JClass,
-        sink_ptr: *mut DirectParquetSink,
-        targets_ptr: *const PartitionEncodeTarget,
-        target_count: jint,
-        symbol_descs_ptr: *const SymbolEncodeDesc,
-        symbol_desc_count: jint,
-        compression_codec: jlong,
-        statistics_enabled: jboolean,
-        raw_array_encoding: jboolean,
-        row_group_size: jlong,
-        row_group_max_bytes: jlong,
-        data_page_size: jlong,
-        version: jint,
-        bloom_filter_fpp: jdouble,
-        min_compression_ratio: jdouble,
-        seq_txn: jlong,
-        cancel_flag_addr: jlong,
-    ) -> *mut AsyncJob {
-        let env = &mut env;
-        if sink_ptr.is_null()
-            || target_count < 0
-            || symbol_desc_count < 0
-            || row_group_max_bytes < 0
-            || (target_count > 0 && targets_ptr.is_null())
-            || (symbol_desc_count > 0 && symbol_descs_ptr.is_null())
-        {
-            let mut err = fmt_err!(InvalidLayout, "invalid arguments to nativeEncodeAllStart");
-            err.add_context("error in ParquetPartitionSink.nativeEncodeAllStart");
-            return err.into_cairo_exception().throw(env);
-        }
-
-        let opts = DirectEncodeOptions {
-            compression_codec,
-            statistics_enabled: statistics_enabled != 0,
-            raw_array_encoding: raw_array_encoding != 0,
-            row_group_size: if row_group_size > 0 {
-                Some(row_group_size as usize)
-            } else {
-                None
-            },
-            row_group_max_bytes: if row_group_max_bytes > 0 {
-                Some(row_group_max_bytes as usize)
-            } else {
-                None
-            },
-            data_page_size: if data_page_size > 0 {
-                Some(data_page_size as usize)
-            } else {
-                None
-            },
-            version,
-            bloom_filter_fpp,
-            min_compression_ratio,
-            seq_txn,
-        };
-
-        let sink_addr = sink_ptr as usize;
-        let targets_addr = targets_ptr as usize;
-        let t_count = target_count as usize;
-        let sym_addr = symbol_descs_ptr as usize;
-        let s_count = symbol_desc_count as usize;
-        let cancel_addr = cancel_flag_addr as usize;
-
-        AsyncJob::start(move || {
-            // SAFETY: caller keeps all pointers alive until Finish/Abort returns.
-            let sink = unsafe { &mut *(sink_addr as *mut DirectParquetSink) };
-            let cancel_flag = unsafe { cancel_flag_from_addr(cancel_addr) };
-            let targets = if t_count == 0 {
-                &[]
-            } else {
-                unsafe {
-                    slice::from_raw_parts(targets_addr as *const PartitionEncodeTarget, t_count)
-                }
-            };
-            let sym_descs = if s_count == 0 {
-                &[]
-            } else {
-                unsafe { slice::from_raw_parts(sym_addr as *const SymbolEncodeDesc, s_count) }
-            };
-            sink.encode_all_partitions(targets, sym_descs, opts, cancel_flag)
-        })
-    }
-
-    #[no_mangle]
-    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeEncodeAllFinish(
-        mut env: JNIEnv,
-        _class: JClass,
-        job_ptr: *mut AsyncJob,
-        results_out_ptr: *mut PartitionEncodeResult,
-    ) -> jboolean {
-        let env = &mut env;
-        if job_ptr.is_null() {
-            let err = fmt_err!(InvalidLayout, "null job handle in nativeEncodeAllFinish");
-            err.into_cairo_exception().throw::<()>(env);
-            return JNI_FALSE;
-        }
-        // SAFETY: handle returned by `nativeEncodeAllStart`.
-        let res = unsafe { AsyncJob::finish::<ParquetResult<Vec<PartitionEncodeResult>>>(job_ptr) };
-        match res {
-            Ok(Ok(results)) => {
-                if !results.is_empty() && !results_out_ptr.is_null() {
-                    // SAFETY: Java allocates target_count PartitionEncodeResult entries at results_out_ptr.
-                    let out = unsafe { slice::from_raw_parts_mut(results_out_ptr, results.len()) };
-                    out.copy_from_slice(&results);
-                }
-                JNI_TRUE
-            }
-            Ok(Err(mut err)) => {
-                err.add_context("error in ParquetPartitionSink.nativeEncodeAll");
-                err.into_cairo_exception().throw::<()>(env);
-                JNI_FALSE
-            }
-            Err(()) => {
-                let err = fmt_err!(InvalidLayout, "panic inside direct parquet encode worker");
-                err.into_cairo_exception().throw::<()>(env);
-                JNI_FALSE
+                    "panic in ParquetPartitionSink.nativeAbortStreaming"
+                )
+                .into_cairo_exception()
+                .throw::<()>(env);
             }
         }
     }
@@ -5503,42 +7324,53 @@ mod jni_bridge {
         dir_len: jint,
         threshold_bytes: jlong,
         ram_spill_budget_bytes: jlong,
+        worker_id: jint,
     ) {
         let env = &mut env;
-        if sink_ptr.is_null()
-            || dir_ptr.is_null()
-            || dir_len <= 0
-            || threshold_bytes < 0
-            || ram_spill_budget_bytes < 0
-        {
-            let err = fmt_err!(InvalidLayout, "invalid arguments to nativeConfigureSpill");
-            err.into_cairo_exception().throw::<()>(env);
-            return;
-        }
-        // SAFETY: caller guarantees valid UTF-8 path bytes for this call.
-        let dir_str = match std::str::from_utf8(unsafe {
-            slice::from_raw_parts(dir_ptr, dir_len as usize)
-        }) {
-            Ok(s) => s,
-            Err(e) => {
-                let err = fmt_err!(InvalidLayout, "invalid utf8 spill dir path: {}", e);
-                err.into_cairo_exception().throw::<()>(env);
-                return;
+        match catch_unwind(AssertUnwindSafe(|| -> ParquetResult<()> {
+            if sink_ptr.is_null()
+                || dir_ptr.is_null()
+                || dir_len <= 0
+                || threshold_bytes < 0
+                || ram_spill_budget_bytes < 0
+                || worker_id < 0
+            {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "invalid arguments to nativeConfigureSpill"
+                ));
             }
-        };
-        let ram_budget = if ram_spill_budget_bytes > 0 {
-            Some(Arc::new(AtomicUsize::new(ram_spill_budget_bytes as usize)))
-        } else {
-            None
-        };
-        // SAFETY: valid sink pointer exclusively owned by caller.
-        let sink = unsafe { &mut *sink_ptr };
-        sink.configure_spill_with_ram_budget(
-            PathBuf::from(dir_str),
-            threshold_bytes as usize,
-            ram_budget,
-            0,
-        );
+            // SAFETY: caller guarantees valid UTF-8 path bytes for this call.
+            let dir_str =
+                std::str::from_utf8(unsafe { slice::from_raw_parts(dir_ptr, dir_len as usize) })
+                    .map_err(|e| fmt_err!(InvalidLayout, "invalid utf8 spill dir path: {}", e))?;
+            let ram_budget = if ram_spill_budget_bytes > 0 {
+                Some(Arc::new(AtomicUsize::new(ram_spill_budget_bytes as usize)))
+            } else {
+                None
+            };
+            // SAFETY: valid sink pointer exclusively owned by caller.
+            let sink = unsafe { &mut *sink_ptr };
+            sink.configure_spill_with_ram_budget(
+                PathBuf::from(dir_str),
+                threshold_bytes as usize,
+                ram_budget,
+                worker_id as u32,
+            );
+            Ok(())
+        })) {
+            Ok(Ok(())) => {}
+            Ok(Err(mut err)) => {
+                err.add_context("error in ParquetPartitionSink.nativeConfigureSpill");
+                err.into_cairo_exception().throw::<()>(env);
+            }
+            Err(_) => fmt_err!(
+                InvalidLayout,
+                "panic in ParquetPartitionSink.nativeConfigureSpill"
+            )
+            .into_cairo_exception()
+            .throw::<()>(env),
+        }
     }
 
     #[no_mangle]
@@ -5559,56 +7391,1817 @@ mod jni_bridge {
     }
 
     #[no_mangle]
-    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeSpillBufferedStart(
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeMaybeSpill(
         mut env: JNIEnv,
         _class: JClass,
         sink_ptr: *mut DirectParquetSink,
         cancel_flag_addr: jlong,
-    ) -> *mut AsyncJob {
+    ) -> jboolean {
         let env = &mut env;
-        if sink_ptr.is_null() {
-            let err = fmt_err!(InvalidLayout, "null sink_ptr in nativeSpillBufferedStart");
-            return err.into_cairo_exception().throw(env);
+        match catch_unwind(AssertUnwindSafe(|| -> ParquetResult<bool> {
+            if sink_ptr.is_null() {
+                return Err(fmt_err!(InvalidLayout, "null sink_ptr in nativeMaybeSpill"));
+            }
+            // SAFETY: caller exclusively owns `sink_ptr` and keeps `cancel_flag_addr` alive.
+            let sink = unsafe { &mut *sink_ptr };
+            let cancel_flag = unsafe { cancel_flag_from_addr(cancel_flag_addr as usize) };
+            sink.maybe_spill(cancel_flag)
+        })) {
+            Ok(Ok(did_spill)) => {
+                if did_spill {
+                    JNI_TRUE
+                } else {
+                    JNI_FALSE
+                }
+            }
+            Ok(Err(mut err)) => {
+                err.add_context("error in ParquetPartitionSink.nativeMaybeSpill");
+                err.into_cairo_exception().throw::<()>(env);
+                JNI_FALSE
+            }
+            Err(_) => {
+                fmt_err!(
+                    InvalidLayout,
+                    "panic in ParquetPartitionSink.nativeMaybeSpill"
+                )
+                .into_cairo_exception()
+                .throw::<()>(env);
+                JNI_FALSE
+            }
         }
-        let sink_addr = sink_ptr as usize;
-        let cancel_addr = cancel_flag_addr as usize;
-        AsyncJob::start(move || {
-            // SAFETY: caller keeps sink_ptr and cancel_flag_addr alive until Finish/Abort.
-            let sink = unsafe { &mut *(sink_addr as *mut DirectParquetSink) };
-            let cancel_flag = unsafe { cancel_flag_from_addr(cancel_addr) };
-            sink.spill_all_buffered_partitions(cancel_flag)
-        })
     }
 
     #[no_mangle]
-    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeSpillBufferedFinish(
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeSpillBuffered(
         mut env: JNIEnv,
         _class: JClass,
-        job_ptr: *mut AsyncJob,
-    ) -> jboolean {
+        sink_ptr: *mut DirectParquetSink,
+        cancel_flag_addr: jlong,
+    ) {
         let env = &mut env;
-        if job_ptr.is_null() {
-            let err = fmt_err!(
-                InvalidLayout,
-                "null job handle in nativeSpillBufferedFinish"
-            );
-            err.into_cairo_exception().throw::<()>(env);
-            return JNI_FALSE;
-        }
-        // SAFETY: handle returned by `nativeSpillBufferedStart`.
-        let res = unsafe { AsyncJob::finish::<ParquetResult<()>>(job_ptr) };
-        match res {
-            Ok(Ok(())) => JNI_TRUE,
+        match catch_unwind(AssertUnwindSafe(|| -> ParquetResult<()> {
+            if sink_ptr.is_null() {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "null sink_ptr in nativeSpillBuffered"
+                ));
+            }
+            // SAFETY: caller exclusively owns `sink_ptr` and keeps `cancel_flag_addr` alive.
+            let sink = unsafe { &mut *sink_ptr };
+            let cancel_flag = unsafe { cancel_flag_from_addr(cancel_flag_addr as usize) };
+            sink.spill_all_buffered_partitions(cancel_flag)
+        })) {
+            Ok(Ok(())) => {}
             Ok(Err(mut err)) => {
                 err.add_context("error in ParquetPartitionSink.nativeSpillBuffered");
                 err.into_cairo_exception().throw::<()>(env);
-                JNI_FALSE
             }
-            Err(()) => {
-                let err = fmt_err!(InvalidLayout, "panic inside direct parquet spill worker");
+            Err(_) => {
+                fmt_err!(
+                    InvalidLayout,
+                    "panic in ParquetPartitionSink.nativeSpillBuffered"
+                )
+                .into_cairo_exception()
+                .throw::<()>(env);
+            }
+        }
+    }
+
+    // --- Mode 1 Single-Sink Kernels ---
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativePrepareSort(
+        mut env: JNIEnv,
+        _class: JClass,
+        sink_ptr: *const DirectParquetSink,
+        part_idx: jint,
+        cancel_flag_addr: jlong,
+    ) -> jint {
+        let env = &mut env;
+        match catch_unwind(AssertUnwindSafe(|| -> ParquetResult<jint> {
+            if sink_ptr.is_null() || part_idx < 0 {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "invalid arguments to nativePrepareSort"
+                ));
+            }
+            let sink = unsafe { &*sink_ptr };
+            let cancel_flag = unsafe { cancel_flag_from_addr(cancel_flag_addr as usize) };
+            Ok(i32::from(
+                sink.prepare_sort(part_idx as usize, cancel_flag)?,
+            ))
+        })) {
+            Ok(Ok(v)) => v,
+            Ok(Err(mut err)) => {
+                err.add_context("error in ParquetPartitionSink.nativePrepareSort");
+                err.into_cairo_exception().throw(env)
+            }
+            Err(_) => fmt_err!(
+                InvalidLayout,
+                "panic in ParquetPartitionSink.nativePrepareSort"
+            )
+            .into_cairo_exception()
+            .throw(env),
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativePermuteColumn(
+        mut env: JNIEnv,
+        _class: JClass,
+        sink_ptr: *const DirectParquetSink,
+        part_idx: jint,
+        col_idx: jint,
+        cancel_flag_addr: jlong,
+    ) {
+        let env = &mut env;
+        match catch_unwind(AssertUnwindSafe(|| -> ParquetResult<()> {
+            if sink_ptr.is_null() || part_idx < 0 || col_idx < 0 {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "invalid arguments to nativePermuteColumn"
+                ));
+            }
+            let sink = unsafe { &*sink_ptr };
+            let cancel_flag = unsafe { cancel_flag_from_addr(cancel_flag_addr as usize) };
+            sink.permute_column(part_idx as usize, col_idx as usize, cancel_flag)
+        })) {
+            Ok(Ok(())) => {}
+            Ok(Err(mut err)) => {
+                err.add_context("error in ParquetPartitionSink.nativePermuteColumn");
                 err.into_cairo_exception().throw::<()>(env);
-                JNI_FALSE
             }
+            Err(_) => {
+                fmt_err!(
+                    InvalidLayout,
+                    "panic in ParquetPartitionSink.nativePermuteColumn"
+                )
+                .into_cairo_exception()
+                .throw::<()>(env);
+            }
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeFinishSort(
+        mut env: JNIEnv,
+        _class: JClass,
+        sink_ptr: *const DirectParquetSink,
+        part_idx: jint,
+    ) {
+        let env = &mut env;
+        match catch_unwind(AssertUnwindSafe(|| -> ParquetResult<()> {
+            if sink_ptr.is_null() || part_idx < 0 {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "invalid arguments to nativeFinishSort"
+                ));
+            }
+            unsafe { &*sink_ptr }.finish_sort(part_idx as usize)
+        })) {
+            Ok(Ok(())) => {}
+            Ok(Err(mut err)) => {
+                err.add_context("error in ParquetPartitionSink.nativeFinishSort");
+                err.into_cairo_exception().throw::<()>(env);
+            }
+            Err(_) => {
+                fmt_err!(
+                    InvalidLayout,
+                    "panic in ParquetPartitionSink.nativeFinishSort"
+                )
+                .into_cairo_exception()
+                .throw::<()>(env);
+            }
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeRemapSymbolColumn(
+        mut env: JNIEnv,
+        _class: JClass,
+        sink_ptr: *const DirectParquetSink,
+        part_idx: jint,
+        col_idx: jint,
+        remap_ptr: *const i32,
+        remap_len: jlong,
+        cancel_flag_addr: jlong,
+    ) {
+        let env = &mut env;
+        match catch_unwind(AssertUnwindSafe(|| -> ParquetResult<()> {
+            if sink_ptr.is_null()
+                || part_idx < 0
+                || col_idx < 0
+                || remap_len < 0
+                || (remap_len > 0 && remap_ptr.is_null())
+            {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "invalid arguments to nativeRemapSymbolColumn"
+                ));
+            }
+            let sink = unsafe { &*sink_ptr };
+            let remap = if remap_len == 0 {
+                &[]
+            } else {
+                unsafe { slice::from_raw_parts(remap_ptr, remap_len as usize) }
+            };
+            let cancel_flag = unsafe { cancel_flag_from_addr(cancel_flag_addr as usize) };
+            sink.remap_symbol_column(part_idx as usize, col_idx as usize, remap, cancel_flag)
+        })) {
+            Ok(Ok(())) => {}
+            Ok(Err(mut err)) => {
+                err.add_context("error in ParquetPartitionSink.nativeRemapSymbolColumn");
+                err.into_cairo_exception().throw::<()>(env);
+            }
+            Err(_) => fmt_err!(
+                InvalidLayout,
+                "panic in ParquetPartitionSink.nativeRemapSymbolColumn"
+            )
+            .into_cairo_exception()
+            .throw::<()>(env),
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeReleaseRemappedSymbols(
+        _env: JNIEnv,
+        _class: JClass,
+        sink_ptr: *const DirectParquetSink,
+        part_idx: jint,
+    ) {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            if !sink_ptr.is_null() && part_idx >= 0 {
+                unsafe { &*sink_ptr }.release_remapped_symbols(part_idx as usize);
+            }
+        }));
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeFillColDescs(
+        mut env: JNIEnv,
+        _class: JClass,
+        sink_ptr: *const DirectParquetSink,
+        part_idx: jint,
+        out_descs_ptr: *mut ColBufDesc,
+        col_count: jint,
+    ) {
+        let env = &mut env;
+        match catch_unwind(AssertUnwindSafe(|| -> ParquetResult<()> {
+            if sink_ptr.is_null()
+                || part_idx < 0
+                || col_count < 0
+                || (col_count > 0 && out_descs_ptr.is_null())
+            {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "invalid arguments to nativeFillColDescs"
+                ));
+            }
+            if col_count == 0 {
+                return Ok(());
+            }
+            let sink = unsafe { &*sink_ptr };
+            let out = unsafe { slice::from_raw_parts_mut(out_descs_ptr, col_count as usize) };
+            sink.fill_col_descs(part_idx as usize, out)
+        })) {
+            Ok(Ok(())) => {}
+            Ok(Err(mut err)) => {
+                err.add_context("error in ParquetPartitionSink.nativeFillColDescs");
+                err.into_cairo_exception().throw::<()>(env);
+            }
+            Err(_) => {
+                fmt_err!(
+                    InvalidLayout,
+                    "panic in ParquetPartitionSink.nativeFillColDescs"
+                )
+                .into_cairo_exception()
+                .throw::<()>(env);
+            }
+        }
+    }
+
+    #[no_mangle]
+    #[allow(clippy::too_many_arguments)]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeOpenEncodeSession(
+        mut env: JNIEnv,
+        _class: JClass,
+        sink_ptr: *const DirectParquetSink,
+        part_idx: jint,
+        dest_path_ptr: *const u8,
+        dest_path_len: jint,
+        parquet_meta_fd: jint,
+        symbol_descs_ptr: *const SymbolEncodeDesc,
+        symbol_desc_count: jint,
+        compression_codec: jlong,
+        statistics_enabled: jboolean,
+        raw_array_encoding: jboolean,
+        row_group_size: jlong,
+        row_group_max_bytes: jlong,
+        data_page_size: jlong,
+        version: jint,
+        bloom_filter_fpp: jdouble,
+        min_compression_ratio: jdouble,
+        seq_txn: jlong,
+        window_rgs: jint,
+    ) -> *mut PartitionEncodeSession {
+        let env = &mut env;
+        match catch_unwind(AssertUnwindSafe(
+            || -> ParquetResult<*mut PartitionEncodeSession> {
+                if sink_ptr.is_null()
+                    || part_idx < 0
+                    || dest_path_ptr.is_null()
+                    || dest_path_len <= 0
+                    || symbol_desc_count < 0
+                    || (symbol_desc_count > 0 && symbol_descs_ptr.is_null())
+                {
+                    return Err(fmt_err!(
+                        InvalidLayout,
+                        "invalid arguments to nativeOpenEncodeSession"
+                    ));
+                }
+                let dest_path = std::str::from_utf8(unsafe {
+                    slice::from_raw_parts(dest_path_ptr, dest_path_len as usize)
+                })
+                .map_err(|e| fmt_err!(InvalidLayout, "invalid utf8 dest path: {}", e))?;
+                let sym_descs = if symbol_desc_count == 0 {
+                    &[]
+                } else {
+                    unsafe { slice::from_raw_parts(symbol_descs_ptr, symbol_desc_count as usize) }
+                };
+                let opts = parse_encode_options(
+                    compression_codec,
+                    statistics_enabled,
+                    raw_array_encoding,
+                    row_group_size,
+                    row_group_max_bytes,
+                    data_page_size,
+                    version,
+                    bloom_filter_fpp,
+                    min_compression_ratio,
+                    seq_txn,
+                )?;
+                let sink = unsafe { &*sink_ptr };
+                let session = sink.open_encode_session(
+                    part_idx as usize,
+                    dest_path,
+                    parquet_meta_fd,
+                    sym_descs,
+                    opts,
+                    window_rgs.max(1) as usize,
+                )?;
+                Ok(Box::into_raw(session))
+            },
+        )) {
+            Ok(Ok(ptr)) => ptr,
+            Ok(Err(mut err)) => {
+                err.add_context("error in ParquetPartitionSink.nativeOpenEncodeSession");
+                err.into_cairo_exception().throw(env)
+            }
+            Err(_) => fmt_err!(
+                InvalidLayout,
+                "panic in ParquetPartitionSink.nativeOpenEncodeSession"
+            )
+            .into_cairo_exception()
+            .throw(env),
+        }
+    }
+
+    // --- Shared PartitionEncodeSession JNI ---
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeGetSessionRgCount(
+        _env: JNIEnv,
+        _class: JClass,
+        session_ptr: *const PartitionEncodeSession,
+    ) -> jint {
+        catch_unwind(AssertUnwindSafe(|| {
+            unsafe { session_ptr.as_ref() }.map_or(0, |s| s.rg_count() as jint)
+        }))
+        .unwrap_or(0)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeGetSessionWindowRgs(
+        _env: JNIEnv,
+        _class: JClass,
+        session_ptr: *const PartitionEncodeSession,
+    ) -> jint {
+        catch_unwind(AssertUnwindSafe(|| {
+            unsafe { session_ptr.as_ref() }.map_or(0, |s| s.window_rgs() as jint)
+        }))
+        .unwrap_or(0)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeEncodeColumnChunk(
+        mut env: JNIEnv,
+        _class: JClass,
+        session_ptr: *const PartitionEncodeSession,
+        rg_idx: jint,
+        col_idx: jint,
+        slot_idx: jint,
+        cancel_flag_addr: jlong,
+    ) {
+        let env = &mut env;
+        match catch_unwind(AssertUnwindSafe(|| -> ParquetResult<()> {
+            if session_ptr.is_null() || rg_idx < 0 || col_idx < 0 || slot_idx < 0 {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "invalid arguments to nativeEncodeColumnChunk"
+                ));
+            }
+            let session = unsafe { &*session_ptr };
+            let cancel_flag = unsafe { cancel_flag_from_addr(cancel_flag_addr as usize) };
+            session.encode_column_chunk(
+                rg_idx as usize,
+                col_idx as usize,
+                slot_idx as usize,
+                cancel_flag,
+            )
+        })) {
+            Ok(Ok(())) => {}
+            Ok(Err(mut err)) => {
+                err.add_context("error in ParquetPartitionSink.nativeEncodeColumnChunk");
+                err.into_cairo_exception().throw::<()>(env);
+            }
+            Err(_) => fmt_err!(
+                InvalidLayout,
+                "panic in ParquetPartitionSink.nativeEncodeColumnChunk"
+            )
+            .into_cairo_exception()
+            .throw::<()>(env),
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeWriteEncodedWindow(
+        mut env: JNIEnv,
+        _class: JClass,
+        session_ptr: *mut PartitionEncodeSession,
+        rg_count_in_window: jint,
+        cancel_flag_addr: jlong,
+    ) {
+        let env = &mut env;
+        match catch_unwind(AssertUnwindSafe(|| -> ParquetResult<()> {
+            if session_ptr.is_null() || rg_count_in_window < 0 {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "invalid arguments to nativeWriteEncodedWindow"
+                ));
+            }
+            let session = unsafe { &mut *session_ptr };
+            let cancel_flag = unsafe { cancel_flag_from_addr(cancel_flag_addr as usize) };
+            session.write_encoded_window(rg_count_in_window as usize, cancel_flag)
+        })) {
+            Ok(Ok(())) => {}
+            Ok(Err(mut err)) => {
+                err.add_context("error in ParquetPartitionSink.nativeWriteEncodedWindow");
+                err.into_cairo_exception().throw::<()>(env);
+            }
+            Err(_) => fmt_err!(
+                InvalidLayout,
+                "panic in ParquetPartitionSink.nativeWriteEncodedWindow"
+            )
+            .into_cairo_exception()
+            .throw::<()>(env),
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeFinishEncodeSession(
+        mut env: JNIEnv,
+        _class: JClass,
+        session_ptr: *mut PartitionEncodeSession,
+        result_out_ptr: *mut PartitionEncodeResult,
+        cancel_flag_addr: jlong,
+    ) {
+        let env = &mut env;
+        match catch_unwind(AssertUnwindSafe(|| -> ParquetResult<()> {
+            if session_ptr.is_null() {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "null session_ptr in nativeFinishEncodeSession"
+                ));
+            }
+            // SAFETY: takes exclusive ownership; always freed even if `finish` errors.
+            let session = unsafe { Box::from_raw(session_ptr) };
+            let cancel_flag = unsafe { cancel_flag_from_addr(cancel_flag_addr as usize) };
+            let res = session.finish(cancel_flag)?;
+            if !result_out_ptr.is_null() {
+                unsafe { result_out_ptr.write_unaligned(res) };
+            }
+            Ok(())
+        })) {
+            Ok(Ok(())) => {}
+            Ok(Err(mut err)) => {
+                err.add_context("error in ParquetPartitionSink.nativeFinishEncodeSession");
+                err.into_cairo_exception().throw::<()>(env);
+            }
+            Err(_) => fmt_err!(
+                InvalidLayout,
+                "panic in ParquetPartitionSink.nativeFinishEncodeSession"
+            )
+            .into_cairo_exception()
+            .throw::<()>(env),
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeDestroyEncodeSession(
+        _env: JNIEnv,
+        _class: JClass,
+        session_ptr: *mut PartitionEncodeSession,
+    ) {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            if !session_ptr.is_null() {
+                let _ = unsafe { Box::from_raw(session_ptr) };
+            }
+        }));
+    }
+
+    // --- Mode 2 Ordered Streaming JNI ---
+
+    #[no_mangle]
+    #[allow(clippy::too_many_arguments)]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativePrepareStreamFlush(
+        mut env: JNIEnv,
+        _class: JClass,
+        sink_ptr: *mut DirectParquetSink,
+        part_idx: jint,
+        dest_path_ptr: *const u8,
+        dest_path_len: jint,
+        parquet_meta_fd: jint,
+        symbol_descs_ptr: *const SymbolEncodeDesc,
+        symbol_desc_count: jint,
+        compression_codec: jlong,
+        statistics_enabled: jboolean,
+        raw_array_encoding: jboolean,
+        row_group_size: jlong,
+        row_group_max_bytes: jlong,
+        data_page_size: jlong,
+        version: jint,
+        bloom_filter_fpp: jdouble,
+        min_compression_ratio: jdouble,
+        seq_txn: jlong,
+        window_rgs: jint,
+        cancel_flag_addr: jlong,
+    ) -> *mut StreamFlushContext {
+        let env = &mut env;
+        match catch_unwind(AssertUnwindSafe(
+            || -> ParquetResult<*mut StreamFlushContext> {
+                if sink_ptr.is_null()
+                    || part_idx < 0
+                    || dest_path_ptr.is_null()
+                    || dest_path_len <= 0
+                    || symbol_desc_count < 0
+                    || (symbol_desc_count > 0 && symbol_descs_ptr.is_null())
+                {
+                    return Err(fmt_err!(
+                        InvalidLayout,
+                        "invalid arguments to nativePrepareStreamFlush"
+                    ));
+                }
+                let dest_path = std::str::from_utf8(unsafe {
+                    slice::from_raw_parts(dest_path_ptr, dest_path_len as usize)
+                })
+                .map_err(|e| fmt_err!(InvalidLayout, "invalid utf8 dest path: {}", e))?;
+                let sym_descs = if symbol_desc_count == 0 {
+                    &[]
+                } else {
+                    unsafe { slice::from_raw_parts(symbol_descs_ptr, symbol_desc_count as usize) }
+                };
+                let opts = parse_encode_options(
+                    compression_codec,
+                    statistics_enabled,
+                    raw_array_encoding,
+                    row_group_size,
+                    row_group_max_bytes,
+                    data_page_size,
+                    version,
+                    bloom_filter_fpp,
+                    min_compression_ratio,
+                    seq_txn,
+                )?;
+                let sink = unsafe { &mut *sink_ptr };
+                let cancel_flag = unsafe { cancel_flag_from_addr(cancel_flag_addr as usize) };
+                let ctx = sink.prepare_stream_flush(
+                    part_idx as usize,
+                    dest_path,
+                    parquet_meta_fd,
+                    sym_descs,
+                    opts,
+                    window_rgs.max(0) as usize,
+                    cancel_flag,
+                )?;
+                Ok(Box::into_raw(ctx))
+            },
+        )) {
+            Ok(Ok(ptr)) => ptr,
+            Ok(Err(mut err)) => {
+                err.add_context("error in ParquetPartitionSink.nativePrepareStreamFlush");
+                err.into_cairo_exception().throw(env)
+            }
+            Err(_) => fmt_err!(
+                InvalidLayout,
+                "panic in ParquetPartitionSink.nativePrepareStreamFlush"
+            )
+            .into_cairo_exception()
+            .throw(env),
+        }
+    }
+
+    /// Writes 4 longs into `out_info_ptr`: `[rg_count, window_rgs, chunk_rows, prev_flushed_rows]`.
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeGetStreamFlushInfo(
+        mut env: JNIEnv,
+        _class: JClass,
+        flush_ctx_ptr: *const StreamFlushContext,
+        out_info_ptr: *mut i64,
+    ) {
+        let env = &mut env;
+        match catch_unwind(AssertUnwindSafe(|| -> ParquetResult<()> {
+            if flush_ctx_ptr.is_null() || out_info_ptr.is_null() {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "invalid arguments to nativeGetStreamFlushInfo"
+                ));
+            }
+            let info = unsafe { &*flush_ctx_ptr }.info();
+            let out = unsafe { slice::from_raw_parts_mut(out_info_ptr, 4) };
+            out.copy_from_slice(&info);
+            Ok(())
+        })) {
+            Ok(Ok(())) => {}
+            Ok(Err(mut err)) => {
+                err.add_context("error in ParquetPartitionSink.nativeGetStreamFlushInfo");
+                err.into_cairo_exception().throw::<()>(env);
+            }
+            Err(_) => fmt_err!(
+                InvalidLayout,
+                "panic in ParquetPartitionSink.nativeGetStreamFlushInfo"
+            )
+            .into_cairo_exception()
+            .throw::<()>(env),
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeFillStreamFlushColDescs(
+        mut env: JNIEnv,
+        _class: JClass,
+        flush_ctx_ptr: *const StreamFlushContext,
+        out_descs_ptr: *mut ColBufDesc,
+        col_count: jint,
+    ) {
+        let env = &mut env;
+        match catch_unwind(AssertUnwindSafe(|| -> ParquetResult<()> {
+            if flush_ctx_ptr.is_null()
+                || col_count < 0
+                || (col_count > 0 && out_descs_ptr.is_null())
+            {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "invalid arguments to nativeFillStreamFlushColDescs"
+                ));
+            }
+            if col_count == 0 {
+                return Ok(());
+            }
+            let out = unsafe { slice::from_raw_parts_mut(out_descs_ptr, col_count as usize) };
+            unsafe { &*flush_ctx_ptr }.fill_col_descs(out);
+            Ok(())
+        })) {
+            Ok(Ok(())) => {}
+            Ok(Err(mut err)) => {
+                err.add_context("error in ParquetPartitionSink.nativeFillStreamFlushColDescs");
+                err.into_cairo_exception().throw::<()>(env);
+            }
+            Err(_) => fmt_err!(
+                InvalidLayout,
+                "panic in ParquetPartitionSink.nativeFillStreamFlushColDescs"
+            )
+            .into_cairo_exception()
+            .throw::<()>(env),
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeEncodeStreamColumnChunk(
+        mut env: JNIEnv,
+        _class: JClass,
+        flush_ctx_ptr: *const StreamFlushContext,
+        rg_idx: jint,
+        col_idx: jint,
+        slot_idx: jint,
+        cancel_flag_addr: jlong,
+    ) {
+        let env = &mut env;
+        match catch_unwind(AssertUnwindSafe(|| -> ParquetResult<()> {
+            if flush_ctx_ptr.is_null() || rg_idx < 0 || col_idx < 0 || slot_idx < 0 {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "invalid arguments to nativeEncodeStreamColumnChunk"
+                ));
+            }
+            let ctx = unsafe { &*flush_ctx_ptr };
+            let cancel_flag = unsafe { cancel_flag_from_addr(cancel_flag_addr as usize) };
+            ctx.encode_column_chunk(
+                rg_idx as usize,
+                col_idx as usize,
+                slot_idx as usize,
+                cancel_flag,
+            )
+        })) {
+            Ok(Ok(())) => {}
+            Ok(Err(mut err)) => {
+                err.add_context("error in ParquetPartitionSink.nativeEncodeStreamColumnChunk");
+                err.into_cairo_exception().throw::<()>(env);
+            }
+            Err(_) => fmt_err!(
+                InvalidLayout,
+                "panic in ParquetPartitionSink.nativeEncodeStreamColumnChunk"
+            )
+            .into_cairo_exception()
+            .throw::<()>(env),
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeWriteStreamWindow(
+        mut env: JNIEnv,
+        _class: JClass,
+        flush_ctx_ptr: *mut StreamFlushContext,
+        rg_count_in_window: jint,
+        cancel_flag_addr: jlong,
+    ) {
+        let env = &mut env;
+        match catch_unwind(AssertUnwindSafe(|| -> ParquetResult<()> {
+            if flush_ctx_ptr.is_null() || rg_count_in_window < 0 {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "invalid arguments to nativeWriteStreamWindow"
+                ));
+            }
+            let ctx = unsafe { &mut *flush_ctx_ptr };
+            let cancel_flag = unsafe { cancel_flag_from_addr(cancel_flag_addr as usize) };
+            ctx.write_window(rg_count_in_window as usize, cancel_flag)
+        })) {
+            Ok(Ok(())) => {}
+            Ok(Err(mut err)) => {
+                err.add_context("error in ParquetPartitionSink.nativeWriteStreamWindow");
+                err.into_cairo_exception().throw::<()>(env);
+            }
+            Err(_) => fmt_err!(
+                InvalidLayout,
+                "panic in ParquetPartitionSink.nativeWriteStreamWindow"
+            )
+            .into_cairo_exception()
+            .throw::<()>(env),
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeCommitStreamFlush(
+        mut env: JNIEnv,
+        _class: JClass,
+        flush_ctx_ptr: *mut StreamFlushContext,
+        finalize: jboolean,
+        result_out_ptr: *mut PartitionEncodeResult,
+        cancel_flag_addr: jlong,
+    ) {
+        let env = &mut env;
+        match catch_unwind(AssertUnwindSafe(|| -> ParquetResult<()> {
+            if flush_ctx_ptr.is_null() {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "null flush_ctx_ptr in nativeCommitStreamFlush"
+                ));
+            }
+            // SAFETY: takes exclusive ownership; always freed even on error.
+            let ctx = unsafe { Box::from_raw(flush_ctx_ptr) };
+            let cancel_flag = unsafe { cancel_flag_from_addr(cancel_flag_addr as usize) };
+            let res = ctx.commit(finalize != 0, cancel_flag)?;
+            if !result_out_ptr.is_null() {
+                unsafe { result_out_ptr.write_unaligned(res) };
+            }
+            Ok(())
+        })) {
+            Ok(Ok(())) => {}
+            Ok(Err(mut err)) => {
+                err.add_context("error in ParquetPartitionSink.nativeCommitStreamFlush");
+                err.into_cairo_exception().throw::<()>(env);
+            }
+            Err(_) => fmt_err!(
+                InvalidLayout,
+                "panic in ParquetPartitionSink.nativeCommitStreamFlush"
+            )
+            .into_cairo_exception()
+            .throw::<()>(env),
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeDestroyStreamFlush(
+        _env: JNIEnv,
+        _class: JClass,
+        flush_ctx_ptr: *mut StreamFlushContext,
+    ) {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            if !flush_ctx_ptr.is_null() {
+                let _ = unsafe { Box::from_raw(flush_ctx_ptr) };
+            }
+        }));
+    }
+
+    // --- Shared PartitionMergePlan JNI (ParallelDirectSinkContext & CopySimdCsvImporter) ---
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeCreateMergePlan(
+        mut env: JNIEnv,
+        _class: JClass,
+        worker_sink_ptrs_addr: *const *mut DirectParquetSink,
+        worker_count: jint,
+        worker_remaps_ptr: *const WorkerSymbolRemap,
+        worker_remap_count: jint,
+    ) -> *mut PartitionMergePlan {
+        let env = &mut env;
+        match catch_unwind(AssertUnwindSafe(
+            || -> ParquetResult<*mut PartitionMergePlan> {
+                if worker_count <= 0 || worker_sink_ptrs_addr.is_null() || worker_remap_count < 0 {
+                    return Err(fmt_err!(
+                        InvalidLayout,
+                        "invalid arguments to nativeCreateMergePlan"
+                    ));
+                }
+                let ptrs =
+                    unsafe { slice::from_raw_parts(worker_sink_ptrs_addr, worker_count as usize) };
+                let mut sinks =
+                    unsafe { collect_unique_worker_sinks(ptrs, "nativeCreateMergePlan")? };
+                let alloc = sinks[0].allocator.clone();
+                let remaps = unsafe {
+                    parse_worker_symbol_remaps(
+                        sinks.len(),
+                        &sinks[0].specs,
+                        &alloc,
+                        worker_remaps_ptr,
+                        worker_remap_count,
+                    )?
+                };
+                let plan = PartitionMergePlan::from_sink_slices(&mut sinks, remaps)?;
+                Ok(Box::into_raw(Box::new(plan)))
+            },
+        )) {
+            Ok(Ok(ptr)) => ptr,
+            Ok(Err(mut err)) => {
+                err.add_context("error in ParquetPartitionSink.nativeCreateMergePlan");
+                err.into_cairo_exception().throw(env)
+            }
+            Err(_) => fmt_err!(
+                InvalidLayout,
+                "panic in ParquetPartitionSink.nativeCreateMergePlan"
+            )
+            .into_cairo_exception()
+            .throw(env),
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeGetMergePlanPartitionCount(
+        _env: JNIEnv,
+        _class: JClass,
+        plan_ptr: *const PartitionMergePlan,
+    ) -> jint {
+        catch_unwind(AssertUnwindSafe(|| {
+            unsafe { plan_ptr.as_ref() }.map_or(0, |p| p.partition_count() as jint)
+        }))
+        .unwrap_or(0)
+    }
+
+    /// Writes `4 * count` longs: `[partition_ts, row_count, min_ts, max_ts]` per partition.
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeGetMergePlanPartitionSummaries(
+        mut env: JNIEnv,
+        _class: JClass,
+        plan_ptr: *const PartitionMergePlan,
+        out_ptr: *mut i64,
+        capacity: jint,
+    ) -> jint {
+        let env = &mut env;
+        match catch_unwind(AssertUnwindSafe(|| -> ParquetResult<jint> {
+            if plan_ptr.is_null() || capacity < 0 || (capacity > 0 && out_ptr.is_null()) {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "invalid arguments to nativeGetMergePlanPartitionSummaries"
+                ));
+            }
+            let plan = unsafe { &*plan_ptr };
+            let summaries = plan.partition_summaries();
+            let count = summaries.len().min(capacity as usize);
+            if count > 0 {
+                let out = unsafe { slice::from_raw_parts_mut(out_ptr, count * 4) };
+                for (i, &(pts, rows, min_ts, max_ts)) in summaries.iter().take(count).enumerate() {
+                    out[i * 4] = pts;
+                    out[i * 4 + 1] = rows as i64;
+                    out[i * 4 + 2] = min_ts;
+                    out[i * 4 + 3] = max_ts;
+                }
+            }
+            Ok(count as jint)
+        })) {
+            Ok(Ok(count)) => count,
+            Ok(Err(mut err)) => {
+                err.add_context(
+                    "error in ParquetPartitionSink.nativeGetMergePlanPartitionSummaries",
+                );
+                err.into_cairo_exception().throw(env)
+            }
+            Err(_) => fmt_err!(
+                InvalidLayout,
+                "panic in ParquetPartitionSink.nativeGetMergePlanPartitionSummaries"
+            )
+            .into_cairo_exception()
+            .throw(env),
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeMergePlanMergePartition(
+        mut env: JNIEnv,
+        _class: JClass,
+        plan_ptr: *const PartitionMergePlan,
+        part_idx: jint,
+        sort_now: jboolean,
+        cancel_flag_addr: jlong,
+    ) {
+        let env = &mut env;
+        match catch_unwind(AssertUnwindSafe(|| -> ParquetResult<()> {
+            if plan_ptr.is_null() || part_idx < 0 {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "invalid arguments to nativeMergePlanMergePartition"
+                ));
+            }
+            let plan = unsafe { &*plan_ptr };
+            let cancel_flag = unsafe { cancel_flag_from_addr(cancel_flag_addr as usize) };
+            plan.merge_partition(part_idx as usize, sort_now != 0, cancel_flag)
+        })) {
+            Ok(Ok(())) => {}
+            Ok(Err(mut err)) => {
+                err.add_context("error in ParquetPartitionSink.nativeMergePlanMergePartition");
+                err.into_cairo_exception().throw::<()>(env);
+            }
+            Err(_) => fmt_err!(
+                InvalidLayout,
+                "panic in ParquetPartitionSink.nativeMergePlanMergePartition"
+            )
+            .into_cairo_exception()
+            .throw::<()>(env),
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeMergePlanPrepareSort(
+        mut env: JNIEnv,
+        _class: JClass,
+        plan_ptr: *const PartitionMergePlan,
+        part_idx: jint,
+        cancel_flag_addr: jlong,
+    ) -> jint {
+        let env = &mut env;
+        match catch_unwind(AssertUnwindSafe(|| -> ParquetResult<jint> {
+            if plan_ptr.is_null() || part_idx < 0 {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "invalid arguments to nativeMergePlanPrepareSort"
+                ));
+            }
+            let plan = unsafe { &*plan_ptr };
+            let cancel_flag = unsafe { cancel_flag_from_addr(cancel_flag_addr as usize) };
+            Ok(i32::from(
+                plan.prepare_sort(part_idx as usize, cancel_flag)?,
+            ))
+        })) {
+            Ok(Ok(v)) => v,
+            Ok(Err(mut err)) => {
+                err.add_context("error in ParquetPartitionSink.nativeMergePlanPrepareSort");
+                err.into_cairo_exception().throw(env)
+            }
+            Err(_) => fmt_err!(
+                InvalidLayout,
+                "panic in ParquetPartitionSink.nativeMergePlanPrepareSort"
+            )
+            .into_cairo_exception()
+            .throw(env),
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeMergePlanPermuteColumn(
+        mut env: JNIEnv,
+        _class: JClass,
+        plan_ptr: *const PartitionMergePlan,
+        part_idx: jint,
+        col_idx: jint,
+        cancel_flag_addr: jlong,
+    ) {
+        let env = &mut env;
+        match catch_unwind(AssertUnwindSafe(|| -> ParquetResult<()> {
+            if plan_ptr.is_null() || part_idx < 0 || col_idx < 0 {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "invalid arguments to nativeMergePlanPermuteColumn"
+                ));
+            }
+            let plan = unsafe { &*plan_ptr };
+            let cancel_flag = unsafe { cancel_flag_from_addr(cancel_flag_addr as usize) };
+            plan.permute_column(part_idx as usize, col_idx as usize, cancel_flag)
+        })) {
+            Ok(Ok(())) => {}
+            Ok(Err(mut err)) => {
+                err.add_context("error in ParquetPartitionSink.nativeMergePlanPermuteColumn");
+                err.into_cairo_exception().throw::<()>(env);
+            }
+            Err(_) => fmt_err!(
+                InvalidLayout,
+                "panic in ParquetPartitionSink.nativeMergePlanPermuteColumn"
+            )
+            .into_cairo_exception()
+            .throw::<()>(env),
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeMergePlanFinishSort(
+        mut env: JNIEnv,
+        _class: JClass,
+        plan_ptr: *const PartitionMergePlan,
+        part_idx: jint,
+    ) {
+        let env = &mut env;
+        match catch_unwind(AssertUnwindSafe(|| -> ParquetResult<()> {
+            if plan_ptr.is_null() || part_idx < 0 {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "invalid arguments to nativeMergePlanFinishSort"
+                ));
+            }
+            unsafe { &*plan_ptr }.finish_sort(part_idx as usize)
+        })) {
+            Ok(Ok(())) => {}
+            Ok(Err(mut err)) => {
+                err.add_context("error in ParquetPartitionSink.nativeMergePlanFinishSort");
+                err.into_cairo_exception().throw::<()>(env);
+            }
+            Err(_) => fmt_err!(
+                InvalidLayout,
+                "panic in ParquetPartitionSink.nativeMergePlanFinishSort"
+            )
+            .into_cairo_exception()
+            .throw::<()>(env),
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeMergePlanFillColDescs(
+        mut env: JNIEnv,
+        _class: JClass,
+        plan_ptr: *const PartitionMergePlan,
+        part_idx: jint,
+        out_descs_ptr: *mut ColBufDesc,
+        col_count: jint,
+    ) {
+        let env = &mut env;
+        match catch_unwind(AssertUnwindSafe(|| -> ParquetResult<()> {
+            if plan_ptr.is_null()
+                || part_idx < 0
+                || col_count < 0
+                || (col_count > 0 && out_descs_ptr.is_null())
+            {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "invalid arguments to nativeMergePlanFillColDescs"
+                ));
+            }
+            if col_count == 0 {
+                return Ok(());
+            }
+            let out = unsafe { slice::from_raw_parts_mut(out_descs_ptr, col_count as usize) };
+            unsafe { &*plan_ptr }.fill_col_descs(part_idx as usize, out)
+        })) {
+            Ok(Ok(())) => {}
+            Ok(Err(mut err)) => {
+                err.add_context("error in ParquetPartitionSink.nativeMergePlanFillColDescs");
+                err.into_cairo_exception().throw::<()>(env);
+            }
+            Err(_) => fmt_err!(
+                InvalidLayout,
+                "panic in ParquetPartitionSink.nativeMergePlanFillColDescs"
+            )
+            .into_cairo_exception()
+            .throw::<()>(env),
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeMergePlanGetColumnBuffers(
+        mut env: JNIEnv,
+        _class: JClass,
+        plan_ptr: *const PartitionMergePlan,
+        part_idx: jint,
+        col_idx: jint,
+        out_ptr: *mut i64,
+    ) {
+        let env = &mut env;
+        match catch_unwind(AssertUnwindSafe(|| -> ParquetResult<()> {
+            if plan_ptr.is_null() || out_ptr.is_null() || part_idx < 0 || col_idx < 0 {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "invalid arguments to nativeMergePlanGetColumnBuffers"
+                ));
+            }
+            let plan = unsafe { &*plan_ptr };
+            let ptrs = plan
+                .column_buffer_ptrs(part_idx as usize, col_idx as usize)
+                .ok_or_else(|| {
+                    fmt_err!(
+                        InvalidLayout,
+                        "merged partition {} or column {} out of bounds",
+                        part_idx,
+                        col_idx
+                    )
+                })?;
+            unsafe {
+                let out = slice::from_raw_parts_mut(out_ptr, 4);
+                out[0] = ptrs[0] as i64;
+                out[1] = ptrs[1] as i64;
+                out[2] = ptrs[2] as i64;
+                out[3] = ptrs[3] as i64;
+            }
+            Ok(())
+        })) {
+            Ok(Ok(())) => {}
+            Ok(Err(mut err)) => {
+                err.add_context("error in ParquetPartitionSink.nativeMergePlanGetColumnBuffers");
+                err.into_cairo_exception().throw::<()>(env);
+            }
+            Err(_) => fmt_err!(
+                InvalidLayout,
+                "panic in ParquetPartitionSink.nativeMergePlanGetColumnBuffers"
+            )
+            .into_cairo_exception()
+            .throw::<()>(env),
+        }
+    }
+
+    #[no_mangle]
+    #[allow(clippy::too_many_arguments)]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeMergePlanOpenEncodeSession(
+        mut env: JNIEnv,
+        _class: JClass,
+        plan_ptr: *const PartitionMergePlan,
+        part_idx: jint,
+        dest_path_ptr: *const u8,
+        dest_path_len: jint,
+        parquet_meta_fd: jint,
+        symbol_descs_ptr: *const SymbolEncodeDesc,
+        symbol_desc_count: jint,
+        compression_codec: jlong,
+        statistics_enabled: jboolean,
+        raw_array_encoding: jboolean,
+        row_group_size: jlong,
+        row_group_max_bytes: jlong,
+        data_page_size: jlong,
+        version: jint,
+        bloom_filter_fpp: jdouble,
+        min_compression_ratio: jdouble,
+        seq_txn: jlong,
+        window_rgs: jint,
+    ) -> *mut PartitionEncodeSession {
+        let env = &mut env;
+        match catch_unwind(AssertUnwindSafe(
+            || -> ParquetResult<*mut PartitionEncodeSession> {
+                if plan_ptr.is_null()
+                    || part_idx < 0
+                    || dest_path_ptr.is_null()
+                    || dest_path_len <= 0
+                    || symbol_desc_count < 0
+                    || (symbol_desc_count > 0 && symbol_descs_ptr.is_null())
+                {
+                    return Err(fmt_err!(
+                        InvalidLayout,
+                        "invalid arguments to nativeMergePlanOpenEncodeSession"
+                    ));
+                }
+                let dest_path = std::str::from_utf8(unsafe {
+                    slice::from_raw_parts(dest_path_ptr, dest_path_len as usize)
+                })
+                .map_err(|e| fmt_err!(InvalidLayout, "invalid utf8 dest path: {}", e))?;
+                let sym_descs = if symbol_desc_count == 0 {
+                    &[]
+                } else {
+                    unsafe { slice::from_raw_parts(symbol_descs_ptr, symbol_desc_count as usize) }
+                };
+                let opts = parse_encode_options(
+                    compression_codec,
+                    statistics_enabled,
+                    raw_array_encoding,
+                    row_group_size,
+                    row_group_max_bytes,
+                    data_page_size,
+                    version,
+                    bloom_filter_fpp,
+                    min_compression_ratio,
+                    seq_txn,
+                )?;
+                let plan = unsafe { &*plan_ptr };
+                let session = plan.open_encode_session(
+                    part_idx as usize,
+                    dest_path,
+                    parquet_meta_fd,
+                    sym_descs,
+                    opts,
+                    window_rgs.max(1) as usize,
+                )?;
+                Ok(Box::into_raw(session))
+            },
+        )) {
+            Ok(Ok(ptr)) => ptr,
+            Ok(Err(mut err)) => {
+                err.add_context("error in ParquetPartitionSink.nativeMergePlanOpenEncodeSession");
+                err.into_cairo_exception().throw(env)
+            }
+            Err(_) => fmt_err!(
+                InvalidLayout,
+                "panic in ParquetPartitionSink.nativeMergePlanOpenEncodeSession"
+            )
+            .into_cairo_exception()
+            .throw(env),
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeMergePlanReleasePartition(
+        _env: JNIEnv,
+        _class: JClass,
+        plan_ptr: *const PartitionMergePlan,
+        part_idx: jint,
+    ) {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            if !plan_ptr.is_null() && part_idx >= 0 {
+                unsafe { &*plan_ptr }.release_partition(part_idx as usize);
+            }
+        }));
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeMergePlanDestroy(
+        _env: JNIEnv,
+        _class: JClass,
+        plan_ptr: *mut PartitionMergePlan,
+    ) {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            if !plan_ptr.is_null() {
+                let _ = unsafe { Box::from_raw(plan_ptr) };
+            }
+        }));
+    }
+
+    // --- Mode 3 SpillRunSet & SpilledParquetPartitionMerger JNI ---
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeCreateSpillRunSet(
+        mut env: JNIEnv,
+        _class: JClass,
+        worker_sink_ptrs_addr: *const *mut DirectParquetSink,
+        worker_count: jint,
+        worker_remaps_ptr: *const WorkerSymbolRemap,
+        worker_remap_count: jint,
+        cancel_flag_addr: jlong,
+    ) -> *mut SpillRunSet {
+        let env = &mut env;
+        match catch_unwind(AssertUnwindSafe(|| -> ParquetResult<*mut SpillRunSet> {
+            if worker_count <= 0 || worker_sink_ptrs_addr.is_null() || worker_remap_count < 0 {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "invalid arguments to nativeCreateSpillRunSet"
+                ));
+            }
+            let ptrs =
+                unsafe { slice::from_raw_parts(worker_sink_ptrs_addr, worker_count as usize) };
+            let mut sinks =
+                unsafe { collect_unique_worker_sinks(ptrs, "nativeCreateSpillRunSet")? };
+            let cancel_flag = unsafe { cancel_flag_from_addr(cancel_flag_addr as usize) };
+            let remaps_opt = if worker_remap_count > 0 {
+                let alloc = sinks[0].allocator.clone();
+                Some(unsafe {
+                    parse_worker_symbol_remaps(
+                        sinks.len(),
+                        &sinks[0].specs,
+                        &alloc,
+                        worker_remaps_ptr,
+                        worker_remap_count,
+                    )?
+                })
+            } else {
+                None
+            };
+            let run_set =
+                SpillRunSet::from_sink_slices(&mut sinks, remaps_opt.as_deref(), cancel_flag)?;
+            Ok(Box::into_raw(Box::new(run_set)))
+        })) {
+            Ok(Ok(ptr)) => ptr,
+            Ok(Err(mut err)) => {
+                err.add_context("error in ParquetPartitionSink.nativeCreateSpillRunSet");
+                err.into_cairo_exception().throw(env)
+            }
+            Err(_) => fmt_err!(
+                InvalidLayout,
+                "panic in ParquetPartitionSink.nativeCreateSpillRunSet"
+            )
+            .into_cairo_exception()
+            .throw(env),
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeGetSpillRunSetPartitionCount(
+        _env: JNIEnv,
+        _class: JClass,
+        run_set_ptr: *const SpillRunSet,
+    ) -> jint {
+        catch_unwind(AssertUnwindSafe(|| {
+            unsafe { run_set_ptr.as_ref() }.map_or(0, |rs| rs.partition_count() as jint)
+        }))
+        .unwrap_or(0)
+    }
+
+    /// Writes `2 * count` longs: `[partition_ts, total_rows]` sorted ascending by `partition_ts`.
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeGetSpillRunSetPartitions(
+        mut env: JNIEnv,
+        _class: JClass,
+        run_set_ptr: *const SpillRunSet,
+        out_ptr: *mut i64,
+        capacity: jint,
+    ) -> jint {
+        let env = &mut env;
+        match catch_unwind(AssertUnwindSafe(|| -> ParquetResult<jint> {
+            if run_set_ptr.is_null() || capacity < 0 || (capacity > 0 && out_ptr.is_null()) {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "invalid arguments to nativeGetSpillRunSetPartitions"
+                ));
+            }
+            let run_set = unsafe { &*run_set_ptr };
+            let parts = run_set.partition_summaries();
+            let count = parts.len().min(capacity as usize);
+            if count > 0 {
+                let out = unsafe { slice::from_raw_parts_mut(out_ptr, count * 2) };
+                for (i, &(pts, rows)) in parts.iter().take(count).enumerate() {
+                    out[i * 2] = pts;
+                    out[i * 2 + 1] = rows as i64;
+                }
+            }
+            Ok(count as jint)
+        })) {
+            Ok(Ok(count)) => count,
+            Ok(Err(mut err)) => {
+                err.add_context("error in ParquetPartitionSink.nativeGetSpillRunSetPartitions");
+                err.into_cairo_exception().throw(env)
+            }
+            Err(_) => fmt_err!(
+                InvalidLayout,
+                "panic in ParquetPartitionSink.nativeGetSpillRunSetPartitions"
+            )
+            .into_cairo_exception()
+            .throw(env),
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeDestroySpillRunSet(
+        _env: JNIEnv,
+        _class: JClass,
+        run_set_ptr: *mut SpillRunSet,
+    ) {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            if !run_set_ptr.is_null() {
+                let _ = unsafe { Box::from_raw(run_set_ptr) };
+            }
+        }));
+    }
+
+    #[no_mangle]
+    #[allow(clippy::too_many_arguments)]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeOpenSpilledParquetMerger(
+        mut env: JNIEnv,
+        _class: JClass,
+        run_set_ptr: *const SpillRunSet,
+        part_ts: jlong,
+        dest_path_ptr: *const u8,
+        dest_path_len: jint,
+        parquet_meta_fd: jint,
+        symbol_descs_ptr: *const SymbolEncodeDesc,
+        symbol_desc_count: jint,
+        compression_codec: jlong,
+        statistics_enabled: jboolean,
+        raw_array_encoding: jboolean,
+        row_group_size: jlong,
+        row_group_max_bytes: jlong,
+        data_page_size: jlong,
+        version: jint,
+        bloom_filter_fpp: jdouble,
+        min_compression_ratio: jdouble,
+        seq_txn: jlong,
+        cancel_flag_addr: jlong,
+    ) -> *mut SpilledParquetPartitionMerger {
+        let env = &mut env;
+        match catch_unwind(AssertUnwindSafe(
+            || -> ParquetResult<*mut SpilledParquetPartitionMerger> {
+                if run_set_ptr.is_null()
+                    || dest_path_ptr.is_null()
+                    || dest_path_len <= 0
+                    || symbol_desc_count < 0
+                    || (symbol_desc_count > 0 && symbol_descs_ptr.is_null())
+                {
+                    return Err(fmt_err!(
+                        InvalidLayout,
+                        "invalid arguments to nativeOpenSpilledParquetMerger"
+                    ));
+                }
+                let dest_path = std::str::from_utf8(unsafe {
+                    slice::from_raw_parts(dest_path_ptr, dest_path_len as usize)
+                })
+                .map_err(|e| fmt_err!(InvalidLayout, "invalid utf8 dest path: {}", e))?;
+                let sym_descs = if symbol_desc_count == 0 {
+                    &[]
+                } else {
+                    unsafe { slice::from_raw_parts(symbol_descs_ptr, symbol_desc_count as usize) }
+                };
+                let opts = parse_encode_options(
+                    compression_codec,
+                    statistics_enabled,
+                    raw_array_encoding,
+                    row_group_size,
+                    row_group_max_bytes,
+                    data_page_size,
+                    version,
+                    bloom_filter_fpp,
+                    min_compression_ratio,
+                    seq_txn,
+                )?;
+                let run_set = unsafe { &*run_set_ptr };
+                let cancel_flag = unsafe { cancel_flag_from_addr(cancel_flag_addr as usize) };
+                let merger = SpilledParquetPartitionMerger::open(
+                    run_set,
+                    part_ts,
+                    dest_path,
+                    parquet_meta_fd,
+                    sym_descs,
+                    opts,
+                    cancel_flag,
+                )?;
+                Ok(Box::into_raw(merger))
+            },
+        )) {
+            Ok(Ok(ptr)) => ptr,
+            Ok(Err(mut err)) => {
+                err.add_context("error in ParquetPartitionSink.nativeOpenSpilledParquetMerger");
+                err.into_cairo_exception().throw(env)
+            }
+            Err(_) => fmt_err!(
+                InvalidLayout,
+                "panic in ParquetPartitionSink.nativeOpenSpilledParquetMerger"
+            )
+            .into_cairo_exception()
+            .throw(env),
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeNextSpilledParquetChunk(
+        mut env: JNIEnv,
+        _class: JClass,
+        merger_ptr: *mut SpilledParquetPartitionMerger,
+        cancel_flag_addr: jlong,
+    ) -> jint {
+        let env = &mut env;
+        match catch_unwind(AssertUnwindSafe(|| -> ParquetResult<jint> {
+            if merger_ptr.is_null() {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "null merger_ptr in nativeNextSpilledParquetChunk"
+                ));
+            }
+            let merger = unsafe { &mut *merger_ptr };
+            let cancel_flag = unsafe { cancel_flag_from_addr(cancel_flag_addr as usize) };
+            Ok(merger.next_chunk(cancel_flag)? as jint)
+        })) {
+            Ok(Ok(rows)) => rows,
+            Ok(Err(mut err)) => {
+                err.add_context("error in ParquetPartitionSink.nativeNextSpilledParquetChunk");
+                err.into_cairo_exception().throw(env)
+            }
+            Err(_) => fmt_err!(
+                InvalidLayout,
+                "panic in ParquetPartitionSink.nativeNextSpilledParquetChunk"
+            )
+            .into_cairo_exception()
+            .throw(env),
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeMaterializeSpilledParquetColumn(
+        mut env: JNIEnv,
+        _class: JClass,
+        merger_ptr: *const SpilledParquetPartitionMerger,
+        col_idx: jint,
+        cancel_flag_addr: jlong,
+    ) {
+        let env = &mut env;
+        match catch_unwind(AssertUnwindSafe(|| -> ParquetResult<()> {
+            if merger_ptr.is_null() || col_idx < 0 {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "invalid arguments to nativeMaterializeSpilledParquetColumn"
+                ));
+            }
+            let merger = unsafe { &*merger_ptr };
+            let cancel_flag = unsafe { cancel_flag_from_addr(cancel_flag_addr as usize) };
+            merger.materialize_column(col_idx as usize, cancel_flag)
+        })) {
+            Ok(Ok(())) => {}
+            Ok(Err(mut err)) => {
+                err.add_context(
+                    "error in ParquetPartitionSink.nativeMaterializeSpilledParquetColumn",
+                );
+                err.into_cairo_exception().throw::<()>(env);
+            }
+            Err(_) => fmt_err!(
+                InvalidLayout,
+                "panic in ParquetPartitionSink.nativeMaterializeSpilledParquetColumn"
+            )
+            .into_cairo_exception()
+            .throw::<()>(env),
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativePrepareSpilledParquetChunkEncode(
+        mut env: JNIEnv,
+        _class: JClass,
+        merger_ptr: *mut SpilledParquetPartitionMerger,
+    ) -> jint {
+        let env = &mut env;
+        match catch_unwind(AssertUnwindSafe(|| -> ParquetResult<jint> {
+            if merger_ptr.is_null() {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "null merger_ptr in nativePrepareSpilledParquetChunkEncode"
+                ));
+            }
+            Ok(unsafe { &mut *merger_ptr }.prepare_chunk_encode()? as jint)
+        })) {
+            Ok(Ok(rgs)) => rgs,
+            Ok(Err(mut err)) => {
+                err.add_context(
+                    "error in ParquetPartitionSink.nativePrepareSpilledParquetChunkEncode",
+                );
+                err.into_cairo_exception().throw(env)
+            }
+            Err(_) => fmt_err!(
+                InvalidLayout,
+                "panic in ParquetPartitionSink.nativePrepareSpilledParquetChunkEncode"
+            )
+            .into_cairo_exception()
+            .throw(env),
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeFillSpilledParquetColDescs(
+        mut env: JNIEnv,
+        _class: JClass,
+        merger_ptr: *const SpilledParquetPartitionMerger,
+        out_descs_ptr: *mut ColBufDesc,
+        col_count: jint,
+    ) {
+        let env = &mut env;
+        match catch_unwind(AssertUnwindSafe(|| -> ParquetResult<()> {
+            if merger_ptr.is_null() || col_count < 0 || (col_count > 0 && out_descs_ptr.is_null()) {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "invalid arguments to nativeFillSpilledParquetColDescs"
+                ));
+            }
+            if col_count == 0 {
+                return Ok(());
+            }
+            let out = unsafe { slice::from_raw_parts_mut(out_descs_ptr, col_count as usize) };
+            unsafe { &*merger_ptr }.fill_col_descs(out);
+            Ok(())
+        })) {
+            Ok(Ok(())) => {}
+            Ok(Err(mut err)) => {
+                err.add_context("error in ParquetPartitionSink.nativeFillSpilledParquetColDescs");
+                err.into_cairo_exception().throw::<()>(env);
+            }
+            Err(_) => fmt_err!(
+                InvalidLayout,
+                "panic in ParquetPartitionSink.nativeFillSpilledParquetColDescs"
+            )
+            .into_cairo_exception()
+            .throw::<()>(env),
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeEncodeSpilledParquetColumn(
+        mut env: JNIEnv,
+        _class: JClass,
+        merger_ptr: *const SpilledParquetPartitionMerger,
+        rg_idx: jint,
+        col_idx: jint,
+        slot_idx: jint,
+        cancel_flag_addr: jlong,
+    ) {
+        let env = &mut env;
+        match catch_unwind(AssertUnwindSafe(|| -> ParquetResult<()> {
+            if merger_ptr.is_null() || rg_idx < 0 || col_idx < 0 || slot_idx < 0 {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "invalid arguments to nativeEncodeSpilledParquetColumn"
+                ));
+            }
+            let merger = unsafe { &*merger_ptr };
+            let cancel_flag = unsafe { cancel_flag_from_addr(cancel_flag_addr as usize) };
+            merger.encode_column(
+                rg_idx as usize,
+                col_idx as usize,
+                slot_idx as usize,
+                cancel_flag,
+            )
+        })) {
+            Ok(Ok(())) => {}
+            Ok(Err(mut err)) => {
+                err.add_context("error in ParquetPartitionSink.nativeEncodeSpilledParquetColumn");
+                err.into_cairo_exception().throw::<()>(env);
+            }
+            Err(_) => fmt_err!(
+                InvalidLayout,
+                "panic in ParquetPartitionSink.nativeEncodeSpilledParquetColumn"
+            )
+            .into_cairo_exception()
+            .throw::<()>(env),
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeWriteSpilledParquetChunk(
+        mut env: JNIEnv,
+        _class: JClass,
+        merger_ptr: *mut SpilledParquetPartitionMerger,
+        cancel_flag_addr: jlong,
+    ) {
+        let env = &mut env;
+        match catch_unwind(AssertUnwindSafe(|| -> ParquetResult<()> {
+            if merger_ptr.is_null() {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "null merger_ptr in nativeWriteSpilledParquetChunk"
+                ));
+            }
+            let merger = unsafe { &mut *merger_ptr };
+            let cancel_flag = unsafe { cancel_flag_from_addr(cancel_flag_addr as usize) };
+            merger.write_chunk(cancel_flag)
+        })) {
+            Ok(Ok(())) => {}
+            Ok(Err(mut err)) => {
+                err.add_context("error in ParquetPartitionSink.nativeWriteSpilledParquetChunk");
+                err.into_cairo_exception().throw::<()>(env);
+            }
+            Err(_) => fmt_err!(
+                InvalidLayout,
+                "panic in ParquetPartitionSink.nativeWriteSpilledParquetChunk"
+            )
+            .into_cairo_exception()
+            .throw::<()>(env),
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeFinishSpilledParquetMerger(
+        mut env: JNIEnv,
+        _class: JClass,
+        merger_ptr: *mut SpilledParquetPartitionMerger,
+        result_out_ptr: *mut PartitionEncodeResult,
+        cancel_flag_addr: jlong,
+    ) {
+        let env = &mut env;
+        match catch_unwind(AssertUnwindSafe(|| -> ParquetResult<()> {
+            if merger_ptr.is_null() {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "null merger_ptr in nativeFinishSpilledParquetMerger"
+                ));
+            }
+            let merger = unsafe { Box::from_raw(merger_ptr) };
+            let cancel_flag = unsafe { cancel_flag_from_addr(cancel_flag_addr as usize) };
+            let res = merger.finish(cancel_flag)?;
+            if !result_out_ptr.is_null() {
+                unsafe { result_out_ptr.write_unaligned(res) };
+            }
+            Ok(())
+        })) {
+            Ok(Ok(())) => {}
+            Ok(Err(mut err)) => {
+                err.add_context("error in ParquetPartitionSink.nativeFinishSpilledParquetMerger");
+                err.into_cairo_exception().throw::<()>(env);
+            }
+            Err(_) => fmt_err!(
+                InvalidLayout,
+                "panic in ParquetPartitionSink.nativeFinishSpilledParquetMerger"
+            )
+            .into_cairo_exception()
+            .throw::<()>(env),
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_questdb_griffin_batch_ParquetPartitionSink_nativeDestroySpilledParquetMerger(
+        _env: JNIEnv,
+        _class: JClass,
+        merger_ptr: *mut SpilledParquetPartitionMerger,
+    ) {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            if !merger_ptr.is_null() {
+                let _ = unsafe { Box::from_raw(merger_ptr) };
+            }
+        }));
+    }
+
+    #[cfg(test)]
+    mod jni_tests {
+        use super::*;
+        use crate::allocator::TestAllocatorState;
+
+        #[test]
+        fn test_jni_helpers_reject_duplicate_sinks_and_non_symbol_worker_remaps() {
+            let state = TestAllocatorState::new();
+            let allocator = state.allocator();
+            let specs = vec![
+                ColSpec {
+                    name: "ts".into(),
+                    col_id: 0,
+                    col_type: ColumnType::new(ColumnTypeTag::Timestamp, 0),
+                    parquet_encoding_config: 0,
+                    is_bloom_filter: false,
+                    is_designated_timestamp: true,
+                    fixed_size: 8,
+                },
+                ColSpec {
+                    name: "b".into(),
+                    col_id: 1,
+                    col_type: ColumnType::new(ColumnTypeTag::Byte, 0),
+                    parquet_encoding_config: 0,
+                    is_bloom_filter: false,
+                    is_designated_timestamp: false,
+                    fixed_size: 1,
+                },
+            ];
+            let mut sink = DirectParquetSink::new(
+                allocator.clone(),
+                "t".into(),
+                specs.clone(),
+                0,
+                PARTITION_BY_DAY,
+                false,
+                TS_SCALE_IDENTITY,
+                HashSet::new(),
+            )
+            .unwrap();
+            let ptr: *mut DirectParquetSink = &mut sink;
+            let dup = [ptr, ptr];
+            assert!(
+                unsafe { collect_unique_worker_sinks(&dup, "test") }.is_err(),
+                "duplicate worker sink pointers must be rejected before creating &mut references"
+            );
+
+            let remap_vals = [0i32, 1i32];
+            let bad_remap = [WorkerSymbolRemap {
+                worker_idx: 0,
+                col_idx: 1, // Byte, NOT Symbol!
+                remap_ptr: remap_vals.as_ptr() as u64,
+                remap_len: remap_vals.len() as u64,
+            }];
+            assert!(
+                unsafe { parse_worker_symbol_remaps(1, &specs, &allocator, bad_remap.as_ptr(), 1) }
+                    .is_err(),
+                "non-SYMBOL column in WorkerSymbolRemap must be rejected"
+            );
+            drop(sink);
+            assert_eq!(state.rss_mem_used(), 0);
         }
     }
 }
@@ -6464,7 +10057,7 @@ mod tests {
                 (day0_micro + 30) * 1_000,
             ))
         );
-        assert!(sink.partitions[0].is_sorted);
+        assert!(sink.partitions[0].get_mut().is_sorted);
 
         let tmp = tempfile::tempdir().unwrap();
         let p_path = tmp
@@ -7112,25 +10705,408 @@ mod tests {
     }
 
     #[test]
-    fn test_async_job_polls_and_honors_native_cancel_flag() {
+    fn test_zero_rayon_mode1_mode2_mode3_col_descs_and_parallel_threads() {
+        let state = TestAllocatorState::new();
+        let alloc = state.allocator();
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 0. Verify cancel_flag_from_addr semantics.
+        assert!(unsafe { cancel_flag_from_addr(0) }.is_none());
         let cancel = AtomicBool::new(false);
         let cancel_addr = (&cancel as *const AtomicBool) as usize;
-        let job = AsyncJob::start(move || -> u64 {
-            let flag = unsafe { cancel_flag_from_addr(cancel_addr) }.unwrap();
-            let mut spins = 0u64;
-            while !flag.load(Ordering::Acquire) && spins < 1_000_000 {
-                std::hint::spin_loop();
-                spins += 1;
-                if spins.is_multiple_of(1_000) {
-                    std::thread::yield_now();
+        let flag = unsafe { cancel_flag_from_addr(cancel_addr) }.unwrap();
+        assert!(!flag.load(Ordering::Relaxed));
+        cancel.store(true, Ordering::Relaxed);
+        assert!(flag.load(Ordering::Relaxed));
+
+        // 1. Mode 1: unsorted single-sink -> parallel permute_column + remap_symbol_column +
+        //    ColBufDesc verification + parallel PartitionEncodeSession window encoding via std::thread::scope.
+        let ts_type = make_ts_micro_type();
+        let sym_type = ColumnType::new(ColumnTypeTag::Symbol, 0);
+        let int_type = ColumnType::new(ColumnTypeTag::Int, 0);
+        let vc_type = ColumnType::new(ColumnTypeTag::Varchar, 0);
+        let specs = vec![
+            ColSpec {
+                name: "ts".into(),
+                col_id: 0,
+                col_type: ts_type,
+                parquet_encoding_config: 0,
+                is_bloom_filter: false,
+                is_designated_timestamp: true,
+                fixed_size: 8,
+            },
+            ColSpec {
+                name: "sym".into(),
+                col_id: 1,
+                col_type: sym_type,
+                parquet_encoding_config: 0,
+                is_bloom_filter: true,
+                is_designated_timestamp: false,
+                fixed_size: 4,
+            },
+            ColSpec {
+                name: "val".into(),
+                col_id: 2,
+                col_type: int_type,
+                parquet_encoding_config: 0,
+                is_bloom_filter: false,
+                is_designated_timestamp: false,
+                fixed_size: 4,
+            },
+            ColSpec {
+                name: "vc".into(),
+                col_id: 3,
+                col_type: vc_type,
+                parquet_encoding_config: 0,
+                is_bloom_filter: false,
+                is_designated_timestamp: false,
+                fixed_size: 0,
+            },
+        ];
+
+        let mut sink = DirectParquetSink::new(
+            alloc.clone(),
+            "zero_rayon_t".into(),
+            specs.clone(),
+            0,
+            PARTITION_BY_DAY,
+            false,
+            TS_SCALE_IDENTITY,
+            HashSet::new(),
+        )
+        .unwrap();
+
+        let n = 600usize;
+        let base_ts = 19_723i64 * DAY_MICROS as i64;
+        // Intentionally reversed timestamps so sort permutation runs.
+        let ts_vals: Vec<i64> = (0..n).rev().map(|i| base_ts + i as i64 * 100).collect();
+        let sym_vals: Vec<i32> = (0..n)
+            .rev()
+            .map(|i| {
+                if i % 7 == 0 {
+                    nulls::SYMBOL
+                } else {
+                    (i % 3) as i32
                 }
+            })
+            .collect();
+        let int_vals: Vec<i32> = (0..n).rev().map(|i| i as i32).collect();
+        // Inlined-only VARCHAR values (all <= 9 bytes) to verify data_addr == 0 && aux_addr != 0!
+        let vc_owned: Vec<String> = (0..n).rev().map(|i| format!("v{i:03}")).collect();
+        let vc_aux: Vec<[u8; 16]> = vc_owned
+            .iter()
+            .map(|s| {
+                let b = s.as_bytes();
+                let mut e = [0u8; 16];
+                let hdr = ((b.len() as u32) << HEADER_FLAGS_WIDTH) | (HEADER_FLAG_ASCII as u32);
+                e[0..4].copy_from_slice(&hdr.to_le_bytes());
+                e[8..16].copy_from_slice(&(b.as_ptr() as u64).to_le_bytes());
+                e
+            })
+            .collect();
+        let descs = [
+            fixed_desc(ts_type, ts_vals.as_ptr() as *const u8, n * 8),
+            fixed_desc(sym_type, sym_vals.as_ptr() as *const u8, n * 4),
+            fixed_desc(int_type, int_vals.as_ptr() as *const u8, n * 4),
+            ColumnDesc {
+                layout: LAYOUT_VARCHAR_SLICE,
+                col_type: vc_type.code(),
+                data_ptr: 0,
+                data_size: 0,
+                aux_ptr: vc_aux.as_ptr() as u64,
+                aux_size: (n * 16) as u64,
+                index_ptr: 0,
+                identity_start: 0,
+                identity_step: 1,
+                errors_ptr: 0,
+                error_count: 0,
+                symbols_or_dict: 0,
+                slice_pages: 0,
+                slice_pages_count: 0,
+            },
+        ];
+        assert_eq!(sink.append_batch(&descs, n).unwrap(), APPEND_OK);
+
+        // Prepare sort, then permute columns concurrently via std::thread::scope (no Rayon!).
+        assert!(sink.prepare_sort(0, None).unwrap());
+        std::thread::scope(|s| {
+            let sink_ref = &sink;
+            for c in 0..specs.len() {
+                s.spawn(move || {
+                    sink_ref.permute_column(0, c, None).unwrap();
+                });
             }
-            spins
         });
-        cancel.store(true, Ordering::Release);
-        while !unsafe { (*job).poll(5) } {}
-        let spins = unsafe { AsyncJob::finish::<u64>(job) }.unwrap();
-        assert!(spins < 1_000_000);
+        sink.finish_sort(0).unwrap();
+
+        // Remap local symbols [0,1,2] -> global [2,0,1] into remapped_syms (preserving local keys!).
+        let remap = [2i32, 0, 1];
+        sink.remap_symbol_column(0, 1, &remap, None).unwrap();
+
+        // Verify ColBufDesc layout matches PartitionIndexStreamBuilder byte-for-byte.
+        let mut col_descs = [ColBufDesc::default(); 4];
+        sink.fill_col_descs(0, &mut col_descs).unwrap();
+        assert_ne!(col_descs[0].data_addr, 0);
+        assert_eq!(col_descs[0].data_size, (n * 8) as i64);
+        assert_eq!(col_descs[0].col_top, 0);
+        // Verify sorted timestamps via ColBufDesc pointer.
+        let sorted_ts = unsafe { slice::from_raw_parts(col_descs[0].data_addr as *const i64, n) };
+        assert_eq!(sorted_ts[0], base_ts);
+        assert_eq!(sorted_ts[n - 1], base_ts + (n - 1) as i64 * 100);
+        // Verify SYMBOL points to globally remapped keys, while original local keys stay intact!
+        let remapped_sym =
+            unsafe { slice::from_raw_parts(col_descs[1].data_addr as *const i32, n) };
+        assert_eq!(remapped_sym[0], nulls::SYMBOL);
+        assert_eq!(remapped_sym[1], remap[1]);
+        assert_eq!(remapped_sym[2], remap[2]);
+        let local_ptrs = sink.column_buffer_ptrs(0, 1).unwrap();
+        let local_sym = unsafe { slice::from_raw_parts(local_ptrs[0] as *const i32, n) };
+        assert_eq!(local_sym[1], 1);
+        assert_eq!(local_sym[2], 2);
+        // Verify inlined-only VARCHAR has data_addr == 0, aux_addr != 0, aux_size == n * 16, col_top == 0!
+        assert_eq!(col_descs[3].data_addr, 0);
+        assert_eq!(col_descs[3].data_size, 0);
+        assert_ne!(col_descs[3].aux_addr, 0);
+        assert_eq!(col_descs[3].aux_size, (n * 16) as i64);
+        assert_eq!(col_descs[3].col_top, 0);
+
+        // Open bounded-window PartitionEncodeSession (window_rgs = 2, row_group_size = 200 -> 3 RGs).
+        let mut sym_vals_bytes = Vec::new();
+        let mut sym_offsets = Vec::new();
+        for s in ["alpha", "beta", "gamma"] {
+            sym_offsets.push(sym_vals_bytes.len() as u64);
+            let utf16: Vec<u16> = s.encode_utf16().collect();
+            sym_vals_bytes.extend_from_slice(&(utf16.len() as u32).to_le_bytes());
+            for ch in utf16 {
+                sym_vals_bytes.extend_from_slice(&ch.to_le_bytes());
+            }
+        }
+        let sym_desc = SymbolEncodeDesc {
+            col_idx: 1,
+            not_null_hint: 0,
+            values_ptr: sym_vals_bytes.as_ptr() as u64,
+            values_size: sym_vals_bytes.len() as u64,
+            offsets_ptr: sym_offsets.as_ptr() as u64,
+            symbol_count: sym_offsets.len() as u64,
+            remap_ptr: 0,
+            remap_len: 0,
+        };
+        let opts = DirectEncodeOptions {
+            compression_codec: 7, // LZ4_RAW
+            statistics_enabled: true,
+            raw_array_encoding: false,
+            row_group_size: Some(200),
+            row_group_max_bytes: None,
+            data_page_size: Some(16 * 1024),
+            version: 1,
+            bloom_filter_fpp: 0.01,
+            min_compression_ratio: 0.0,
+            seq_txn: 7,
+        };
+        let pq_path = tmp.path().join("mode1_window.parquet");
+        let pq_str = pq_path.to_string_lossy().into_owned();
+        let mut session = sink
+            .open_encode_session(0, &pq_str, META_FD_CREATE_BESIDE_DATA, &[sym_desc], opts, 2)
+            .unwrap();
+        assert_eq!(session.rg_count(), 3);
+        assert_eq!(session.window_rgs(), 2);
+
+        let num_cols = specs.len();
+        let mut rg_base = 0usize;
+        while rg_base < session.rg_count() {
+            let win = (session.rg_count() - rg_base).min(session.window_rgs());
+            std::thread::scope(|s| {
+                let sess_ref = &*session;
+                for rg_off in 0..win {
+                    for col_idx in 0..num_cols {
+                        let rg_idx = rg_base + rg_off;
+                        let slot_idx = rg_off * num_cols + col_idx;
+                        s.spawn(move || {
+                            sess_ref
+                                .encode_column_chunk(rg_idx, col_idx, slot_idx, None)
+                                .unwrap();
+                        });
+                    }
+                }
+            });
+            session.write_encoded_window(win, None).unwrap();
+            rg_base += win;
+        }
+        let res = session.finish(None).unwrap();
+        sink.release_remapped_symbols(0);
+        assert_eq!(res.row_count, n as i64);
+        assert!(res.parquet_file_size > 0);
+        assert!(tmp.path().join("_pm").exists());
+
+        // Compare bit-for-bit against serial encode_all_partitions!
+        let pq_ref_path = tmp.path().join("mode1_ref.parquet");
+        let pq_ref_str = pq_ref_path.to_string_lossy().into_owned();
+        let sym_desc_with_remap = SymbolEncodeDesc {
+            remap_ptr: remap.as_ptr() as u64,
+            remap_len: remap.len() as u64,
+            ..sym_desc
+        };
+        let target = PartitionEncodeTarget {
+            partition_idx: 0,
+            parquet_meta_fd: -1,
+            dest_path_ptr: pq_ref_str.as_ptr() as u64,
+            dest_path_len: pq_ref_str.len() as i32,
+            _pad: 0,
+        };
+        sink.encode_all_partitions(&[target], &[sym_desc_with_remap], opts, None)
+            .unwrap();
+        assert_eq!(
+            std::fs::read(&pq_path).unwrap(),
+            std::fs::read(&pq_ref_path).unwrap(),
+            "parallel bounded-window PartitionEncodeSession must be bit-identical to serial"
+        );
+        drop(sink);
+
+        // 2. Mode 2: StreamFlushContext col_top progression across 2 chunks!
+        {
+            let mut s2 = DirectParquetSink::new(
+                alloc.clone(),
+                "mode2_t".into(),
+                specs.clone(),
+                0,
+                PARTITION_BY_DAY,
+                false,
+                TS_SCALE_IDENTITY,
+                HashSet::new(),
+            )
+            .unwrap();
+            let ts_chunk1: Vec<i64> = (0..100).map(|i| base_ts + i as i64 * 10).collect();
+            let ts_chunk2: Vec<i64> = (100..250).map(|i| base_ts + i as i64 * 10).collect();
+            let syms_c1: Vec<i32> = vec![0; 100];
+            let syms_c2: Vec<i32> = vec![1; 150];
+            let ints_c1: Vec<i32> = (0..100).collect();
+            let ints_c2: Vec<i32> = (100..250).collect();
+            let m2_path = tmp.path().join("mode2.parquet");
+            let m2_str = m2_path.to_string_lossy().into_owned();
+
+            let d1 = [
+                fixed_desc(ts_type, ts_chunk1.as_ptr() as *const u8, 100 * 8),
+                fixed_desc(sym_type, syms_c1.as_ptr() as *const u8, 100 * 4),
+                fixed_desc(int_type, ints_c1.as_ptr() as *const u8, 100 * 4),
+                ColumnDesc {
+                    layout: LAYOUT_ABSENT,
+                    col_type: vc_type.code(),
+                    data_ptr: 0,
+                    data_size: 0,
+                    aux_ptr: 0,
+                    aux_size: 0,
+                    index_ptr: 0,
+                    identity_start: 0,
+                    identity_step: 1,
+                    errors_ptr: 0,
+                    error_count: 0,
+                    symbols_or_dict: 0,
+                    slice_pages: 0,
+                    slice_pages_count: 0,
+                },
+            ];
+            assert_eq!(s2.append_batch(&d1, 100).unwrap(), APPEND_OK);
+            let mut f1 = s2
+                .prepare_stream_flush(0, &m2_str, -1, &[sym_desc_with_remap], opts, 2, None)
+                .unwrap();
+            assert_eq!(f1.info()[2], 100);
+            assert_eq!(f1.info()[3], 0);
+            let mut cd1 = [ColBufDesc::default(); 4];
+            f1.fill_col_descs(&mut cd1);
+            assert_eq!(cd1[0].col_top, 0);
+            assert_eq!(cd1[1].col_top, 0);
+            assert_eq!(unsafe { *(cd1[1].data_addr as *const i32) }, remap[0]);
+            for c in 0..4 {
+                f1.encode_column_chunk(0, c, c, None).unwrap();
+            }
+            f1.write_window(1, None).unwrap();
+            f1.commit(false, None).unwrap();
+
+            let d2 = [
+                fixed_desc(ts_type, ts_chunk2.as_ptr() as *const u8, 150 * 8),
+                fixed_desc(sym_type, syms_c2.as_ptr() as *const u8, 150 * 4),
+                fixed_desc(int_type, ints_c2.as_ptr() as *const u8, 150 * 4),
+                d1[3],
+            ];
+            assert_eq!(s2.append_batch(&d2, 150).unwrap(), APPEND_OK);
+            let mut f2 = s2
+                .prepare_stream_flush(0, &m2_str, -1, &[sym_desc_with_remap], opts, 2, None)
+                .unwrap();
+            assert_eq!(f2.info()[2], 150);
+            assert_eq!(f2.info()[3], 100);
+            let mut cd2 = [ColBufDesc::default(); 4];
+            f2.fill_col_descs(&mut cd2);
+            assert_eq!(cd2[0].col_top, 100);
+            assert_eq!(cd2[1].col_top, 100);
+            assert_eq!(unsafe { *(cd2[1].data_addr as *const i32) }, remap[1]);
+            for c in 0..4 {
+                f2.encode_column_chunk(0, c, c, None).unwrap();
+            }
+            f2.write_window(1, None).unwrap();
+            let r2 = f2.commit(true, None).unwrap();
+            assert_eq!(r2.row_count, 250);
+        }
+
+        // 3. Mode 3 Spilled Native multi-chunk: verify ColBufDesc aux stays 0-based on chunk 1+
+        //    while on-disk .i file is cumulatively shifted!
+        {
+            let spill_dir = tmp.path().join("m3_native_spill");
+            let out_dir = tmp.path().join("m3_native_out");
+            std::fs::create_dir_all(&out_dir).unwrap();
+            let (mut workers, fx) =
+                build_spilled_workers(&alloc, &spill_dir, 16 * 1024 * 1024, 2, &[70_000]);
+            let run_set =
+                SpillRunSet::from_workers(&mut workers, Some(&fx.worker_sym_remaps), None).unwrap();
+            drop(workers);
+            let mut merger = SpilledNativePartitionMerger::open(
+                &run_set,
+                fx.part_ts_order[0],
+                out_dir.clone(),
+                None,
+            )
+            .unwrap();
+            let mut chunk_num = 0usize;
+            let mut expected_top = 0i64;
+            while {
+                let got = merger.next_chunk(None).unwrap();
+                if got > 0 {
+                    std::thread::scope(|s| {
+                        let m_ref = &*merger;
+                        for c in 0..fx.specs.len() {
+                            s.spawn(move || {
+                                m_ref.materialize_and_write_column(c, None).unwrap();
+                            });
+                        }
+                    });
+                    let mut descs_out = vec![ColBufDesc::default(); fx.specs.len()];
+                    merger.fill_col_descs(&mut descs_out);
+                    assert_eq!(descs_out[0].col_top, expected_top);
+                    // STRING col (idx 6) aux[0] in RAM MUST remain 0 even on chunk 1!
+                    let str_aux0 = unsafe { *(descs_out[6].aux_addr as *const i64) };
+                    assert_eq!(
+                        str_aux0, 0,
+                        "chunk {chunk_num} RAM STRING aux[0] must stay 0"
+                    );
+                    expected_top += got as i64;
+                    chunk_num += 1;
+                    merger.commit_chunk().unwrap();
+                    true
+                } else {
+                    false
+                }
+            } {}
+            assert!(
+                chunk_num >= 2,
+                "expected >= 2 native chunks for 70_000 rows"
+            );
+            assert_eq!(merger.finish().unwrap(), 70_000);
+        }
+
+        assert_eq!(
+            state.rss_mem_used(),
+            0,
+            "zero-Rayon kernels must leak 0 bytes"
+        );
     }
 
     struct SpillTestFixture {
@@ -7623,9 +11599,10 @@ mod tests {
 
     #[test]
     fn test_spilled_skewed_multi_partition_parquet_and_native_parallel_matches_serial() {
-        // Ensure `num_parts >= POOL.current_num_threads()` with a heavily skewed partition placed
-        // in the middle of `part_ts_order` so LPT reorders it to t=0 while preserving `out_pos`.
-        let num_parts = POOL.current_num_threads().max(4) + 4;
+        let num_parts = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .clamp(4, 16)
+            + 4;
         let mut part_row_counts = vec![120usize; num_parts];
         let heavy_idx = num_parts / 2;
         part_row_counts[heavy_idx] = 10_500;
@@ -7635,10 +11612,8 @@ mod tests {
 
     #[test]
     fn test_spilled_single_partition_parallel_columns_matches_serial_multi_chunk() {
-        // Single partition (`num_parts == 1`) with > 65_536 rows so:
-        // - Both Parquet and Native enter `POOL.install` for 1-partition full-core column execution.
-        // - Native hits >= 2 streaming chunks (exercising multi-chunk Varchar/String/Binary offset
-        //   shifting under parallel column execution).
+        // Single partition (`num_parts == 1`) with > 65_536 rows so Native hits >= 2 streaming
+        // chunks (exercising multi-chunk Varchar/String/Binary offset shifting).
         compare_parquet_and_native_parallel_vs_serial(&[66_500], 32_768);
     }
 
@@ -7656,28 +11631,11 @@ mod tests {
             std::fs::create_dir_all(&out_dir).unwrap();
             let (mut workers, fx) =
                 build_spilled_workers(&alloc, &spill_dir, 16 * 1024 * 1024, 2, &[500, 1_200]);
-            let (handles, by_part_ts) = finalize_workers_to_spill_runs(&mut workers, None).unwrap();
+            let run_set =
+                SpillRunSet::from_workers(&mut workers, Some(&fx.worker_sym_remaps), None).unwrap();
             drop(workers);
 
-            let dest_strs: Vec<String> = (0..2)
-                .map(|p| {
-                    out_dir
-                        .join(format!("p{p}.parquet"))
-                        .to_string_lossy()
-                        .into_owned()
-                })
-                .collect();
-            let targets: Vec<PartitionEncodeTarget> = dest_strs
-                .iter()
-                .enumerate()
-                .map(|(p, s)| PartitionEncodeTarget {
-                    partition_idx: p as i32,
-                    parquet_meta_fd: META_FD_CREATE_BESIDE_DATA,
-                    dest_path_ptr: s.as_ptr() as u64,
-                    dest_path_len: s.len() as i32,
-                    _pad: 0,
-                })
-                .collect();
+            let dest = out_dir.join("p0.parquet").to_string_lossy().into_owned();
             let sym_desc = SymbolEncodeDesc {
                 col_idx: 1,
                 not_null_hint: 0,
@@ -7700,19 +11658,13 @@ mod tests {
                 min_compression_ratio: 0.0,
                 seq_txn: 0,
             };
-            let err = encode_spilled_runs_parquet(
-                &alloc,
-                "cancel_pq",
-                &fx.specs,
-                0,
-                &handles,
-                by_part_ts,
-                &fx.part_ts_order,
-                Some(&fx.worker_sym_remaps),
-                &targets,
+            let err = run_spilled_parquet_partition_serial(
+                &run_set,
+                fx.part_ts_order[0],
+                &dest,
+                META_FD_CREATE_BESIDE_DATA,
                 &[sym_desc],
                 opts,
-                false,
                 Some(&cancel),
             )
             .unwrap_err();
@@ -7940,15 +11892,13 @@ mod tests {
             assert_eq!(cols[3].compression(), Pq2Compression::Lz4Raw);
         }
 
-        // 3. Spilled multi-worker merge path (encode_spilled_runs_parquet) with AUTO.
+        // 3. Spilled multi-worker merge path with AUTO.
         {
             let spill_dir = tmp.path().join("auto_spill");
             let out_dir = tmp.path().join("auto_spill_out");
             std::fs::create_dir_all(&out_dir).unwrap();
-            let (mut workers, fx) =
+            let (workers, fx) =
                 build_spilled_workers(&alloc, &spill_dir, 16 * 1024 * 1024, 2, &[2_000, 2_000]);
-            let (handles, by_part_ts) = finalize_workers_to_spill_runs(&mut workers, None).unwrap();
-            drop(workers);
 
             let dest_strs: Vec<String> = (0..fx.part_ts_order.len())
                 .map(|p| {
@@ -7979,19 +11929,13 @@ mod tests {
                 remap_ptr: 0,
                 remap_len: 0,
             };
-            let results = encode_spilled_runs_parquet(
-                &alloc,
-                "auto_spilled",
-                &fx.specs,
-                0,
-                &handles,
-                by_part_ts,
+            let results = DirectParquetSink::encode_merged_spilled_parquet(
+                workers,
+                &fx.worker_sym_remaps,
                 &fx.part_ts_order,
-                Some(&fx.worker_sym_remaps),
                 &targets,
                 &[sym_desc],
                 opts_auto,
-                false,
                 None,
             )
             .unwrap();
@@ -8015,6 +11959,394 @@ mod tests {
             state.rss_mem_used(),
             0,
             "AUTO direct sink tests must leak 0 bytes"
+        );
+    }
+
+    #[test]
+    fn test_review_fixes_stream_lifecycle_symbol_bounds_schema_and_worker_id() {
+        let state = TestAllocatorState::new();
+        let allocator = state.allocator();
+        let tmp = tempfile::tempdir().unwrap();
+        let day0_micro = test_days_from_civil(2024, 1, 1) * DAY_MICROS as i64;
+
+        let make_specs = || {
+            vec![
+                ColSpec {
+                    name: "ts".into(),
+                    col_id: 0,
+                    col_type: make_ts_micro_type(),
+                    parquet_encoding_config: 0,
+                    is_bloom_filter: false,
+                    is_designated_timestamp: true,
+                    fixed_size: 8,
+                },
+                ColSpec {
+                    name: "sym".into(),
+                    col_id: 1,
+                    col_type: ColumnType::new(ColumnTypeTag::Symbol, 0),
+                    parquet_encoding_config: 0,
+                    is_bloom_filter: false,
+                    is_designated_timestamp: false,
+                    fixed_size: 4,
+                },
+                ColSpec {
+                    name: "b".into(),
+                    col_id: 2,
+                    col_type: ColumnType::new(ColumnTypeTag::Byte, 0),
+                    parquet_encoding_config: 0,
+                    is_bloom_filter: false,
+                    is_designated_timestamp: false,
+                    fixed_size: 1,
+                },
+            ]
+        };
+
+        let opts = DirectEncodeOptions {
+            compression_codec: 7,
+            statistics_enabled: true,
+            raw_array_encoding: false,
+            row_group_size: Some(2),
+            row_group_max_bytes: None,
+            data_page_size: None,
+            version: 1,
+            bloom_filter_fpp: 0.01,
+            min_compression_ratio: 0.0,
+            seq_txn: 1,
+        };
+
+        // 1) Finding #1 + #5: StreamFlushContext drop at rgs_written==0 restores writer;
+        //    partial write + early commit or drop poisons stream state so corrupt _pm cannot be emitted.
+        {
+            let mut sink = DirectParquetSink::new(
+                allocator.clone(),
+                "stream_guard".into(),
+                make_specs(),
+                0,
+                PARTITION_BY_DAY,
+                false,
+                TS_SCALE_IDENTITY,
+                HashSet::new(),
+            )
+            .unwrap();
+            let ts: Vec<i64> = (0..4).map(|i| day0_micro + i * 10).collect();
+            let syms: Vec<i32> = vec![0, 0, 0, 0];
+            let bytes: Vec<u8> = vec![1, 2, 3, 4];
+            let descs = [
+                fixed_desc(make_ts_micro_type(), ts.as_ptr() as *const u8, ts.len() * 8),
+                fixed_desc(
+                    ColumnType::new(ColumnTypeTag::Symbol, 0),
+                    syms.as_ptr() as *const u8,
+                    syms.len() * 4,
+                ),
+                fixed_desc(
+                    ColumnType::new(ColumnTypeTag::Byte, 0),
+                    bytes.as_ptr(),
+                    bytes.len(),
+                ),
+            ];
+            assert_eq!(sink.append_batch(&descs, 4).unwrap(), APPEND_OK);
+
+            // Finding #2: non-SYMBOL column remap & symbol desc must error cleanly!
+            assert!(sink.remap_symbol_column(0, 2, &[0], None).is_err());
+            assert!(sink.remap_symbol_column(0, 0, &[0], None).is_err());
+            let mut sym_vals = Vec::new();
+            sym_vals.extend_from_slice(&1i32.to_le_bytes());
+            sym_vals.extend_from_slice(&(b'a' as u16).to_le_bytes());
+            let sym_offs = [0u64];
+            let bad_sd = [SymbolEncodeDesc {
+                col_idx: 2, // Byte column!
+                not_null_hint: 0,
+                values_ptr: sym_vals.as_ptr() as u64,
+                values_size: sym_vals.len() as u64,
+                offsets_ptr: sym_offs.as_ptr() as u64,
+                symbol_count: 1,
+                remap_ptr: 0,
+                remap_len: 0,
+            }];
+            assert!(validate_symbol_descs(&sink.specs, &bad_sd).is_err());
+
+            let mut short_buf = AcVec::new_in(allocator.clone());
+            short_buf.extend_from_slice(&[0u8; 3]).unwrap();
+            assert!(remap_fixed_i32_in_place(&mut short_buf, 1, &[0]).is_err());
+
+            let ok_sd = [SymbolEncodeDesc {
+                col_idx: 1,
+                not_null_hint: 0,
+                values_ptr: sym_vals.as_ptr() as u64,
+                values_size: sym_vals.len() as u64,
+                offsets_ptr: sym_offs.as_ptr() as u64,
+                symbol_count: 1,
+                remap_ptr: 0,
+                remap_len: 0,
+            }];
+            let pq_path = tmp.path().join("stream_guard.parquet");
+
+            // Case A: prepare + drop with rgs_written == 0 -> writer restored cleanly!
+            {
+                let ctx = sink
+                    .prepare_stream_flush(
+                        0,
+                        pq_path.to_str().unwrap(),
+                        META_FD_CREATE_BESIDE_DATA,
+                        &ok_sd,
+                        opts,
+                        1,
+                        None,
+                    )
+                    .unwrap();
+                assert_eq!(ctx.info()[0], 2); // 4 rows / rg_size=2 => 2 RGs
+                drop(ctx);
+            }
+            assert!(sink.partitions[0].get_mut().stream_writer.is_some());
+            assert!(!sink.partitions[0].get_mut().is_stream_corrupted);
+
+            // Case B: write only 1 of 2 RGs, attempt over-write and early commit -> must fail and poison!
+            {
+                let mut ctx = sink
+                    .prepare_stream_flush(
+                        0,
+                        pq_path.to_str().unwrap(),
+                        META_FD_CREATE_BESIDE_DATA,
+                        &ok_sd,
+                        opts,
+                        1,
+                        None,
+                    )
+                    .unwrap();
+                for c in 0..3 {
+                    ctx.encode_column_chunk(0, c, c, None).unwrap();
+                }
+                ctx.write_window(1, None).unwrap();
+                // Cannot write 2 more RGs when only 1 remains (window_rgs == 1 anyway, check commit early).
+                let early = ctx.commit(true, None);
+                assert!(early.is_err(), "early commit after 1/2 RGs must fail");
+            }
+            assert!(sink.partitions[0].get_mut().is_stream_corrupted);
+            assert!(
+                sink.prepare_stream_flush(
+                    0,
+                    pq_path.to_str().unwrap(),
+                    META_FD_CREATE_BESIDE_DATA,
+                    &ok_sd,
+                    opts,
+                    1,
+                    None,
+                )
+                .is_err(),
+                "subsequent stream flush on corrupted partition must fail"
+            );
+            assert!(
+                sink.abort_streaming_to_readable_parquet().is_err(),
+                "abort_streaming must fail rather than write corrupt _pm after partial chunk write"
+            );
+        }
+
+        // 2) Finding #3: Mismatched worker schemas rejected in PartitionMergePlan & SpillRunSet.
+        {
+            let mut w0 = DirectParquetSink::new(
+                allocator.clone(),
+                "t".into(),
+                make_specs(),
+                0,
+                PARTITION_BY_DAY,
+                false,
+                TS_SCALE_IDENTITY,
+                HashSet::new(),
+            )
+            .unwrap();
+            let mut bad_specs = make_specs();
+            bad_specs[2].col_type = ColumnType::new(ColumnTypeTag::Int, 0);
+            bad_specs[2].fixed_size = 4;
+            let mut w1 = DirectParquetSink::new(
+                allocator.clone(),
+                "t".into(),
+                bad_specs,
+                0,
+                PARTITION_BY_DAY,
+                false,
+                TS_SCALE_IDENTITY,
+                HashSet::new(),
+            )
+            .unwrap();
+            let mut refs = [&mut w0, &mut w1];
+            assert!(PartitionMergePlan::from_sink_slices(&mut refs, Vec::new()).is_err());
+            assert!(SpillRunSet::from_sink_slices(&mut refs, None, None).is_err());
+        }
+
+        // 3) Finding #4 + #7 + #9: SpillRunSet worker_id normalization when both sinks have
+        //    spill_worker_id == 0, plus open_encode_session-after-spill & premature merger finish!
+        {
+            let dir0 = tmp.path().join("sp0");
+            let dir1 = tmp.path().join("sp1");
+            std::fs::create_dir_all(&dir0).unwrap();
+            std::fs::create_dir_all(&dir1).unwrap();
+
+            let mut w0 = DirectParquetSink::new(
+                allocator.clone(),
+                "sp".into(),
+                make_specs(),
+                0,
+                PARTITION_BY_DAY,
+                false,
+                TS_SCALE_IDENTITY,
+                HashSet::new(),
+            )
+            .unwrap();
+            let mut w1 = DirectParquetSink::new(
+                allocator.clone(),
+                "sp".into(),
+                make_specs(),
+                0,
+                PARTITION_BY_DAY,
+                false,
+                TS_SCALE_IDENTITY,
+                HashSet::new(),
+            )
+            .unwrap();
+            // Deliberately configure BOTH sinks with identical worker_id == 0!
+            w0.configure_spill_with_ram_budget(dir0, 1, None, 0);
+            w1.configure_spill_with_ram_budget(dir1, 1, None, 0);
+
+            let ts0 = [day0_micro + 10, day0_micro + 30];
+            let sym0 = [0i32, 0i32];
+            let b0 = [1u8, 2u8];
+            let d0 = [
+                fixed_desc(make_ts_micro_type(), ts0.as_ptr() as *const u8, 16),
+                fixed_desc(
+                    ColumnType::new(ColumnTypeTag::Symbol, 0),
+                    sym0.as_ptr() as *const u8,
+                    8,
+                ),
+                fixed_desc(ColumnType::new(ColumnTypeTag::Byte, 0), b0.as_ptr(), 2),
+            ];
+            assert_eq!(w0.append_batch(&d0, 2).unwrap(), APPEND_OK);
+            w0.spill_all_buffered_partitions(None).unwrap();
+
+            // Finding #7: open_encode_session on spilled sink must error cleanly!
+            let dummy_pq = tmp.path().join("should_fail.parquet");
+            assert!(w0
+                .open_encode_session(
+                    0,
+                    dummy_pq.to_str().unwrap(),
+                    META_FD_CREATE_BESIDE_DATA,
+                    &[],
+                    opts,
+                    1,
+                )
+                .is_err());
+
+            let ts1 = [day0_micro + 20, day0_micro + 40];
+            let sym1 = [0i32, 0i32];
+            let b1 = [3u8, 4u8];
+            let d1 = [
+                fixed_desc(make_ts_micro_type(), ts1.as_ptr() as *const u8, 16),
+                fixed_desc(
+                    ColumnType::new(ColumnTypeTag::Symbol, 0),
+                    sym1.as_ptr() as *const u8,
+                    8,
+                ),
+                fixed_desc(ColumnType::new(ColumnTypeTag::Byte, 0), b1.as_ptr(), 2),
+            ];
+            assert_eq!(w1.append_batch(&d1, 2).unwrap(), APPEND_OK);
+            w1.spill_all_buffered_partitions(None).unwrap();
+
+            // Worker 0 maps local 0 -> global 1; Worker 1 maps local 0 -> global 0.
+            let mut r0 = AcVec::new_in(allocator.clone());
+            r0.push(1i32).unwrap();
+            let mut r1 = AcVec::new_in(allocator.clone());
+            r1.push(0i32).unwrap();
+            let remaps = vec![vec![None, Some(r0), None], vec![None, Some(r1), None]];
+
+            let mut refs = [&mut w0, &mut w1];
+            let run_set = SpillRunSet::from_sink_slices(&mut refs, Some(&remaps), None).unwrap();
+            assert_eq!(run_set.partition_count(), 1);
+            let part_ts = run_set.partition_summaries()[0].0;
+
+            let mut sym_vals = Vec::new();
+            let mut sym_offs = Vec::new();
+            for s in ["w1_sym", "w0_sym"] {
+                sym_offs.push(sym_vals.len() as u64);
+                let u16s: Vec<u16> = s.encode_utf16().collect();
+                sym_vals.extend_from_slice(&(u16s.len() as i32).to_le_bytes());
+                for ch in u16s {
+                    sym_vals.extend_from_slice(&ch.to_le_bytes());
+                }
+            }
+            let sym_descs = [SymbolEncodeDesc {
+                col_idx: 1,
+                not_null_hint: 0,
+                values_ptr: sym_vals.as_ptr() as u64,
+                values_size: sym_vals.len() as u64,
+                offsets_ptr: sym_offs.as_ptr() as u64,
+                symbol_count: 2,
+                remap_ptr: 0,
+                remap_len: 0,
+            }];
+
+            // Finding #9: premature finish before reading rows must return Err!
+            {
+                let prem_pq = tmp.path().join("premature.parquet");
+                let m = SpilledParquetPartitionMerger::open(
+                    &run_set,
+                    part_ts,
+                    prem_pq.to_str().unwrap(),
+                    META_FD_CREATE_BESIDE_DATA,
+                    &sym_descs,
+                    opts,
+                    None,
+                )
+                .unwrap();
+                assert!(m.finish(None).is_err());
+
+                let prem_nat = tmp.path().join("prem_nat");
+                std::fs::create_dir_all(&prem_nat).unwrap();
+                let nm =
+                    SpilledNativePartitionMerger::open(&run_set, part_ts, prem_nat, None).unwrap();
+                assert!(nm.finish().is_err());
+            }
+
+            // Full merge verifies worker 0 (ts 10, 30) got global 1 and worker 1 (ts 20, 40) got global 0!
+            let out_pq = tmp.path().join("aligned.parquet");
+            let mut m = SpilledParquetPartitionMerger::open(
+                &run_set,
+                part_ts,
+                out_pq.to_str().unwrap(),
+                META_FD_CREATE_BESIDE_DATA,
+                &sym_descs,
+                DirectEncodeOptions { row_group_size: Some(16), ..opts },
+                None,
+            )
+            .unwrap();
+            let got = m.next_chunk(None).unwrap();
+            assert_eq!(got, 4);
+            for c in 0..3 {
+                m.materialize_column(c, None).unwrap();
+            }
+            let rgs = m.prepare_chunk_encode().unwrap();
+            let mut col_descs = [ColBufDesc::default(); 3];
+            m.fill_col_descs(&mut col_descs);
+            let sym_slice =
+                unsafe { slice::from_raw_parts(col_descs[1].data_addr as *const i32, 4) };
+            assert_eq!(
+                sym_slice,
+                &[1, 0, 1, 0],
+                "worker_id normalization must align worker 0->1 and worker 1->0 even when spill_worker_id collided"
+            );
+            for rg in 0..rgs {
+                for c in 0..3 {
+                    m.encode_column(rg, c, rg * 3 + c, None).unwrap();
+                }
+            }
+            m.write_chunk(None).unwrap();
+            assert_eq!(m.next_chunk(None).unwrap(), 0);
+            let res = m.finish(None).unwrap();
+            assert_eq!(res.row_count, 4);
+        }
+
+        assert_eq!(
+            state.rss_mem_used(),
+            0,
+            "review fix regression tests must leak 0 bytes"
         );
     }
 }

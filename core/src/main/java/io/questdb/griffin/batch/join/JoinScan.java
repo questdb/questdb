@@ -89,6 +89,14 @@ public final class JoinScan implements QuietCloseable {
     }
 
     /**
+     * Requests a dedicated {@code TableReader} (not sharing partitions with sibling scans of the same table)
+     * so per-partition backward index warming and freezing cannot race with another scan.
+     */
+    public void requirePrivateReader() {
+        described.setPrivateReaderRequired(true);
+    }
+
+    /**
      * The scan of the execution of {@code scope}, which the caller owns.
      */
     TableScan instantiate(ExecutionScope scope) throws SqlException {

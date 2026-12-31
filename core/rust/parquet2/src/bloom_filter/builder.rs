@@ -111,6 +111,34 @@ fn hll_estimate(regs: &[u8; HLL_M], max_possible: usize) -> usize {
     (est.round() as usize).clamp(1, max_possible.max(1))
 }
 
+fn finish_buffered(
+    mut hashes: Vec<u64>,
+    hll: Option<Box<[u8; HLL_M]>>,
+    fpp: f64,
+) -> Option<(Vec<u8>, usize)> {
+    if hashes.is_empty() {
+        return None;
+    }
+    let ndv = if let Some(regs) = hll {
+        let est = hll_estimate(&regs, hashes.len());
+        if hashes.len() > est.saturating_mul(2) {
+            hashes.sort_unstable();
+            hashes.dedup();
+            hashes.len()
+        } else {
+            est
+        }
+    } else {
+        hashes.sort_unstable();
+        hashes.dedup();
+        hashes.len()
+    };
+    let bitset_size = optimal_num_bytes(ndv, fpp);
+    let mut bitset = vec![0u8; bitset_size];
+    insert_batch(&mut bitset, &hashes);
+    Some((bitset, ndv))
+}
+
 enum BuilderState {
     Empty,
     /// Dictionary-direct fast path: exact Split-Block bitset built straight from deduplicated
@@ -340,6 +368,22 @@ impl BloomFilterBuilder {
         }
     }
 
+    /// Eagerly materializes `BuilderState::Buffered` into `BuilderState::Prebuilt` on the
+    /// calling worker thread, sorting/deduping hashes and immediately freeing the `Vec<u64>`
+    /// hash buffer (and any HyperLogLog register box). Subsequent `write_column_chunk` ->
+    /// [`Self::finish`] hits `Prebuilt` in O(1).
+    pub fn materialize_in_place(&mut self, fpp: f64) {
+        if matches!(self.state, BuilderState::Buffered { .. }) {
+            if let BuilderState::Buffered { hashes, hll, .. } =
+                std::mem::replace(&mut self.state, BuilderState::Empty)
+            {
+                if let Some((bitset, exact_ndv)) = finish_buffered(hashes, hll, fpp) {
+                    self.state = BuilderState::Prebuilt { bitset, exact_ndv };
+                }
+            }
+        }
+    }
+
     /// Consumes the buffered/prebuilt state and returns the final Parquet Split-Block Bloom Filter
     /// bitset, or `None` when no non-null values were observed.
     pub fn finish(&mut self, fpp: f64) -> Option<Vec<u8>> {
@@ -353,30 +397,8 @@ impl BloomFilterBuilder {
                     Some(bitset)
                 }
             }
-            BuilderState::Buffered {
-                mut hashes, hll, ..
-            } => {
-                if hashes.is_empty() {
-                    return None;
-                }
-                let ndv = if let Some(regs) = hll {
-                    let est = hll_estimate(&regs, hashes.len());
-                    if hashes.len() > est.saturating_mul(2) {
-                        hashes.sort_unstable();
-                        hashes.dedup();
-                        hashes.len()
-                    } else {
-                        est
-                    }
-                } else {
-                    hashes.sort_unstable();
-                    hashes.dedup();
-                    hashes.len()
-                };
-                let bitset_size = optimal_num_bytes(ndv, fpp);
-                let mut bitset = vec![0u8; bitset_size];
-                insert_batch(&mut bitset, &hashes);
-                Some(bitset)
+            BuilderState::Buffered { hashes, hll, .. } => {
+                finish_buffered(hashes, hll, fpp).map(|(bitset, _)| bitset)
             }
         }
     }
@@ -502,5 +524,82 @@ mod tests {
         for &h in &unique {
             assert!(is_in_set(&bitset, h));
         }
+    }
+
+    #[test]
+    fn materialize_in_place_is_bit_identical_to_finish_and_releases_buffered_state() {
+        let fpp = 0.01;
+
+        // 1. Small Buffered (<= EXACT_DEDUP_THRESHOLD): exact sort+dedup path.
+        let small_hashes: Vec<u64> = (0..500i64).chain(0..250i64).map(hash_native).collect();
+        let mut ref_small = BloomFilterBuilder::new();
+        let mut mat_small = BloomFilterBuilder::new();
+        ref_small.extend(small_hashes.iter().copied());
+        mat_small.extend(small_hashes.iter().copied());
+        assert!(matches!(mat_small.state, BuilderState::Buffered { .. }));
+        mat_small.materialize_in_place(fpp);
+        assert!(
+            matches!(mat_small.state, BuilderState::Prebuilt { .. }),
+            "materialize_in_place must release Buffered Vec<u64> and transition to Prebuilt"
+        );
+        // Second call is an idempotent no-op.
+        mat_small.materialize_in_place(fpp);
+        assert_eq!(mat_small.len(), 500);
+        let expected_small = ref_small.finish(fpp);
+        let actual_small = mat_small.finish(fpp);
+        assert_eq!(actual_small, expected_small);
+
+        // 2. Large Buffered (> EXACT_DEDUP_THRESHOLD, HLL active, unique values).
+        let large_unique: Vec<u64> = (0..20_000i64).map(hash_native).collect();
+        let mut ref_large = BloomFilterBuilder::new();
+        let mut mat_large = BloomFilterBuilder::new();
+        ref_large.extend(large_unique.iter().copied());
+        mat_large.extend(large_unique.iter().copied());
+        assert!(matches!(
+            mat_large.state,
+            BuilderState::Buffered { hll: Some(_), .. }
+        ));
+        mat_large.materialize_in_place(fpp);
+        assert!(matches!(mat_large.state, BuilderState::Prebuilt { .. }));
+        assert_eq!(mat_large.finish(fpp), ref_large.finish(fpp));
+
+        // 3. Large Buffered with high duplication (HLL triggers exact dedup fallback).
+        let dup_pool: Vec<u64> = (0..128i64).map(hash_native).collect();
+        let mut ref_dup = BloomFilterBuilder::new();
+        let mut mat_dup = BloomFilterBuilder::new();
+        for i in 0..20_000usize {
+            let h = dup_pool[i % dup_pool.len()];
+            ref_dup.insert(h);
+            mat_dup.insert(h);
+        }
+        mat_dup.materialize_in_place(fpp);
+        assert!(matches!(mat_dup.state, BuilderState::Prebuilt { .. }));
+        assert_eq!(mat_dup.len(), 128);
+        assert_eq!(mat_dup.finish(fpp), ref_dup.finish(fpp));
+
+        // 4. Reserved-but-empty Buffered transitions to Empty and releases Vec capacity.
+        let mut reserved_empty = BloomFilterBuilder::new();
+        reserved_empty.reserve(4096);
+        assert!(matches!(
+            reserved_empty.state,
+            BuilderState::Buffered { .. }
+        ));
+        reserved_empty.materialize_in_place(fpp);
+        assert!(matches!(reserved_empty.state, BuilderState::Empty));
+        assert!(reserved_empty.is_empty());
+        assert_eq!(reserved_empty.finish(fpp), None);
+
+        // 5. Empty and already-Prebuilt states are untouched and bit-identical.
+        let mut empty = BloomFilterBuilder::new();
+        empty.materialize_in_place(fpp);
+        assert!(matches!(empty.state, BuilderState::Empty));
+        assert_eq!(empty.finish(fpp), None);
+
+        let mut ref_pre = BloomFilterBuilder::new();
+        let mut mat_pre = BloomFilterBuilder::new();
+        ref_pre.build_from_unique(small_hashes.len(), fpp, small_hashes.iter().copied());
+        mat_pre.build_from_unique(small_hashes.len(), fpp, small_hashes.iter().copied());
+        mat_pre.materialize_in_place(fpp);
+        assert_eq!(mat_pre.finish(fpp), ref_pre.finish(fpp));
     }
 }

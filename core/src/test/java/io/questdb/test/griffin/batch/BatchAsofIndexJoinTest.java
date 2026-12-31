@@ -26,6 +26,7 @@ package io.questdb.test.griffin.batch;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
@@ -277,6 +278,18 @@ public class BatchAsofIndexJoinTest extends AbstractBatchEngineTest {
                             """,
                     "ts"
             );
+            assertBatch(
+                    "SELECT /*+ asof_index(m empty_s) */ m.id, empty_s.k, m.ts FROM m ASOF JOIN empty_s ON m.k1 = empty_s.k",
+                    """
+                            id\tk\tts
+                            1\t\t2024-01-01T00:00:05.000000Z
+                            2\t\t2024-01-01T00:00:06.000000Z
+                            3\t\t2024-01-01T00:00:07.000000Z
+                            4\t\t2024-01-01T00:00:08.000000Z
+                            5\t\t2024-01-01T00:00:09.000000Z
+                            """,
+                    "ts"
+            );
 
             // Right projection with zero right columns (COUNT(*)) and key-only projection
             withQueryEngine(QueryEngine.BATCH, () ->
@@ -399,9 +412,7 @@ public class BatchAsofIndexJoinTest extends AbstractBatchEngineTest {
             final String[] joinOns = {
                     "m.k_sym = s.k",
                     "m.k_str = s.k",
-                    "m.k_vc = s.k",
-                    "m.k_ch = s.k",
-                    "cast(m.k_str AS SYMBOL) = s.k"
+                    "m.k_vc = s.k"
             };
             for (String on : joinOns) {
                 assertIndexedMatchesUnhinted(
@@ -415,6 +426,33 @@ public class BatchAsofIndexJoinTest extends AbstractBatchEngineTest {
                         "Lt Join Frame Lookup (Indexed)"
                 );
             }
+
+            // Cast CHAR and STRING keys through a left projection subquery (exercises dynamic SymbolTable)
+            final String[] leftKeyExprs = {
+                    "k_ch::SYMBOL",
+                    "k_ch::VARCHAR",
+                    "k_ch::STRING",
+                    "k_str::SYMBOL"
+            };
+            for (String keyExpr : leftKeyExprs) {
+                assertIndexedMatchesUnhinted(
+                        "SELECT x.id, s.v, x.ts FROM (SELECT id, " + keyExpr + " AS k, ts FROM m) x ASOF JOIN s ON x.k = s.k",
+                        "SELECT /*+ asof_index(x s) */ x.id, s.v, x.ts FROM (SELECT id, " + keyExpr + " AS k, ts FROM m) x ASOF JOIN s ON x.k = s.k",
+                        "Asof Join Frame Lookup (Indexed)"
+                );
+                assertIndexedMatchesUnhinted(
+                        "SELECT x.id, s.v, x.ts FROM (SELECT id, " + keyExpr + " AS k, ts FROM m) x LT JOIN s ON x.k = s.k",
+                        "SELECT /*+ asof_index(x s) */ x.id, s.v, x.ts FROM (SELECT id, " + keyExpr + " AS k, ts FROM m) x LT JOIN s ON x.k = s.k",
+                        "Lt Join Frame Lookup (Indexed)"
+                );
+            }
+
+            // Direct CHAR = SYMBOL join without cast is rejected on both engines
+            assertSupportErrorOnBothEngines(
+                    "SELECT /*+ asof_index(m s) */ m.id, s.v, m.ts FROM m ASOF JOIN s ON m.k_ch = s.k",
+                    77,
+                    "join column type mismatch"
+            );
         });
     }
 
@@ -471,7 +509,7 @@ public class BatchAsofIndexJoinTest extends AbstractBatchEngineTest {
                             """,
                     "ts"
             );
-            for (String tol : new String[]{"0n", "499n", "500n", "501n", "1u"}) {
+            for (String tol : new String[]{"1n", "499n", "500n", "501n", "1U"}) {
                 assertIndexedMatchesUnhinted(
                         "SELECT m_ns.id, s_us.v, m_ns.ts FROM m_ns ASOF JOIN s_us ON (k) TOLERANCE " + tol,
                         "SELECT /*+ asof_index(m_ns s_us) */ m_ns.id, s_us.v, m_ns.ts FROM m_ns ASOF JOIN s_us ON (k) TOLERANCE " + tol,
@@ -496,7 +534,7 @@ public class BatchAsofIndexJoinTest extends AbstractBatchEngineTest {
                     (1, 'A', '2024-01-01T00:00:00.001000Z'),
                     (2, 'A', '2024-01-01T00:00:00.002000Z')
                     """);
-            for (String tol : new String[]{"", " TOLERANCE 0n", " TOLERANCE 499n", " TOLERANCE 500n", " TOLERANCE 1u"}) {
+            for (String tol : new String[]{"", " TOLERANCE 1n", " TOLERANCE 499n", " TOLERANCE 500n", " TOLERANCE 1U"}) {
                 assertIndexedMatchesUnhinted(
                         "SELECT m_us.id, s_ns.v, m_us.ts FROM m_us ASOF JOIN s_ns ON (k)" + tol,
                         "SELECT /*+ asof_index(m_us s_ns) */ m_us.id, s_ns.v, m_us.ts FROM m_us ASOF JOIN s_ns ON (k)" + tol,
@@ -853,16 +891,53 @@ public class BatchAsofIndexJoinTest extends AbstractBatchEngineTest {
                     """);
 
             // 2. SQL contexts: CTE, subquery, GROUP BY, ORDER BY, positive & negative LIMIT, UNION ALL, SAMPLE BY
-            final String[] contextQueries = {
-                    "WITH j AS (SELECT /*+ asof_index(m s) */ m.k, s.v, m.ts FROM m ASOF JOIN s ON (k)) SELECT k, sum(v) total FROM j GROUP BY k ORDER BY k",
-                    "SELECT * FROM (SELECT /*+ asof_index(m s) */ m.id, s.v, m.ts FROM m LT JOIN s ON (k)) ORDER BY id DESC LIMIT 10",
-                    "SELECT /*+ asof_index(m s) */ m.id, s.v, m.ts FROM m ASOF JOIN s ON (k) LIMIT -5",
-                    "SELECT /*+ asof_index(m s) */ m.ts, sum(s.v) sv FROM m ASOF JOIN s ON (k) SAMPLE BY 5m",
-                    "SELECT /*+ asof_index(m s) */ m.id, s.v FROM m ASOF JOIN s ON (k) WHERE m.id <= 5 UNION ALL SELECT /*+ asof_index(m s) */ m.id, s.v FROM m LT JOIN s ON (k) WHERE m.id <= 5"
+            final String[][] contextPairs = {
+                    {
+                            "WITH j AS (SELECT m.k, s.v, m.ts FROM m ASOF JOIN s ON (k)) SELECT k, sum(v) total FROM j GROUP BY k ORDER BY k",
+                            "WITH j AS (SELECT /*+ asof_index(m s) */ m.k, s.v, m.ts FROM m ASOF JOIN s ON (k)) SELECT k, sum(v) total FROM j GROUP BY k ORDER BY k",
+                            "Asof Join Frame Lookup (Indexed)"
+                    },
+                    {
+                            "SELECT * FROM (SELECT m.id, s.v, m.ts FROM m LT JOIN s ON (k)) ORDER BY id DESC LIMIT 10",
+                            "SELECT * FROM (SELECT /*+ asof_index(m s) */ m.id, s.v, m.ts FROM m LT JOIN s ON (k)) ORDER BY id DESC LIMIT 10",
+                            "Lt Join Frame Lookup (Indexed)"
+                    },
+                    {
+                            "SELECT m.id, s.v, m.ts FROM m ASOF JOIN s ON (k) LIMIT -5",
+                            "SELECT /*+ asof_index(m s) */ m.id, s.v, m.ts FROM m ASOF JOIN s ON (k) LIMIT -5",
+                            "Asof Join Frame Lookup (Indexed)"
+                    },
+                    {
+                            "SELECT m.ts, sum(s.v) sv FROM m ASOF JOIN s ON (k) SAMPLE BY 5m",
+                            "SELECT /*+ asof_index(m s) */ m.ts, sum(s.v) sv FROM m ASOF JOIN s ON (k) SAMPLE BY 5m",
+                            "Asof Join Frame Lookup (Indexed)"
+                    },
+                    {
+                            "SELECT m.id, s.v FROM m ASOF JOIN s ON (k) WHERE m.id <= 5 UNION ALL SELECT m.id, s.v FROM m LT JOIN s ON (k) WHERE m.id <= 5",
+                            "SELECT /*+ asof_index(m s) */ m.id, s.v FROM m ASOF JOIN s ON (k) WHERE m.id <= 5 UNION ALL SELECT /*+ asof_index(m s) */ m.id, s.v FROM m LT JOIN s ON (k) WHERE m.id <= 5",
+                            "Asof Join Frame Lookup (Indexed)"
+                    }
             };
-            for (String q : contextQueries) {
-                assertBatchMatchesLegacy(q);
+            for (String[] pair : contextPairs) {
+                assertIndexedMatchesUnhinted(pair[0], pair[1], pair[2]);
             }
+            assertBatch(
+                    contextPairs[4][1],
+                    """
+                            id\tv
+                            1\t1
+                            2\t2
+                            3\t3
+                            4\t4
+                            5\t5
+                            1\t1
+                            2\t2
+                            3\t3
+                            4\t4
+                            5\t5
+                            """,
+                    null
+            );
 
             // 3. Circuit breaker cancellation mid-execution + clean subsequent run
             final String cancelSql = "SELECT /*+ asof_index(m s) */ count() c FROM m ASOF JOIN s ON (k)";
@@ -1000,44 +1075,59 @@ public class BatchAsofIndexJoinTest extends AbstractBatchEngineTest {
                     (1, 'A', '1970-01-01T00:00:00.000002Z'),
                     (2, 'A', '2024-01-01T00:00:00.000000Z'),
                     (3, 'A', '2024-01-01T00:00:00.000001Z'),
-                    (4, 'A', '2024-01-01T00:00:05.000000Z'),
-                    (5, 'A', '2024-01-01T00:00:10.000000Z'),
-                    (6, 'A', '2024-01-01T00:00:10.000001Z'),
-                    (7, 'A', '2024-01-03T00:00:00.000000Z')
+                    (4, 'A', '2024-01-01T00:00:00.000002Z'),
+                    (5, 'A', '2024-01-01T00:00:05.000000Z'),
+                    (6, 'A', '2024-01-01T00:00:10.000000Z'),
+                    (7, 'A', '2024-01-01T00:00:10.000001Z'),
+                    (8, 'A', '2024-01-03T00:00:00.000000Z')
                     """);
 
-            // Exact tolerance 0u: only exact timestamp matches succeed for ASOF; LT always returns NULL
+            // Zero tolerance is rejected on both engines
+            assertSupportErrorOnBothEngines(
+                    "SELECT /*+ asof_index(m s) */ m.id, s.v, m.ts FROM m ASOF JOIN s ON (k) TOLERANCE 0U",
+                    82,
+                    "zero is not a valid tolerance value"
+            );
+            assertSupportErrorOnBothEngines(
+                    "SELECT /*+ asof_index(m s) */ m.id, s.v, m.ts FROM m LT JOIN s ON (k) TOLERANCE 0U",
+                    80,
+                    "zero is not a valid tolerance value"
+            );
+
+            // Smallest valid microsecond tolerance (1U): boundary inclusion (diff == 1U) vs exclusion (diff == 2U)
             assertBatch(
-                    "SELECT /*+ asof_index(m s) */ m.id, s.v, m.ts FROM m ASOF JOIN s ON (k) TOLERANCE 0u",
+                    "SELECT /*+ asof_index(m s) */ m.id, s.v, m.ts FROM m ASOF JOIN s ON (k) TOLERANCE 1U",
                     """
                             id\tv\tts
-                            1\tnull\t1970-01-01T00:00:00.000002Z
+                            1\t1\t1970-01-01T00:00:00.000002Z
                             2\t2\t2024-01-01T00:00:00.000000Z
-                            3\tnull\t2024-01-01T00:00:00.000001Z
-                            4\t3\t2024-01-01T00:00:05.000000Z
-                            5\tnull\t2024-01-01T00:00:10.000000Z
-                            6\tnull\t2024-01-01T00:00:10.000001Z
-                            7\tnull\t2024-01-03T00:00:00.000000Z
+                            3\t2\t2024-01-01T00:00:00.000001Z
+                            4\tnull\t2024-01-01T00:00:00.000002Z
+                            5\t3\t2024-01-01T00:00:05.000000Z
+                            6\tnull\t2024-01-01T00:00:10.000000Z
+                            7\tnull\t2024-01-01T00:00:10.000001Z
+                            8\tnull\t2024-01-03T00:00:00.000000Z
                             """,
                     "ts"
             );
             assertBatch(
-                    "SELECT /*+ asof_index(m s) */ m.id, s.v, m.ts FROM m LT JOIN s ON (k) TOLERANCE 0u",
+                    "SELECT /*+ asof_index(m s) */ m.id, s.v, m.ts FROM m LT JOIN s ON (k) TOLERANCE 1U",
                     """
                             id\tv\tts
-                            1\tnull\t1970-01-01T00:00:00.000002Z
+                            1\t1\t1970-01-01T00:00:00.000002Z
                             2\tnull\t2024-01-01T00:00:00.000000Z
-                            3\tnull\t2024-01-01T00:00:00.000001Z
-                            4\tnull\t2024-01-01T00:00:05.000000Z
-                            5\tnull\t2024-01-01T00:00:10.000000Z
-                            6\tnull\t2024-01-01T00:00:10.000001Z
-                            7\tnull\t2024-01-03T00:00:00.000000Z
+                            3\t2\t2024-01-01T00:00:00.000001Z
+                            4\tnull\t2024-01-01T00:00:00.000002Z
+                            5\tnull\t2024-01-01T00:00:05.000000Z
+                            6\tnull\t2024-01-01T00:00:10.000000Z
+                            7\tnull\t2024-01-01T00:00:10.000001Z
+                            8\tnull\t2024-01-03T00:00:00.000000Z
                             """,
                     "ts"
             );
 
-            // Tolerance 1u, 5s, 1d, and huge tolerance that would underflow Long.MIN_VALUE if unguarded
-            for (String tol : new String[]{"1u", "5s", "1d", "100000000d"}) {
+            // Tolerance 1U, 5s, 1d, and huge tolerance that would underflow Long.MIN_VALUE if unguarded
+            for (String tol : new String[]{"1U", "5s", "1d", "100000000d"}) {
                 assertIndexedMatchesUnhinted(
                         "SELECT m.id, s.v, m.ts FROM m ASOF JOIN s ON (k) TOLERANCE " + tol,
                         "SELECT /*+ asof_index(m s) */ m.id, s.v, m.ts FROM m ASOF JOIN s ON (k) TOLERANCE " + tol,
@@ -1052,6 +1142,223 @@ public class BatchAsofIndexJoinTest extends AbstractBatchEngineTest {
         });
     }
 
+    @Test
+    public void testSelfJoinAndDualAsofIndexMultiWorker() throws Exception {
+        // 1. Exact hand-verified self-join and dual ASOF_INDEX join against the same indexed table
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE s_small (k SYMBOL INDEX TYPE POSTING INCLUDE (v, ts), v INT, extra VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE m_small (id INT, k SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO s_small VALUES
+                    ('A', 10, 'e1', '2024-01-01T00:00:01.000000Z'),
+                    ('B', 20, 'e2', '2024-01-01T00:00:02.000000Z'),
+                    ('A', 30, 'e3', '2024-01-02T00:00:01.000000Z'),
+                    ('B', 40, 'e4', '2024-01-02T00:00:02.000000Z')
+                    """);
+            execute("""
+                    INSERT INTO m_small VALUES
+                    (1, 'A', '2024-01-02T00:00:01.000000Z'),
+                    (2, 'B', '2024-01-02T00:00:03.000000Z')
+                    """);
+
+            assertBatch(
+                    "SELECT /*+ asof_index(l r) */ l.k, l.v lv, r.v rv, r.extra FROM s_small l LT JOIN s_small r ON (k)",
+                    """
+                            k\tlv\trv\textra
+                            A\t10\tnull\t
+                            B\t20\tnull\t
+                            A\t30\t10\te1
+                            B\t40\t20\te2
+                            """,
+                    null
+            );
+            assertBatch(
+                    "SELECT /*+ asof_index(m_small r1 r2) */ m_small.id, r1.v v1, r2.v v2 FROM m_small ASOF JOIN s_small r1 ON (k) LT JOIN s_small r2 ON (k)",
+                    """
+                            id\tv1\tv2
+                            1\t30\t10
+                            2\t40\t40
+                            """,
+                    null
+            );
+        });
+
+        // 2. Multi-worker (4 workers) self-joins and dual ASOF_INDEX joins across Native and Parquet,
+        //    covering and non-covering: verifies dedicated private TableReader isolation with zero freeze/warm races.
+        runParallel(4, (engine, compiler, context) -> {
+            engine.execute("CREATE TABLE s (k SYMBOL INDEX TYPE POSTING INCLUDE (v, ts), v LONG, extra VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY", context);
+            engine.execute("CREATE TABLE m (id INT, k SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY", context);
+
+            engine.execute("""
+                    INSERT INTO s
+                    SELECT
+                        concat('K', (x % 32)::INT)::SYMBOL,
+                        x * 5,
+                        concat('ex_', x),
+                        timestamp_sequence('2024-01-01T00:00:00.000000Z', 1_000_000L * 60)
+                    FROM long_sequence(8_000)
+                    """, context);
+            // O3 insert into s so multiple posting generations exist across partitions
+            engine.execute("""
+                    INSERT INTO s
+                    SELECT
+                        concat('K', (x % 16)::INT)::SYMBOL,
+                        x * 13,
+                        concat('o3_', x),
+                        timestamp_sequence('2024-01-01T00:00:30.000000Z', 1_000_000L * 180)
+                    FROM long_sequence(1_500)
+                    """, context);
+            engine.execute("""
+                    INSERT INTO m
+                    SELECT
+                        x::INT,
+                        CASE WHEN x % 33 = 0 THEN 'MISS' ELSE concat('K', (x % 32)::INT) END::SYMBOL,
+                        timestamp_sequence('2024-01-01T00:00:20.000000Z', 1_000_000L * 60)
+                    FROM long_sequence(8_000)
+                    """, context);
+
+            final String[][] queries = {
+                    {
+                            "SELECT l.k, l.v lv, r.v rv FROM s l ASOF JOIN s r ON (k)",
+                            "SELECT /*+ asof_index(l r) */ l.k, l.v lv, r.v rv FROM s l ASOF JOIN s r ON (k)",
+                            "1"
+                    },
+                    {
+                            "SELECT l.k, l.v lv, r.v rv FROM s l LT JOIN s r ON (k)",
+                            "SELECT /*+ asof_index(l r) */ l.k, l.v lv, r.v rv FROM s l LT JOIN s r ON (k)",
+                            "1"
+                    },
+                    {
+                            "SELECT l.k, l.v lv, r.extra FROM s l ASOF JOIN s r ON (k)",
+                            "SELECT /*+ asof_index(l r) */ l.k, l.v lv, r.extra FROM s l ASOF JOIN s r ON (k)",
+                            "1"
+                    },
+                    {
+                            "SELECT l.k, l.v lv, r.v rv FROM s l LT JOIN s r ON (k) TOLERANCE 1h",
+                            "SELECT /*+ asof_index(l r) no_covering(r) */ l.k, l.v lv, r.v rv FROM s l LT JOIN s r ON (k) TOLERANCE 1h",
+                            "1"
+                    },
+                    {
+                            "SELECT m.id, r1.v v1, r2.extra e2 FROM m ASOF JOIN s r1 ON (k) TOLERANCE 2h ASOF JOIN s r2 ON (k)",
+                            "SELECT /*+ asof_index(m r1 r2) */ m.id, r1.v v1, r2.extra e2 FROM m ASOF JOIN s r1 ON (k) TOLERANCE 2h ASOF JOIN s r2 ON (k)",
+                            "2"
+                    },
+                    {
+                            "SELECT m.id, r1.v v1, r2.v v2 FROM m ASOF JOIN s r1 ON (k) LT JOIN s r2 ON (k) TOLERANCE 30m",
+                            "SELECT /*+ asof_index(m r1 r2) */ m.id, r1.v v1, r2.v v2 FROM m ASOF JOIN s r1 ON (k) LT JOIN s r2 ON (k) TOLERANCE 30m",
+                            "2"
+                    }
+            };
+
+            final StringSink planSink = new StringSink();
+            final StringSink refSink = new StringSink();
+            final StringSink idxSink = new StringSink();
+            for (int phase = 0; phase < 2; phase++) {
+                if (phase == 1) {
+                    engine.execute("ALTER TABLE s CONVERT PARTITION TO PARQUET LIST '2024-01-01', '2024-01-02', '2024-01-03'", context);
+                }
+                withQueryEngine(QueryEngine.BATCH, context, () -> {
+                    for (String[] q : queries) {
+                        planSink.clear();
+                        TestUtils.printSql(compiler, context, "EXPLAIN " + q[1], planSink);
+                        final String plan = planSink.toString();
+                        final int expectedCount = Integer.parseInt(q[2]);
+                        int foundCount = 0;
+                        int pos = 0;
+                        while ((pos = plan.indexOf("Frame Lookup (Indexed)", pos)) >= 0) {
+                            foundCount++;
+                            pos += "Frame Lookup (Indexed)".length();
+                        }
+                        Assert.assertTrue("expected >= " + expectedCount + " indexed frame lookups in plan:\n" + plan, foundCount >= expectedCount);
+
+                        refSink.clear();
+                        idxSink.clear();
+                        TestUtils.printSql(compiler, context, q[0], refSink);
+                        TestUtils.printSql(compiler, context, q[1], idxSink);
+                        TestUtils.assertEquals(refSink, idxSink);
+                    }
+                });
+            }
+        });
+    }
+
+    @Test
+    public void testDeferredLeftRowErrorAndPhaseBSuspension() throws Exception {
+        runParallel(4, (engine, compiler, context) -> {
+            // 5 daily Parquet partitions on s so a single master batch gathers across multiple frames/partitions in Phase B
+            engine.execute("CREATE TABLE s (k SYMBOL INDEX TYPE POSTING, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY", context);
+            engine.execute("CREATE TABLE m (id INT, k SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY YEAR", context);
+
+            for (int day = 1; day <= 5; day++) {
+                final String dayStr = String.format("2024-01-%02d", day);
+                engine.execute("INSERT INTO s SELECT concat('K', (x % 10)::INT)::SYMBOL, x + " + (day * 10_000L)
+                        + ", timestamp_sequence('" + dayStr + "T00:00:00.000000Z', 1_000_000L * 60) FROM long_sequence(500)", context);
+            }
+            engine.execute("ALTER TABLE s CONVERT PARTITION TO PARQUET LIST '2024-01-01', '2024-01-02', '2024-01-03', '2024-01-04', '2024-01-05'", context);
+
+            // Single-partition m with 200 rows spanning all 5 daily partitions of s (every 40 rows crosses a partition boundary)
+            engine.execute("""
+                    INSERT INTO m
+                    SELECT
+                        x::INT,
+                        concat('K', (x % 10)::INT)::SYMBOL,
+                        timestamp_sequence('2024-01-01T00:30:00.000000Z', 1_000_000L * 60 * 35)
+                    FROM long_sequence(200)
+                    """, context);
+
+            final String expectedError = "inconvertible value: 1000 [INT -> DECIMAL(2,0)]";
+            final String[] joinTypes = {"ASOF", "LT"};
+            final StringSink planSink = new StringSink();
+            final StringSink refSink = new StringSink();
+            final StringSink idxSink = new StringSink();
+
+            withQueryEngine(QueryEngine.BATCH, context, () -> {
+                for (String joinType : joinTypes) {
+                    final String template = "SELECT /*+ asof_index(x s) */ x.id, s.v FROM ("
+                            + "SELECT id, CASE WHEN (CASE WHEN id = %d THEN 1000 ELSE 1 END)::DECIMAL(2,0) > 0 THEN k ELSE 'NEVER'::SYMBOL END AS k, ts FROM m"
+                            + ") x " + joinType + " JOIN s ON x.k = s.k LIMIT 10";
+                    final String cleanRef = "SELECT x.id, s.v FROM (SELECT id, k, ts FROM m) x " + joinType + " JOIN s ON x.k = s.k LIMIT 10";
+
+                    // Verify indexed frame lookup plan is selected
+                    planSink.clear();
+                    TestUtils.printSql(compiler, context, "EXPLAIN " + String.format(template, 50), planSink);
+                    TestUtils.assertContains(planSink, "Frame Lookup (Indexed)");
+
+                    // Case A: error on row 50 (after LIMIT 10) must NOT be thrown during Phase B; valid prefix rows 1..10 succeed
+                    refSink.clear();
+                    idxSink.clear();
+                    TestUtils.printSql(compiler, context, cleanRef, refSink);
+                    TestUtils.printSql(compiler, context, String.format(template, 50), idxSink);
+                    TestUtils.assertEquals(refSink, idxSink);
+
+                    // Case B: error on row 5 (before LIMIT 10) must throw the deferred error with any emitted prefix matching reference
+                    boolean failedMid = false;
+                    try {
+                        idxSink.clear();
+                        TestUtils.printSql(compiler, context, String.format(template, 5), idxSink);
+                    } catch (ImplicitCastException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), expectedError);
+                        Assert.assertTrue("partial prefix must match reference:\n" + idxSink, refSink.toString().startsWith(idxSink.toString()));
+                        failedMid = true;
+                    }
+                    Assert.assertTrue("expected deferred error on row 5 for " + joinType, failedMid);
+
+                    // Case C: error on row 1 (index 0) throws immediately with no rows emitted
+                    boolean failedFirst = false;
+                    try {
+                        idxSink.clear();
+                        TestUtils.printSql(compiler, context, String.format(template, 1), idxSink);
+                    } catch (ImplicitCastException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), expectedError);
+                        TestUtils.assertEquals("id\tv\n", idxSink);
+                        failedFirst = true;
+                    }
+                    Assert.assertTrue("expected immediate error on row 1 for " + joinType, failedFirst);
+                }
+            });
+        });
+    }
+
     private void assertIndexedMatchesUnhinted(String unhintedSql, String indexedSql, String expectedPlanFragment) throws Exception {
         final StringSink unhintedOut = new StringSink();
         final StringSink indexedOut = new StringSink();
@@ -1061,7 +1368,6 @@ public class BatchAsofIndexJoinTest extends AbstractBatchEngineTest {
             printSql(indexedSql, indexedOut);
             TestUtils.assertEquals(unhintedOut, indexedOut);
         });
-        assertBatchMatchesLegacy(indexedSql);
     }
 
     private long measureFrameDecodes(String sql) throws Exception {

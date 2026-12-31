@@ -40,6 +40,8 @@ final class KeyFilterSelection extends RowSelection {
     private final KeySelections selections;
     private DirectLongList keyBits;
     private int keyColumnIndex;
+    private int keyHi;
+    private int keyLo;
     private DirectIntList keys;
     // the claimed rows the windows have not decoded yet, or the rows of a frame decoded whole the batches have not read
     private int row;
@@ -87,8 +89,14 @@ final class KeyFilterSelection extends RowSelection {
      * each in {@code keyBits} if they are many, see {@link KeyRows#beginSymbols}.
      */
     KeyFilterSelection of(int keyColumnIndex, DirectIntList keys, DirectLongList keyBits) {
+        return of(keyColumnIndex, keys, 0, (int) keys.size(), keyBits);
+    }
+
+    KeyFilterSelection of(int keyColumnIndex, DirectIntList keys, int keyLo, int keyHi, DirectLongList keyBits) {
         this.keyColumnIndex = keyColumnIndex;
         this.keys = keys;
+        this.keyLo = keyLo;
+        this.keyHi = keyHi;
         this.keyBits = keyBits;
         return this;
     }
@@ -141,7 +149,7 @@ final class KeyFilterSelection extends RowSelection {
     }
 
     private void beginRows(PageFrameMemory memory, int lo, int hi) {
-        selections.keyRows.beginSymbols(memory.getPageAddress(keyColumnIndex), keys, keyBits, lo, hi, source.scan.isRowBackward());
+        selections.keyRows.beginSymbols(memory.getPageAddress(keyColumnIndex), keys, keyLo, keyHi, keyBits, lo, hi, source.scan.isRowBackward());
     }
 
     /**

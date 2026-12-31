@@ -273,6 +273,107 @@ pub fn compress(
     }
 }
 
+/// Eagerly compresses all `pages` of a single column chunk into owned [`CompressedPage`]s
+/// without cloning any page buffers, honoring `min_compression_ratio` identically to
+/// [`Compressor`] (including the high-entropy Page-0 short-circuit for non-dictionary chunks
+/// >= 32 KiB and full-chunk aggregate fallback with V2 `is_compressed = Some(false)` clearing).
+pub fn compress_all_pages(
+    pages: Vec<Page>,
+    compression: CompressionOptions,
+    min_compression_ratio: f64,
+) -> Result<Vec<CompressedPage>> {
+    compress_all_pages_inner(pages, compression, min_compression_ratio, None)
+}
+
+fn compress_all_pages_inner(
+    pages: Vec<Page>,
+    compression: CompressionOptions,
+    min_compression_ratio: f64,
+    mut compressed_count: Option<&mut usize>,
+) -> Result<Vec<CompressedPage>> {
+    if pages.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    if compression == CompressionOptions::Uncompressed {
+        return Ok(pages.into_iter().map(into_uncompressed_page).collect());
+    }
+
+    if min_compression_ratio <= 0.0 {
+        let mut out = Vec::with_capacity(pages.len());
+        for page in pages {
+            if let Some(ref mut cnt) = compressed_count {
+                **cnt += 1;
+            }
+            out.push(compress(page, Vec::new(), compression)?);
+        }
+        return Ok(out);
+    }
+
+    // Ratio check mode: mirrors `Compressor::collect_and_check_ratio` bit-for-bit.
+    let page_count = pages.len();
+    let mut iter = pages.into_iter();
+    let first_page = iter.next().unwrap();
+    let first_uncompressed = page_uncompressed_size(&first_page);
+    let first_compressed = compress_page_buffer(&first_page, compression)?;
+    if let Some(ref mut cnt) = compressed_count {
+        **cnt += 1;
+    }
+    let first_compressed_len = first_compressed.len();
+
+    // High-entropy Page-0 short-circuit: switch entire chunk to Uncompressed immediately
+    // without spending CPU compressing pages 1..N.
+    if min_compression_ratio > 1.0
+        && matches!(first_page, Page::Data(_))
+        && first_uncompressed >= SHORT_CIRCUIT_MIN_PAGE_BYTES
+        && first_compressed_len > 0
+        && (first_uncompressed as f64 / first_compressed_len as f64) < min_compression_ratio
+    {
+        drop(first_compressed);
+        let mut out = Vec::with_capacity(page_count);
+        out.push(into_uncompressed_page(first_page));
+        for page in iter {
+            out.push(into_uncompressed_page(page));
+        }
+        return Ok(out);
+    }
+
+    let (first_raw_buf, first_compressed_page) =
+        take_buffer_into_compressed_page(first_page, first_compressed, compression);
+    let mut total_uncompressed = first_uncompressed;
+    let mut total_compressed = first_compressed_page.compressed_size();
+    let mut raw_buffers = Vec::with_capacity(page_count);
+    let mut trial = Vec::with_capacity(page_count);
+    raw_buffers.push(first_raw_buf);
+    trial.push(first_compressed_page);
+
+    for page in iter {
+        total_uncompressed += page_uncompressed_size(&page);
+        let compressed_buf = compress_page_buffer(&page, compression)?;
+        if let Some(ref mut cnt) = compressed_count {
+            **cnt += 1;
+        }
+        let (raw_buf, compressed_page) =
+            take_buffer_into_compressed_page(page, compressed_buf, compression);
+        total_compressed += compressed_page.compressed_size();
+        raw_buffers.push(raw_buf);
+        trial.push(compressed_page);
+    }
+
+    let ratio_failed = total_compressed > 0
+        && (total_uncompressed as f64 / total_compressed as f64) < min_compression_ratio;
+
+    if ratio_failed {
+        Ok(trial
+            .into_iter()
+            .zip(raw_buffers)
+            .map(|(page, raw_buf)| restore_uncompressed_page(page, raw_buf))
+            .collect())
+    } else {
+        Ok(trial)
+    }
+}
+
 /// A [`FallibleStreamingIterator`] that compresses [`Page`]s and yields [`CompressedPage`]s.
 ///
 /// When `min_compression_ratio > 0.0` (and `compression != Uncompressed`), the compressor
@@ -741,5 +842,173 @@ mod tests {
         }
         assert!(saw_dict && saw_v2_data);
         assert_eq!(dict_compressor.compressed_page_count(), 2);
+    }
+
+    fn assert_compressed_pages_equal(actual: &[CompressedPage], expected: &[CompressedPage]) {
+        assert_eq!(actual.len(), expected.len());
+        for (a, b) in actual.iter().zip(expected.iter()) {
+            assert_eq!(a.compression(), b.compression());
+            assert_eq!(a.uncompressed_size(), b.uncompressed_size());
+            assert_eq!(a.compressed_size(), b.compressed_size());
+            match (a, b) {
+                (CompressedPage::Data(da), CompressedPage::Data(db)) => {
+                    match (da.header(), db.header()) {
+                        (DataPageHeader::V1(ha), DataPageHeader::V1(hb)) => assert_eq!(ha, hb),
+                        (DataPageHeader::V2(ha), DataPageHeader::V2(hb)) => assert_eq!(ha, hb),
+                        _ => panic!("data page header version mismatch"),
+                    }
+                    assert_eq!(da.buffer, db.buffer);
+                }
+                (CompressedPage::Dict(da), CompressedPage::Dict(db)) => {
+                    assert_eq!(da.num_values, db.num_values);
+                    assert_eq!(da.is_sorted, db.is_sorted);
+                    assert_eq!(da.buffer, db.buffer);
+                }
+                _ => panic!("page variant mismatch between compress_all_pages and Compressor"),
+            }
+        }
+    }
+
+    fn run_compressor_reference(
+        pages: Vec<Page>,
+        codec: CompressionOptions,
+        min_ratio: f64,
+    ) -> (Vec<CompressedPage>, usize) {
+        let mut comp =
+            Compressor::<Error, _>::new(pages.into_iter().map(Ok), codec, vec![], min_ratio);
+        let mut out = Vec::new();
+        while let Some(page) = comp.next().unwrap() {
+            let owned = match page {
+                CompressedPage::Data(dp) => CompressedPage::Data(CompressedDataPage::new_read(
+                    dp.header().clone(),
+                    dp.buffer.clone(),
+                    dp.compression(),
+                    dp.uncompressed_size(),
+                    dp.descriptor.clone(),
+                    dp.selected_rows().map(|s| s.to_vec()),
+                )),
+                CompressedPage::Dict(dp) => CompressedPage::Dict(CompressedDictPage::new(
+                    dp.buffer.clone(),
+                    dp.compression(),
+                    dp.uncompressed_page_size,
+                    dp.num_values,
+                    dp.is_sorted,
+                )),
+            };
+            out.push(owned);
+        }
+        (out, comp.compressed_page_count())
+    }
+
+    #[test]
+    fn compress_all_pages_is_bit_identical_to_compressor_across_all_modes() {
+        let codecs = [
+            CompressionOptions::Uncompressed,
+            CompressionOptions::Lz4Raw,
+            CompressionOptions::Snappy,
+            CompressionOptions::Zstd(Some(ZstdLevel::try_new(1).unwrap())),
+        ];
+        let ratios = [0.0, 1.0, 1.2];
+
+        // Empty pages.
+        assert!(compress_all_pages(vec![], CompressionOptions::Lz4Raw, 1.2)
+            .unwrap()
+            .is_empty());
+
+        for codec in codecs {
+            for min_ratio in ratios {
+                for is_v2 in [false, true] {
+                    let make_page = |buf: Vec<u8>| {
+                        if is_v2 {
+                            make_v2_data_page(buf)
+                        } else {
+                            make_v1_data_page(buf)
+                        }
+                    };
+
+                    // Case A: High-entropy >= 32 KiB Page 0 (short-circuit when min_ratio > 1.0).
+                    let high_ent_bufs: Vec<Vec<u8>> = (0..4)
+                        .map(|i| high_entropy_bytes(100 + i as u64, 64 * 1024))
+                        .collect();
+                    let pages_a1: Vec<Page> =
+                        high_ent_bufs.iter().cloned().map(make_page).collect();
+                    let pages_a2: Vec<Page> =
+                        high_ent_bufs.iter().cloned().map(make_page).collect();
+                    let (ref_a, ref_cnt_a) = run_compressor_reference(pages_a1, codec, min_ratio);
+                    let mut eager_cnt_a = 0usize;
+                    let eager_a = compress_all_pages_inner(
+                        pages_a2,
+                        codec,
+                        min_ratio,
+                        Some(&mut eager_cnt_a),
+                    )
+                    .unwrap();
+                    assert_compressed_pages_equal(&eager_a, &ref_a);
+                    assert_eq!(eager_cnt_a, ref_cnt_a);
+
+                    // Case B: Small high-entropy Page 0 (16 KiB) + compressible pages -> aggregate keep.
+                    let mix_bufs = [
+                        high_entropy_bytes(77, 16 * 1024),
+                        vec![0u8; 64 * 1024],
+                        vec![7u8; 64 * 1024],
+                    ];
+                    let pages_b1: Vec<Page> = mix_bufs.iter().cloned().map(make_page).collect();
+                    let pages_b2: Vec<Page> = mix_bufs.iter().cloned().map(make_page).collect();
+                    let (ref_b, ref_cnt_b) = run_compressor_reference(pages_b1, codec, min_ratio);
+                    let mut eager_cnt_b = 0usize;
+                    let eager_b = compress_all_pages_inner(
+                        pages_b2,
+                        codec,
+                        min_ratio,
+                        Some(&mut eager_cnt_b),
+                    )
+                    .unwrap();
+                    assert_compressed_pages_equal(&eager_b, &ref_b);
+                    assert_eq!(eager_cnt_b, ref_cnt_b);
+
+                    // Case C: Small high-entropy pages (16 KiB each) -> aggregate fallback.
+                    let small_ent = [
+                        high_entropy_bytes(11, 16 * 1024),
+                        high_entropy_bytes(22, 16 * 1024),
+                    ];
+                    let pages_c1: Vec<Page> = small_ent.iter().cloned().map(make_page).collect();
+                    let pages_c2: Vec<Page> = small_ent.iter().cloned().map(make_page).collect();
+                    let (ref_c, ref_cnt_c) = run_compressor_reference(pages_c1, codec, min_ratio);
+                    let mut eager_cnt_c = 0usize;
+                    let eager_c = compress_all_pages_inner(
+                        pages_c2,
+                        codec,
+                        min_ratio,
+                        Some(&mut eager_cnt_c),
+                    )
+                    .unwrap();
+                    assert_compressed_pages_equal(&eager_c, &ref_c);
+                    assert_eq!(eager_cnt_c, ref_cnt_c);
+
+                    // Case D: DictPage + DataPage (both high-entropy -> aggregate fallback).
+                    let dict_buf = high_entropy_bytes(33, 64 * 1024);
+                    let data_buf = high_entropy_bytes(44, 64 * 1024);
+                    let pages_d1 = vec![
+                        Page::Dict(DictPage::new(dict_buf.clone(), 16_384, false)),
+                        make_page(data_buf.clone()),
+                    ];
+                    let pages_d2 = vec![
+                        Page::Dict(DictPage::new(dict_buf, 16_384, false)),
+                        make_page(data_buf),
+                    ];
+                    let (ref_d, ref_cnt_d) = run_compressor_reference(pages_d1, codec, min_ratio);
+                    let mut eager_cnt_d = 0usize;
+                    let eager_d = compress_all_pages_inner(
+                        pages_d2,
+                        codec,
+                        min_ratio,
+                        Some(&mut eager_cnt_d),
+                    )
+                    .unwrap();
+                    assert_compressed_pages_equal(&eager_d, &ref_d);
+                    assert_eq!(eager_cnt_d, ref_cnt_d);
+                }
+            }
+        }
     }
 }

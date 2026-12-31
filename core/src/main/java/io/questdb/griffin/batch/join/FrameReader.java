@@ -57,6 +57,8 @@ import io.questdb.griffin.batch.kernel.NativeRowBatch;
 import io.questdb.griffin.batch.kernel.NativeTimeJoins;
 import io.questdb.griffin.engine.table.ConcurrentTimeFrameState;
 import io.questdb.mp.continuation.TaskWait;
+import io.questdb.std.IntHashSet;
+import io.questdb.std.IntList;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Unsafe;
@@ -79,6 +81,7 @@ public final class FrameReader implements TimeSlave {
     private final @Nullable DictionaryConjuncts dictionaries;
     private final AsyncQueryErrorState error = new AsyncQueryErrorState();
     private final @Nullable NativeExpressionState filter;
+    private final @Nullable IntList filterReadCols;
     // the values of the filter
     private final ColumnView filterValues = new ColumnView();
     private final NativeBatch frame;
@@ -117,6 +120,25 @@ public final class FrameReader implements TimeSlave {
                 @Nullable ExecutionMemory memory) {
         this.table = table;
         this.filter = predicate != null ? predicate.getState() : null;
+        if (predicate != null) {
+            final IntHashSet readCols = new IntHashSet();
+            final int colCount = table.getMetadata().getColumnCount();
+            if (predicate.addReadColumns(readCols)) {
+                final IntList cols = new IntList(readCols.size());
+                for (int i = 0, n = readCols.size(); i < n; i++) {
+                    cols.add(readCols.get(i));
+                }
+                this.filterReadCols = cols;
+            } else {
+                final IntList cols = new IntList(colCount);
+                for (int i = 0; i < colCount; i++) {
+                    cols.add(i);
+                }
+                this.filterReadCols = cols;
+            }
+        } else {
+            this.filterReadCols = null;
+        }
         table.retainReader();
         KeptBlock description = null;
         DictionaryConjuncts dictionaries = null;
@@ -282,6 +304,39 @@ public final class FrameReader implements TimeSlave {
         final long description = address + NativeTimeJoins.OPEN_FRAME_SIZE;
         filterValues.describe(description, ColumnType.BOOLEAN);
         return description;
+    }
+
+    /**
+     * Evaluates the reader's filter predicate on a single row {@code localRow} of the currently open frame
+     * whose column descriptors start at {@code colsDesc}, returning {@code true} if the row passes.
+     */
+    boolean evaluateOpenFrameRow(long colsDesc, int localRow) {
+        assert filter != null && rows != null && filterReadCols != null;
+        for (int i = 0, n = filterReadCols.size(); i < n; i++) {
+            final int col = filterReadCols.getQuick(i);
+            final ColumnView cv = rows.getColumn(col);
+            cv.ofDescriptor(
+                    colsDesc + (long) col * NativeExpressions.COLUMN_DESC_SIZE,
+                    null,
+                    symbols.getSymbolTable(col)
+            );
+            cv.mapIdentity(localRow, 1);
+        }
+        rows.setRowCount(1);
+        error.clear();
+        final int completed = filter.evaluate(rows, 1, error);
+        if (error.hasError()) {
+            error.throwError();
+        }
+        if (completed == 0) {
+            return false;
+        }
+        filter.publish(0, completed, filterValues);
+        return Unsafe.getByte(filterValues.getDataAddress() + filterValues.physicalRow(0)) == 1;
+    }
+
+    boolean hasFilter() {
+        return filter != null;
     }
 
     /**

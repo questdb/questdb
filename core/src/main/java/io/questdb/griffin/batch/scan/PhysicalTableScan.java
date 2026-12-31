@@ -53,6 +53,8 @@ public abstract class PhysicalTableScan extends PhysicalNode<MorselScan> {
     private @Nullable IntHashSet dictColumns;
     // the scans split a partition into frames as for one driver, see #fixFrames
     private boolean isFrameSplitFixed;
+    // the scans must acquire a private TableReader (never sharing partitions across snapshot readers)
+    private boolean isPrivateReaderRequired;
     // dynamic runtime filters attached to this scan for Levels 1-2 pruning, or null when none are planned
     private @Nullable ObjList<ScanRuntimeFilter> runtimeFilters;
 
@@ -167,6 +169,19 @@ public abstract class PhysicalTableScan extends PhysicalNode<MorselScan> {
      */
     final boolean isFrameSplitFixed() {
         return isFrameSplitFixed;
+    }
+
+    /**
+     * Whether the scans must acquire a private {@link io.questdb.cairo.TableReader} rather than sharing
+     * partitions across snapshot readers (e.g. {@code ASOF_INDEX} right scans in self-joins or dual joins).
+     */
+    public final boolean isPrivateReaderRequired() {
+        return isPrivateReaderRequired;
+    }
+
+    public final void setPrivateReaderRequired(boolean privateReaderRequired) {
+        checkDescribing();
+        this.isPrivateReaderRequired = privateReaderRequired;
     }
 
     /**

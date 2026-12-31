@@ -809,7 +809,10 @@ public final class FrameTable implements ExecutionMemory.Kept, QuietCloseable, S
                 partitionOpenedCache.setOrdered(partitionIndex, 1);
             }
             final TableReader reader = ((TablePageFrameCursor) scan.getPageFrameCursor()).getTableReader();
-            if (partitionIndex >= reader.getPartitionCount() || !reader.getMetadata().isColumnIndexed(rightKeyTableCol)) {
+            assert !reader.hasSharedPartitions() : "indexed ASOF lookup requires a private TableReader";
+            if (reader.hasSharedPartitions()
+                    || partitionIndex >= reader.getPartitionCount()
+                    || !reader.getMetadata().isColumnIndexed(rightKeyTableCol)) {
                 partitionIndexKind.setOrdered(partitionIndex, INDEX_FALLBACK_SCAN);
                 return INDEX_FALLBACK_SCAN;
             }

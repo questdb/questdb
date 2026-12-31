@@ -196,8 +196,11 @@ final class CoveredSelection extends RowSelection {
                 continue;
             }
             if (!hasCandidatePredicate) {
-                if (latest.markFound(pos, serial)) {
-                    latest.addFound(pos, 1);
+                final int claim = latest.claimFound(pos, serial);
+                if (claim != IndexScan.LATEST_REJECTED) {
+                    if (claim == IndexScan.LATEST_FIRST) {
+                        latest.addFound(pos, 1);
+                    }
                     covered.appendCoveringRow(storage.values, sourceCursor, symbolKey);
                     rows.add(Integer.MAX_VALUE - (int) ordinal);
                     count++;
@@ -426,8 +429,11 @@ final class CoveredSelection extends RowSelection {
             deltaLatestCursor = i;
             final int pos = places.get(i);
             if (!deltaLatestScan.isFoundBefore(pos, deltaLatestSerial) && predicate.holds(i)) {
-                if (deltaLatestScan.markFound(pos, deltaLatestSerial)) {
-                    deltaLatestScan.addFound(pos, 1);
+                final int claim = deltaLatestScan.claimFound(pos, deltaLatestSerial);
+                if (claim != IndexScan.LATEST_REJECTED) {
+                    if (claim == IndexScan.LATEST_FIRST) {
+                        deltaLatestScan.addFound(pos, 1);
+                    }
                     places.set(winners, i);
                     rows.set(winners, rows.get(i));
                     winners++;

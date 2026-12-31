@@ -26,9 +26,9 @@ package io.questdb.cairo;
 
 import io.questdb.MessageBus;
 import io.questdb.cairo.frm.FrameAlgebra;
-import io.questdb.cairo.idx.BitmapIndexUtils;
 import io.questdb.cairo.idx.IndexFactory;
 import io.questdb.cairo.idx.IndexWriter;
+import io.questdb.cairo.idx.PartitionIndexStreamBuilder;
 import io.questdb.cairo.idx.PostingIndexUtils;
 import io.questdb.cairo.idx.PostingIndexWriter;
 import io.questdb.cairo.sql.RecordMetadata;
@@ -57,6 +57,7 @@ import io.questdb.mp.AbstractQueueConsumerJob;
 import io.questdb.mp.Sequence;
 import io.questdb.std.CarrierLocal;
 import io.questdb.std.DirectIntList;
+import io.questdb.std.DirectLongList;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.IntIntHashMap;
@@ -3194,7 +3195,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                         .$(", partitionMutates=").$(isRewrite)
                         .I$();
 
-                // Update indexes.
+                // Update indexes (all BITMAP, POSTING*, and covering sidecars in 1 shared decode pass).
                 // In rewrite mode, the new file is in a txn-named directory.
                 final long txnName = isRewrite ? txn : srcNameTxn;
                 path.of(pathToTable);
@@ -3205,13 +3206,13 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                         tableWriter,
                         txnName,
                         txn,
-                        o3Basket,
                         newPartitionSize - removedRowCount,
                         newParquetSize,
                         newParquetMetaFileSize,
                         pathToTable,
                         path,
                         ff,
+                        ctx,
                         partitionDecoder,
                         tableWriterMetadata,
                         parquetColumns,
@@ -3345,8 +3346,9 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 Unsafe.putLong(partitionUpdateSinkAddr + 2 * Long.BYTES, newPartitionSize - removedRowCount);
                 Unsafe.putLong(partitionUpdateSinkAddr + 3 * Long.BYTES, oldPartitionSize);
                 // flags: lowInt = partitionMutates (0 when rewritten, 1 when mutated in place),
-                // highInt = the covering index state: the seal sweep rebuilds the covered sidecars
-                Unsafe.putLong(partitionUpdateSinkAddr + 4 * Long.BYTES, Numbers.encodeLowHighInts(isRewrite ? 0 : 1, COVERING_INDEX_REBUILD));
+                // highInt = POSTING_INDEX_PUBLISHED: updateParquetIndexes already built and sealed
+                // all posting and covering sidecar indexes in one shared decode pass.
+                Unsafe.putLong(partitionUpdateSinkAddr + 4 * Long.BYTES, Numbers.encodeLowHighInts(isRewrite ? 0 : 1, POSTING_INDEX_PUBLISHED));
                 Unsafe.putLong(partitionUpdateSinkAddr + 5 * Long.BYTES, 0); // o3SplitPartitionSize
                 Unsafe.putLong(partitionUpdateSinkAddr + 7 * Long.BYTES, newParquetSize); // update parquet partition file size
             } else if (isReplaceNoop) {
@@ -7990,13 +7992,143 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
         }
     }
 
+    private static void populateDecodedRowGroupColDesc(
+            long colDescAddr,
+            int tableColCount,
+            RowGroupBuffers rowGroupBuffers,
+            IntList decodeWriterIndices,
+            IntList decodeTypes,
+            long indexRowLo
+    ) {
+        // Reset all slots to all-NULL so missing columns and all-NULL chunks never
+        // inherit stale pointers from an earlier row group.
+        for (int c = 0; c < tableColCount; c++) {
+            final long off = colDescAddr + (long) c * PartitionIndexStreamBuilder.COL_DESC_STRIDE_BYTES;
+            Unsafe.putLong(off + PartitionIndexStreamBuilder.COL_DESC_OFFSET_DATA_ADDR, 0L);
+            Unsafe.putLong(off + PartitionIndexStreamBuilder.COL_DESC_OFFSET_AUX_ADDR, 0L);
+            Unsafe.putLong(off + PartitionIndexStreamBuilder.COL_DESC_OFFSET_DATA_SIZE, 0L);
+            Unsafe.putLong(off + PartitionIndexStreamBuilder.COL_DESC_OFFSET_AUX_SIZE, 0L);
+            Unsafe.putLong(off + PartitionIndexStreamBuilder.COL_DESC_OFFSET_COL_TOP, Long.MAX_VALUE);
+        }
+        for (int slot = 0, n = decodeWriterIndices.size(); slot < n; slot++) {
+            final int wIdx = decodeWriterIndices.getQuick(slot);
+            final int colType = decodeTypes.getQuick(slot);
+            final long dataPtr = rowGroupBuffers.getChunkDataPtr(slot);
+            final long dataSize = rowGroupBuffers.getChunkDataSize(slot);
+            final long auxPtr = rowGroupBuffers.getChunkAuxPtr(slot);
+            final long auxSize = rowGroupBuffers.getChunkAuxSize(slot);
+            final boolean isVar = ColumnType.isVarSize(colType);
+            // Inlined-only VARCHAR (and all-empty ARRAY) has dataPtr == 0 && auxPtr != 0;
+            // check auxPtr/auxSize for var-size types so we do not misclassify it as all-NULL.
+            final boolean isAllNull = isVar
+                    ? (auxPtr == 0L || auxSize == 0L)
+                    : (dataPtr == 0L || dataSize == 0L);
+            if (!isAllNull) {
+                final long off = colDescAddr + (long) wIdx * PartitionIndexStreamBuilder.COL_DESC_STRIDE_BYTES;
+                Unsafe.putLong(off + PartitionIndexStreamBuilder.COL_DESC_OFFSET_DATA_ADDR, dataPtr);
+                Unsafe.putLong(off + PartitionIndexStreamBuilder.COL_DESC_OFFSET_AUX_ADDR, isVar ? auxPtr : 0L);
+                Unsafe.putLong(off + PartitionIndexStreamBuilder.COL_DESC_OFFSET_DATA_SIZE, dataSize);
+                Unsafe.putLong(off + PartitionIndexStreamBuilder.COL_DESC_OFFSET_AUX_SIZE, isVar ? auxSize : 0L);
+                Unsafe.putLong(off + PartitionIndexStreamBuilder.COL_DESC_OFFSET_COL_TOP, indexRowLo);
+            }
+        }
+    }
+
     /**
-     * Rebuilds the partition's symbol indexes from the parquet file, at the index rows of the new file's index
-     * row map. Rewrite mode writes them into the new partition directory under the committed column name txns,
-     * except a name at or above {@code txn}, see {@link #isForeignParquetIndex}, which it names {@code txn};
-     * TableWriter.versionForeignParquetIndexes points _cv at those in the same _txn. Update mode writes them beside
-     * the committed files, which pinned readers still use, under column name txn {@code txn};
-     * TableWriter.versionRebuiltParquetIndexes points _cv at them in the same _txn.
+     * Snapshots column data/aux pointers from an already-populated O3 {@link PartitionDescriptor}
+     * into a reusable {@link DirectLongList} column descriptor for
+     * {@link PartitionIndexStreamBuilder.Factory#buildSingleBatch}. Must be called before
+     * {@link PartitionEncoder#encodeWithOptions} clears {@code descriptor}.
+     */
+    private static DirectLongList populateFreshO3IndexColDesc(
+            O3ParquetMergeContext ctx,
+            PartitionIndexStreamBuilder.Factory factory,
+            PartitionDescriptor descriptor,
+            TableRecordMetadata metadata,
+            long mergeIndexAddr,
+            long partitionRowCount
+    ) {
+        final int tableColCount = factory.getTableColCount();
+        final DirectLongList colDesc = ctx.getIndexColDesc(tableColCount);
+        final long colDescAddr = colDesc.getAddress();
+        final long descPtr = descriptor.getColumnDataPtr();
+        final int timestampIndex = metadata.getTimestampIndex();
+        final int metaColCount = metadata.getColumnCount();
+
+        int entryIdx = 0;
+        for (int columnIndex = 0; columnIndex < metaColCount; columnIndex++) {
+            final int columnType = metadata.getColumnType(columnIndex);
+            if (columnType < 0) {
+                continue;
+            }
+            final long descEntryBase = descPtr + (long) entryIdx * PartitionDescriptor.COLUMN_ENTRY_SIZE * Long.BYTES;
+            entryIdx++;
+
+            final int rawW = metadata.getWriterIndex(columnIndex);
+            final int wIdx = rawW >= 0 ? rawW : columnIndex;
+            if (!factory.isColumnReferenced(wIdx)) {
+                continue;
+            }
+
+            final long colDescEntry = colDescAddr + (long) wIdx * PartitionIndexStreamBuilder.COL_DESC_STRIDE_BYTES;
+            if (columnIndex == timestampIndex) {
+                assert factory.isDesignatedTimestampCovered();
+                // Designated timestamp lives as 16-byte (ts, rowId) entries in mergeIndexAddr;
+                // materialize contiguous i64[partitionRowCount] so PostingIndexWriter preserves
+                // linear-prediction delta encoding on the covered timestamp sidecar.
+                final DirectLongList tsBuf = ctx.getIndexTimestampBuf(partitionRowCount);
+                final long tsDstAddr = tsBuf.getAddress();
+                for (long r = 0; r < partitionRowCount; r++) {
+                    Unsafe.putLong(
+                            tsDstAddr + (r << 3),
+                            Unsafe.getLong(mergeIndexAddr + r * TableWriter.TIMESTAMP_MERGE_ENTRY_BYTES)
+                    );
+                }
+                Unsafe.putLong(colDescEntry + PartitionIndexStreamBuilder.COL_DESC_OFFSET_DATA_ADDR, tsDstAddr);
+                Unsafe.putLong(colDescEntry + PartitionIndexStreamBuilder.COL_DESC_OFFSET_AUX_ADDR, 0L);
+                Unsafe.putLong(colDescEntry + PartitionIndexStreamBuilder.COL_DESC_OFFSET_DATA_SIZE, partitionRowCount * Long.BYTES);
+                Unsafe.putLong(colDescEntry + PartitionIndexStreamBuilder.COL_DESC_OFFSET_AUX_SIZE, 0L);
+                Unsafe.putLong(colDescEntry + PartitionIndexStreamBuilder.COL_DESC_OFFSET_COL_TOP, 0L);
+            } else if (ColumnType.isVarSize(columnType)) {
+                final long dataAddr = Unsafe.getLong(descEntryBase + PartitionDescriptor.COLUMN_ADDR_OFFSET * Long.BYTES);
+                final long dataSize = Unsafe.getLong(descEntryBase + PartitionDescriptor.COLUMN_SIZE_OFFSET * Long.BYTES);
+                final long auxAddr = Unsafe.getLong(descEntryBase + PartitionDescriptor.COLUMN_SECONDARY_ADDR_OFFSET * Long.BYTES);
+                final long auxSize = Unsafe.getLong(descEntryBase + PartitionDescriptor.COLUMN_SECONDARY_SIZE_OFFSET * Long.BYTES);
+                if (auxAddr != 0L && auxSize > 0L) {
+                    Unsafe.putLong(colDescEntry + PartitionIndexStreamBuilder.COL_DESC_OFFSET_DATA_ADDR, dataAddr);
+                    Unsafe.putLong(colDescEntry + PartitionIndexStreamBuilder.COL_DESC_OFFSET_AUX_ADDR, auxAddr);
+                    Unsafe.putLong(colDescEntry + PartitionIndexStreamBuilder.COL_DESC_OFFSET_DATA_SIZE, dataSize);
+                    Unsafe.putLong(colDescEntry + PartitionIndexStreamBuilder.COL_DESC_OFFSET_AUX_SIZE, auxSize);
+                    Unsafe.putLong(colDescEntry + PartitionIndexStreamBuilder.COL_DESC_OFFSET_COL_TOP, 0L);
+                }
+            } else {
+                // Fixed-width and SYMBOL columns: primary buffer holds contiguous native values;
+                // descriptor's secondary slot may hold symbol dictionary values, so clear aux.
+                final long dataAddr = Unsafe.getLong(descEntryBase + PartitionDescriptor.COLUMN_ADDR_OFFSET * Long.BYTES);
+                final long dataSize = Unsafe.getLong(descEntryBase + PartitionDescriptor.COLUMN_SIZE_OFFSET * Long.BYTES);
+                if (dataAddr != 0L && dataSize > 0L) {
+                    Unsafe.putLong(colDescEntry + PartitionIndexStreamBuilder.COL_DESC_OFFSET_DATA_ADDR, dataAddr);
+                    Unsafe.putLong(colDescEntry + PartitionIndexStreamBuilder.COL_DESC_OFFSET_AUX_ADDR, 0L);
+                    Unsafe.putLong(colDescEntry + PartitionIndexStreamBuilder.COL_DESC_OFFSET_DATA_SIZE, dataSize);
+                    Unsafe.putLong(colDescEntry + PartitionIndexStreamBuilder.COL_DESC_OFFSET_AUX_SIZE, 0L);
+                    Unsafe.putLong(colDescEntry + PartitionIndexStreamBuilder.COL_DESC_OFFSET_COL_TOP, 0L);
+                }
+            }
+        }
+        assert entryIdx == descriptor.getColumnCount()
+                : "descriptor column count mismatch [expected=" + descriptor.getColumnCount() + ", actual=" + entryIdx + ']';
+        return colDesc;
+    }
+
+    /**
+     * Rebuilds the partition's symbol indexes (BITMAP, POSTING*, and covering sidecars) from the
+     * parquet file in ONE shared row-group decode pass at the index rows of the new file's index
+     * row map. Rewrite mode writes them into the new partition directory under the committed column
+     * name txns, except a name at or above {@code txn}, see {@link #isForeignParquetIndex}, which it
+     * names {@code txn}; TableWriter.versionForeignParquetIndexes points _cv at those in the same
+     * _txn. Update mode writes them beside the committed files, which pinned readers still use,
+     * under column name txn {@code txn}; TableWriter.versionRebuiltParquetIndexes points _cv at them
+     * in the same _txn.
      */
     private static void updateParquetIndexes(
             int partitionBy,
@@ -8004,13 +8136,13 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
             TableWriter tableWriter,
             long srcNameTxn,
             long txn,
-            O3Basket o3Basket,
             long newPartitionSize,
             long newParquetSize,
             long newParquetMetaFileSize,
             Path pathToTable,
             Path path,
             FilesFacade ff,
+            O3ParquetMergeContext ctx,
             ParquetPartitionDecoder partitionDecoder,
             TableRecordMetadata tableWriterMetadata,
             DirectIntList parquetColumns,
@@ -8019,12 +8151,61 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
             LongList rowGroupIndexRowLos,
             boolean isRewrite
     ) {
+        final int metaColCount = tableWriterMetadata.getColumnCount();
+        final IntList candidateWriterIndices = ctx.getIndexWriterIndices();
+        int maxWriterIdx = -1;
+        for (int i = 0; i < metaColCount; i++) {
+            final int rawW = tableWriterMetadata.getWriterIndex(i);
+            final int wIdx = rawW >= 0 ? rawW : i;
+            if (wIdx > maxWriterIdx) {
+                maxWriterIdx = wIdx;
+            }
+            if (isRebuiltParquetIndex(tableWriterMetadata, i)) {
+                candidateWriterIndices.add(wIdx);
+            }
+        }
+        if (candidateWriterIndices.size() == 0) {
+            return;
+        }
+
+        // Compute exact post-commit columnNameTxn for EVERY live column (indexed AND covered).
+        // Critical when a covered column is itself an indexed SYMBOL column whose _cv moves to
+        // txn on in-place update or foreign rewrite.
+        final int tableColCount = maxWriterIdx + 1;
+        final long[] postCommitColNameTxns = new long[tableColCount];
+        Arrays.fill(postCommitColNameTxns, TableUtils.COLUMN_NAME_TXN_NONE);
+        for (int i = 0; i < metaColCount; i++) {
+            if (tableWriterMetadata.getColumnType(i) <= 0) {
+                continue;
+            }
+            final int rawW = tableWriterMetadata.getWriterIndex(i);
+            final int wIdx = rawW >= 0 ? rawW : i;
+            if (isRebuiltParquetIndex(tableWriterMetadata, i)) {
+                // A committed name at or above txn sends the partition to a rewrite, which names the
+                // index txn in the new directory. So in update mode committed names are below txn,
+                // and the files named txn are new or left by an uncommitted attempt of this txn.
+                final boolean isForeign = isForeignParquetIndex(
+                        tableWriterMetadata,
+                        tableWriter.columnVersionReader(),
+                        partitionTimestamp,
+                        i,
+                        txn
+                );
+                assert isRewrite || !isForeign : "in-place update of an index named at or above the txn [columnIndex=" + i + ']';
+                postCommitColNameTxns[wIdx] = isRewrite && !isForeign
+                        ? tableWriter.getColumnNameTxn(partitionTimestamp, i)
+                        : txn;
+            } else {
+                postCommitColNameTxns[wIdx] = tableWriter.getColumnNameTxn(partitionTimestamp, i);
+            }
+        }
+
         long parquetAddr = 0;
         long parquetMetaAddr = 0;
         try {
             // Map the _pm sidecar file from the same directory as the parquet file.
-            int parquetNameLen = path.size();
-            int partitionDirLen = parquetNameLen - TableUtils.PARQUET_PARTITION_NAME.length() - 1;
+            final int parquetNameLen = path.size();
+            final int partitionDirLen = parquetNameLen - TableUtils.PARQUET_PARTITION_NAME.length() - 1;
             path.trimTo(partitionDirLen).concat(TableUtils.PARQUET_METADATA_FILE_NAME).$();
             parquetMetaAddr = TableUtils.mapRO(ff, path.$(), LOG, newParquetMetaFileSize, MemoryTag.MMAP_PARQUET_METADATA_READER);
 
@@ -8038,12 +8219,19 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                     MemoryTag.NATIVE_PARQUET_PARTITION_DECODER
             );
 
+            final ParquetMetaFileReader parquetMetadata = partitionDecoder.metadata();
             LOG.info()
                     .$("parquet o3 done [table=").$(tableWriter.getTableToken())
                     .$(", partition=").$(partitionTimestamp)
-                    .$(", rowGroups=").$(partitionDecoder.metadata().getRowGroupCount())
+                    .$(", rowGroups=").$(parquetMetadata.getRowGroupCount())
                     .$(", fileSize=").$size(newParquetSize)
                     .I$();
+
+            // Map parquet field_id (originalWriterIndex) -> parquet column position.
+            final IntIntHashMap parquetColIdToIdx = ctx.getParquetColIdToIdx();
+            for (int idx = 0, cnt = parquetMetadata.getColumnCount(); idx < cnt; idx++) {
+                parquetColIdToIdx.put(parquetMetadata.getColumnId(idx), idx);
+            }
 
             path.of(pathToTable);
             setPathForNativePartition(
@@ -8053,131 +8241,174 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                     partitionTimestamp,
                     srcNameTxn
             );
-            final int pLen = path.size();
 
-            IndexWriter indexWriter;
-            final int columnCount = tableWriterMetadata.getColumnCount();
-            for (int columnIndex = 0; columnIndex < columnCount; columnIndex++) {
-                if (isRebuiltParquetIndex(tableWriterMetadata, columnIndex)) {
-                    final int indexBlockCapacity = tableWriterMetadata.getIndexValueBlockCapacity(columnIndex);
+            // Filter rebuilt indexed SYMBOL columns to those present in the parquet file.
+            candidateWriterIndices.clear();
+            for (int i = 0; i < metaColCount; i++) {
+                if (!isRebuiltParquetIndex(tableWriterMetadata, i)) {
+                    continue;
+                }
+                final int columnId = tableWriterMetadata.getColumnMetadata(i).getOriginalWriterIndex();
+                final int parquetColIdx = parquetColIdToIdx.get(columnId);
+                if (parquetColIdx < 0) {
+                    if (!isRewrite) {
+                        // A schema change forces rewrite mode; fail rather than let _cv
+                        // publish a column name txn with no index files.
+                        throw CairoException.critical(0)
+                                .put("symbol column missing from parquet partition updated in place [path=").put(path)
+                                .put(", columnIndex=").put(i)
+                                .put(']');
+                    }
+                    LOG.error().$("could not find symbol column for indexing in parquet, skipping [path=").$(path)
+                            .$(", columnIndex=").$(i)
+                            .I$();
+                    continue;
+                }
+                final int rawW = tableWriterMetadata.getWriterIndex(i);
+                candidateWriterIndices.add(rawW >= 0 ? rawW : i);
+            }
+            if (candidateWriterIndices.size() == 0) {
+                return;
+            }
 
-                    final CharSequence columnName = tableWriterMetadata.getColumnName(columnIndex);
-                    // A committed name at or above txn sends the partition to a rewrite, which names the
-                    // index txn in the new directory. So in update mode committed names are below txn,
-                    // and the files named txn are new or left by an uncommitted attempt of this txn.
-                    final boolean isForeign = isForeignParquetIndex(tableWriterMetadata, tableWriter.columnVersionReader(), partitionTimestamp, columnIndex, txn);
-                    assert isRewrite || !isForeign : "in-place update of an index named at or above the txn [columnIndex=" + columnIndex + ']';
-                    final long columnNameTxn = isRewrite && !isForeign ? tableWriter.getColumnNameTxn(partitionTimestamp, columnIndex) : txn;
+            // Tag chain entries with tableWriter.getTxn() + 1L BEFORE any add() call so an
+            // intermediate spill or crash before txWriter.commit is droppable by recovery.
+            // Build NOSYNC with pruneVersionsOnFinish=true (all files are brand-new unpublished
+            // txn versions or live inside a new rewrite dir), then sync surviving files once below.
+            final PartitionIndexStreamBuilder.Factory factory = PartitionIndexStreamBuilder.Factory.create(
+                    tableWriter.getConfiguration(),
+                    tableWriterMetadata,
+                    postCommitColNameTxns,
+                    null,
+                    tableWriter.getTxn() + 1L,
+                    CommitMode.NOSYNC,
+                    true,
+                    candidateWriterIndices
+            );
+            if (!factory.hasIndexedColumns()) {
+                return;
+            }
 
-                    byte indexType = tableWriterMetadata.getColumnIndexType(columnIndex);
+            // Collect union of needed Parquet columns ONCE: all indexed SYMBOL columns
+            // plus all live (non-tombstoned) covered columns referenced by any covering index.
+            parquetColumns.clear();
+            final IntList decodeWriterIndices = ctx.getIndexDecodeWriterIndices();
+            final IntList decodeTypes = ctx.getIndexDecodeTypes();
+            for (int i = 0; i < metaColCount; i++) {
+                final int colType = tableWriterMetadata.getColumnType(i);
+                if (colType <= 0) {
+                    continue;
+                }
+                final int rawW = tableWriterMetadata.getWriterIndex(i);
+                final int wIdx = rawW >= 0 ? rawW : i;
+                if (!factory.isColumnReferenced(wIdx)) {
+                    continue;
+                }
+                final int columnId = tableWriterMetadata.getColumnMetadata(i).getOriginalWriterIndex();
+                final int parquetColIdx = parquetColIdToIdx.get(columnId);
+                if (parquetColIdx < 0) {
+                    // Absent column in parquet stays all-NULL (colTop = Long.MAX_VALUE).
+                    continue;
+                }
+                parquetColumns.add(parquetColIdx);
+                parquetColumns.add(colType);
+                decodeWriterIndices.add(wIdx);
+                decodeTypes.add(colType);
+            }
 
-                    // Get a fresh writer when index type changes so different index
-                    // types can coexist across columns in the same partition.
-                    indexWriter = o3Basket.nextIndexer(indexType);
-
-                    try {
-                        final ParquetMetaFileReader parquetMetadata = partitionDecoder.metadata();
-
-                        int parquetColumnIndex = -1;
-                        // The file carries each column under its ORIGINAL writer index (see the encoder), which
-                        // differs from the writer index once the column's type has been altered.
-                        final int columnId = tableWriterMetadata.getColumnMetadata(columnIndex).getOriginalWriterIndex();
-                        for (int idx = 0, cnt = parquetMetadata.getColumnCount(); idx < cnt; idx++) {
-                            if (parquetMetadata.getColumnId(idx) == columnId) {
-                                parquetColumnIndex = idx;
-                                break;
-                            }
-                        }
-                        if (parquetColumnIndex == -1) {
-                            path.trimTo(pLen);
-                            if (!isRewrite) {
-                                // A schema change forces rewrite mode; fail rather than let _cv
-                                // publish a column name txn with no index files.
-                                throw CairoException.critical(0)
-                                        .put("symbol column missing from parquet partition updated in place [path=").put(path)
-                                        .put(", columnIndex=").put(columnIndex)
-                                        .put(']');
-                            }
-                            LOG.error().$("could not find symbol column for indexing in parquet, skipping [path=").$(path)
-                                    .$(", columnIndex=").$(columnIndex)
-                                    .I$();
-                            continue;
-                        }
-
-                        indexWriter.of(path.trimTo(pLen), columnName, columnNameTxn, indexBlockCapacity);
-                        // The 4-arg of(...) above does not carry the partition
-                        // identity, but a deferred seal-purge needs it to find the
-                        // .pv directory later. srcNameTxn is this rebuild's dir
-                        // name-txn (the new txn dir in rewrite mode, srcNameTxn in
-                        // update-in-place mode). The pooled writer is freed below,
-                        // before the commit lands, so its seal purges go to the
-                        // table writer, which publishes them once no reader is
-                        // pinned in their txn window.
-                        indexWriter.setPartitionContext(partitionTimestamp, srcNameTxn, tableWriter);
-
-                        // The column is present in the parquet file (looked up above). The decoder
-                        // reads the rows of a column top the file keeps as NULL, so the index covers
-                        // all rows from row 0, as _cv does once the commit zeroes its tops. _cv
-                        // still holds the pre-merge top here.
-                        if (newPartitionSize > 0) {
-                            parquetColumns.clear();
-                            parquetColumns.add(parquetColumnIndex);
-                            parquetColumns.add(ColumnType.SYMBOL);
-
-                            // Index values grow per key, so the row groups go in index row order. Index rows of
-                            // row groups the map no longer references stay without entries.
-                            parquetMetadata.collectRowGroupsInIndexRowOrder(rowGroupOrder, rowGroupIndexRowLos);
-                            for (int i = 0, n = rowGroupOrder.size(); i < n; i++) {
+            final long indexRowCount = newPartitionSize > 0 ? parquetMetadata.getIndexRowCount() : 0L;
+            if (indexRowCount == 0L) {
+                factory.buildSingleBatch(path.$(), 0L, 0L, 0);
+            } else {
+                // Index values grow per key, so row groups go in index row order. Index rows
+                // of replaced or dropped row groups stay without entries via per-batch colTop.
+                parquetMetadata.collectRowGroupsInIndexRowOrder(rowGroupOrder, rowGroupIndexRowLos);
+                final int rgCount = rowGroupOrder.size();
+                if (rgCount == 0) {
+                    factory.buildSingleBatch(path.$(), 0L, 0L, 0);
+                } else {
+                    final DirectLongList colDesc = ctx.getIndexColDesc(tableColCount);
+                    final int firstRgIdx = rowGroupOrder.getQuick(0);
+                    final long firstIndexRowLo = rowGroupIndexRowLos.getQuick(firstRgIdx);
+                    final long firstRgSizeLong = parquetMetadata.getRowGroupSize(firstRgIdx);
+                    assert firstRgSizeLong <= Integer.MAX_VALUE;
+                    final boolean isSingleContiguousBatch = rgCount == 1
+                            && firstIndexRowLo == 0L
+                            && firstRgSizeLong == indexRowCount;
+                    if (isSingleContiguousBatch) {
+                        // Single-shot dense fast path: 1 shared decode, commitDense() (no sealTxn
+                        // rotation), and direct rebuildSidecars() with zero raw .pc*.0 write amp.
+                        final int rgSize = (int) firstRgSizeLong;
+                        partitionDecoder.decodeRowGroup(rowGroupBuffers, parquetColumns, firstRgIdx, 0, rgSize);
+                        populateDecodedRowGroupColDesc(
+                                colDesc.getAddress(),
+                                tableColCount,
+                                rowGroupBuffers,
+                                decodeWriterIndices,
+                                decodeTypes,
+                                0L
+                        );
+                        factory.buildSingleBatch(path.$(), indexRowCount, colDesc.getAddress(), tableColCount);
+                    } else {
+                        // Streaming mode: 1 shared decode per row group for all indexed + covered
+                        // columns, zero temp .d/.i files, exact indexRowLo gap handling.
+                        final PartitionIndexStreamBuilder builder = factory.openPartition(path.$(), false);
+                        try {
+                            for (int i = 0; i < rgCount; i++) {
                                 final int rowGroupIndex = rowGroupOrder.getQuick(i);
                                 final long indexRowLo = rowGroupIndexRowLos.getQuick(rowGroupIndex);
-                                assert parquetMetadata.getRowGroupSize(rowGroupIndex) <= Integer.MAX_VALUE;
-                                final int rowGroupSize = (int) parquetMetadata.getRowGroupSize(rowGroupIndex);
+                                final long rgSizeLong = parquetMetadata.getRowGroupSize(rowGroupIndex);
+                                assert rgSizeLong <= Integer.MAX_VALUE;
+                                final int rgSize = (int) rgSizeLong;
                                 partitionDecoder.decodeRowGroup(
                                         rowGroupBuffers,
                                         parquetColumns,
                                         rowGroupIndex,
                                         0,
-                                        rowGroupSize
+                                        rgSize
                                 );
-
-                                long rowId = indexRowLo;
-                                final long addr = rowGroupBuffers.getChunkDataPtr(0);
-                                final long size = rowGroupBuffers.getChunkDataSize(0);
-                                if (size == 0) {
-                                    BitmapIndexUtils.addNullEntries(indexWriter, rowId, indexRowLo + rowGroupSize);
-                                } else {
-                                    for (long p = addr, lim = addr + size; p < lim; p += 4, rowId++) {
-                                        indexWriter.add(TableUtils.toIndexKey(Unsafe.getInt(p)), rowId);
-                                    }
-                                }
+                                populateDecodedRowGroupColDesc(
+                                        colDesc.getAddress(),
+                                        tableColCount,
+                                        rowGroupBuffers,
+                                        decodeWriterIndices,
+                                        decodeTypes,
+                                        indexRowLo
+                                );
+                                builder.pushBatch(indexRowLo, rgSize, colDesc.getAddress(), tableColCount);
                             }
-                            indexWriter.setMaxValue(parquetMetadata.getIndexRowCount() - 1);
+                            builder.finish(indexRowCount);
+                        } catch (Throwable th) {
+                            builder.abort();
+                            throw th;
+                        } finally {
+                            builder.close();
                         }
-
-                        // Tag the chain entry with the upcoming txn so that if
-                        // the surrounding O3 / parquet-rewrite path crashes
-                        // before txWriter.commit lands, recoveryDropAbandoned
-                        // on the next writer-open drops this entry. Without
-                        // the tag, slot[0].TXN_AT_SEAL defaults to 0 and the
-                        // entry would be undroppable, surfacing stale rows.
-                        // No-op on BitmapIndexWriter.
-                        indexWriter.setNextTxnAtSeal(tableWriter.getTxn() + 1L);
-                        // Set the table's effective commit mode before either commit path below. These writers
-                        // come from TableWriter's o3BasketPool and of() does not reset the mode, so without this
-                        // the flush grade would depend on whether the pooled instance last passed through
-                        // O3CopyJob, which sets it.
-                        indexWriter.setCommitMode(tableWriter.getEffectiveCommitMode());
-                        if (IndexType.isPosting(indexType)) {
-                            indexWriter.commitDense();
-                        } else {
-                            indexWriter.commit();
-                        }
-                    } finally {
-                        Misc.free(indexWriter);
                     }
                 }
             }
+
+            // Reconstruct partition dir path (PostingIndexWriter uses Path.getThreadLocal)
+            // and sync only surviving index files (data.parquet and _pm are synced by caller).
+            path.of(pathToTable);
+            setPathForNativePartition(
+                    path,
+                    tableWriterMetadata.getTimestampType(),
+                    partitionBy,
+                    partitionTimestamp,
+                    srcNameTxn
+            );
+            TableUtils.fsyncStagedParquetPartitionDir(
+                    ff,
+                    path,
+                    tableWriterMetadata,
+                    postCommitColNameTxns,
+                    tableWriter.getFlushCommitMode(),
+                    false
+            );
         } finally {
+            // Release decoder handle (which borrows parquetMetaAddr/parquetAddr) before munmap.
+            partitionDecoder.close();
             if (parquetAddr != 0) {
                 ff.munmap(parquetAddr, newParquetSize, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
             }
@@ -8257,8 +8488,9 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
         final long partitionRowCount = srcOooHi - srcOooLo + 1;
         final FilesFacade ff = tableWriter.getFilesFacade();
         final CairoConfiguration configuration = tableWriter.getConfiguration();
-        final boolean isSync = tableWriter.getFlushCommitMode() != CommitMode.NOSYNC;
-        final boolean isPowerLossDurable = CommitMode.isPowerLossDurable(tableWriter.getFlushCommitMode());
+        final int flushCommitMode = tableWriter.getFlushCommitMode();
+        final boolean isSync = flushCommitMode != CommitMode.NOSYNC;
+        final boolean isPowerLossDurable = CommitMode.isPowerLossDurable(flushCommitMode);
         final long partitionNameTxn = txn - 1;
         final long mergeIndexAddr = sortedTimestampsAddr + srcOooLo * TableWriter.TIMESTAMP_MERGE_ENTRY_BYTES;
 
@@ -8312,6 +8544,59 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                     srcOooHi,
                     mergeIndexAddr
             );
+
+            // Snapshot column pointers for zero-decode symbol + covering index build
+            // BEFORE PartitionEncoder.encodeWithOptions() clears descriptor in its finally.
+            PartitionIndexStreamBuilder.Factory indexFactory = null;
+            long[] indexColNameTxns = null;
+            DirectLongList indexColDesc = null;
+            final IntList indexedWriterIndices = ctx.getIndexWriterIndices();
+            final int metaColCount = metadata.getColumnCount();
+            int maxWriterIdx = -1;
+            for (int i = 0; i < metaColCount; i++) {
+                final int rawW = metadata.getWriterIndex(i);
+                final int wIdx = rawW >= 0 ? rawW : i;
+                if (wIdx > maxWriterIdx) {
+                    maxWriterIdx = wIdx;
+                }
+                if (isRebuiltParquetIndex(metadata, i)) {
+                    indexedWriterIndices.add(wIdx);
+                }
+            }
+            if (indexedWriterIndices.size() > 0) {
+                final int tableColCount = maxWriterIdx + 1;
+                indexColNameTxns = new long[tableColCount];
+                Arrays.fill(indexColNameTxns, TableUtils.COLUMN_NAME_TXN_NONE);
+                for (int i = 0; i < metaColCount; i++) {
+                    if (metadata.getColumnType(i) > 0) {
+                        final int rawW = metadata.getWriterIndex(i);
+                        final int wIdx = rawW >= 0 ? rawW : i;
+                        indexColNameTxns[wIdx] = tableWriter.getColumnNameTxn(partitionTimestamp, i);
+                    }
+                }
+                indexFactory = PartitionIndexStreamBuilder.Factory.create(
+                        configuration,
+                        metadata,
+                        indexColNameTxns,
+                        null,
+                        tableWriter.getTxn() + 1L,
+                        CommitMode.NOSYNC,
+                        true,
+                        indexedWriterIndices
+                );
+                if (!indexFactory.hasIndexedColumns()) {
+                    indexFactory = null;
+                } else if (partitionRowCount > 0) {
+                    indexColDesc = populateFreshO3IndexColDesc(
+                            ctx,
+                            indexFactory,
+                            descriptor,
+                            metadata,
+                            mergeIndexAddr,
+                            partitionRowCount
+                    );
+                }
+            }
 
             // Open _pm so the Rust encoder writes parquet metadata alongside
             // the data file.
@@ -8383,42 +8668,38 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 ff.fsync(parquetMetaFd);
             }
 
-            // Stat _pm size and release the writer fd before mmap RO for indexing.
-            setPathForParquetPartitionMetadata(parquetPath.trimTo(pathSize), timestampType, partitionBy, partitionTimestamp, partitionNameTxn);
-            final long parquetMetaFileSize = ff.length(parquetPath.$());
             ff.close(parquetMetaFd);
             parquetMetaFd = -1;
 
-            // Build .pk/.k index files for indexed SYMBOL columns by decoding
-            // the just-written parquet. processParquetPartition does this for
-            // existing parquet partitions via updateParquetIndexes; the fresh
-            // path must do the same or readers will SIGABRT trying to open
-            // missing index files on the first query against this partition.
-            setPathForParquetPartition(parquetPath.trimTo(pathSize), timestampType, partitionBy, partitionTimestamp, partitionNameTxn);
-            // Encoder already cleared the descriptor; clearing the rest of the
-            // context resets transient scratch lists before indexing.
+            // Build all BITMAP, POSTING*, and covering sidecar indexes directly from the
+            // already-sorted O3 buffers via single-shot dense mode (0x Parquet decode, 0 temp files).
+            if (indexFactory != null) {
+                path.of(pathToTable);
+                setPathForNativePartition(path, timestampType, partitionBy, partitionTimestamp, partitionNameTxn);
+                if (partitionRowCount > 0) {
+                    indexFactory.buildSingleBatch(
+                            path.$(),
+                            partitionRowCount,
+                            indexColDesc.getAddress(),
+                            indexFactory.getTableColCount()
+                    );
+                } else {
+                    indexFactory.buildSingleBatch(path.$(), 0L, 0L, 0);
+                }
+                // Reconstruct partition dir path (PostingIndexWriter uses Path.getThreadLocal)
+                // and sync only surviving index files (data.parquet and _pm are synced above).
+                path.of(pathToTable);
+                setPathForNativePartition(path, timestampType, partitionBy, partitionTimestamp, partitionNameTxn);
+                TableUtils.fsyncStagedParquetPartitionDir(
+                        ff,
+                        path,
+                        metadata,
+                        indexColNameTxns,
+                        flushCommitMode,
+                        false
+                );
+            }
             ctx.clear();
-            updateParquetIndexes(
-                    partitionBy,
-                    partitionTimestamp,
-                    tableWriter,
-                    partitionNameTxn,
-                    txn,
-                    o3Basket,
-                    partitionRowCount,
-                    parquetFileSize,
-                    parquetMetaFileSize,
-                    pathToTable,
-                    parquetPath,
-                    ff,
-                    ctx.getPartitionDecoder(configuration),
-                    metadata,
-                    ctx.getParquetColumns(),
-                    ctx.getRowGroupBuffers(),
-                    ctx.getRowGroupOrder(),
-                    ctx.getRowGroupIndexRowLos(),
-                    true
-            );
 
             // Hand off to the consumer via the partition update sink. The
             // consumer (o3ConsumePartitionUpdateSink) will register the
@@ -8427,8 +8708,9 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
             Unsafe.putLong(partitionUpdateSinkAddr + Long.BYTES, o3TimestampMin);
             Unsafe.putLong(partitionUpdateSinkAddr + 2 * Long.BYTES, newPartitionSize);
             Unsafe.putLong(partitionUpdateSinkAddr + 3 * Long.BYTES, 0L); // oldPartitionSize
-            // partitionMutates=0 — this is a fresh write, not an in-place mutation.
-            Unsafe.putLong(partitionUpdateSinkAddr + 4 * Long.BYTES, Numbers.encodeLowHighInts(0, 0));
+            // partitionMutates=0 (fresh write), POSTING_INDEX_PUBLISHED (all posting and covering
+            // sidecars were built and sealed above; skip TableWriter.sealPostingIndexesForO3Partitions).
+            Unsafe.putLong(partitionUpdateSinkAddr + 4 * Long.BYTES, Numbers.encodeLowHighInts(0, POSTING_INDEX_PUBLISHED));
             Unsafe.putLong(partitionUpdateSinkAddr + 5 * Long.BYTES, 0L); // o3SplitPartitionSize
             Unsafe.putLong(partitionUpdateSinkAddr + 7 * Long.BYTES, parquetFileSize);
         } catch (Throwable th) {
@@ -8446,7 +8728,8 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 parquetMetaFd = -1;
             }
             if (partitionDirCreated) {
-                setPathForNativePartition(path.trimTo(pathSize), timestampType, partitionBy, partitionTimestamp, partitionNameTxn);
+                path.of(pathToTable);
+                setPathForNativePartition(path, timestampType, partitionBy, partitionTimestamp, partitionNameTxn);
                 if (!ff.rmdir(path.slash())) {
                     LOG.error().$("could not remove fresh parquet partition dir [path=").$(path).I$();
                 }
@@ -8457,13 +8740,13 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
             // Encoder calls descriptor.clear() in its own finally; descriptor
             // is non-owning so this is just a metadata reset either way.
             descriptor.clear();
-            // frees the rebase arena, which grows with the O3 rows, and the index decode buffers
+            // frees the rebase arena, index colDesc/ts buffers, and any decode buffers
             ctx.releaseDecodeBuffers();
             if (parquetMetaFd != -1) {
                 ff.close(parquetMetaFd);
             }
-            path.trimTo(pathSize);
-            parquetPath.trimTo(pathSize);
+            path.of(pathToTable);
+            parquetPath.of(pathToTable);
             tableWriter.o3ClockDownPartitionUpdateCount();
             tableWriter.o3CountDownDoneLatch();
         }

@@ -9,7 +9,8 @@ pub(crate) mod encode;
 pub(crate) mod encoders;
 pub(crate) mod file;
 pub use file::{
-    compression_from_i64, version_from_i32, writer_compression_from_i64, ChunkedWriter,
+    compression_from_i64, compute_row_group_ranges, encode_single_column_chunk, version_from_i32,
+    writer_compression_from_i64, ChunkedWriter, ColumnEncodeConfig, EncodedColumnChunk,
     ParquetWriter, WriteOptions, WriterCompression, AUTO_ZSTD_MIN_CHUNK_BYTES,
 };
 #[cfg(feature = "jni-exports")]

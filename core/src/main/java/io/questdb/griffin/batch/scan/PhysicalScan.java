@@ -347,7 +347,7 @@ public final class PhysicalScan extends PhysicalTableScan {
                 indexScan = index.build(scan, metadata, keys, instantiator, configuration, context);
             }
             final TableScan tableScan = new TableScan(getReadPath(), metadata, frames, columnIndexes, columnSizeShifts, isBackward, indexScan, liveView, isUpdate,
-                    isIntervalWaiting || keys != null && keys.waitsAtOpen(), isFrameSplitFixed(), isCountOnly, isTailSnapshotRequired);
+                    isIntervalWaiting || keys != null && keys.waitsAtOpen(), isFrameSplitFixed(), isCountOnly, isTailSnapshotRequired, isPrivateReaderRequired());
             tableScan.setDictColumns(getDictColumns());
             tableScan.setAuxOnlyColumns(getAuxOnlyColumns());
             return tableScan;

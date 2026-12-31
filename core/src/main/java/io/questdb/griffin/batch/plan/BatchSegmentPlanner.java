@@ -27,6 +27,7 @@ package io.questdb.griffin.batch.plan;
 import io.questdb.griffin.batch.BatchDelivery;
 import io.questdb.griffin.batch.BatchOpen;
 import io.questdb.griffin.batch.BatchOperator;
+import io.questdb.griffin.batch.BatchRuntime;
 import io.questdb.griffin.batch.BatchSeriesProvider;
 import io.questdb.griffin.batch.BatchSourceProvider;
 import io.questdb.griffin.batch.ChainTraits;
@@ -79,6 +80,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.codegen.ScanFactoryGenerator;
+import io.questdb.griffin.engine.LimitBounds;
 import io.questdb.griffin.engine.functions.OrderingFunctionFactory;
 import io.questdb.griffin.engine.functions.RecordFreeFunctionFactory;
 import io.questdb.griffin.engine.functions.regex.MatchSymbolFunctionFactory;
@@ -2166,7 +2168,7 @@ final class BatchSegmentPlanner {
     /**
      * The description of the index read of {@code scan}, over rows of {@code metadata}, or null for a scan of frames.
      */
-    private @Nullable PhysicalScan.Index describeIndex(ScanPlan scan, PlanTable table) throws SqlException {
+    private @Nullable PhysicalScan.Index describeIndex(ScanPlan scan, PlanTable table, @Nullable LimitPlan briefTailLimit) throws SqlException {
         if (!isIndexRead(scan.getAccessPath()) && !isIndexedLatestBy(scan)) {
             return null;
         }
@@ -2204,20 +2206,49 @@ final class BatchSegmentPlanner {
         final boolean isPostingCountable = !isLatest && !scan.isUpdate()
                 && isIndexRead(scan.getAccessPath())
                 && IndexType.isPosting(table.getIndexType(tableKeyCol));
+        final LimitPlan deliveryLimit = generator.deliveries.of(scan).limit();
         return PhysicalScan.Index.of(kind, keyColumnIndex, isCoveringForced, isPostingCountable, coveringMapping, values, pattern,
                 pattern != null && MatchSymbolFunctionFactory.isNegatedPattern(pattern), isKeyOrder, isRankDescending, isBackward, isLatest,
-                indexLimit(generator.deliveries.of(scan).limit()));
+                indexLimit(deliveryLimit != null ? deliveryLimit : briefTailLimit));
+    }
+
+    private @Nullable LimitPlan findBriefTailLimit(ScanPlan scan, int base) {
+        final BatchDelivery delivery = generator.deliveries.of(scan);
+        if (delivery.limit() != null || !delivery.isLimited()) {
+            return null;
+        }
+        for (int i = state.chain.size() - 1; i >= base; i--) {
+            final LogicalPlan stage = state.chain.getQuick(i);
+            if (stage instanceof FilterPlan || stage instanceof ProjectPlan || stage instanceof SortPlan sort && !sort.requiresSort()) {
+                continue;
+            }
+            if (stage instanceof LimitPlan limit && !BatchOperatorLowering.isSortLimit(limit)) {
+                final LimitBounds.Values bounds = BatchOperatorLowering.constantBounds(limit);
+                if (bounds != null) {
+                    final long lastRows = bounds.getLastRowCount();
+                    if (lastRows >= 0 && BatchRuntime.isSmall(lastRows)) {
+                        return limit;
+                    }
+                }
+            }
+            break;
+        }
+        return null;
     }
 
     /**
      * The description of the scan, with the facts of its table that planning read, and the template of its runtime
      * intervals, which the planner extracts here.
      */
-    private PhysicalScan describeScan(ScanPlan scan) throws SqlException {
-        return describeScan(scan, false);
+    private PhysicalScan describeScan(ScanPlan scan, @Nullable LimitPlan briefTailLimit) throws SqlException {
+        return describeScan(scan, false, briefTailLimit);
     }
 
     private PhysicalScan describeScan(ScanPlan scan, boolean forceAscending) throws SqlException {
+        return describeScan(scan, forceAscending, null);
+    }
+
+    private PhysicalScan describeScan(ScanPlan scan, boolean forceAscending, @Nullable LimitPlan briefTailLimit) throws SqlException {
         final ScanPlan.AccessPath accessPath = scan.getAccessPath();
         assert accessPath != ScanPlan.AccessPath.EMPTY && accessPath != ScanPlan.AccessPath.POSTING_DISTINCT
                 && accessPath != ScanPlan.AccessPath.UPDATE_STUB : accessPath;
@@ -2238,7 +2269,7 @@ final class BatchSegmentPlanner {
                     table.getPartitionedBy(), table.hasParquetPartitions(), table.hasCatalogPartitions(), table.isExplicitCatalogReadSupported(),
                     table.getPartitionTableVersion(),
                     scanMetadata(scan, table), indexes, shifts,
-                    describeIndex(scan, table), isTierRead(scan) ? scan.getTableToken() : null, scan.isUpdate() || scan == state.requiredRowIdScan,
+                    describeIndex(scan, table, briefTailLimit), isTierRead(scan) ? scan.getTableToken() : null, scan.isUpdate() || scan == state.requiredRowIdScan,
                     intervals != null ? intervals.template() : null, intervals != null && intervals.isWaiting(), forceAscending, initialIntervals);
             initialIntervals = null;
         } catch (Throwable th) {
@@ -2456,7 +2487,7 @@ final class BatchSegmentPlanner {
         // a latest read through the index evaluates the residual itself, on the candidates of each key newest first
         final BoundExpression candidatePredicate = gate == null && isIndexedLatestBy ? scan.getResidual() : null;
         final BoundExpression residual = gate == null && !isIndexedLatestBy ? scan.getResidual() : null;
-        return segmentRows(describeScan(scan), scan, null, scan.getOutput(), gate, residual, candidatePredicate, base);
+        return segmentRows(describeScan(scan, findBriefTailLimit(scan, base)), scan, null, scan.getOutput(), gate, residual, candidatePredicate, base);
     }
 
     /**

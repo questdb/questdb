@@ -16,7 +16,7 @@ pub use stream::FileStreamer;
 mod dyn_iter;
 pub use dyn_iter::{DynIter, DynStreamingIterator};
 
-pub use compression::{compress, Compressor};
+pub use compression::{compress, compress_all_pages, Compressor};
 
 pub use file::{
     end_file, start_file, write_metadata_sidecar, CopiedColumnIndex, FileWriter, ParquetFile,

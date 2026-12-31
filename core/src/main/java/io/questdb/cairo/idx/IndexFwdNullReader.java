@@ -53,6 +53,11 @@ public class IndexFwdNullReader implements IndexReader {
         Misc.clear(freeCursors);
     }
 
+    @Override
+    public boolean isCoveringFrameMaterializationRequired() {
+        return false;
+    }
+
     // The reader stands in for a partition that does not hold the column: every row of it reads as NULL, key 0. Callers
     // ask only about partitions that hold rows.
     @Override

@@ -31,7 +31,7 @@ use std::path::PathBuf;
 use std::slice;
 
 use jni::objects::JClass;
-use jni::sys::{jboolean, jbyte, jdouble, jint, jlong, JNI_FALSE, JNI_TRUE};
+use jni::sys::{jboolean, jbyte, jint, jlong, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use qdb_core::cairo::CairoException;
 use qdb_core::col_type::{ColumnType, ColumnTypeTag};
@@ -39,14 +39,14 @@ use qdb_core::col_type::{ColumnType, ColumnTypeTag};
 use crate::allocator::QdbAllocator;
 use crate::kernel::simd::Tier;
 use crate::parquet_write::direct_sink::{
-    cancel_flag_from_addr, AsyncJob, DirectEncodeOptions, PartitionEncodeResult,
-    PartitionEncodeTarget, SymbolEncodeDesc,
+    cancel_flag_from_addr, ColBufDesc, PartitionMergePlan, SpillRunSet,
+    SpilledNativePartitionMerger,
 };
 
 use super::batch::{CsvBatchBuffers, CsvColumnSpec, CsvCopyOptions};
 use super::copy_ingest::{
-    CopyColSpec, CopyIngestSession, CopyIngestStats, CopyIngestSymbolRemap, COPY_ERR_COL_SYNTAX,
-    COPY_ERR_FALLBACK, COPY_ERR_IO, COPY_ERR_NONE, COPY_ERR_OOM, COPY_ERR_TS_OOB,
+    CopyColSpec, CopyIngestPlan, CopyIngestSession, CopyIngestStats, CopyIngestSymbolRemap,
+    COPY_ERR_COL_SYNTAX, COPY_ERR_FALLBACK, COPY_ERR_NONE, COPY_ERR_OOM, COPY_ERR_TS_OOB,
     COPY_ERR_TS_PARSE,
 };
 use super::file_stream::CsvInputSource;
@@ -658,64 +658,54 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder
     }
 }
 
-/// Polls an async COPY ingest job started by `copyIngestStageStart`,
-/// `copyIngestPrepareNativeStart`, or `copyIngestFinalizeParquetStart`.
-#[no_mangle]
-pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder_copyIngestJobPoll(
-    _env: JNIEnv,
-    _class: JClass,
-    job_ptr: *const AsyncJob,
-    wait_ms: jlong,
-) -> jboolean {
-    if job_ptr.is_null() {
-        return JNI_TRUE;
+/// Helper to parse Java's `CopyIngestSymbolRemap` array into `Vec<Option<&[i32]>>`.
+unsafe fn parse_copy_symbol_remaps<'a>(
+    sym_remaps_ptr: *const CopyIngestSymbolRemap,
+    sym_remap_count: jint,
+    target_col_count: jint,
+) -> CsvResult<Vec<Option<&'a [i32]>>> {
+    if sym_remap_count < 0 || target_col_count <= 0 {
+        return Err(CsvError::invalid_config("invalid symbol remap arguments"));
     }
-    // SAFETY: live handle returned by a `copyIngest*Start` entry point.
-    let done = unsafe { (*job_ptr).poll(wait_ms.max(0) as u64) };
-    if done {
-        JNI_TRUE
-    } else {
-        JNI_FALSE
+    if sym_remap_count > 0 && sym_remaps_ptr.is_null() {
+        return Err(CsvError::invalid_config("null symbol remaps pointer"));
     }
+    let col_cnt = target_col_count as usize;
+    let mut unified_to_global: Vec<Option<&'a [i32]>> = vec![None; col_cnt];
+    if sym_remap_count > 0 {
+        let remaps = unsafe { slice::from_raw_parts(sym_remaps_ptr, sym_remap_count as usize) };
+        for r in remaps {
+            if r.target_col_idx < 0 || (r.target_col_idx as usize) >= col_cnt {
+                return Err(CsvError::invalid_config(
+                    "symbol remap column index out of bounds",
+                ));
+            }
+            let ci = r.target_col_idx as usize;
+            if r.remap_len > 0 && r.remap_ptr == 0 {
+                return Err(CsvError::invalid_config(
+                    "null symbol remap pointer with non-zero length",
+                ));
+            }
+            if r.remap_len > 0 {
+                let s = unsafe {
+                    slice::from_raw_parts(r.remap_ptr as *const i32, r.remap_len as usize)
+                };
+                unified_to_global[ci] = Some(s);
+            } else {
+                unified_to_global[ci] = Some(&[]);
+            }
+        }
+    }
+    Ok(unified_to_global)
 }
 
-/// Blocks until an async COPY ingest job finishes and frees its handle without extracting results.
-#[no_mangle]
-pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder_copyIngestJobAbort(
-    _env: JNIEnv,
-    _class: JClass,
-    job_ptr: *mut AsyncJob,
-) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: live handle owned exclusively by the caller.
-        unsafe { AsyncJob::abort(job_ptr) };
-    }));
-}
-
-/// Packed partition output directory descriptor for spilled Native finalization.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct CopyIngestPartDirDesc {
-    pub path_ptr: u64,
-    pub path_len: i32,
-    pub _pad: i32,
-}
-
-const _: () = assert!(std::mem::size_of::<CopyIngestPartDirDesc>() == 16);
-
-/// Launches parallel CSV staging on the Rayon pool and returns an `AsyncJob` handle.
-///
-/// When `input_addr == 0 && input_len > 0`, Rust opens `file_path_ptr[..file_path_len]` and
-/// reads it in bounded `8 MiB/worker` `pread` windows (never `mmap`, never buffering the whole
-/// file in RAM). When `spill_dir_len > 0 && spill_budget_bytes > 0`, workers spill LZ4 sorted
-/// runs to `spill_dir` whenever decoded buffers exceed `spill_budget_bytes`.
-///
-/// Rust polls `cancel_flag_addr` (`0` = none) instead of invoking Java callbacks.
-/// Java polls `copyIngestJobPoll` while checking its `SqlExecutionCircuitBreaker` and
-/// completes with `copyIngestStageFinish` (or `copyIngestJobAbort` on exception).
+/// Plans speculative byte boundaries across `1..=worker_count` CSV slices without spawning
+/// threads (ZERO Rayon). Java drives [`copyIngestParseSlice`] in parallel across
+/// `0..copyIngestPlanGetSliceCount(planPtr)` on `CopyImportParallelRunner`, then calls
+/// [`copyIngestReconcileSlices`] (or [`copyIngestPlanDestroy`] on error/cancel).
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
-pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder_copyIngestStageStart(
+pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder_copyIngestPlanCreate(
     mut env: JNIEnv,
     _class: JClass,
     allocator_ptr: *const QdbAllocator,
@@ -742,21 +732,10 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder
     spill_dir_len: jint,
     spill_budget_bytes: jlong,
     ram_spill_budget_bytes: jlong,
-    cancel_flag_addr: jlong,
-) -> *mut AsyncJob {
+) -> *mut CopyIngestPlan {
     let env = &mut env;
-    #[allow(clippy::type_complexity)]
-    let parsed = match catch_unwind(AssertUnwindSafe(
-        || -> Result<
-            (
-                QdbAllocator,
-                String,
-                Vec<CopyColSpec>,
-                Option<PathBuf>,
-                Option<PathBuf>,
-            ),
-            CsvError,
-        > {
+    match catch_unwind(AssertUnwindSafe(
+        || -> Result<*mut CopyIngestPlan, CsvError> {
             if allocator_ptr.is_null()
                 || col_count <= 0
                 || col_meta_ptr.is_null()
@@ -776,14 +755,15 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder
                 || ram_spill_budget_bytes < 0
             {
                 return Err(CsvError::invalid_config(
-                    "invalid arguments to CsvNativeDecoder.copyIngestStageStart",
+                    "invalid arguments to CsvNativeDecoder.copyIngestPlanCreate",
                 ));
             }
+
             let input_file_path = if input_len > 0 && input_addr.is_null() {
                 if file_path_ptr.is_null() || file_path_len <= 0 {
                     return Err(CsvError::invalid_config(
-                        "null input address and empty file path in CsvNativeDecoder.copyIngestStageStart",
-                    ));
+                    "null input address and empty file path in CsvNativeDecoder.copyIngestPlanCreate",
+                ));
                 }
                 // SAFETY: caller guarantees valid UTF-8 path bytes for this JNI call.
                 let path_str = unsafe {
@@ -792,14 +772,20 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder
                         file_path_len as usize,
                     ))
                 }
-                .map_err(|e| CsvError::invalid_config(format!("invalid CSV file path UTF-8: {e}")))?;
+                .map_err(|e| {
+                    CsvError::invalid_config(format!("invalid CSV file path UTF-8: {e}"))
+                })?;
                 Some(PathBuf::from(path_str))
             } else {
                 None
             };
 
-            let spill_dir = if spill_dir_len > 0 && !spill_dir_ptr.is_null() && spill_budget_bytes > 0
-            {
+            if spill_dir_len > 0 && spill_dir_ptr.is_null() {
+                return Err(CsvError::invalid_config(
+                    "null spill_dir_ptr with non-zero spill_dir_len in CsvNativeDecoder.copyIngestPlanCreate",
+                ));
+            }
+            let spill_dir = if spill_dir_len > 0 && spill_budget_bytes > 0 {
                 // SAFETY: caller guarantees valid UTF-8 path bytes for this JNI call.
                 let dir_str = unsafe {
                     std::str::from_utf8(slice::from_raw_parts(
@@ -826,10 +812,6 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder
 
             let col_names_bytes =
                 unsafe { slice::from_raw_parts(col_names_ptr, col_names_len as usize) };
-            // Per column, 5 i64s:
-            // [0]: name_byte_len, [1]: col_id, [2]: col_type_code,
-            // [3]: enc_and_flags (low32=parquetEncConfig, bit32=isBloomFilter),
-            // [4]: file_col_and_mode (low32=i32 file_col_idx or -1, bits32..40=u8 ts_format_mode)
             let col_meta = unsafe { slice::from_raw_parts(col_meta_ptr, (col_count as usize) * 5) };
             let mut specs = Vec::with_capacity(col_count as usize);
             let mut name_pos = 0usize;
@@ -896,91 +878,121 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder
                 ));
             }
 
-            Ok((allocator, table_name, specs, input_file_path, spill_dir))
+            let source = if let Some(ref path) = input_file_path {
+                match CsvInputSource::open_file(path, input_len as u64) {
+                    Ok(src) => src,
+                    Err(_) => {
+                        return Ok(Box::into_raw(Box::new(CopyIngestPlan::with_io_error(
+                            allocator,
+                            specs.len(),
+                        ))));
+                    }
+                }
+            } else if input_len == 0 {
+                CsvInputSource::Memory(&[])
+            } else {
+                // SAFETY: Java keeps `input_addr` alive until `copyIngestReconcileSlices` or
+                // `copyIngestPlanDestroy` returns.
+                let slice = unsafe { slice::from_raw_parts(input_addr, input_len as usize) };
+                CsvInputSource::Memory(slice)
+            };
+
+            let plan = CopyIngestPlan::create(
+                allocator,
+                table_name,
+                specs,
+                ts_col_idx as usize,
+                partition_by,
+                is_nano_ts != 0,
+                source,
+                data_start as u64,
+                start_line_num.max(0) as u64,
+                delimiter as u8,
+                num_file_cols as usize,
+                skip_bad_rows != 0,
+                worker_count.max(1) as usize,
+                spill_dir,
+                spill_budget_bytes as usize,
+                ram_spill_budget_bytes as usize,
+            );
+            Ok(Box::into_raw(Box::new(plan)))
         },
     )) {
-        Ok(Ok(v)) => v,
-        Ok(Err(err)) => return throw_csv_err(env, err),
-        Err(_) => {
-            return CairoException::new("panic in CsvNativeDecoder.copyIngestStageStart").throw(env)
-        }
-    };
-
-    let (allocator, table_name, specs, input_file_path, spill_dir) = parsed;
-    let input_raw_addr = input_addr as usize;
-    let input_raw_len = input_len as u64;
-    let ts_col = ts_col_idx as usize;
-    let data_start_u = data_start as u64;
-    let start_line_u = start_line_num.max(0) as u64;
-    let delim_u8 = delimiter as u8;
-    let file_cols_u = num_file_cols as usize;
-    let skip_bad = skip_bad_rows != 0;
-    let workers_u = worker_count.max(1) as usize;
-    let spill_budget_u = spill_budget_bytes as usize;
-    let ram_spill_budget_u = ram_spill_budget_bytes as usize;
-    let cancel_addr = cancel_flag_addr as usize;
-
-    AsyncJob::start(move || {
-        // SAFETY: caller keeps `cancel_flag_addr` alive until the job completes.
-        let cancel_flag = unsafe { cancel_flag_from_addr(cancel_addr) };
-        let source = if let Some(ref path) = input_file_path {
-            match CsvInputSource::open_file(path, input_raw_len) {
-                Ok(src) => src,
-                Err(_) => {
-                    return Err(CopyIngestStats { error_kind: COPY_ERR_IO, ..Default::default() });
-                }
-            }
-        } else if input_raw_len == 0 {
-            CsvInputSource::Memory(&[])
-        } else {
-            // SAFETY: caller keeps `input_addr` alive until `copyIngestStageFinish`/`copyIngestJobAbort` returns.
-            let slice = unsafe {
-                slice::from_raw_parts(input_raw_addr as *const u8, input_raw_len as usize)
-            };
-            CsvInputSource::Memory(slice)
-        };
-        CopyIngestSession::stage_from_source(
-            allocator,
-            table_name,
-            specs,
-            ts_col,
-            partition_by,
-            is_nano_ts != 0,
-            source,
-            data_start_u,
-            start_line_u,
-            delim_u8,
-            file_cols_u,
-            skip_bad,
-            workers_u,
-            spill_dir,
-            spill_budget_u,
-            ram_spill_budget_u,
-            cancel_flag,
-        )
-    })
+        Ok(Ok(ptr)) => ptr,
+        Ok(Err(err)) => throw_csv_err(env, err),
+        Err(_) => CairoException::new("panic in CsvNativeDecoder.copyIngestPlanCreate").throw(env),
+    }
 }
 
-/// Completes a staging job started by `copyIngestStageStart`, writing `CopyIngestStats` into
-/// `out_stats_addr` and returning the `*mut CopyIngestSession` handle (or null on structured error).
 #[no_mangle]
-pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder_copyIngestStageFinish(
+pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder_copyIngestPlanGetSliceCount(
+    _env: JNIEnv,
+    _class: JClass,
+    plan_ptr: *const CopyIngestPlan,
+) -> jint {
+    catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: valid handle returned by `copyIngestPlanCreate`.
+        unsafe { plan_ptr.as_ref() }.map_or(0, |p| p.slice_count() as jint)
+    }))
+    .unwrap_or(0)
+}
+
+/// Pure single-threaded SIMD CSV slice parse kernel for `slice_idx`.
+/// Safe to invoke concurrently across Java `CopyImportParallelRunner` threads for distinct `slice_idx`.
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder_copyIngestParseSlice(
     mut env: JNIEnv,
     _class: JClass,
-    job_ptr: *mut AsyncJob,
+    plan_ptr: *const CopyIngestPlan,
+    slice_idx: jint,
+    cancel_flag_addr: jlong,
+) {
+    let env = &mut env;
+    match catch_unwind(AssertUnwindSafe(|| -> Result<(), CsvError> {
+        if plan_ptr.is_null() || slice_idx < 0 {
+            return Err(CsvError::invalid_config(
+                "invalid arguments to CsvNativeDecoder.copyIngestParseSlice",
+            ));
+        }
+        // SAFETY: `plan_ptr` is immutable during Phase 1 fan-out; `slice_idx` is unique per thread.
+        let plan = unsafe { &*plan_ptr };
+        let cancel_flag = unsafe { cancel_flag_from_addr(cancel_flag_addr as usize) };
+        plan.parse_slice(slice_idx as usize, cancel_flag)
+    })) {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => throw_csv_err::<()>(env, err),
+        Err(_) => {
+            CairoException::new("panic in CsvNativeDecoder.copyIngestParseSlice").throw::<()>(env);
+        }
+    }
+}
+
+/// Runs Phase 2 boundary reconciliation & symbol dictionary unification, consuming `plan_ptr`
+/// unconditionally, writing `CopyIngestStats` into `out_stats_addr`, and returning the
+/// `*mut CopyIngestSession` handle (or null on structured error; throws `CairoException` on OOM).
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder_copyIngestReconcileSlices(
+    mut env: JNIEnv,
+    _class: JClass,
+    plan_ptr: *mut CopyIngestPlan,
     out_stats_addr: *mut CopyIngestStats,
+    cancel_flag_addr: jlong,
 ) -> *mut CopyIngestSession {
     let env = &mut env;
-    if job_ptr.is_null() || out_stats_addr.is_null() {
-        if !job_ptr.is_null() {
-            // SAFETY: caller passed a live handle.
-            unsafe { AsyncJob::abort(job_ptr) };
+    if plan_ptr.is_null() || out_stats_addr.is_null() {
+        if !plan_ptr.is_null() {
+            let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+                drop(Box::from_raw(plan_ptr));
+            }));
         }
-        return CairoException::new("invalid arguments in copyIngestStageFinish").throw(env);
+        return CairoException::new("invalid arguments in copyIngestReconcileSlices").throw(env);
     }
-    // SAFETY: handle produced by `copyIngestStageStart`.
-    let res = unsafe { AsyncJob::finish::<Result<CopyIngestSession, CopyIngestStats>>(job_ptr) };
-    match res {
+    match catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: takes exclusive ownership of `plan_ptr`; always freed.
+        let plan = unsafe { Box::from_raw(plan_ptr) };
+        let cancel_flag = unsafe { cancel_flag_from_addr(cancel_flag_addr as usize) };
+        plan.reconcile(cancel_flag)
+    })) {
         Ok(Ok(session)) => {
             // SAFETY: `out_stats_addr` is non-null and writable.
             unsafe {
@@ -998,8 +1010,26 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder
             }
             std::ptr::null_mut()
         }
-        Err(()) => CairoException::new("panic inside CsvNativeDecoder.copyIngestStage").throw(env),
+        Err(_) => {
+            CairoException::new("panic in CsvNativeDecoder.copyIngestReconcileSlices").throw(env)
+        }
     }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder_copyIngestPlanDestroy(
+    _env: JNIEnv,
+    _class: JClass,
+    plan_ptr: *mut CopyIngestPlan,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !plan_ptr.is_null() {
+            // SAFETY: allocated by `Box::into_raw` in `copyIngestPlanCreate`.
+            unsafe {
+                drop(Box::from_raw(plan_ptr));
+            }
+        }
+    }));
 }
 
 #[no_mangle]
@@ -1009,7 +1039,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder
     session_ptr: *const CopyIngestSession,
 ) -> jlong {
     catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: valid handle returned by `copyIngestStage`.
+        // SAFETY: valid handle returned by `copyIngestReconcileSlices`.
         unsafe { session_ptr.as_ref() }.map_or(0, |s| s.unified_symbols_wire().as_ptr() as jlong)
     }))
     .unwrap_or(0)
@@ -1022,7 +1052,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder
     session_ptr: *const CopyIngestSession,
 ) -> jlong {
     catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: valid handle returned by `copyIngestStage`.
+        // SAFETY: valid handle returned by `copyIngestReconcileSlices`.
         unsafe { session_ptr.as_ref() }.map_or(0, |s| s.unified_symbols_wire().len() as jlong)
     }))
     .unwrap_or(0)
@@ -1067,274 +1097,6 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder
     }
 }
 
-/// Launches parallel native merge & sort on the Rayon pool and returns an `AsyncJob` handle.
-#[no_mangle]
-#[allow(clippy::too_many_arguments)]
-pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder_copyIngestPrepareNativeStart(
-    mut env: JNIEnv,
-    _class: JClass,
-    session_ptr: *mut CopyIngestSession,
-    sym_remaps_ptr: *const CopyIngestSymbolRemap,
-    sym_remap_count: jint,
-    target_col_count: jint,
-    cancel_flag_addr: jlong,
-) -> *mut AsyncJob {
-    let env = &mut env;
-    if session_ptr.is_null() || sym_remap_count < 0 || target_col_count <= 0 {
-        return CairoException::new("invalid arguments in copyIngestPrepareNativeStart").throw(env);
-    }
-    if sym_remap_count > 0 && sym_remaps_ptr.is_null() {
-        return CairoException::new("null symbol remaps pointer in copyIngestPrepareNativeStart")
-            .throw(env);
-    }
-
-    let sess_addr = session_ptr as usize;
-    let remaps_addr = sym_remaps_ptr as usize;
-    let remaps_len = sym_remap_count as usize;
-    let col_cnt = target_col_count as usize;
-    let cancel_addr = cancel_flag_addr as usize;
-
-    AsyncJob::start(move || -> CsvResult<()> {
-        // SAFETY: caller keeps pointers valid until finish/abort returns.
-        let session = unsafe { &mut *(sess_addr as *mut CopyIngestSession) };
-        let cancel_flag = unsafe { cancel_flag_from_addr(cancel_addr) };
-        let mut unified_to_global: Vec<Option<&[i32]>> = vec![None; col_cnt];
-        if remaps_len > 0 {
-            let remaps = unsafe {
-                slice::from_raw_parts(remaps_addr as *const CopyIngestSymbolRemap, remaps_len)
-            };
-            for r in remaps {
-                if r.target_col_idx < 0 || (r.target_col_idx as usize) >= col_cnt {
-                    return Err(CsvError::invalid_config(
-                        "symbol remap column index out of bounds",
-                    ));
-                }
-                let ci = r.target_col_idx as usize;
-                if r.remap_ptr != 0 && r.remap_len > 0 {
-                    let s = unsafe {
-                        slice::from_raw_parts(r.remap_ptr as *const i32, r.remap_len as usize)
-                    };
-                    unified_to_global[ci] = Some(s);
-                } else {
-                    unified_to_global[ci] = Some(&[]);
-                }
-            }
-        }
-        session.prepare_native(&unified_to_global, cancel_flag)
-    })
-}
-
-/// Completes a native preparation job started by `copyIngestPrepareNativeStart`.
-#[no_mangle]
-pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder_copyIngestPrepareNativeFinish(
-    mut env: JNIEnv,
-    _class: JClass,
-    job_ptr: *mut AsyncJob,
-) -> jboolean {
-    let env = &mut env;
-    if job_ptr.is_null() {
-        CairoException::new("null job handle in copyIngestPrepareNativeFinish").throw::<()>(env);
-        return JNI_FALSE;
-    }
-    // SAFETY: handle produced by `copyIngestPrepareNativeStart`.
-    let res = unsafe { AsyncJob::finish::<CsvResult<()>>(job_ptr) };
-    match res {
-        Ok(Ok(())) => JNI_TRUE,
-        Ok(Err(err)) => {
-            throw_csv_err::<()>(env, err);
-            JNI_FALSE
-        }
-        Err(()) => {
-            CairoException::new("panic inside CsvNativeDecoder.copyIngestPrepareNative")
-                .throw::<()>(env);
-            JNI_FALSE
-        }
-    }
-}
-
-/// Writes 4 longs `[data_ptr, data_bytes, aux_ptr, aux_bytes]` for a merged native partition column.
-#[no_mangle]
-pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder_copyIngestGetMergedColumnBuffers(
-    mut env: JNIEnv,
-    _class: JClass,
-    session_ptr: *const CopyIngestSession,
-    part_idx: jint,
-    col_idx: jint,
-    out_ptr: *mut i64,
-) {
-    let env = &mut env;
-    match catch_unwind(AssertUnwindSafe(|| -> Result<(), CsvError> {
-        if session_ptr.is_null() || out_ptr.is_null() || part_idx < 0 || col_idx < 0 {
-            return Err(CsvError::invalid_config(
-                "invalid arguments to copyIngestGetMergedColumnBuffers",
-            ));
-        }
-        // SAFETY: valid session handle and 4-long output buffer.
-        let session = unsafe { &*session_ptr };
-        let Some(ptrs) = session.merged_column_buffer_ptrs(part_idx as usize, col_idx as usize)
-        else {
-            return Err(CsvError::invalid_config(format!(
-                "merged partition {part_idx} or column {col_idx} out of bounds"
-            )));
-        };
-        let out = unsafe { slice::from_raw_parts_mut(out_ptr, 4) };
-        out[0] = ptrs[0] as i64;
-        out[1] = ptrs[1] as i64;
-        out[2] = ptrs[2] as i64;
-        out[3] = ptrs[3] as i64;
-        Ok(())
-    })) {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => throw_csv_err::<()>(env, err),
-        Err(_) => {
-            CairoException::new("panic in CsvNativeDecoder.copyIngestGetMergedColumnBuffers")
-                .throw::<()>(env);
-        }
-    }
-}
-
-/// Releases native column buffers for `part_idx` back to `QdbAllocator` once written.
-#[no_mangle]
-pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder_copyIngestReleaseMergedPartition(
-    _env: JNIEnv,
-    _class: JClass,
-    session_ptr: *mut CopyIngestSession,
-    part_idx: jint,
-) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if !session_ptr.is_null() && part_idx >= 0 {
-            // SAFETY: caller owns `session_ptr` exclusively during finalization.
-            unsafe {
-                (*session_ptr).release_merged_partition(part_idx as usize);
-            }
-        }
-    }));
-}
-
-/// Launches parallel Parquet finalization on the Rayon pool and returns an `AsyncJob` handle.
-#[no_mangle]
-#[allow(clippy::too_many_arguments)]
-pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder_copyIngestFinalizeParquetStart(
-    mut env: JNIEnv,
-    _class: JClass,
-    session_ptr: *mut CopyIngestSession,
-    targets_ptr: *const PartitionEncodeTarget,
-    target_count: jint,
-    symbol_descs_ptr: *const SymbolEncodeDesc,
-    symbol_desc_count: jint,
-    compression_codec: jlong,
-    is_statistics_enabled: jboolean,
-    is_raw_array_encoding: jboolean,
-    row_group_size: jlong,
-    row_group_max_bytes: jlong,
-    data_page_size: jlong,
-    version: jint,
-    bloom_filter_fpp: jdouble,
-    min_compression_ratio: jdouble,
-    seq_txn: jlong,
-    cancel_flag_addr: jlong,
-) -> *mut AsyncJob {
-    let env = &mut env;
-    if session_ptr.is_null() || target_count < 0 || symbol_desc_count < 0 || row_group_max_bytes < 0
-    {
-        return CairoException::new("invalid arguments in copyIngestFinalizeParquetStart")
-            .throw(env);
-    }
-    if target_count > 0 && targets_ptr.is_null() {
-        return CairoException::new("null targets pointer in copyIngestFinalizeParquetStart")
-            .throw(env);
-    }
-    if symbol_desc_count > 0 && symbol_descs_ptr.is_null() {
-        return CairoException::new("null symbol_descs pointer in copyIngestFinalizeParquetStart")
-            .throw(env);
-    }
-
-    let opts = DirectEncodeOptions {
-        compression_codec,
-        statistics_enabled: is_statistics_enabled != 0,
-        raw_array_encoding: is_raw_array_encoding != 0,
-        row_group_size: if row_group_size > 0 {
-            Some(row_group_size as usize)
-        } else {
-            None
-        },
-        row_group_max_bytes: if row_group_max_bytes > 0 {
-            Some(row_group_max_bytes as usize)
-        } else {
-            None
-        },
-        data_page_size: if data_page_size > 0 {
-            Some(data_page_size as usize)
-        } else {
-            None
-        },
-        version,
-        bloom_filter_fpp,
-        min_compression_ratio,
-        seq_txn,
-    };
-
-    let sess_addr = session_ptr as usize;
-    let t_addr = targets_ptr as usize;
-    let t_cnt = target_count as usize;
-    let s_addr = symbol_descs_ptr as usize;
-    let s_cnt = symbol_desc_count as usize;
-    let cancel_addr = cancel_flag_addr as usize;
-
-    AsyncJob::start(move || {
-        // SAFETY: caller keeps all pointers alive until finish/abort returns.
-        let session = unsafe { &mut *(sess_addr as *mut CopyIngestSession) };
-        let cancel_flag = unsafe { cancel_flag_from_addr(cancel_addr) };
-        let targets = if t_cnt == 0 {
-            &[]
-        } else {
-            unsafe { slice::from_raw_parts(t_addr as *const PartitionEncodeTarget, t_cnt) }
-        };
-        let symbol_descs = if s_cnt == 0 {
-            &[]
-        } else {
-            unsafe { slice::from_raw_parts(s_addr as *const SymbolEncodeDesc, s_cnt) }
-        };
-        session.finalize_parquet(targets, symbol_descs, opts, cancel_flag)
-    })
-}
-
-/// Completes a Parquet finalization job started by `copyIngestFinalizeParquetStart`.
-#[no_mangle]
-pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder_copyIngestFinalizeParquetFinish(
-    mut env: JNIEnv,
-    _class: JClass,
-    job_ptr: *mut AsyncJob,
-    results_out_ptr: *mut PartitionEncodeResult,
-) -> jboolean {
-    let env = &mut env;
-    if job_ptr.is_null() {
-        CairoException::new("null job handle in copyIngestFinalizeParquetFinish").throw::<()>(env);
-        return JNI_FALSE;
-    }
-    // SAFETY: handle produced by `copyIngestFinalizeParquetStart`.
-    let res = unsafe { AsyncJob::finish::<CsvResult<Vec<PartitionEncodeResult>>>(job_ptr) };
-    match res {
-        Ok(Ok(results)) => {
-            if !results.is_empty() && !results_out_ptr.is_null() {
-                // SAFETY: caller guarantees `results_out_ptr` holds `results.len()` entries.
-                let out = unsafe { slice::from_raw_parts_mut(results_out_ptr, results.len()) };
-                out.copy_from_slice(&results);
-            }
-            JNI_TRUE
-        }
-        Ok(Err(err)) => {
-            throw_csv_err::<()>(env, err);
-            JNI_FALSE
-        }
-        Err(()) => {
-            CairoException::new("panic inside CsvNativeDecoder.copyIngestFinalizeParquet")
-                .throw::<()>(env);
-            JNI_FALSE
-        }
-    }
-}
-
 #[no_mangle]
 pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder_copyIngestHasSpilled(
     _env: JNIEnv,
@@ -1342,7 +1104,6 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder
     session_ptr: *const CopyIngestSession,
 ) -> jboolean {
     let spilled = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: valid handle returned by `copyIngestStageFinish`.
         unsafe { session_ptr.as_ref() }.is_some_and(CopyIngestSession::has_spilled)
     }))
     .unwrap_or(false);
@@ -1353,139 +1114,350 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder
     }
 }
 
-/// Launches parallel K-way merged streaming writes from spilled worker runs directly into
-/// pre-created staged native `.attachable` partition directories.
 #[no_mangle]
-#[allow(clippy::too_many_arguments)]
-pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder_copyIngestWriteNativeSpilledStart(
+pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder_copyIngestGetWorkerCount(
+    _env: JNIEnv,
+    _class: JClass,
+    session_ptr: *const CopyIngestSession,
+) -> jint {
+    catch_unwind(AssertUnwindSafe(|| {
+        unsafe { session_ptr.as_ref() }.map_or(0, |s| s.worker_count() as jint)
+    }))
+    .unwrap_or(0)
+}
+
+/// Flushes remaining buffered partitions of `worker_idx` to its spill file (parallelizable across
+/// distinct `worker_idx` on `CopyImportParallelRunner`).
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder_copyIngestFlushWorkerToSpill(
+    mut env: JNIEnv,
+    _class: JClass,
+    session_ptr: *const CopyIngestSession,
+    worker_idx: jint,
+    cancel_flag_addr: jlong,
+) {
+    let env = &mut env;
+    match catch_unwind(AssertUnwindSafe(|| -> CsvResult<()> {
+        if session_ptr.is_null() || worker_idx < 0 {
+            return Err(CsvError::invalid_config(
+                "invalid arguments to copyIngestFlushWorkerToSpill",
+            ));
+        }
+        let session = unsafe { &*session_ptr };
+        let cancel_flag = unsafe { cancel_flag_from_addr(cancel_flag_addr as usize) };
+        session.flush_worker_to_spill(worker_idx as usize, cancel_flag)
+    })) {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => throw_csv_err::<()>(env, err),
+        Err(_) => {
+            CairoException::new("panic in CsvNativeDecoder.copyIngestFlushWorkerToSpill")
+                .throw::<()>(env);
+        }
+    }
+}
+
+/// Extracts all in-RAM worker sinks from `session_ptr` into a lock-free `PartitionMergePlan`
+/// (compatible with `ParquetPartitionSink.nativeMergePlan*` methods for both Native and Parquet).
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder_copyIngestCreateMergePlan(
     mut env: JNIEnv,
     _class: JClass,
     session_ptr: *mut CopyIngestSession,
     sym_remaps_ptr: *const CopyIngestSymbolRemap,
     sym_remap_count: jint,
     target_col_count: jint,
-    part_dirs_ptr: *const CopyIngestPartDirDesc,
-    part_dir_count: jint,
-    cancel_flag_addr: jlong,
-) -> *mut AsyncJob {
+) -> *mut PartitionMergePlan {
     let env = &mut env;
-    let parsed_dirs = match catch_unwind(AssertUnwindSafe(|| -> Result<Vec<PathBuf>, CsvError> {
-        if session_ptr.is_null()
-            || sym_remap_count < 0
-            || target_col_count <= 0
-            || part_dir_count < 0
-        {
-            return Err(CsvError::invalid_config(
-                "invalid arguments in copyIngestWriteNativeSpilledStart",
-            ));
-        }
-        if sym_remap_count > 0 && sym_remaps_ptr.is_null() {
-            return Err(CsvError::invalid_config(
-                "null symbol remaps pointer in copyIngestWriteNativeSpilledStart",
-            ));
-        }
-        if part_dir_count > 0 && part_dirs_ptr.is_null() {
-            return Err(CsvError::invalid_config(
-                "null part_dirs pointer in copyIngestWriteNativeSpilledStart",
-            ));
-        }
-        let mut dirs = Vec::with_capacity(part_dir_count as usize);
-        if part_dir_count > 0 {
-            // SAFETY: caller keeps `part_dirs_ptr` and string buffers alive for this JNI call.
-            let descs = unsafe { slice::from_raw_parts(part_dirs_ptr, part_dir_count as usize) };
-            for d in descs {
-                if d.path_ptr == 0 || d.path_len <= 0 {
-                    return Err(CsvError::invalid_config(
-                        "invalid partition dir path in copyIngestWriteNativeSpilledStart",
-                    ));
-                }
-                let s = unsafe {
-                    std::str::from_utf8(slice::from_raw_parts(
-                        d.path_ptr as *const u8,
-                        d.path_len as usize,
-                    ))
-                }
-                .map_err(|e| {
-                    CsvError::invalid_config(format!("invalid partition dir UTF-8: {e}"))
-                })?;
-                dirs.push(PathBuf::from(s));
+    match catch_unwind(AssertUnwindSafe(
+        || -> CsvResult<*mut PartitionMergePlan> {
+            if session_ptr.is_null() {
+                return Err(CsvError::invalid_config(
+                    "null session_ptr in copyIngestCreateMergePlan",
+                ));
             }
-        }
-        Ok(dirs)
-    })) {
-        Ok(Ok(d)) => d,
-        Ok(Err(err)) => return throw_csv_err(env, err),
-        Err(_) => {
-            return CairoException::new(
-                "panic in CsvNativeDecoder.copyIngestWriteNativeSpilledStart",
-            )
-            .throw(env);
-        }
-    };
-
-    let sess_addr = session_ptr as usize;
-    let remaps_addr = sym_remaps_ptr as usize;
-    let remaps_len = sym_remap_count as usize;
-    let col_cnt = target_col_count as usize;
-    let cancel_addr = cancel_flag_addr as usize;
-
-    AsyncJob::start(move || -> CsvResult<()> {
-        // SAFETY: caller keeps `session_ptr`, `sym_remaps_ptr`, and `cancel_flag_addr` alive until Finish/Abort.
-        let session = unsafe { &mut *(sess_addr as *mut CopyIngestSession) };
-        let cancel_flag = unsafe { cancel_flag_from_addr(cancel_addr) };
-        let mut unified_to_global: Vec<Option<&[i32]>> = vec![None; col_cnt];
-        if remaps_len > 0 {
-            let remaps = unsafe {
-                slice::from_raw_parts(remaps_addr as *const CopyIngestSymbolRemap, remaps_len)
+            let session = unsafe { &mut *session_ptr };
+            let unified_to_global = unsafe {
+                parse_copy_symbol_remaps(sym_remaps_ptr, sym_remap_count, target_col_count)?
             };
-            for r in remaps {
-                if r.target_col_idx < 0 || (r.target_col_idx as usize) >= col_cnt {
-                    return Err(CsvError::invalid_config(
-                        "symbol remap column index out of bounds",
-                    ));
-                }
-                let ci = r.target_col_idx as usize;
-                if r.remap_ptr != 0 && r.remap_len > 0 {
-                    let s = unsafe {
-                        slice::from_raw_parts(r.remap_ptr as *const i32, r.remap_len as usize)
-                    };
-                    unified_to_global[ci] = Some(s);
-                } else {
-                    unified_to_global[ci] = Some(&[]);
-                }
-            }
+            let plan = session.create_merge_plan(&unified_to_global)?;
+            Ok(Box::into_raw(Box::new(plan)))
+        },
+    )) {
+        Ok(Ok(ptr)) => ptr,
+        Ok(Err(err)) => throw_csv_err(env, err),
+        Err(_) => {
+            CairoException::new("panic in CsvNativeDecoder.copyIngestCreateMergePlan").throw(env)
         }
-        session.finalize_native_spilled(&unified_to_global, &parsed_dirs, cancel_flag)
-    })
+    }
 }
 
-/// Completes a spilled native write job started by `copyIngestWriteNativeSpilledStart`.
+/// Finalizes all worker spill files from `session_ptr` into an immutable `SpillRunSet`
+/// (compatible with `ParquetPartitionSink.nativeOpenSpilledParquetMerger` and
+/// `CsvNativeDecoder.copyIngestOpenSpilledNativeMerger`).
 #[no_mangle]
-pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder_copyIngestWriteNativeSpilledFinish(
+pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder_copyIngestCreateSpillRunSet(
     mut env: JNIEnv,
     _class: JClass,
-    job_ptr: *mut AsyncJob,
-) -> jboolean {
+    session_ptr: *mut CopyIngestSession,
+    sym_remaps_ptr: *const CopyIngestSymbolRemap,
+    sym_remap_count: jint,
+    target_col_count: jint,
+    cancel_flag_addr: jlong,
+) -> *mut SpillRunSet {
     let env = &mut env;
-    if job_ptr.is_null() {
-        CairoException::new("null job handle in copyIngestWriteNativeSpilledFinish")
-            .throw::<()>(env);
-        return JNI_FALSE;
-    }
-    // SAFETY: handle produced by `copyIngestWriteNativeSpilledStart`.
-    let res = unsafe { AsyncJob::finish::<CsvResult<()>>(job_ptr) };
-    match res {
-        Ok(Ok(())) => JNI_TRUE,
-        Ok(Err(err)) => {
-            throw_csv_err::<()>(env, err);
-            JNI_FALSE
+    match catch_unwind(AssertUnwindSafe(|| -> CsvResult<*mut SpillRunSet> {
+        if session_ptr.is_null() {
+            return Err(CsvError::invalid_config(
+                "null session_ptr in copyIngestCreateSpillRunSet",
+            ));
         }
-        Err(()) => {
-            CairoException::new("panic inside CsvNativeDecoder.copyIngestWriteNativeSpilled")
+        let session = unsafe { &mut *session_ptr };
+        let unified_to_global =
+            unsafe { parse_copy_symbol_remaps(sym_remaps_ptr, sym_remap_count, target_col_count)? };
+        let cancel_flag = unsafe { cancel_flag_from_addr(cancel_flag_addr as usize) };
+        let run_set = session.create_spill_run_set(&unified_to_global, cancel_flag)?;
+        Ok(Box::into_raw(Box::new(run_set)))
+    })) {
+        Ok(Ok(ptr)) => ptr,
+        Ok(Err(err)) => throw_csv_err(env, err),
+        Err(_) => {
+            CairoException::new("panic in CsvNativeDecoder.copyIngestCreateSpillRunSet").throw(env)
+        }
+    }
+}
+
+// --- Native Spilled Pull Merger JNI (0x disk readback!) ---
+
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder_copyIngestOpenSpilledNativeMerger(
+    mut env: JNIEnv,
+    _class: JClass,
+    run_set_ptr: *const SpillRunSet,
+    part_ts: jlong,
+    dest_dir_ptr: *const u8,
+    dest_dir_len: jint,
+    cancel_flag_addr: jlong,
+) -> *mut SpilledNativePartitionMerger {
+    let env = &mut env;
+    match catch_unwind(AssertUnwindSafe(
+        || -> Result<*mut SpilledNativePartitionMerger, CsvError> {
+            if run_set_ptr.is_null() || dest_dir_ptr.is_null() || dest_dir_len <= 0 {
+                return Err(CsvError::invalid_config(
+                    "invalid arguments to copyIngestOpenSpilledNativeMerger",
+                ));
+            }
+            let dir_str = unsafe {
+                std::str::from_utf8(slice::from_raw_parts(dest_dir_ptr, dest_dir_len as usize))
+            }
+            .map_err(|e| CsvError::invalid_config(format!("invalid dest dir UTF-8: {e}")))?;
+            let run_set = unsafe { &*run_set_ptr };
+            let cancel_flag = unsafe { cancel_flag_from_addr(cancel_flag_addr as usize) };
+            let merger = SpilledNativePartitionMerger::open(
+                run_set,
+                part_ts,
+                PathBuf::from(dir_str),
+                cancel_flag,
+            )
+            .map_err(|e| CsvError {
+                is_oom: matches!(
+                    e.reason(),
+                    crate::parquet::error::ParquetErrorReason::OutOfMemory(_)
+                ),
+                is_fallback: false,
+                message: e.to_string(),
+            })?;
+            Ok(Box::into_raw(merger))
+        },
+    )) {
+        Ok(Ok(ptr)) => ptr,
+        Ok(Err(err)) => throw_csv_err(env, err),
+        Err(_) => {
+            CairoException::new("panic in CsvNativeDecoder.copyIngestOpenSpilledNativeMerger")
+                .throw(env)
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder_copyIngestNextSpilledNativeChunk(
+    mut env: JNIEnv,
+    _class: JClass,
+    merger_ptr: *mut SpilledNativePartitionMerger,
+    cancel_flag_addr: jlong,
+) -> jint {
+    let env = &mut env;
+    match catch_unwind(AssertUnwindSafe(|| -> Result<jint, CsvError> {
+        if merger_ptr.is_null() {
+            return Err(CsvError::invalid_config(
+                "null merger_ptr in copyIngestNextSpilledNativeChunk",
+            ));
+        }
+        let merger = unsafe { &mut *merger_ptr };
+        let cancel_flag = unsafe { cancel_flag_from_addr(cancel_flag_addr as usize) };
+        let rows = merger.next_chunk(cancel_flag).map_err(|e| CsvError {
+            is_oom: matches!(
+                e.reason(),
+                crate::parquet::error::ParquetErrorReason::OutOfMemory(_)
+            ),
+            is_fallback: false,
+            message: e.to_string(),
+        })?;
+        Ok(rows as jint)
+    })) {
+        Ok(Ok(rows)) => rows,
+        Ok(Err(err)) => throw_csv_err(env, err),
+        Err(_) => CairoException::new("panic in CsvNativeDecoder.copyIngestNextSpilledNativeChunk")
+            .throw(env),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder_copyIngestMaterializeAndWriteSpilledNativeColumn(
+    mut env: JNIEnv,
+    _class: JClass,
+    merger_ptr: *const SpilledNativePartitionMerger,
+    col_idx: jint,
+    cancel_flag_addr: jlong,
+) {
+    let env = &mut env;
+    match catch_unwind(AssertUnwindSafe(|| -> CsvResult<()> {
+        if merger_ptr.is_null() || col_idx < 0 {
+            return Err(CsvError::invalid_config(
+                "invalid arguments to copyIngestMaterializeAndWriteSpilledNativeColumn",
+            ));
+        }
+        let merger = unsafe { &*merger_ptr };
+        let cancel_flag = unsafe { cancel_flag_from_addr(cancel_flag_addr as usize) };
+        merger
+            .materialize_and_write_column(col_idx as usize, cancel_flag)
+            .map_err(|e| CsvError {
+                is_oom: matches!(
+                    e.reason(),
+                    crate::parquet::error::ParquetErrorReason::OutOfMemory(_)
+                ),
+                is_fallback: false,
+                message: e.to_string(),
+            })
+    })) {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => throw_csv_err::<()>(env, err),
+        Err(_) => CairoException::new(
+            "panic in CsvNativeDecoder.copyIngestMaterializeAndWriteSpilledNativeColumn",
+        )
+        .throw::<()>(env),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder_copyIngestFillSpilledNativeColDescs(
+    mut env: JNIEnv,
+    _class: JClass,
+    merger_ptr: *const SpilledNativePartitionMerger,
+    out_descs_ptr: *mut ColBufDesc,
+    col_count: jint,
+) {
+    let env = &mut env;
+    match catch_unwind(AssertUnwindSafe(|| -> CsvResult<()> {
+        if merger_ptr.is_null() || col_count < 0 || (col_count > 0 && out_descs_ptr.is_null()) {
+            return Err(CsvError::invalid_config(
+                "invalid arguments to copyIngestFillSpilledNativeColDescs",
+            ));
+        }
+        if col_count == 0 {
+            return Ok(());
+        }
+        let out = unsafe { slice::from_raw_parts_mut(out_descs_ptr, col_count as usize) };
+        unsafe { &*merger_ptr }.fill_col_descs(out);
+        Ok(())
+    })) {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => throw_csv_err::<()>(env, err),
+        Err(_) => {
+            CairoException::new("panic in CsvNativeDecoder.copyIngestFillSpilledNativeColDescs")
                 .throw::<()>(env);
-            JNI_FALSE
         }
     }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder_copyIngestCommitSpilledNativeChunk(
+    mut env: JNIEnv,
+    _class: JClass,
+    merger_ptr: *mut SpilledNativePartitionMerger,
+) {
+    let env = &mut env;
+    match catch_unwind(AssertUnwindSafe(|| -> CsvResult<()> {
+        if merger_ptr.is_null() {
+            return Err(CsvError::invalid_config(
+                "null merger_ptr in copyIngestCommitSpilledNativeChunk",
+            ));
+        }
+        unsafe { &mut *merger_ptr }
+            .commit_chunk()
+            .map_err(|e| CsvError {
+                is_oom: matches!(
+                    e.reason(),
+                    crate::parquet::error::ParquetErrorReason::OutOfMemory(_)
+                ),
+                is_fallback: false,
+                message: e.to_string(),
+            })
+    })) {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => throw_csv_err::<()>(env, err),
+        Err(_) => {
+            CairoException::new("panic in CsvNativeDecoder.copyIngestCommitSpilledNativeChunk")
+                .throw::<()>(env)
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder_copyIngestFinishSpilledNativeMerger(
+    mut env: JNIEnv,
+    _class: JClass,
+    merger_ptr: *mut SpilledNativePartitionMerger,
+) -> jlong {
+    let env = &mut env;
+    match catch_unwind(AssertUnwindSafe(|| -> CsvResult<jlong> {
+        if merger_ptr.is_null() {
+            return Err(CsvError::invalid_config(
+                "null merger_ptr in copyIngestFinishSpilledNativeMerger",
+            ));
+        }
+        let merger = unsafe { Box::from_raw(merger_ptr) };
+        let rows = merger.finish().map_err(|e| CsvError {
+            is_oom: matches!(
+                e.reason(),
+                crate::parquet::error::ParquetErrorReason::OutOfMemory(_)
+            ),
+            is_fallback: false,
+            message: e.to_string(),
+        })?;
+        Ok(rows as jlong)
+    })) {
+        Ok(Ok(rows)) => rows,
+        Ok(Err(err)) => throw_csv_err(env, err),
+        Err(_) => {
+            CairoException::new("panic in CsvNativeDecoder.copyIngestFinishSpilledNativeMerger")
+                .throw(env)
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder_copyIngestDestroySpilledNativeMerger(
+    _env: JNIEnv,
+    _class: JClass,
+    merger_ptr: *mut SpilledNativePartitionMerger,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !merger_ptr.is_null() {
+            unsafe {
+                drop(Box::from_raw(merger_ptr));
+            }
+        }
+    }));
 }
 
 #[no_mangle]
@@ -1496,10 +1468,39 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder
 ) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if !session_ptr.is_null() {
-            // SAFETY: allocated by `Box::into_raw` in `copyIngestStage`.
+            // SAFETY: allocated by `Box::into_raw` in `copyIngestReconcileSlices`.
             unsafe {
                 drop(Box::from_raw(session_ptr));
             }
         }
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_copy_symbol_remaps_rejects_null_ptr_with_nonzero_len() {
+        let bad = [CopyIngestSymbolRemap {
+            target_col_idx: 0,
+            _pad: 0,
+            remap_ptr: 0,
+            remap_len: 4,
+        }];
+        let res = unsafe { parse_copy_symbol_remaps(bad.as_ptr(), 1, 2) };
+        assert!(
+            res.is_err(),
+            "null remap_ptr with non-zero remap_len must be rejected"
+        );
+
+        let ok = [CopyIngestSymbolRemap {
+            target_col_idx: 0,
+            _pad: 0,
+            remap_ptr: 0,
+            remap_len: 0,
+        }];
+        let parsed = unsafe { parse_copy_symbol_remaps(ok.as_ptr(), 1, 2) }.unwrap();
+        assert_eq!(parsed[0], Some(&[][..]));
+    }
 }

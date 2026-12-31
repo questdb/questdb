@@ -133,6 +133,7 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
     private MillisecondClock clock;
     private long columnTxn;
     private ColumnVersionReader columnVersionReader;
+    private @Nullable LongList coveredColumnNameTxnsOverride;
     private FilesFacade ff;
     // While true, reloadConditionally() is a no-op. Set by the parallel-decode
     // pipeline for the duration that async worker cursors hold raw page
@@ -184,6 +185,7 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
         headEntryOffset = PostingIndexUtils.V2_NO_HEAD;
         pinnedTableTxn = Long.MAX_VALUE;
         lastPickedPinnedTxn = Long.MIN_VALUE;
+        coveredColumnNameTxnsOverride = null;
     }
 
     @Override
@@ -851,6 +853,10 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
         this.pinnedTableTxn = pinnedTableTxn;
     }
 
+    void setCoveredColumnNameTxnsOverride(@Nullable LongList coveredColumnNameTxnsOverride) {
+        this.coveredColumnNameTxnsOverride = coveredColumnNameTxnsOverride;
+    }
+
     private static boolean deltaKeyHasValueInRange(long baseAddr, long encodedOffset, long rowLo, long rowHi) {
         int firstWord = Unsafe.getInt(baseAddr + encodedOffset);
         if (firstWord == PostingIndexUtils.EF_FORMAT_SENTINEL) {
@@ -1313,9 +1319,17 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
                     hasVar = true;
                 }
                 sidecarColumnTypes.add(colType);
-                sidecarCovTs.add(columnVersionReader != null
-                        ? columnVersionReader.getColumnNameTxn(partitionTimestamp, writerIdx)
-                        : TableUtils.COLUMN_NAME_TXN_NONE);
+                final long covTxn;
+                if (coveredColumnNameTxnsOverride != null) {
+                    covTxn = i < coveredColumnNameTxnsOverride.size()
+                            ? coveredColumnNameTxnsOverride.getQuick(i)
+                            : TableUtils.COLUMN_NAME_TXN_NONE;
+                } else if (columnVersionReader != null) {
+                    covTxn = columnVersionReader.getColumnNameTxn(partitionTimestamp, writerIdx);
+                } else {
+                    covTxn = TableUtils.COLUMN_NAME_TXN_NONE;
+                }
+                sidecarCovTs.add(covTxn);
             }
             coverCount = count;
             hasVarCoverColumns = hasVar;

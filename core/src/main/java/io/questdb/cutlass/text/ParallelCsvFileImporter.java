@@ -139,6 +139,7 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
     private final CharSequence inputWorkRoot;
     private final CopyImportJob localImportJob;
     private final ObjectPool<OtherToTimestampAdapter> otherToTimestampAdapterPool;
+    private final CopyImportParallelRunner parallelRunner;
     private final LongList partitionKeysAndSizes;
     private final StringSink partitionNameSink;
     private final ObjList<PartitionInfo> partitions;
@@ -224,6 +225,14 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
 
         try {
             this.localImportJob = new CopyImportJob(bus);
+            this.parallelRunner = new CopyImportParallelRunner(
+                    queue,
+                    pubSeq,
+                    collectSeq,
+                    localImportJob,
+                    cairoEngine.getCopyImportContext(),
+                    workerCount
+            );
             this.configuration = cairoEngine.getConfiguration();
 
             this.ff = configuration.getFilesFacade();
@@ -1863,6 +1872,10 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
 
     Path getInputFilePath() {
         return inputFilePath;
+    }
+
+    CopyImportParallelRunner getParallelRunner() {
+        return parallelRunner;
     }
 
     int getPartitionBy() {

@@ -26,7 +26,6 @@ package io.questdb.griffin.batch.join;
 
 import io.questdb.griffin.batch.BatchOperator;
 import io.questdb.griffin.batch.ExecutionScope;
-import io.questdb.griffin.batch.expr.NativePredicate;
 import io.questdb.griffin.batch.plan.ExplainNode;
 import io.questdb.griffin.batch.plan.PhysicalOperator;
 import io.questdb.griffin.SqlException;
@@ -84,7 +83,6 @@ public final class PhysicalAsofJoin extends PhysicalOperator<BatchOperator> {
             return new PhysicalAsofJoin(asof, masterColumns, pairStages, slave, indexSpec);
         } catch (Throwable th) {
             Misc.freeObjList(pairStages, th);
-            Misc.free(indexSpec, th);
             Misc.free(slave, th);
             throw th;
         }
@@ -102,7 +100,6 @@ public final class PhysicalAsofJoin extends PhysicalOperator<BatchOperator> {
     @Override
     protected void freeOwned() {
         Misc.freeObjList(pairStages);
-        Misc.free(indexSpec);
         slave.close();
     }
 
@@ -110,13 +107,10 @@ public final class PhysicalAsofJoin extends PhysicalOperator<BatchOperator> {
     protected BatchOperator build(ExecutionScope scope, int driver) throws SqlException {
         if (indexSpec != null && asof.pairs() == null && slave instanceof TimeSide.Table tableSide) {
             final FrameReader reader = (FrameReader) tableSide.newSlave(scope);
-            NativePredicate slavePredicate = null;
             try {
                 final FrameTable frames = tableSide.getFrames(scope);
-                slavePredicate = indexSpec.newSlavePredicate(scope);
-                return BatchAsofJoin.ofIndexed(frames, reader, indexSpec, slavePredicate, masterColumns, slave.getRight().newColumns(asof.metadata()));
+                return BatchAsofJoin.ofIndexed(frames, reader, indexSpec, masterColumns, slave.getRight().newColumns(asof.metadata()));
             } catch (Throwable th) {
-                Misc.free(slavePredicate, th);
                 Misc.free(reader, th);
                 throw th;
             }

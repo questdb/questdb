@@ -2587,7 +2587,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
         for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
             final int colType = metadata.getColumnType(i);
-            if (colType <= 0 || metadata.isColumnIndexed(i)) {
+            if (colType <= 0) {
                 return false;
             }
         }
@@ -3041,16 +3041,39 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 }
             }
 
-            // 2. Sync data.parquet before _pm (when power-loss durable and not pre-synced), move each staged
-            //    directory into its final txn-versioned slot, and fsync each new partition dir + table root.
+            // 2. Sync staged index files, data.parquet, and _pm (when sync is enabled and not pre-synced),
+            //    move each staged directory into its final txn-versioned slot, and fsync each new partition
+            //    dir + table root.
+            boolean hasIndexedCols = false;
+            long[] colNameTxns = null;
+            if (isSync && !isStagingFilesSynced) {
+                for (int c = 0; c < colCount; c++) {
+                    final int colType = metadata.getColumnType(c);
+                    if (colType > 0 && ColumnType.isSymbol(colType) && metadata.isColumnIndexed(c)) {
+                        hasIndexedCols = true;
+                        break;
+                    }
+                }
+                if (hasIndexedCols) {
+                    colNameTxns = new long[colCount];
+                    for (int c = 0; c < colCount; c++) {
+                        colNameTxns[c] = columnVersionWriter.getDefaultColumnNameTxn(c);
+                    }
+                }
+            }
             for (int i = 0; i < partCount; i++) {
                 final long partTs = partitionMeta.getQuick(i * 5);
                 srcPath.trimTo(stagingLen).concat("p").put(i);
                 final int partSrcLen = srcPath.size();
-                if (isPowerLossDurable && !isStagingFilesSynced) {
-                    TableUtils.fsyncFileDurable(ff, srcPath.concat(PARQUET_PARTITION_NAME).$());
-                    srcPath.trimTo(partSrcLen);
-                    TableUtils.fsyncFileDurable(ff, srcPath.concat(PARQUET_METADATA_FILE_NAME).$());
+                if (isSync && !isStagingFilesSynced) {
+                    TableUtils.fsyncStagedParquetPartitionDir(
+                            ff,
+                            srcPath,
+                            hasIndexedCols ? metadata : null,
+                            colNameTxns,
+                            flushMode,
+                            true
+                    );
                     srcPath.trimTo(partSrcLen);
                 }
 

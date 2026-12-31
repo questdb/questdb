@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.batch;
 
+import io.questdb.cairo.BulkParallelRunner;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
@@ -32,8 +33,10 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.EntityColumnFilter;
 import io.questdb.cairo.EntryUnavailableException;
+import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.MapWriter;
 import io.questdb.cairo.MetadataCacheReader;
+import io.questdb.cairo.ParquetWindowEncodeScheduler;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.SymbolMapWriter;
 import io.questdb.cairo.TableColumnMetadata;
@@ -43,6 +46,7 @@ import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.VarcharTypeDriver;
+import io.questdb.cairo.idx.PartitionIndexStreamBuilder;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordMetadata;
@@ -62,11 +66,13 @@ import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
 import io.questdb.griffin.engine.table.parquet.RowGroupBuffers;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.mp.continuation.Fiber;
 import io.questdb.std.BitSet;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.CharSequenceIntHashMap;
 import io.questdb.std.Chars;
 import io.questdb.std.DirectIntList;
+import io.questdb.std.DirectLongList;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
@@ -81,6 +87,7 @@ import io.questdb.std.Vect;
 import io.questdb.std.datetime.CommonUtils;
 import io.questdb.std.str.DirectString;
 import io.questdb.std.str.DirectUtf8Sink;
+import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
@@ -103,7 +110,7 @@ import java.util.function.ToLongFunction;
  * atomically committing them through {@link TableWriter#commitDirectParquetPartitions}.
  * <p>
  * Whenever any eligibility precondition is not met (overlapping committed partition, unsupported
- * column type or layout, deduplication, indexed columns, dependent views, pending WAL txns, or
+ * column type or layout, deduplication, dropped columns, dependent views, pending WAL txns, or
  * writer contention), the sink drains any buffered rows cleanly into {@link TableWriterAPI} and falls
  * back to the standard WAL/columnar path with zero data loss.
  */
@@ -115,22 +122,22 @@ public final class ParquetPartitionSink {
     private static final int APPEND_OVERLAP = 1;
     private static final int APPEND_STREAM_OOO = 4;
     private static final int APPEND_UNSUPPORTED_LAYOUT = 3;
-    private static final long ASYNC_JOB_POLL_MS = 2L;
-    private static final long ASYNC_JOB_POLL_NOOP_MS = 25L;
     private static final long DEFAULT_HARD_MEM_CAP_BYTES = 128L * 1024L * 1024L;
     private static final long DEFAULT_STREAM_FLUSH_BYTES = 32L * 1024L * 1024L;
     private static final int DRAIN_SLICE_ROWS = 2_048;
     private static final Log LOG = LogFactory.getLog(ParquetPartitionSink.class);
+    private static final long MAX_ENCODE_WINDOW_BYTES = 64L * 1024L * 1024L;
     private static final long MAX_STREAM_FLUSH_BYTES = 16L * 1024L * 1024L;
-    // Sentinel for PartitionEncodeTarget.parquet_meta_fd: Rust opens, writes, and closes _pm per thread.
+    // Sentinel for parquet_meta_fd: Rust opens, writes, and closes _pm beside data.parquet.
     private static final int META_FD_CREATE_BESIDE_DATA = -2;
     private static final long MIN_STREAMING_LIMIT_BYTES = 1024L * 1024L;
     private static final long MIN_STREAM_FLUSH_BYTES = 512L * 1024L;
     private static final int PARTITION_ENCODE_RESULT_BYTES = 40;
-    private static final int PARTITION_ENCODE_TARGET_BYTES = 24;
+    private static final int SMALL_SORT_INLINE_ROW_THRESHOLD = 4_096;
     private static final AtomicLong SPILLED_RUN_COUNT = new AtomicLong();
     private static final AtomicLong SPILLED_SINK_COUNT = new AtomicLong();
     private static final AtomicLong STAGING_ID = new AtomicLong();
+    private static final int STREAM_FLUSH_INFO_LONGS = 4;
     private static final long STREAM_FLAG_CROSS_PART_OOO = 16L;
     private static final long STREAM_FLAG_FINALIZED = 1L;
     private static final long STREAM_FLAG_OPEN_STREAM = 4L;
@@ -557,7 +564,7 @@ public final class ParquetPartitionSink {
 
         for (int dstCol = 0; dstCol < targetColCount; dstCol++) {
             final int dstType = targetMetadata.getColumnType(dstCol);
-            if (dstType <= 0 || targetMetadata.isColumnIndexed(dstCol) || !isSupportedDirectType(dstType)) {
+            if (dstType <= 0 || !isSupportedDirectType(dstType)) {
                 return null;
             }
             final int srcCol = targetToSource.getQuick(dstCol);
@@ -821,24 +828,25 @@ public final class ParquetPartitionSink {
         return freeEstimate > 0 ? (freeEstimate * 45L) / 100L : 0L;
     }
 
-    private static native void nativeAbortStreaming(long sinkPtr) throws CairoException;
+    public static native void nativeAbortStreaming(long sinkPtr) throws CairoException;
 
-    private static native int nativeAppendBatch(
+    public static native int nativeAppendBatch(
             long sinkPtr,
             long descsPtr,
             int colCount,
             int rowCount
     ) throws CairoException;
 
-    private static native void nativeConfigureSpill(
+    public static native void nativeConfigureSpill(
             long sinkPtr,
             long dirPtr,
             int dirLen,
             long thresholdBytes,
-            long ramSpillBudgetBytes
+            long ramSpillBudgetBytes,
+            int workerId
     ) throws CairoException;
 
-    private static native long nativeCreate(
+    public static native long nativeCreate(
             long allocatorPtr,
             long tableNamePtr,
             int tableNameLen,
@@ -854,17 +862,161 @@ public final class ParquetPartitionSink {
             int existingPartitionsCount
     ) throws CairoException;
 
-    private static native void nativeDestroy(long sinkPtr);
-
-    private static native boolean nativeEncodeAllFinish(
-            long jobPtr,
-            long resultsOutPtr
+    public static native long nativeCreateMergePlan(
+            long workerSinkPtrsAddr,
+            int workerCount,
+            long workerRemapsPtr,
+            int workerRemapCount
     ) throws CairoException;
 
-    private static native long nativeEncodeAllStart(
+    public static native long nativeCreateSpillRunSet(
+            long workerSinkPtrsAddr,
+            int workerCount,
+            long workerRemapsPtr,
+            int workerRemapCount,
+            long cancelFlagAddr
+    ) throws CairoException;
+
+    public static native void nativeDestroy(long sinkPtr);
+
+    public static native void nativeDestroyEncodeSession(long sessionPtr);
+
+    public static native void nativeDestroySpillRunSet(long runSetPtr);
+
+    public static native void nativeDestroySpilledParquetMerger(long mergerPtr);
+
+    public static native void nativeEncodeColumnChunk(
+            long sessionPtr,
+            int rgIdx,
+            int colIdx,
+            int slotIdx,
+            long cancelFlagAddr
+    ) throws CairoException;
+
+    public static native void nativeEncodeSpilledParquetColumn(
+            long mergerPtr,
+            int rgIdx,
+            int colIdx,
+            int slotIdx,
+            long cancelFlagAddr
+    ) throws CairoException;
+
+    public static native void nativeFillColDescs(
             long sinkPtr,
-            long targetsPtr,
-            int targetCount,
+            int partIdx,
+            long outDescsPtr,
+            int colCount
+    ) throws CairoException;
+
+    public static native void nativeFillSpilledParquetColDescs(
+            long mergerPtr,
+            long outDescsPtr,
+            int colCount
+    ) throws CairoException;
+
+    public static native void nativeFinishEncodeSession(
+            long sessionPtr,
+            long resultOutPtr,
+            long cancelFlagAddr
+    ) throws CairoException;
+
+    public static native void nativeFinishSort(long sinkPtr, int partIdx) throws CairoException;
+
+    public static native void nativeFinishSpilledParquetMerger(
+            long mergerPtr,
+            long resultOutPtr,
+            long cancelFlagAddr
+    ) throws CairoException;
+
+    public static native long nativeGetBufferedBytes(long sinkPtr);
+
+    public static native void nativeGetColumnBuffers(
+            long sinkPtr,
+            int partIdx,
+            int colIdx,
+            long outPtr
+    ) throws CairoException;
+
+    public static native int nativeGetMergePlanPartitionCount(long planPtr);
+
+    public static native int nativeGetMergePlanPartitionSummaries(
+            long planPtr,
+            long outPtr,
+            int capacity
+    ) throws CairoException;
+
+    public static native int nativeGetPartitionCount(long sinkPtr);
+
+    public static native int nativeGetPartitionStreamStates(
+            long sinkPtr,
+            long outPtr,
+            int capacity
+    ) throws CairoException;
+
+    public static native int nativeGetPartitionSummaries(
+            long sinkPtr,
+            long outPtr,
+            int capacity
+    ) throws CairoException;
+
+    public static native int nativeGetSessionRgCount(long sessionPtr);
+
+    public static native int nativeGetSessionWindowRgs(long sessionPtr);
+
+    public static native int nativeGetSpillRunSetPartitionCount(long runSetPtr);
+
+    public static native int nativeGetSpillRunSetPartitions(
+            long runSetPtr,
+            long outPtr,
+            int capacity
+    ) throws CairoException;
+
+    public static native long nativeGetTotalRows(long sinkPtr);
+
+    public static native boolean nativeHasSpilled(long sinkPtr);
+
+    public static native void nativeMaterializeSpilledParquetColumn(
+            long mergerPtr,
+            int colIdx,
+            long cancelFlagAddr
+    ) throws CairoException;
+
+    public static native boolean nativeMaybeSpill(
+            long sinkPtr,
+            long cancelFlagAddr
+    ) throws CairoException;
+
+    public static native void nativeMergePlanDestroy(long planPtr);
+
+    public static native void nativeMergePlanFillColDescs(
+            long planPtr,
+            int partIdx,
+            long outDescsPtr,
+            int colCount
+    ) throws CairoException;
+
+    public static native void nativeMergePlanFinishSort(long planPtr, int partIdx) throws CairoException;
+
+    public static native void nativeMergePlanGetColumnBuffers(
+            long planPtr,
+            int partIdx,
+            int colIdx,
+            long outPtr
+    ) throws CairoException;
+
+    public static native void nativeMergePlanMergePartition(
+            long planPtr,
+            int partIdx,
+            boolean isSortNow,
+            long cancelFlagAddr
+    ) throws CairoException;
+
+    public static native long nativeMergePlanOpenEncodeSession(
+            long planPtr,
+            int partIdx,
+            long destPathPtr,
+            int destPathLen,
+            int parquetMetaFd,
             long symbolDescsPtr,
             int symbolDescCount,
             long compressionCodec,
@@ -877,15 +1029,30 @@ public final class ParquetPartitionSink {
             double bloomFilterFpp,
             double minCompressionRatio,
             long seqTxn,
+            int windowRgs
+    ) throws CairoException;
+
+    public static native void nativeMergePlanPermuteColumn(
+            long planPtr,
+            int partIdx,
+            int colIdx,
             long cancelFlagAddr
     ) throws CairoException;
 
-    private static native boolean nativeFlushPartitionFinish(
-            long jobPtr,
-            long resultOutPtr
+    public static native int nativeMergePlanPrepareSort(
+            long planPtr,
+            int partIdx,
+            long cancelFlagAddr
     ) throws CairoException;
 
-    private static native long nativeFlushPartitionStart(
+    public static native void nativeMergePlanReleasePartition(long planPtr, int partIdx);
+
+    public static native int nativeNextSpilledParquetChunk(
+            long mergerPtr,
+            long cancelFlagAddr
+    ) throws CairoException;
+
+    public static native long nativeOpenEncodeSession(
             long sinkPtr,
             int partIdx,
             long destPathPtr,
@@ -903,45 +1070,125 @@ public final class ParquetPartitionSink {
             double bloomFilterFpp,
             double minCompressionRatio,
             long seqTxn,
-            boolean isFinalize,
+            int windowRgs
+    ) throws CairoException;
+
+    public static native long nativeOpenSpilledParquetMerger(
+            long runSetPtr,
+            long partTs,
+            long destPathPtr,
+            int destPathLen,
+            int parquetMetaFd,
+            long symbolDescsPtr,
+            int symbolDescCount,
+            long compressionCodec,
+            boolean isStatisticsEnabled,
+            boolean isRawArrayEncoding,
+            long rowGroupSize,
+            long rowGroupMaxBytes,
+            long dataPageSize,
+            int version,
+            double bloomFilterFpp,
+            double minCompressionRatio,
+            long seqTxn,
             long cancelFlagAddr
     ) throws CairoException;
 
-    private static native long nativeGetBufferedBytes(long sinkPtr);
-
-    private static native void nativeGetColumnBuffers(
+    public static native void nativePermuteColumn(
             long sinkPtr,
             int partIdx,
             int colIdx,
-            long outPtr
+            long cancelFlagAddr
     ) throws CairoException;
 
-    private static native int nativeGetPartitionCount(long sinkPtr);
-
-    private static native int nativeGetPartitionStreamStates(
+    public static native int nativePrepareSort(
             long sinkPtr,
-            long outPtr,
-            int capacity
+            int partIdx,
+            long cancelFlagAddr
     ) throws CairoException;
 
-    private static native int nativeGetPartitionSummaries(
+    public static native int nativePrepareSpilledParquetChunkEncode(long mergerPtr) throws CairoException;
+
+    public static native void nativeReleaseRemappedSymbols(long sinkPtr, int partIdx);
+
+    public static native void nativeRemapSymbolColumn(
             long sinkPtr,
-            long outPtr,
-            int capacity
+            int partIdx,
+            int colIdx,
+            long remapPtr,
+            long remapLen,
+            long cancelFlagAddr
     ) throws CairoException;
 
-    private static native long nativeGetTotalRows(long sinkPtr);
-
-    private static native boolean nativeHasSpilled(long sinkPtr);
-
-    private static native void nativeJobAbort(long jobPtr);
-
-    private static native boolean nativeJobPoll(long jobPtr, long waitMs);
-
-    private static native boolean nativeSpillBufferedFinish(long jobPtr) throws CairoException;
-
-    private static native long nativeSpillBufferedStart(
+    public static native void nativeSpillBuffered(
             long sinkPtr,
+            long cancelFlagAddr
+    ) throws CairoException;
+
+    public static native void nativeWriteEncodedWindow(
+            long sessionPtr,
+            int rgCountInWindow,
+            long cancelFlagAddr
+    ) throws CairoException;
+
+    public static native void nativeWriteSpilledParquetChunk(
+            long mergerPtr,
+            long cancelFlagAddr
+    ) throws CairoException;
+
+    private static native void nativeCommitStreamFlush(
+            long flushCtxPtr,
+            boolean isFinalize,
+            long resultOutPtr,
+            long cancelFlagAddr
+    ) throws CairoException;
+
+    private static native void nativeDestroyStreamFlush(long flushCtxPtr);
+
+    private static native void nativeEncodeStreamColumnChunk(
+            long flushCtxPtr,
+            int rgIdx,
+            int colIdx,
+            int slotIdx,
+            long cancelFlagAddr
+    ) throws CairoException;
+
+    private static native void nativeFillStreamFlushColDescs(
+            long flushCtxPtr,
+            long outDescsPtr,
+            int colCount
+    ) throws CairoException;
+
+    private static native void nativeGetStreamFlushInfo(
+            long flushCtxPtr,
+            long outInfoPtr
+    ) throws CairoException;
+
+    private static native long nativePrepareStreamFlush(
+            long sinkPtr,
+            int partIdx,
+            long destPathPtr,
+            int destPathLen,
+            int parquetMetaFd,
+            long symbolDescsPtr,
+            int symbolDescCount,
+            long compressionCodec,
+            boolean isStatisticsEnabled,
+            boolean isRawArrayEncoding,
+            long rowGroupSize,
+            long rowGroupMaxBytes,
+            long dataPageSize,
+            int version,
+            double bloomFilterFpp,
+            double minCompressionRatio,
+            long seqTxn,
+            int windowRgs,
+            long cancelFlagAddr
+    ) throws CairoException;
+
+    private static native void nativeWriteStreamWindow(
+            long flushCtxPtr,
+            int rgCountInWindow,
             long cancelFlagAddr
     ) throws CairoException;
 
@@ -1055,6 +1302,8 @@ public final class ParquetPartitionSink {
         private final ObjList<ObjList<String>> localSymValues;
         private final ObjList<ObjList<String>> newSymbolsToAdd;
         private final long o3MaxLag;
+        private final ObjList<@Nullable PartitionIndexStreamBuilder> openPartIdxBuilders;
+        private final BulkParallelRunner parallelRunner;
         private final DirectPlan plan;
         private final LongList projOffsAddrs;
         private final LongList projOffsCaps;
@@ -1066,6 +1315,7 @@ public final class ParquetPartitionSink {
         private final long streamFlushBytes;
         private final long streamStartThreshold;
         private final int symColCount;
+        private final IntList symColIndices;
         private final LongList symLastGens;
         private final ObjList<SymbolTable> symLastTables;
         private final ObjList<IntList> symSrcToLocal;
@@ -1078,6 +1328,8 @@ public final class ParquetPartitionSink {
         private boolean hasSpilledPartitions;
         private boolean hasStreamedPartitions;
         private boolean hasUnretainedTracker;
+        private @Nullable PartitionIndexStreamBuilder.Factory indexFactory;
+        private @Nullable GenericRecordMetadata indexFsyncMeta;
         private boolean isParquetStaged;
         private boolean isSpillConfigured;
         private boolean isStagingCreated;
@@ -1085,11 +1337,13 @@ public final class ParquetPartitionSink {
         private boolean isStagingInitialized;
         private @Nullable MemoryTracker retainedMemoryTracker;
         private long sinkPtr;
+        private @Nullable long[] snapshotColNameTxns;
         private int snapshotFlushMode;
         private long snapshotMetadataVersion;
         private long snapshotSeqTxn;
         private long snapshotStructureVersion;
         private long snapshotTxn;
+        private int spilledParquetPartCount;
         private @Nullable String stagedDirName;
         private @Nullable Path stagedRoot;
         private int stagingRootLen;
@@ -1155,6 +1409,9 @@ public final class ParquetPartitionSink {
             this.plan = plan;
             this.batchSize = batchSize;
             this.o3MaxLag = o3MaxLag;
+            this.parallelRunner = new QueryFiberParallelRunner(engine, context);
+            this.openPartIdxBuilders = new ObjList<>();
+            this.symColIndices = new IntList();
             this.streamStartThreshold = Math.max(1L, streamStartThreshold);
 
             final long limit = activeTracker != null ? activeTracker.getEffectiveLimit() : 0L;
@@ -1214,6 +1471,7 @@ public final class ParquetPartitionSink {
                 final boolean isSym = ColumnType.isSymbol(plan.targetColTypes.getQuick(c));
                 if (isSym) {
                     symCount++;
+                    symColIndices.add(c);
                 }
                 existingSymMaps.add(null);
                 localSymMaps.add(isSym ? new CharSequenceIntHashMap() : null);
@@ -1302,6 +1560,7 @@ public final class ParquetPartitionSink {
         }
 
         public void cleanupStagingDir() {
+            abortOpenStreamIndexBuilders();
             if (isStagingCreated && stagedRoot != null) {
                 stagedRoot.trimTo(stagingRootLen);
                 final FilesFacade ff = engine.getConfiguration().getFilesFacade();
@@ -1313,6 +1572,7 @@ public final class ParquetPartitionSink {
                 stagedDirName = null;
             }
             createdPartDirs.clear();
+            spilledParquetPartCount = 0;
             isParquetStaged = false;
             isStagingFilesSynced = false;
             isStagingInitialized = false;
@@ -1320,6 +1580,7 @@ public final class ParquetPartitionSink {
 
         @Override
         public void close() {
+            abortOpenStreamIndexBuilders();
             // Destroy Rust sink first so any open streaming File handles close before rmdir.
             if (sinkPtr != 0) {
                 nativeDestroy(sinkPtr);
@@ -1454,83 +1715,34 @@ public final class ParquetPartitionSink {
                 return false;
             }
 
-            final CairoConfiguration configuration = engine.getConfiguration();
-            final FilesFacade ff = configuration.getFilesFacade();
-            final long targetsBytes = (long) partCount * PARTITION_ENCODE_TARGET_BYTES;
-            final long resultsBytes = (long) partCount * PARTITION_ENCODE_RESULT_BYTES;
-            long targetsAddr = 0;
-            long resultsAddr = 0;
-
-            final ObjList<DirectUtf8Sink> pathSinks = new ObjList<>(partCount);
+            final FilesFacade ff = engine.getConfiguration().getFilesFacade();
             boolean isStagedSuccess = false;
             try {
-                syncProjectedSymbols();
-
-                targetsAddr = Unsafe.malloc(targetsBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
-                resultsAddr = Unsafe.malloc(resultsBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
-                final Path partPath = new Path();
-                try {
-                    for (int p = 0; p < partCount; p++) {
-                        ensurePartDirCreated(ff, configuration, partPath, p);
-                        partPath.concat(TableUtils.PARQUET_PARTITION_NAME);
-                        final DirectUtf8Sink dstSink = new DirectUtf8Sink(partPath.size(), true, MemoryTag.NATIVE_PARQUET_EXPORTER);
-                        pathSinks.add(dstSink);
-                        dstSink.put(partPath);
-
-                        final long base = targetsAddr + (long) p * PARTITION_ENCODE_TARGET_BYTES;
-                        Unsafe.putInt(base, p);
-                        Unsafe.putInt(base + 4, META_FD_CREATE_BESIDE_DATA);
-                        Unsafe.putLong(base + 8, dstSink.ptr());
-                        Unsafe.putInt(base + 16, dstSink.size());
-                        Unsafe.putInt(base + 20, 0);
-                    }
-                } finally {
-                    partPath.close();
-                }
-
-                breaker.statefulThrowExceptionIfTrippedOrYield();
-
-                final long compressionCodec = ParquetCompression.packCompressionCodecLevel(
-                        configuration.getPartitionEncoderParquetCompressionCodec(),
-                        configuration.getPartitionEncoderParquetCompressionLevel()
-                );
-                final long cancelAddr = prepareCancelFlag(breaker);
-                final long jobPtr = nativeEncodeAllStart(
-                        sinkPtr,
-                        targetsAddr,
-                        partCount,
-                        symDescsAddr,
-                        symColCount,
-                        compressionCodec,
-                        configuration.isPartitionEncoderParquetStatisticsEnabled(),
-                        configuration.isPartitionEncoderParquetRawArrayEncoding(),
-                        configuration.getPartitionEncoderParquetRowGroupSize(),
-                        configuration.getPartitionEncoderParquetRowGroupMaxBytes(),
-                        configuration.getPartitionEncoderParquetDataPageSize(),
-                        configuration.getPartitionEncoderParquetVersion(),
-                        configuration.getPartitionEncoderParquetBloomFilterFpp(),
-                        configuration.getPartitionEncoderParquetMinCompressionRatio(),
-                        snapshotSeqTxn,
-                        cancelAddr
-                );
-                awaitAsyncJob(jobPtr, breaker);
-                final boolean isCompleted = nativeEncodeAllFinish(jobPtr, resultsAddr);
-                if (!isCompleted) {
-                    breaker.statefulThrowExceptionIfTripped();
-                    throw CairoException.nonCritical().setInterruption(true).put("direct parquet encode cancelled");
+                stagedPartitionMeta.clear();
+                if (hasSpilledPartitions) {
+                    encodeSpilledPartitions(false, stagedPartitionMeta, breaker);
+                } else if (hasStreamedPartitions) {
+                    stageStreamedPartitions(partCount, stagedPartitionMeta, breaker);
+                } else {
+                    stageInRamPartitions(partCount, stagedPartitionMeta, breaker);
                 }
                 breaker.statefulThrowExceptionIfTripped();
 
-                // Under power-loss durable modes, fsync data.parquet before _pm OUTSIDE locks.
-                if (CommitMode.isPowerLossDurable(snapshotFlushMode)) {
+                final int stagedPartCount = stagedPartitionMeta.size() / 5;
+                // Under non-NOSYNC commit modes, fsync index files, data.parquet, _pm, and dir OUTSIDE locks.
+                if (snapshotFlushMode != CommitMode.NOSYNC) {
                     final Path syncPath = new Path();
                     try {
-                        for (int p = 0; p < partCount; p++) {
+                        for (int p = 0; p < stagedPartCount; p++) {
                             syncPath.of(stagedRoot).trimTo(stagingRootLen).concat("p").put(p);
-                            final int partSyncLen = syncPath.size();
-                            TableUtils.fsyncFileDurable(ff, syncPath.concat(TableUtils.PARQUET_PARTITION_NAME).$());
-                            syncPath.trimTo(partSyncLen);
-                            TableUtils.fsyncFileDurable(ff, syncPath.concat(TableUtils.PARQUET_METADATA_FILE_NAME).$());
+                            TableUtils.fsyncStagedParquetPartitionDir(
+                                    ff,
+                                    syncPath,
+                                    indexFsyncMeta,
+                                    snapshotColNameTxns,
+                                    snapshotFlushMode,
+                                    true
+                            );
                         }
                     } finally {
                         syncPath.close();
@@ -1540,20 +1752,8 @@ public final class ParquetPartitionSink {
                     isStagingFilesSynced = false;
                 }
 
-                stagedPartitionMeta.clear();
-                for (int p = 0; p < partCount; p++) {
-                    final long base = resultsAddr + (long) p * PARTITION_ENCODE_RESULT_BYTES;
-                    stagedPartitionMeta.add(Unsafe.getLong(base));      // partition_ts
-                    stagedPartitionMeta.add(Unsafe.getLong(base + 8));  // row_count
-                    stagedPartitionMeta.add(Unsafe.getLong(base + 16)); // min_ts
-                    stagedPartitionMeta.add(Unsafe.getLong(base + 24)); // max_ts
-                    stagedPartitionMeta.add(Unsafe.getLong(base + 32)); // parquet_file_size
-                }
-
                 stagedRoot.trimTo(stagingRootLen);
                 if (hasSpilledPartitions) {
-                    // Spilled runs were merged into stagedRoot/p{p}/data.parquet + _pm and
-                    // Rust marked flushed_rows = row_count, buffered_rows = 0.
                     hasStreamedPartitions = true;
                 }
                 isParquetStaged = true;
@@ -1565,15 +1765,6 @@ public final class ParquetPartitionSink {
                 }
                 return true;
             } finally {
-                for (int i = 0, n = pathSinks.size(); i < n; i++) {
-                    Misc.free(pathSinks.getQuick(i));
-                }
-                if (targetsAddr != 0) {
-                    Unsafe.free(targetsAddr, targetsBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
-                }
-                if (resultsAddr != 0) {
-                    Unsafe.free(resultsAddr, resultsBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
-                }
                 if (!isStagedSuccess && !hasStreamedPartitions && !hasSpilledPartitions) {
                     cleanupStagingDir();
                 }
@@ -1586,23 +1777,24 @@ public final class ParquetPartitionSink {
          * draining finishes.
          */
         long drainToWriter(TableWriterAPI writer, long commitInterval, long o3MaxLag) {
+            abortOpenStreamIndexBuilders();
             if (sinkPtr == 0) {
                 cleanupStagingDir();
                 return 0;
             }
             final int partCount = nativeGetPartitionCount(sinkPtr);
-            if (partCount <= 0) {
+            if (partCount <= 0 && spilledParquetPartCount <= 0) {
                 cleanupStagingDir();
                 return 0;
             }
             final SqlExecutionCircuitBreaker breaker = context.getCircuitBreaker();
-            if (hasSpilledPartitions && !isParquetStaged) {
+            if (hasSpilledPartitions && spilledParquetPartCount == 0) {
                 // Mid-stream fallback after Mode-3 spill (e.g. later batch hit APPEND_OVERLAP):
                 // materialize spilled runs + buffered tail into stagedRoot/p{p}/data.parquet so
                 // the ParquetPartitionDecoder loop below drains every row cleanly in bounded RAM.
-                encodeSpilledForFallbackDrain(partCount, breaker);
+                encodeSpilledPartitions(true, null, breaker);
             }
-            if (hasStreamedPartitions) {
+            if (spilledParquetPartCount == 0 && hasStreamedPartitions) {
                 // Close any open streaming ChunkedWriter into valid data.parquet + _pm while
                 // keeping un-flushed in-RAM rows intact in Rust.
                 nativeAbortStreaming(sinkPtr);
@@ -1610,7 +1802,7 @@ public final class ParquetPartitionSink {
 
             final int colCount = plan.targetColTypes.size();
             final long effectiveCommitInterval = commitInterval > 0 ? commitInterval : Long.MAX_VALUE;
-            final long statesBytes = (long) partCount * 4L * Long.BYTES;
+            final long statesBytes = (long) Math.max(partCount, 1) * 4L * Long.BYTES;
             final long bufInfoBytes = 4L * Long.BYTES;
             long statesAddr = 0;
             long bufInfoAddr = 0;
@@ -1629,6 +1821,39 @@ public final class ParquetPartitionSink {
             Path partPath = null;
 
             try {
+                if (spilledParquetPartCount > 0) {
+                    decoder = new ParquetPartitionDecoder();
+                    rgb = new RowGroupBuffers(MemoryTag.NATIVE_PARQUET_EXPORTER);
+                    decodeCols = new DirectIntList((long) colCount * 2L, MemoryTag.NATIVE_PARQUET_EXPORTER);
+                    partPath = new Path();
+                    for (int c = 0; c < colCount; c++) {
+                        decodeCols.add(c);
+                        final int colType = plan.targetColTypes.getQuick(c);
+                        decodeCols.add(ColumnType.isSymbol(colType) ? ColumnType.STRING : colType);
+                    }
+                    for (int p = 0; p < spilledParquetPartCount; p++) {
+                        totalDrained = drainStreamedParquetPartition(
+                                writer,
+                                p,
+                                decoder,
+                                rgb,
+                                decodeCols,
+                                partPath,
+                                varcharView,
+                                strView,
+                                breaker,
+                                totalDrained,
+                                commitTarget,
+                                effectiveCommitInterval,
+                                o3MaxLag
+                        );
+                        if (effectiveCommitInterval < Long.MAX_VALUE) {
+                            commitTarget = ((totalDrained / effectiveCommitInterval) + 1L) * effectiveCommitInterval;
+                        }
+                    }
+                    return totalDrained;
+                }
+
                 statesAddr = Unsafe.malloc(statesBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
                 bufInfoAddr = Unsafe.malloc(bufInfoBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
                 nativeGetPartitionStreamStates(sinkPtr, statesAddr, partCount);
@@ -1829,52 +2054,24 @@ public final class ParquetPartitionSink {
             return APPEND_OK;
         }
 
-        private void awaitAsyncJob(long jobPtr, SqlExecutionCircuitBreaker breaker) {
-            final boolean isNoopBreaker = breaker == SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
-            final long pollMs = isNoopBreaker ? ASYNC_JOB_POLL_NOOP_MS : ASYNC_JOB_POLL_MS;
-            boolean isAborted = false;
-            try {
-                if (!isNoopBreaker && Unsafe.getUnsafe().getByteVolatile(null, cancelFlagAddr) != 0) {
-                    nativeJobAbort(jobPtr);
-                    isAborted = true;
-                    breaker.statefulThrowExceptionIfTripped();
-                    throw CairoException.queryCancelled();
+        private void abortOpenStreamIndexBuilders() {
+            for (int i = 0, n = openPartIdxBuilders.size(); i < n; i++) {
+                final PartitionIndexStreamBuilder builder = openPartIdxBuilders.getQuick(i);
+                if (builder != null) {
+                    openPartIdxBuilders.setQuick(i, null);
+                    builder.abort();
+                    builder.close();
                 }
-                while (!nativeJobPoll(jobPtr, pollMs)) {
-                    if (!isNoopBreaker) {
-                        try {
-                            if (breaker.checkIfTripped()) {
-                                Unsafe.getUnsafe().putByteVolatile(null, cancelFlagAddr, (byte) 1);
-                                nativeJobAbort(jobPtr);
-                                isAborted = true;
-                                breaker.statefulThrowExceptionIfTripped();
-                                throw CairoException.queryCancelled();
-                            }
-                            breaker.statefulThrowExceptionIfTrippedOrYield();
-                        } catch (Throwable t) {
-                            if (!isAborted) {
-                                Unsafe.getUnsafe().putByteVolatile(null, cancelFlagAddr, (byte) 1);
-                                nativeJobAbort(jobPtr);
-                                isAborted = true;
-                            }
-                            throw t;
-                        }
-                    }
-                }
-                if (!isNoopBreaker && breaker.checkIfTripped()) {
-                    nativeJobAbort(jobPtr);
-                    isAborted = true;
-                    breaker.statefulThrowExceptionIfTripped();
-                    throw CairoException.queryCancelled();
-                }
-            } catch (Throwable t) {
-                if (!isAborted) {
-                    if (cancelFlagAddr != 0) {
-                        Unsafe.getUnsafe().putByteVolatile(null, cancelFlagAddr, (byte) 1);
-                    }
-                    nativeJobAbort(jobPtr);
-                }
-                throw t;
+            }
+            openPartIdxBuilders.clear();
+        }
+
+        private void abortStreamIdxBuilder(int partIdx) {
+            final PartitionIndexStreamBuilder builder = getStreamIdxBuilder(partIdx);
+            if (builder != null) {
+                openPartIdxBuilders.setQuick(partIdx, null);
+                builder.abort();
+                builder.close();
             }
         }
 
@@ -2059,6 +2256,54 @@ public final class ParquetPartitionSink {
                     snapshotStructureVersion = structureVersion;
                     snapshotFlushMode = writer.getFlushCommitMode();
 
+                    // Snapshot indexed column metadata and default columnNameTxns under TableWriter lock.
+                    final TableRecordMetadata writerMeta = writer.getMetadata();
+                    final int metaColCount = writerMeta.getColumnCount();
+                    boolean hasAnyIndexed = false;
+                    for (int c = 0; c < metaColCount; c++) {
+                        final int colType = writerMeta.getColumnType(c);
+                        if (colType > 0 && ColumnType.isSymbol(colType) && writerMeta.isColumnIndexed(c)) {
+                            hasAnyIndexed = true;
+                            break;
+                        }
+                    }
+                    if (hasAnyIndexed) {
+                        final long[] colNameTxns = new long[metaColCount];
+                        final GenericRecordMetadata fsyncMeta = new GenericRecordMetadata();
+                        for (int c = 0; c < metaColCount; c++) {
+                            colNameTxns[c] = writer.getColumnVersionWriter().getDefaultColumnNameTxn(c);
+                            final int colType = writerMeta.getColumnType(c);
+                            if (colType > 0 && ColumnType.isSymbol(colType) && writerMeta.isColumnIndexed(c)) {
+                                final int rawW = writerMeta.getWriterIndex(c);
+                                final int wIdx = rawW >= 0 ? rawW : c;
+                                fsyncMeta.add(new TableColumnMetadata(
+                                        writerMeta.getColumnName(c),
+                                        colType,
+                                        writerMeta.getColumnIndexType(c),
+                                        writerMeta.getIndexValueBlockCapacity(c),
+                                        true,
+                                        null,
+                                        wIdx,
+                                        false
+                                ));
+                            }
+                        }
+                        this.snapshotColNameTxns = colNameTxns;
+                        this.indexFsyncMeta = fsyncMeta;
+                        this.indexFactory = PartitionIndexStreamBuilder.Factory.create(
+                                engine.getConfiguration(),
+                                writerMeta,
+                                colNameTxns,
+                                snapshotTxn,
+                                CommitMode.NOSYNC,
+                                true
+                        );
+                    } else {
+                        this.snapshotColNameTxns = null;
+                        this.indexFsyncMeta = null;
+                        this.indexFactory = null;
+                    }
+
                     // Snapshot read-only projected symbol tables so TableWriter is neither mutated
                     // nor held across streaming flushes or parallel Parquet encoding.
                     if (symColCount > 0) {
@@ -2154,33 +2399,87 @@ public final class ParquetPartitionSink {
             }
         }
 
+        private void finishStreamIdxBuilder(
+                int partIdx,
+                PartitionIndexStreamBuilder builder,
+                long totalRowCount,
+                int maxWorkers,
+                SqlExecutionCircuitBreaker breaker,
+                long cancelAddr
+        ) {
+            assert indexFactory != null;
+            openPartIdxBuilders.setQuick(partIdx, null);
+            boolean isFinished = false;
+            try {
+                final int idxCount = indexFactory.getBuilderCount();
+                if (maxWorkers <= 1 || idxCount <= 1) {
+                    builder.finish(totalRowCount);
+                } else {
+                    parallelRunner.run(
+                            idxCount,
+                            maxWorkers,
+                            bIdx -> builder.finishForColumn(bIdx, totalRowCount),
+                            breaker,
+                            cancelAddr
+                    );
+                    builder.close();
+                }
+                isFinished = true;
+            } finally {
+                if (!isFinished) {
+                    builder.abort();
+                }
+                builder.close();
+            }
+        }
+
         private void flushSinglePartitionChunk(
                 int partIdx,
                 boolean isFinalize,
+                long resultOutPtr,
                 SqlExecutionCircuitBreaker breaker
         ) {
             final CairoConfiguration configuration = engine.getConfiguration();
             final FilesFacade ff = configuration.getFilesFacade();
             syncProjectedSymbols();
 
-            final Path partPath = new Path();
-            final DirectUtf8Sink dstSink;
+            final Path partDirPath = new Path();
+            DirectUtf8Sink dstSink = null;
+            final LPSZ partDirLpsz;
             try {
-                ensurePartDirCreated(ff, configuration, partPath, partIdx);
-                partPath.concat(TableUtils.PARQUET_PARTITION_NAME);
-                dstSink = new DirectUtf8Sink(partPath.size(), true, MemoryTag.NATIVE_PARQUET_EXPORTER);
-                dstSink.put(partPath);
-            } finally {
-                partPath.close();
+                ensurePartDirCreated(ff, configuration, partDirPath, partIdx);
+                final int partDirLen = partDirPath.size();
+                partDirPath.concat(TableUtils.PARQUET_PARTITION_NAME);
+                dstSink = new DirectUtf8Sink(partDirPath.size(), true, MemoryTag.NATIVE_PARQUET_EXPORTER);
+                dstSink.put(partDirPath);
+                partDirPath.trimTo(partDirLen);
+                partDirLpsz = partDirPath.$();
+            } catch (Throwable th) {
+                Misc.free(dstSink);
+                partDirPath.close();
+                throw th;
             }
 
+            final int colCount = plan.targetColTypes.size();
+            final int maxWorkers = parallelRunner.getMaxWorkers();
+            final int requestedWindowRgs = maxWorkers <= 1
+                    ? 1
+                    : Math.max(1, Math.min(16, (maxWorkers + Math.max(1, colCount) - 1) / Math.max(1, colCount)));
+            final long infoBytes = (long) STREAM_FLUSH_INFO_LONGS * Long.BYTES;
+            final long colDescBytes = indexFactory != null
+                    ? (long) colCount * PartitionIndexStreamBuilder.COL_DESC_STRIDE_BYTES
+                    : 0L;
+            long infoAddr = 0L;
+            long colDescAddr = 0L;
+            long flushCtxPtr = 0L;
+            boolean isCommitted = false;
+            final long cancelAddr = prepareCancelFlag(breaker);
             try {
                 final long compressionCodec = ParquetCompression.packCompressionCodecLevel(
                         configuration.getPartitionEncoderParquetCompressionCodec(),
                         configuration.getPartitionEncoderParquetCompressionLevel()
                 );
-                final long cancelAddr = prepareCancelFlag(breaker);
-                final long jobPtr = nativeFlushPartitionStart(
+                flushCtxPtr = nativePrepareStreamFlush(
                         sinkPtr,
                         partIdx,
                         dstSink.ptr(),
@@ -2198,20 +2497,185 @@ public final class ParquetPartitionSink {
                         configuration.getPartitionEncoderParquetBloomFilterFpp(),
                         configuration.getPartitionEncoderParquetMinCompressionRatio(),
                         snapshotSeqTxn,
-                        isFinalize,
+                        requestedWindowRgs,
                         cancelAddr
                 );
-                awaitAsyncJob(jobPtr, breaker);
-                final boolean isCompleted = nativeFlushPartitionFinish(jobPtr, 0L);
-                if (!isCompleted) {
-                    breaker.statefulThrowExceptionIfTripped();
-                    throw CairoException.nonCritical().setInterruption(true).put("direct parquet stream flush cancelled");
+
+                infoAddr = Unsafe.malloc(infoBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
+                nativeGetStreamFlushInfo(flushCtxPtr, infoAddr);
+                final int rgCount = (int) Unsafe.getLong(infoAddr);
+                final int windowRgs = Math.max(1, (int) Unsafe.getLong(infoAddr + 8));
+                final long chunkRows = Unsafe.getLong(infoAddr + 16);
+                final long prevFlushedRows = Unsafe.getLong(infoAddr + 24);
+
+                if (chunkRows > 0L) {
+                    if (chunkRows > Integer.MAX_VALUE) {
+                        throw CairoException.critical(0)
+                                .put("stream flush chunk exceeds max int rows [chunkRows=").put(chunkRows).put(']');
+                    }
+                    final int chunkRowsInt = (int) chunkRows;
+                    final PartitionIndexStreamBuilder.Factory activeIdxFactory = indexFactory;
+                    final int idxCount = activeIdxFactory != null ? activeIdxFactory.getBuilderCount() : 0;
+                    final PartitionIndexStreamBuilder existingIdx = getStreamIdxBuilder(partIdx);
+                    final boolean isSingleShotIdx = activeIdxFactory != null
+                            && isFinalize
+                            && prevFlushedRows == 0L
+                            && existingIdx == null;
+                    final PartitionIndexStreamBuilder streamIdx;
+                    if (activeIdxFactory != null && !isSingleShotIdx) {
+                        streamIdx = existingIdx != null ? existingIdx : openStreamIdxBuilder(partIdx, partDirLpsz);
+                    } else {
+                        streamIdx = null;
+                    }
+                    if (idxCount > 0) {
+                        colDescAddr = Unsafe.malloc(colDescBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
+                        nativeFillStreamFlushColDescs(flushCtxPtr, colDescAddr, colCount);
+                    }
+
+                    final boolean isRunInline = maxWorkers <= 1
+                            || (chunkRows < ParquetWindowEncodeScheduler.SMALL_PARTITION_INLINE_ROW_THRESHOLD && colCount <= 8);
+                    boolean isChunkIndexed = idxCount == 0;
+
+                    for (int rgBase = 0; rgBase < rgCount; rgBase += windowRgs) {
+                        final int winRgs = Math.min(windowRgs, rgCount - rgBase);
+                        final int encodeItems = winRgs * colCount;
+                        final int windowIdxCount = !isChunkIndexed ? idxCount : 0;
+                        if (isRunInline || (windowIdxCount + encodeItems) <= 1) {
+                            if (windowIdxCount > 0) {
+                                breaker.statefulThrowExceptionIfTrippedOrYield();
+                                if (isSingleShotIdx) {
+                                    activeIdxFactory.buildSingleBatch(partDirLpsz, chunkRows, colDescAddr, colCount);
+                                } else {
+                                    streamIdx.pushBatch(prevFlushedRows, chunkRowsInt, colDescAddr, colCount);
+                                }
+                                isChunkIndexed = true;
+                            }
+                            for (int rgOff = 0; rgOff < winRgs; rgOff++) {
+                                final int rgIdx = rgBase + rgOff;
+                                final int slotBase = rgOff * colCount;
+                                for (int colIdx = 0; colIdx < colCount; colIdx++) {
+                                    breaker.statefulThrowExceptionIfTrippedOrYield();
+                                    nativeEncodeStreamColumnChunk(
+                                            flushCtxPtr,
+                                            rgIdx,
+                                            colIdx,
+                                            slotBase + colIdx,
+                                            cancelAddr
+                                    );
+                                }
+                            }
+                        } else {
+                            final long activeFlushCtx = flushCtxPtr;
+                            final long activeColDescAddr = colDescAddr;
+                            final int baseRg = rgBase;
+                            final int totalItems = windowIdxCount + encodeItems;
+                            parallelRunner.run(
+                                    totalItems,
+                                    maxWorkers,
+                                    itemIndex -> {
+                                        try {
+                                            if (itemIndex < windowIdxCount) {
+                                                if (isSingleShotIdx) {
+                                                    activeIdxFactory.buildSingleBatchForColumn(
+                                                            itemIndex,
+                                                            partDirLpsz,
+                                                            chunkRows,
+                                                            activeColDescAddr,
+                                                            colCount
+                                                    );
+                                                } else {
+                                                    streamIdx.pushBatchForColumn(
+                                                            itemIndex,
+                                                            prevFlushedRows,
+                                                            chunkRowsInt,
+                                                            activeColDescAddr,
+                                                            colCount
+                                                    );
+                                                }
+                                            } else {
+                                                final int encIdx = itemIndex - windowIdxCount;
+                                                final int rgOff = encIdx / colCount;
+                                                final int colIdx = encIdx - rgOff * colCount;
+                                                nativeEncodeStreamColumnChunk(
+                                                        activeFlushCtx,
+                                                        baseRg + rgOff,
+                                                        colIdx,
+                                                        encIdx,
+                                                        cancelAddr
+                                                );
+                                            }
+                                        } catch (CairoException e) {
+                                            ParquetWindowEncodeScheduler.checkCancelledOrRethrow(e, null, cancelAddr);
+                                        }
+                                    },
+                                    breaker,
+                                    cancelAddr
+                            );
+                            if (windowIdxCount > 0) {
+                                isChunkIndexed = true;
+                            }
+                        }
+                        breaker.statefulThrowExceptionIfTrippedOrYield();
+                        nativeWriteStreamWindow(flushCtxPtr, winRgs, cancelAddr);
+                    }
+
+                    if (!isChunkIndexed) {
+                        breaker.statefulThrowExceptionIfTrippedOrYield();
+                        if (isSingleShotIdx) {
+                            activeIdxFactory.buildSingleBatch(partDirLpsz, chunkRows, colDescAddr, colCount);
+                        } else {
+                            streamIdx.pushBatch(prevFlushedRows, chunkRowsInt, colDescAddr, colCount);
+                        }
+                    }
                 }
+
+                if (isFinalize) {
+                    final PartitionIndexStreamBuilder openIdx = getStreamIdxBuilder(partIdx);
+                    if (openIdx != null) {
+                        finishStreamIdxBuilder(partIdx, openIdx, prevFlushedRows + chunkRows, maxWorkers, breaker, cancelAddr);
+                    }
+                }
+
+                breaker.statefulThrowExceptionIfTrippedOrYield();
+                isCommitted = true;
+                nativeCommitStreamFlush(flushCtxPtr, isFinalize, resultOutPtr, cancelAddr);
                 hasStreamedPartitions = true;
                 breaker.statefulThrowExceptionIfTripped();
+            } catch (CairoException e) {
+                abortStreamIdxBuilder(partIdx);
+                ParquetWindowEncodeScheduler.checkCancelledOrRethrow(e, breaker, cancelAddr);
+            } catch (Throwable t) {
+                abortStreamIdxBuilder(partIdx);
+                throw t;
             } finally {
+                if (!isCommitted && flushCtxPtr != 0L) {
+                    nativeDestroyStreamFlush(flushCtxPtr);
+                }
+                if (colDescAddr != 0L) {
+                    Unsafe.free(colDescAddr, colDescBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
+                }
+                if (infoAddr != 0L) {
+                    Unsafe.free(infoAddr, infoBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
+                }
                 dstSink.close();
+                partDirPath.close();
             }
+        }
+
+        private @Nullable PartitionIndexStreamBuilder getStreamIdxBuilder(int partIdx) {
+            return partIdx >= 0 && partIdx < openPartIdxBuilders.size()
+                    ? openPartIdxBuilders.getQuick(partIdx)
+                    : null;
+        }
+
+        private PartitionIndexStreamBuilder openStreamIdxBuilder(int partIdx, LPSZ partDir) {
+            assert indexFactory != null;
+            while (openPartIdxBuilders.size() <= partIdx) {
+                openPartIdxBuilders.add(null);
+            }
+            final PartitionIndexStreamBuilder builder = indexFactory.openPartition(partDir, false);
+            openPartIdxBuilders.setQuick(partIdx, builder);
+            return builder;
         }
 
         private void freeProjectedSymbolResources() {
@@ -2313,7 +2777,7 @@ public final class ParquetPartitionSink {
                             if (!ensureStagingInitialized()) {
                                 return APPEND_OVERLAP;
                             }
-                            flushSinglePartitionChunk(p, true, breaker);
+                            flushSinglePartitionChunk(p, true, 0L, breaker);
                         }
                     }
 
@@ -2336,7 +2800,7 @@ public final class ParquetPartitionSink {
                                 if (!ensureStagingInitialized()) {
                                     return APPEND_OVERLAP;
                                 }
-                                flushSinglePartitionChunk(p, false, breaker);
+                                flushSinglePartitionChunk(p, false, 0L, breaker);
                             }
                         }
                     }
@@ -2367,6 +2831,221 @@ public final class ParquetPartitionSink {
             return APPEND_OK;
         }
 
+        private void encodeSpilledPartitions(
+                boolean isForFallbackDrain,
+                @Nullable LongList outMeta,
+                SqlExecutionCircuitBreaker breaker
+        ) {
+            final CairoConfiguration configuration = engine.getConfiguration();
+            final FilesFacade ff = configuration.getFilesFacade();
+            syncProjectedSymbols();
+
+            final long compressionCodec = isForFallbackDrain
+                    ? 0L
+                    : ParquetCompression.packCompressionCodecLevel(
+                    configuration.getPartitionEncoderParquetCompressionCodec(),
+                    configuration.getPartitionEncoderParquetCompressionLevel()
+            );
+            final boolean isStatsEnabled = !isForFallbackDrain
+                    && configuration.isPartitionEncoderParquetStatisticsEnabled();
+            final boolean isRawArrayEncoding = configuration.isPartitionEncoderParquetRawArrayEncoding();
+            final long rowGroupSize = configuration.getPartitionEncoderParquetRowGroupSize();
+            final long rowGroupMaxBytes = configuration.getPartitionEncoderParquetRowGroupMaxBytes();
+            final long dataPageSize = configuration.getPartitionEncoderParquetDataPageSize();
+            final int parquetVersion = configuration.getPartitionEncoderParquetVersion();
+            final double bloomFilterFpp = configuration.getPartitionEncoderParquetBloomFilterFpp();
+            final double minCompressionRatio = isForFallbackDrain
+                    ? 0.0
+                    : configuration.getPartitionEncoderParquetMinCompressionRatio();
+            final PartitionIndexStreamBuilder.Factory activeIdxFactory = isForFallbackDrain ? null : indexFactory;
+            final int colCount = plan.targetColTypes.size();
+            final long cancelAddr = prepareCancelFlag(breaker);
+
+            long sinkPtrBuf = 0L;
+            long runSetPtr = 0L;
+            long spillPartsAddr = 0L;
+            long spillPartsBytes = 0L;
+            long resultsAddr = 0L;
+            long resultsBytes = 0L;
+            final ObjList<Path> partDirPaths = new ObjList<>();
+            final ObjList<LPSZ> partDirLpszs = new ObjList<>();
+            final ObjList<DirectUtf8Sink> parquetPathSinks = new ObjList<>();
+            try {
+                nativeSpillBuffered(sinkPtr, cancelAddr);
+                sinkPtrBuf = Unsafe.malloc(Long.BYTES, MemoryTag.NATIVE_PARQUET_EXPORTER);
+                Unsafe.putLong(sinkPtrBuf, sinkPtr);
+                runSetPtr = nativeCreateSpillRunSet(sinkPtrBuf, 1, 0L, 0, cancelAddr);
+                final int spillPartCount = nativeGetSpillRunSetPartitionCount(runSetPtr);
+                if (spillPartCount <= 0) {
+                    return;
+                }
+
+                spillPartsBytes = (long) spillPartCount * 2L * Long.BYTES;
+                spillPartsAddr = Unsafe.malloc(spillPartsBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
+                nativeGetSpillRunSetPartitions(runSetPtr, spillPartsAddr, spillPartCount);
+
+                resultsBytes = (long) spillPartCount * PARTITION_ENCODE_RESULT_BYTES;
+                resultsAddr = Unsafe.malloc(resultsBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
+
+                for (int p = 0; p < spillPartCount; p++) {
+                    final Path partPath = new Path();
+                    partDirPaths.add(partPath);
+                    ensurePartDirCreated(ff, configuration, partPath, p);
+                    final int partDirLen = partPath.size();
+                    partPath.concat(TableUtils.PARQUET_PARTITION_NAME);
+                    final DirectUtf8Sink dstSink = new DirectUtf8Sink(partPath.size(), true, MemoryTag.NATIVE_PARQUET_EXPORTER);
+                    parquetPathSinks.add(dstSink);
+                    dstSink.put(partPath);
+                    partPath.trimTo(partDirLen);
+                    partDirLpszs.add(partPath.$());
+                }
+
+                breaker.statefulThrowExceptionIfTrippedOrYield();
+
+                final int maxWorkers = parallelRunner.getMaxWorkers();
+                final long activeRunSet = runSetPtr;
+                final long activeSpillPartsAddr = spillPartsAddr;
+                final long activeResultsAddr = resultsAddr;
+                if (spillPartCount >= maxWorkers || maxWorkers <= 1) {
+                    final Fiber callerFiber = Fiber.current();
+                    final Thread callerThread = Thread.currentThread();
+                    parallelRunner.run(
+                            spillPartCount,
+                            maxWorkers,
+                            p -> {
+                                final boolean isCaller = callerFiber != null
+                                        ? Fiber.current() == callerFiber
+                                        : (Fiber.current() == null && Thread.currentThread() == callerThread);
+                                final SqlExecutionCircuitBreaker workerBreaker = isCaller ? breaker : null;
+                                try (DirectLongList colDescScratch = activeIdxFactory != null
+                                        ? new DirectLongList((long) colCount * PartitionIndexStreamBuilder.COL_DESC_STRIDE_LONGS, MemoryTag.NATIVE_PARQUET_EXPORTER)
+                                        : null) {
+                                    ParquetWindowEncodeScheduler.checkBreaker(workerBreaker, cancelAddr);
+                                    final long partTs = Unsafe.getLong(activeSpillPartsAddr + ((long) p * 2L) * Long.BYTES);
+                                    final DirectUtf8Sink dstSink = parquetPathSinks.getQuick(p);
+                                    final long resultOut = activeResultsAddr + (long) p * PARTITION_ENCODE_RESULT_BYTES;
+                                    final long mergerPtr = nativeOpenSpilledParquetMerger(
+                                            activeRunSet,
+                                            partTs,
+                                            dstSink.ptr(),
+                                            dstSink.size(),
+                                            META_FD_CREATE_BESIDE_DATA,
+                                            symDescsAddr,
+                                            symColCount,
+                                            compressionCodec,
+                                            isStatsEnabled,
+                                            isRawArrayEncoding,
+                                            rowGroupSize,
+                                            rowGroupMaxBytes,
+                                            dataPageSize,
+                                            parquetVersion,
+                                            bloomFilterFpp,
+                                            minCompressionRatio,
+                                            snapshotSeqTxn,
+                                            cancelAddr
+                                    );
+                                    ParquetWindowEncodeScheduler.runSpilledParquetMerger(
+                                            mergerPtr,
+                                            colCount,
+                                            partDirLpszs.getQuick(p),
+                                            activeIdxFactory,
+                                            true,
+                                            parallelRunner,
+                                            1,
+                                            workerBreaker,
+                                            cancelAddr,
+                                            resultOut,
+                                            colDescScratch
+                                    );
+                                } catch (CairoException e) {
+                                    ParquetWindowEncodeScheduler.checkCancelledOrRethrow(e, workerBreaker, cancelAddr);
+                                }
+                            },
+                            breaker,
+                            cancelAddr
+                    );
+                } else {
+                    try (DirectLongList colDescScratch = activeIdxFactory != null
+                            ? new DirectLongList((long) colCount * PartitionIndexStreamBuilder.COL_DESC_STRIDE_LONGS, MemoryTag.NATIVE_PARQUET_EXPORTER)
+                            : null) {
+                        for (int p = 0; p < spillPartCount; p++) {
+                            breaker.statefulThrowExceptionIfTrippedOrYield();
+                            final long partTs = Unsafe.getLong(activeSpillPartsAddr + ((long) p * 2L) * Long.BYTES);
+                            final DirectUtf8Sink dstSink = parquetPathSinks.getQuick(p);
+                            final long resultOut = activeResultsAddr + (long) p * PARTITION_ENCODE_RESULT_BYTES;
+                            final long mergerPtr = nativeOpenSpilledParquetMerger(
+                                    activeRunSet,
+                                    partTs,
+                                    dstSink.ptr(),
+                                    dstSink.size(),
+                                    META_FD_CREATE_BESIDE_DATA,
+                                    symDescsAddr,
+                                    symColCount,
+                                    compressionCodec,
+                                    isStatsEnabled,
+                                    isRawArrayEncoding,
+                                    rowGroupSize,
+                                    rowGroupMaxBytes,
+                                    dataPageSize,
+                                    parquetVersion,
+                                    bloomFilterFpp,
+                                    minCompressionRatio,
+                                    snapshotSeqTxn,
+                                    cancelAddr
+                            );
+                            ParquetWindowEncodeScheduler.runSpilledParquetMerger(
+                                    mergerPtr,
+                                    colCount,
+                                    partDirLpszs.getQuick(p),
+                                    activeIdxFactory,
+                                    false,
+                                    parallelRunner,
+                                    maxWorkers,
+                                    breaker,
+                                    cancelAddr,
+                                    resultOut,
+                                    colDescScratch
+                            );
+                        }
+                    }
+                }
+
+                if (outMeta != null) {
+                    for (int p = 0; p < spillPartCount; p++) {
+                        final long base = resultsAddr + (long) p * PARTITION_ENCODE_RESULT_BYTES;
+                        outMeta.add(Unsafe.getLong(base));      // partition_ts
+                        outMeta.add(Unsafe.getLong(base + 8));  // row_count
+                        outMeta.add(Unsafe.getLong(base + 16)); // min_ts
+                        outMeta.add(Unsafe.getLong(base + 24)); // max_ts
+                        outMeta.add(Unsafe.getLong(base + 32)); // parquet_file_size
+                    }
+                }
+                this.spilledParquetPartCount = spillPartCount;
+                this.hasStreamedPartitions = true;
+            } catch (CairoException e) {
+                ParquetWindowEncodeScheduler.checkCancelledOrRethrow(e, breaker, cancelAddr);
+            } finally {
+                if (runSetPtr != 0L) {
+                    nativeDestroySpillRunSet(runSetPtr);
+                }
+                if (sinkPtrBuf != 0L) {
+                    Unsafe.free(sinkPtrBuf, Long.BYTES, MemoryTag.NATIVE_PARQUET_EXPORTER);
+                }
+                if (spillPartsAddr != 0L) {
+                    Unsafe.free(spillPartsAddr, spillPartsBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
+                }
+                if (resultsAddr != 0L) {
+                    Unsafe.free(resultsAddr, resultsBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
+                }
+                for (int i = 0, n = parquetPathSinks.size(); i < n; i++) {
+                    Misc.free(parquetPathSinks.getQuick(i));
+                }
+                for (int i = 0, n = partDirPaths.size(); i < n; i++) {
+                    Misc.free(partDirPaths.getQuick(i));
+                }
+            }
+        }
+
         private void spillBufferedPartitions(SqlExecutionCircuitBreaker breaker) {
             if (!isSpillConfigured) {
                 final CairoConfiguration configuration = engine.getConfiguration();
@@ -2380,17 +3059,15 @@ public final class ParquetPartitionSink {
                     }
                     spillSink.put(spillPath);
                     final long ramSpillBudgetBytes = resolveRamSpillBudgetBytes(hardMemCapBytes);
-                    nativeConfigureSpill(sinkPtr, spillSink.ptr(), spillSink.size(), hardMemCapBytes, ramSpillBudgetBytes);
+                    nativeConfigureSpill(sinkPtr, spillSink.ptr(), spillSink.size(), hardMemCapBytes, ramSpillBudgetBytes, 0);
                 }
                 isSpillConfigured = true;
             }
             final long cancelAddr = prepareCancelFlag(breaker);
-            final long jobPtr = nativeSpillBufferedStart(sinkPtr, cancelAddr);
-            awaitAsyncJob(jobPtr, breaker);
-            final boolean isCompleted = nativeSpillBufferedFinish(jobPtr);
-            if (!isCompleted) {
-                breaker.statefulThrowExceptionIfTripped();
-                throw CairoException.nonCritical().setInterruption(true).put("direct parquet spill cancelled");
+            try {
+                nativeSpillBuffered(sinkPtr, cancelAddr);
+            } catch (CairoException e) {
+                ParquetWindowEncodeScheduler.checkCancelledOrRethrow(e, breaker, cancelAddr);
             }
             if (nativeHasSpilled(sinkPtr)) {
                 SPILLED_RUN_COUNT.incrementAndGet();
@@ -2402,71 +3079,320 @@ public final class ParquetPartitionSink {
             breaker.statefulThrowExceptionIfTripped();
         }
 
-        private void encodeSpilledForFallbackDrain(int partCount, SqlExecutionCircuitBreaker breaker) {
+        private void stageInRamPartitions(int partCount, LongList outMeta, SqlExecutionCircuitBreaker breaker) {
             final CairoConfiguration configuration = engine.getConfiguration();
             final FilesFacade ff = configuration.getFilesFacade();
             syncProjectedSymbols();
 
-            final long targetsBytes = (long) partCount * PARTITION_ENCODE_TARGET_BYTES;
+            final int colCount = plan.targetColTypes.size();
+            final int maxWorkers = parallelRunner.getMaxWorkers();
+            final boolean isPartitionParallel = partCount >= maxWorkers || maxWorkers <= 1;
+            final long summariesBytes = (long) partCount * 4L * Long.BYTES;
             final long resultsBytes = (long) partCount * PARTITION_ENCODE_RESULT_BYTES;
-            long targetsAddr = 0L;
-            long resultsAddr = 0L;
-            final ObjList<DirectUtf8Sink> pathSinks = new ObjList<>(partCount);
-            try {
-                targetsAddr = Unsafe.malloc(targetsBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
-                resultsAddr = Unsafe.malloc(resultsBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
-                try (Path partPath = new Path()) {
-                    for (int p = 0; p < partCount; p++) {
-                        ensurePartDirCreated(ff, configuration, partPath, p);
-                        partPath.concat(TableUtils.PARQUET_PARTITION_NAME);
-                        final DirectUtf8Sink dstSink = new DirectUtf8Sink(partPath.size(), true, MemoryTag.NATIVE_PARQUET_EXPORTER);
-                        pathSinks.add(dstSink);
-                        dstSink.put(partPath);
+            final long colDescBytesPerPart = (long) colCount * PartitionIndexStreamBuilder.COL_DESC_STRIDE_BYTES;
+            final long colDescsTotalBytes = indexFactory != null
+                    ? (isPartitionParallel ? (long) partCount * colDescBytesPerPart : colDescBytesPerPart)
+                    : 0L;
 
-                        final long base = targetsAddr + (long) p * PARTITION_ENCODE_TARGET_BYTES;
-                        Unsafe.putInt(base, p);
-                        Unsafe.putInt(base + 4, META_FD_CREATE_BESIDE_DATA);
-                        Unsafe.putLong(base + 8, dstSink.ptr());
-                        Unsafe.putInt(base + 16, dstSink.size());
-                        Unsafe.putInt(base + 20, 0);
+            long summariesAddr = 0L;
+            long resultsAddr = 0L;
+            long colDescsAddr = 0L;
+            final ObjList<Path> partDirPaths = new ObjList<>(partCount);
+            final ObjList<LPSZ> partDirLpszs = new ObjList<>(partCount);
+            final ObjList<DirectUtf8Sink> parquetPathSinks = new ObjList<>(partCount);
+            final long cancelAddr = prepareCancelFlag(breaker);
+            try {
+                summariesAddr = Unsafe.malloc(summariesBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
+                resultsAddr = Unsafe.malloc(resultsBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
+                if (colDescsTotalBytes > 0L) {
+                    colDescsAddr = Unsafe.malloc(colDescsTotalBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
+                }
+                nativeGetPartitionSummaries(sinkPtr, summariesAddr, partCount);
+
+                for (int p = 0; p < partCount; p++) {
+                    final Path partPath = new Path();
+                    partDirPaths.add(partPath);
+                    ensurePartDirCreated(ff, configuration, partPath, p);
+                    final int partDirLen = partPath.size();
+                    partPath.concat(TableUtils.PARQUET_PARTITION_NAME);
+                    final DirectUtf8Sink dstSink = new DirectUtf8Sink(partPath.size(), true, MemoryTag.NATIVE_PARQUET_EXPORTER);
+                    parquetPathSinks.add(dstSink);
+                    dstSink.put(partPath);
+                    partPath.trimTo(partDirLen);
+                    partDirLpszs.add(partPath.$());
+                }
+
+                breaker.statefulThrowExceptionIfTrippedOrYield();
+
+                final long compressionCodec = ParquetCompression.packCompressionCodecLevel(
+                        configuration.getPartitionEncoderParquetCompressionCodec(),
+                        configuration.getPartitionEncoderParquetCompressionLevel()
+                );
+                final boolean isStatsEnabled = configuration.isPartitionEncoderParquetStatisticsEnabled();
+                final boolean isRawArrayEncoding = configuration.isPartitionEncoderParquetRawArrayEncoding();
+                final long rowGroupSize = configuration.getPartitionEncoderParquetRowGroupSize();
+                final long rowGroupMaxBytes = configuration.getPartitionEncoderParquetRowGroupMaxBytes();
+                final long dataPageSize = configuration.getPartitionEncoderParquetDataPageSize();
+                final int parquetVersion = configuration.getPartitionEncoderParquetVersion();
+                final double bloomFilterFpp = configuration.getPartitionEncoderParquetBloomFilterFpp();
+                final double minCompressionRatio = configuration.getPartitionEncoderParquetMinCompressionRatio();
+                final PartitionIndexStreamBuilder.Factory activeIdxFactory = indexFactory;
+
+                if (isPartitionParallel) {
+                    final Fiber callerFiber = Fiber.current();
+                    final Thread callerThread = Thread.currentThread();
+                    final long activeSummariesAddr = summariesAddr;
+                    final long activeResultsAddr = resultsAddr;
+                    final long activeColDescsAddr = colDescsAddr;
+                    parallelRunner.run(
+                            partCount,
+                            maxWorkers,
+                            p -> {
+                                final boolean isCaller = callerFiber != null
+                                        ? Fiber.current() == callerFiber
+                                        : (Fiber.current() == null && Thread.currentThread() == callerThread);
+                                final SqlExecutionCircuitBreaker workerBreaker = isCaller ? breaker : null;
+                                final long partRows = Unsafe.getLong(activeSummariesAddr + ((long) p * 4L) * Long.BYTES + 8);
+                                final long resultOut = activeResultsAddr + (long) p * PARTITION_ENCODE_RESULT_BYTES;
+                                final long colDescAddr = activeColDescsAddr != 0L
+                                        ? activeColDescsAddr + (long) p * colDescBytesPerPart
+                                        : 0L;
+                                try {
+                                    ParquetWindowEncodeScheduler.checkBreaker(workerBreaker, cancelAddr);
+                                    if (nativePrepareSort(sinkPtr, p, cancelAddr) != 0) {
+                                        for (int c = 0; c < colCount; c++) {
+                                            ParquetWindowEncodeScheduler.checkBreaker(workerBreaker, cancelAddr);
+                                            nativePermuteColumn(sinkPtr, p, c, cancelAddr);
+                                        }
+                                        nativeFinishSort(sinkPtr, p);
+                                    }
+                                    for (int s = 0, sn = symColIndices.size(); s < sn; s++) {
+                                        ParquetWindowEncodeScheduler.checkBreaker(workerBreaker, cancelAddr);
+                                        final int colIdx = symColIndices.getQuick(s);
+                                        final DirectIntList remap = projRemapLists.getQuick(colIdx);
+                                        final long remapLen = remap != null ? remap.size() : 0L;
+                                        if (remapLen > 0L) {
+                                            nativeRemapSymbolColumn(sinkPtr, p, colIdx, remap.getAddress(), remapLen, cancelAddr);
+                                        }
+                                    }
+                                    ParquetWindowEncodeScheduler.checkBreaker(workerBreaker, cancelAddr);
+                                    if (activeIdxFactory != null) {
+                                        nativeFillColDescs(sinkPtr, p, colDescAddr, colCount);
+                                    }
+                                    final DirectUtf8Sink dstSink = parquetPathSinks.getQuick(p);
+                                    final long sessionPtr = nativeOpenEncodeSession(
+                                            sinkPtr,
+                                            p,
+                                            dstSink.ptr(),
+                                            dstSink.size(),
+                                            META_FD_CREATE_BESIDE_DATA,
+                                            symDescsAddr,
+                                            symColCount,
+                                            compressionCodec,
+                                            isStatsEnabled,
+                                            isRawArrayEncoding,
+                                            rowGroupSize,
+                                            rowGroupMaxBytes,
+                                            dataPageSize,
+                                            parquetVersion,
+                                            bloomFilterFpp,
+                                            minCompressionRatio,
+                                            snapshotSeqTxn,
+                                            1
+                                    );
+                                    ParquetWindowEncodeScheduler.runEncodeSession(
+                                            sessionPtr,
+                                            colCount,
+                                            partDirLpszs.getQuick(p),
+                                            partRows,
+                                            colDescAddr,
+                                            activeIdxFactory,
+                                            true,
+                                            parallelRunner,
+                                            1,
+                                            workerBreaker,
+                                            cancelAddr,
+                                            resultOut
+                                    );
+                                } catch (CairoException e) {
+                                    ParquetWindowEncodeScheduler.checkCancelledOrRethrow(e, workerBreaker, cancelAddr);
+                                } finally {
+                                    nativeReleaseRemappedSymbols(sinkPtr, p);
+                                }
+                            },
+                            breaker,
+                            cancelAddr
+                    );
+                } else {
+                    for (int p = 0; p < partCount; p++) {
+                        breaker.statefulThrowExceptionIfTrippedOrYield();
+                        final int partIdx = p;
+                        final long partRows = Unsafe.getLong(summariesAddr + ((long) p * 4L) * Long.BYTES + 8);
+                        final long resultOut = resultsAddr + (long) p * PARTITION_ENCODE_RESULT_BYTES;
+                        try {
+                            if (nativePrepareSort(sinkPtr, partIdx, cancelAddr) != 0) {
+                                if (partRows >= SMALL_SORT_INLINE_ROW_THRESHOLD && colCount > 1) {
+                                    parallelRunner.run(
+                                            colCount,
+                                            maxWorkers,
+                                            colIdx -> {
+                                                try {
+                                                    nativePermuteColumn(sinkPtr, partIdx, colIdx, cancelAddr);
+                                                } catch (CairoException e) {
+                                                    ParquetWindowEncodeScheduler.checkCancelledOrRethrow(e, null, cancelAddr);
+                                                }
+                                            },
+                                            breaker,
+                                            cancelAddr
+                                    );
+                                } else {
+                                    for (int c = 0; c < colCount; c++) {
+                                        nativePermuteColumn(sinkPtr, partIdx, c, cancelAddr);
+                                    }
+                                }
+                                nativeFinishSort(sinkPtr, partIdx);
+                            }
+
+                            final int symCount = symColIndices.size();
+                            if (symCount > 1 && partRows >= SMALL_SORT_INLINE_ROW_THRESHOLD) {
+                                parallelRunner.run(
+                                        symCount,
+                                        maxWorkers,
+                                        sIdx -> {
+                                            final int colIdx = symColIndices.getQuick(sIdx);
+                                            final DirectIntList remap = projRemapLists.getQuick(colIdx);
+                                            final long remapLen = remap != null ? remap.size() : 0L;
+                                            if (remapLen > 0L) {
+                                                try {
+                                                    nativeRemapSymbolColumn(
+                                                            sinkPtr,
+                                                            partIdx,
+                                                            colIdx,
+                                                            remap.getAddress(),
+                                                            remapLen,
+                                                            cancelAddr
+                                                    );
+                                                } catch (CairoException e) {
+                                                    ParquetWindowEncodeScheduler.checkCancelledOrRethrow(e, null, cancelAddr);
+                                                }
+                                            }
+                                        },
+                                        breaker,
+                                        cancelAddr
+                                );
+                            } else {
+                                for (int s = 0; s < symCount; s++) {
+                                    final int colIdx = symColIndices.getQuick(s);
+                                    final DirectIntList remap = projRemapLists.getQuick(colIdx);
+                                    final long remapLen = remap != null ? remap.size() : 0L;
+                                    if (remapLen > 0L) {
+                                        nativeRemapSymbolColumn(
+                                                sinkPtr,
+                                                partIdx,
+                                                colIdx,
+                                                remap.getAddress(),
+                                                remapLen,
+                                                cancelAddr
+                                        );
+                                    }
+                                }
+                            }
+
+                            if (activeIdxFactory != null) {
+                                nativeFillColDescs(sinkPtr, partIdx, colDescsAddr, colCount);
+                            }
+
+                            final int windowRgs = ParquetWindowEncodeScheduler.computeWindowRgs(
+                                    maxWorkers,
+                                    colCount,
+                                    partRows,
+                                    rowGroupSize,
+                                    MAX_ENCODE_WINDOW_BYTES
+                            );
+                            final DirectUtf8Sink dstSink = parquetPathSinks.getQuick(partIdx);
+                            final long sessionPtr = nativeOpenEncodeSession(
+                                    sinkPtr,
+                                    partIdx,
+                                    dstSink.ptr(),
+                                    dstSink.size(),
+                                    META_FD_CREATE_BESIDE_DATA,
+                                    symDescsAddr,
+                                    symColCount,
+                                    compressionCodec,
+                                    isStatsEnabled,
+                                    isRawArrayEncoding,
+                                    rowGroupSize,
+                                    rowGroupMaxBytes,
+                                    dataPageSize,
+                                    parquetVersion,
+                                    bloomFilterFpp,
+                                    minCompressionRatio,
+                                    snapshotSeqTxn,
+                                    windowRgs
+                            );
+                            ParquetWindowEncodeScheduler.runEncodeSession(
+                                    sessionPtr,
+                                    colCount,
+                                    partDirLpszs.getQuick(partIdx),
+                                    partRows,
+                                    colDescsAddr,
+                                    activeIdxFactory,
+                                    false,
+                                    parallelRunner,
+                                    maxWorkers,
+                                    breaker,
+                                    cancelAddr,
+                                    resultOut
+                            );
+                        } finally {
+                            nativeReleaseRemappedSymbols(sinkPtr, partIdx);
+                        }
                     }
                 }
-                final long cancelAddr = prepareCancelFlag(breaker);
-                final long jobPtr = nativeEncodeAllStart(
-                        sinkPtr,
-                        targetsAddr,
-                        partCount,
-                        symDescsAddr,
-                        symColCount,
-                        0L, // UNCOMPRESSED for fastest temporary fallback drain
-                        false,
-                        configuration.isPartitionEncoderParquetRawArrayEncoding(),
-                        configuration.getPartitionEncoderParquetRowGroupSize(),
-                        configuration.getPartitionEncoderParquetRowGroupMaxBytes(),
-                        configuration.getPartitionEncoderParquetDataPageSize(),
-                        configuration.getPartitionEncoderParquetVersion(),
-                        configuration.getPartitionEncoderParquetBloomFilterFpp(),
-                        0.0,
-                        snapshotSeqTxn,
-                        cancelAddr
-                );
-                awaitAsyncJob(jobPtr, breaker);
-                final boolean isCompleted = nativeEncodeAllFinish(jobPtr, resultsAddr);
-                if (!isCompleted) {
-                    breaker.statefulThrowExceptionIfTripped();
-                    throw CairoException.nonCritical().setInterruption(true).put("direct parquet spill drain encode cancelled");
+
+                for (int p = 0; p < partCount; p++) {
+                    final long base = resultsAddr + (long) p * PARTITION_ENCODE_RESULT_BYTES;
+                    outMeta.add(Unsafe.getLong(base));      // partition_ts
+                    outMeta.add(Unsafe.getLong(base + 8));  // row_count
+                    outMeta.add(Unsafe.getLong(base + 16)); // min_ts
+                    outMeta.add(Unsafe.getLong(base + 24)); // max_ts
+                    outMeta.add(Unsafe.getLong(base + 32)); // parquet_file_size
                 }
-                hasStreamedPartitions = true;
+            } catch (CairoException e) {
+                ParquetWindowEncodeScheduler.checkCancelledOrRethrow(e, breaker, cancelAddr);
             } finally {
-                for (int i = 0, n = pathSinks.size(); i < n; i++) {
-                    Misc.free(pathSinks.getQuick(i));
-                }
-                if (targetsAddr != 0L) {
-                    Unsafe.free(targetsAddr, targetsBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
+                if (colDescsAddr != 0L) {
+                    Unsafe.free(colDescsAddr, colDescsTotalBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
                 }
                 if (resultsAddr != 0L) {
                     Unsafe.free(resultsAddr, resultsBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
                 }
+                if (summariesAddr != 0L) {
+                    Unsafe.free(summariesAddr, summariesBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
+                }
+                for (int i = 0, n = parquetPathSinks.size(); i < n; i++) {
+                    Misc.free(parquetPathSinks.getQuick(i));
+                }
+                for (int i = 0, n = partDirPaths.size(); i < n; i++) {
+                    Misc.free(partDirPaths.getQuick(i));
+                }
+            }
+        }
+
+        private void stageStreamedPartitions(int partCount, LongList outMeta, SqlExecutionCircuitBreaker breaker) {
+            final long resultAddr = Unsafe.malloc(PARTITION_ENCODE_RESULT_BYTES, MemoryTag.NATIVE_PARQUET_EXPORTER);
+            try {
+                for (int p = 0; p < partCount; p++) {
+                    breaker.statefulThrowExceptionIfTrippedOrYield();
+                    flushSinglePartitionChunk(p, true, resultAddr, breaker);
+                    outMeta.add(Unsafe.getLong(resultAddr));      // partition_ts
+                    outMeta.add(Unsafe.getLong(resultAddr + 8));  // row_count
+                    outMeta.add(Unsafe.getLong(resultAddr + 16)); // min_ts
+                    outMeta.add(Unsafe.getLong(resultAddr + 24)); // max_ts
+                    outMeta.add(Unsafe.getLong(resultAddr + 32)); // parquet_file_size
+                }
+            } finally {
+                Unsafe.free(resultAddr, PARTITION_ENCODE_RESULT_BYTES, MemoryTag.NATIVE_PARQUET_EXPORTER);
             }
         }
 

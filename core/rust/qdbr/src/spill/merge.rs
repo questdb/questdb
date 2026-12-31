@@ -42,6 +42,7 @@
 use std::cmp::Ordering as CmpOrdering;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::spill::key::MergeKeySpec;
@@ -231,8 +232,8 @@ struct RunStreamState<B> {
 /// Key memory footprint is bounded to ONE active block's key columns per run (`K::Block`,
 /// tracked by [`QdbAllocator`]); all non-key columns remain compressed until
 /// [`SpillMergeCursor::materialize_column`].
-pub struct SpillMergeCursor<'a, K: MergeKeySpec> {
-    files: &'a [SpillFileHandle],
+pub struct SpillMergeCursor<K: MergeKeySpec> {
+    files: Arc<Vec<SpillFileHandle>>,
     num_cols: usize,
     key_spec: K,
     allocator: QdbAllocator,
@@ -250,12 +251,17 @@ pub struct SpillMergeCursor<'a, K: MergeKeySpec> {
     poisoned: bool,
 }
 
-impl<'a, K: MergeKeySpec> SpillMergeCursor<'a, K> {
+const _: () = {
+    fn assert_static_send<T: Send + 'static>() {}
+    let _ = assert_static_send::<SpillMergeCursor<super::key::I64AscKey>>;
+};
+
+impl<K: MergeKeySpec> SpillMergeCursor<K> {
     /// Creates a streaming K-way merge cursor for `run_inputs` ordered by `key_spec`.
     /// `run_inputs` carries `(file_idx, SpillRunMeta)` which are deterministically ordered
     /// by `(worker_id, run_seq)` for stable tie-breaking.
     pub fn new(
-        files: &'a [SpillFileHandle],
+        files: Arc<Vec<SpillFileHandle>>,
         num_cols: usize,
         key_spec: K,
         mut run_inputs: Vec<(usize, SpillRunMeta)>,

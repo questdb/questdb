@@ -225,6 +225,13 @@ public sealed interface TimeSide extends QuietCloseable {
         }
 
         /**
+         * Requests a dedicated {@code TableReader} for the underlying scan, see {@link JoinScan#requirePrivateReader()}.
+         */
+        public void requirePrivateReader() {
+            scan.requirePrivateReader();
+        }
+
+        /**
          * A reader of the frames of the table for a driver, which the caller owns.
          */
         FrameReader newReader(ExecutionScope scope) throws SqlException {

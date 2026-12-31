@@ -77,10 +77,10 @@ public class BatchCoveringPatternAdaptiveTest extends AbstractCairoTest {
                         FROM long_sequence(10_000)""", ctx);
             }
 
-            // 250 distinct matching keys exceeds default symbolPatternIndexThreshold (100) -> adaptive fallback
-            final String adaptiveSql = "SELECT sym, val, vc, ts FROM t_fan_cov WHERE sym LIKE '%'";
-            final String forcedSql = "SELECT /*+ force_use_covering */ sym, val, vc, ts FROM t_fan_cov WHERE sym LIKE '%'";
-            final String legacySql = "SELECT sym, val, vc, ts FROM t_fan_plain WHERE sym LIKE '%'";
+            // 250 distinct matching keys ('s0'..'s249') exceeds default symbolPatternIndexThreshold (100) -> adaptive fallback
+            final String adaptiveSql = "SELECT sym, val, vc, ts FROM t_fan_cov WHERE sym LIKE 's%'";
+            final String forcedSql = "SELECT /*+ force_use_covering */ sym, val, vc, ts FROM t_fan_cov WHERE sym LIKE 's%'";
+            final String legacySql = "SELECT sym, val, vc, ts FROM t_fan_plain WHERE sym LIKE 's%'";
 
             ctx.setQueryEngine(QueryEngine.BATCH);
             final StringSink adaptivePlan = new StringSink();
@@ -276,17 +276,21 @@ public class BatchCoveringPatternAdaptiveTest extends AbstractCairoTest {
             assertMatchesLegacy(compiler, ctx, "SELECT sym, c1 FROM t_skew_cov WHERE sym LIKE 'MID%'",
                     "SELECT sym, c1 FROM t_skew_plain WHERE sym LIKE 'MID%'");
 
-            // 4. Convert all partitions to Parquet -> MID% (~15% < 1/5) now STAYS covering, while P40_% (~40% >= 1/5) falls back!
+            // 4. Convert all 3 historical partitions to Parquet (add a 4th active partition so 03-01..03-03 all convert),
+            // then query the Parquet range: MID% (~15% < 1/5) stays covering while P40_% (~40% >= 1/5) falls back!
+            for (String tbl : new String[]{"t_skew_plain", "t_skew_cov"}) {
+                db.execute("INSERT INTO " + tbl + " VALUES ('TAIL0', 0.0, 0, 's_0', 0, '2024-03-04T00:00:00.000000Z')", ctx);
+            }
             db.execute("ALTER TABLE t_skew_cov CONVERT PARTITION TO PARQUET LIST '2024-03-01', '2024-03-02', '2024-03-03'", ctx);
-            assertPlanStaysCovering(compiler, ctx, "SELECT sym, c1 FROM t_skew_cov WHERE sym LIKE 'MID%'");
-            assertPlanFallsBackWithSample(compiler, ctx, "SELECT sym, c1 FROM t_skew_cov WHERE sym LIKE 'P40_%'", "threshold 1/5");
-            assertPlanStaysCovering(compiler, ctx, "SELECT /*+ force_use_covering */ sym, c1 FROM t_skew_cov WHERE sym LIKE 'P40_%'");
-            assertMatchesLegacy(compiler, ctx, "SELECT sym, c1 FROM t_skew_cov WHERE sym LIKE 'MID%'",
-                    "SELECT sym, c1 FROM t_skew_plain WHERE sym LIKE 'MID%'");
-            assertMatchesLegacy(compiler, ctx, "SELECT sym, c1 FROM t_skew_cov WHERE sym LIKE 'P40_%'",
-                    "SELECT sym, c1 FROM t_skew_plain WHERE sym LIKE 'P40_%'");
-            assertMatchesLegacy(compiler, ctx, "SELECT /*+ force_use_covering */ sym, c1 FROM t_skew_cov WHERE sym LIKE 'P40_%'",
-                    "SELECT sym, c1 FROM t_skew_plain WHERE sym LIKE 'P40_%'");
+            assertPlanStaysCovering(compiler, ctx, "SELECT sym, c1 FROM t_skew_cov WHERE sym LIKE 'MID%' AND ts < '2024-03-04'");
+            assertPlanFallsBackWithSample(compiler, ctx, "SELECT sym, c1 FROM t_skew_cov WHERE sym LIKE 'P40_%' AND ts < '2024-03-04'", "threshold 1/5");
+            assertPlanStaysCovering(compiler, ctx, "SELECT /*+ force_use_covering */ sym, c1 FROM t_skew_cov WHERE sym LIKE 'P40_%' AND ts < '2024-03-04'");
+            assertMatchesLegacy(compiler, ctx, "SELECT sym, c1 FROM t_skew_cov WHERE sym LIKE 'MID%' AND ts < '2024-03-04'",
+                    "SELECT sym, c1 FROM t_skew_plain WHERE sym LIKE 'MID%' AND ts < '2024-03-04'");
+            assertMatchesLegacy(compiler, ctx, "SELECT sym, c1 FROM t_skew_cov WHERE sym LIKE 'P40_%' AND ts < '2024-03-04'",
+                    "SELECT sym, c1 FROM t_skew_plain WHERE sym LIKE 'P40_%' AND ts < '2024-03-04'");
+            assertMatchesLegacy(compiler, ctx, "SELECT /*+ force_use_covering */ sym, c1 FROM t_skew_cov WHERE sym LIKE 'P40_%' AND ts < '2024-03-04'",
+                    "SELECT sym, c1 FROM t_skew_plain WHERE sym LIKE 'P40_%' AND ts < '2024-03-04'");
         }, configuration, LOG));
     }
 
