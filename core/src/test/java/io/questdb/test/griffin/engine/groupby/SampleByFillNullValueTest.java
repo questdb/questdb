@@ -2621,15 +2621,15 @@ public class SampleByFillNullValueTest extends AbstractCairoTest {
             // not fixed by FROM..TO, preserving the full 00:00..00:02 fill grid for s2.
             final String expected = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH
                     ? """
-                            ts\ts\tv
-                            2024-01-01T00:00:00.000000Z\ts2\tnull
-                            2024-01-01T00:01:00.000000Z\ts2\t10.0
-                            2024-01-01T00:02:00.000000Z\ts2\tnull
-                            """
+                    ts\ts\tv
+                    2024-01-01T00:00:00.000000Z\ts2\tnull
+                    2024-01-01T00:01:00.000000Z\ts2\t10.0
+                    2024-01-01T00:02:00.000000Z\ts2\tnull
+                    """
                     : """
-                            ts\ts\tv
-                            2024-01-01T00:01:00.000000Z\ts2\t10.0
-                            """;
+                    ts\ts\tv
+                    2024-01-01T00:01:00.000000Z\ts2\t10.0
+                    """;
             assertQuery(sql)
                     .timestamp("ts")
                     .noRandomAccess()

@@ -3988,16 +3988,16 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
     public void testSampleByAlignToCalendarFillNullWithKey1() throws Exception {
         final String expected = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH
                 ? """
-                        ts\ts\tfirst\tavg\tlast\tmax
-                        2022-12-01T00:00:00.000000000Z\ts2\tnull\tnull\tnull\tnull
-                        2022-12-01T00:01:00.000000000Z\ts2\t2\t2.0\t2\t2
-                        2022-12-01T00:02:00.000000000Z\ts2\t3\t3.0\t3\t3
-                        """
+                ts\ts\tfirst\tavg\tlast\tmax
+                2022-12-01T00:00:00.000000000Z\ts2\tnull\tnull\tnull\tnull
+                2022-12-01T00:01:00.000000000Z\ts2\t2\t2.0\t2\t2
+                2022-12-01T00:02:00.000000000Z\ts2\t3\t3.0\t3\t3
+                """
                 : """
-                        ts\ts\tfirst\tavg\tlast\tmax
-                        2022-12-01T00:01:00.000000000Z\ts2\t2\t2.0\t2\t2
-                        2022-12-01T00:02:00.000000000Z\ts2\t3\t3.0\t3\t3
-                        """;
+                ts\ts\tfirst\tavg\tlast\tmax
+                2022-12-01T00:01:00.000000000Z\ts2\t2\t2.0\t2\t2
+                2022-12-01T00:02:00.000000000Z\ts2\t3\t3.0\t3\t3
+                """;
         assertQuery("select * from (" +
                 "select ts, s, first(val), avg(val), last(val), max(val)" +
                 "from x " +
@@ -4022,15 +4022,15 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
     public void testSampleByAlignToCalendarFillNullWithKey2() throws Exception {
         final String expected = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH
                 ? """
-                        ts\ts\tfirst\tavg\tlast\tmax
-                        2022-12-01T00:00:00.000000000Z\ts1\t1\t1.5\t2\t2
-                        2022-12-01T00:01:00.000000000Z\ts1\tnull\tnull\tnull\tnull
-                        2022-12-01T00:02:00.000000000Z\ts1\tnull\tnull\tnull\tnull
-                        """
+                ts\ts\tfirst\tavg\tlast\tmax
+                2022-12-01T00:00:00.000000000Z\ts1\t1\t1.5\t2\t2
+                2022-12-01T00:01:00.000000000Z\ts1\tnull\tnull\tnull\tnull
+                2022-12-01T00:02:00.000000000Z\ts1\tnull\tnull\tnull\tnull
+                """
                 : """
-                        ts\ts\tfirst\tavg\tlast\tmax
-                        2022-12-01T00:00:00.000000000Z\ts1\t1\t1.5\t2\t2
-                        """;
+                ts\ts\tfirst\tavg\tlast\tmax
+                2022-12-01T00:00:00.000000000Z\ts1\t1\t1.5\t2\t2
+                """;
         assertQuery("select * from (" +
                 "select ts, s, first(val), avg(val), last(val), max(val)" +
                 "from x " +

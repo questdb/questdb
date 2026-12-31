@@ -13002,12 +13002,12 @@ public class LateralJoinTest extends AbstractCairoTest {
                     qa.withPlanNotContaining("Group By");
                 }
                 qa.returns("""
-                                id\taid
-                                1\t5
-                                1\t6
-                                2\t1
-                                3\t2
-                                """);
+                        id\taid
+                        1\t5
+                        1\t6
+                        2\t1
+                        3\t2
+                        """);
                 execute("DROP TABLE o");
                 execute("DROP TABLE a");
             }

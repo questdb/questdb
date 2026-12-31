@@ -182,7 +182,8 @@ public final class PushdownFilterConditionBuilder {
         return switch (ColumnType.tagOf(columnType)) {
             case ColumnType.LONG -> LongConstant.newInstance(value);
             case ColumnType.INT, ColumnType.SHORT, ColumnType.BYTE -> IntConstant.newInstance((int) value);
-            default -> throw new IllegalStateException("unexpected range pushdown column type: " + ColumnType.nameOf(columnType));
+            default ->
+                    throw new IllegalStateException("unexpected range pushdown column type: " + ColumnType.nameOf(columnType));
         };
     }
 

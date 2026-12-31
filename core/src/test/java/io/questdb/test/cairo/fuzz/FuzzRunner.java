@@ -2305,9 +2305,9 @@ public class FuzzRunner {
             final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
             final boolean isIndexChosen = isBatch
                     ? (Chars.contains(plan, "Index Scan") && Chars.contains(plan, "keys: " + symbolColumnName + " ="))
-                    || (Chars.contains(plan, "Frame Scan") && Chars.contains(plan, "selectivity:")
-                    && (Chars.contains(plan, "filter: " + symbolColumnName + " =")
-                    || Chars.contains(plan, "key filter: " + symbolColumnName + " =")))
+                      || (Chars.contains(plan, "Frame Scan") && Chars.contains(plan, "selectivity:")
+                          && (Chars.contains(plan, "filter: " + symbolColumnName + " =")
+                              || Chars.contains(plan, "key filter: " + symbolColumnName + " =")))
                     : Chars.contains(plan, "on: " + symbolColumnName);
             Assert.assertTrue(
                     "index not chosen for " + indexed + ", plan was:\n" + plan,

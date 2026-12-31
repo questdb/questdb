@@ -2524,17 +2524,21 @@ public final class LogicalPlans {
                     sort.isMarkoutHorizon() ? 0 : stability(sort.getChild(), isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed);
             case LimitPlan limit -> isStable(limit.getLo()) && isStable(limit.getHi())
                     && stability(limit.getChild(), isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed) == SEQUENCE_STABLE ? SEQUENCE_STABLE : 0;
-            case AggregatePlan aggregate -> groupingStability(aggregate, isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed);
-            case SampleByPlan sampleBy -> sampleByStability(sampleBy, isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed);
+            case AggregatePlan aggregate ->
+                    groupingStability(aggregate, isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed);
+            case SampleByPlan sampleBy ->
+                    sampleByStability(sampleBy, isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed);
             case FillPlan fill -> fillStability(fill, isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed);
             case LatestByPlan latestBy ->
                     stability(latestBy.getChild(), isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed) == SEQUENCE_STABLE ? RESULT_STABLE : 0;
             case JoinPlan join -> joinStability(join, isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed);
-            case WindowPlan window -> windowStability(window, isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed);
+            case WindowPlan window ->
+                    windowStability(window, isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed);
             case DistinctPlan distinct ->
                     stability(distinct.getChild(), isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed) & RESULT_STABLE;
-            case SetOperationPlan operation -> stability(operation.getLeft(), isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed)
-                    & stability(operation.getRight(), isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed);
+            case SetOperationPlan operation ->
+                    stability(operation.getLeft(), isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed)
+                            & stability(operation.getRight(), isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed);
             case GuardedReadPlan read -> isStable(read.getGuard())
                     ? stability(read.getFiltered(), isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed)
                       & stability(read.getOpen(), isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed) : 0;

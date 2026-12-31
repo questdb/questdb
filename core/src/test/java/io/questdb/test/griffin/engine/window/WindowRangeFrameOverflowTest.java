@@ -474,17 +474,17 @@ public class WindowRangeFrameOverflowTest extends AbstractCairoTest {
                             if (frame.contains("UNBOUNDED PRECEDING")) {
                                 expected = exclusion.isEmpty()
                                         ? """
-                                                ts\tsum
-                                                1970-01-01T00:00:00.000000Z\t6.0
-                                                1970-01-01T00:00:01.000000Z\t6.0
-                                                1970-01-01T00:00:02.000000Z\t6.0
-                                                """
+                                        ts\tsum
+                                        1970-01-01T00:00:00.000000Z\t6.0
+                                        1970-01-01T00:00:01.000000Z\t6.0
+                                        1970-01-01T00:00:02.000000Z\t6.0
+                                        """
                                         : """
-                                                ts\tsum
-                                                1970-01-01T00:00:00.000000Z\t5.0
-                                                1970-01-01T00:00:01.000000Z\t4.0
-                                                1970-01-01T00:00:02.000000Z\t3.0
-                                                """;
+                                        ts\tsum
+                                        1970-01-01T00:00:00.000000Z\t5.0
+                                        1970-01-01T00:00:01.000000Z\t4.0
+                                        1970-01-01T00:00:02.000000Z\t3.0
+                                        """;
                             } else if (frame.startsWith("ROWS ")) {
                                 expected = """
                                         ts\tsum
@@ -495,17 +495,17 @@ public class WindowRangeFrameOverflowTest extends AbstractCairoTest {
                             } else {
                                 expected = exclusion.isEmpty()
                                         ? """
-                                                ts\tsum
-                                                1970-01-01T00:00:00.000000Z\t6.0
-                                                1970-01-01T00:00:01.000000Z\t5.0
-                                                1970-01-01T00:00:02.000000Z\t3.0
-                                                """
+                                        ts\tsum
+                                        1970-01-01T00:00:00.000000Z\t6.0
+                                        1970-01-01T00:00:01.000000Z\t5.0
+                                        1970-01-01T00:00:02.000000Z\t3.0
+                                        """
                                         : """
-                                                ts\tsum
-                                                1970-01-01T00:00:00.000000Z\t5.0
-                                                1970-01-01T00:00:01.000000Z\t3.0
-                                                1970-01-01T00:00:02.000000Z\tnull
-                                                """;
+                                        ts\tsum
+                                        1970-01-01T00:00:00.000000Z\t5.0
+                                        1970-01-01T00:00:01.000000Z\t3.0
+                                        1970-01-01T00:00:02.000000Z\tnull
+                                        """;
                             }
                             assertQuery(sql)
                                     .noLeakCheck()
