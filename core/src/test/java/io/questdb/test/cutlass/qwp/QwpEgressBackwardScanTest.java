@@ -679,9 +679,9 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
         // MADV_WILLNEED windows go a window ahead of the walk, whatever the batch takes. A batch of
         // 16,384 such rows takes more than the send buffer, so the server sends it in parts; credit
         // for one part parks the stream after each, so the counts the client sees in the first
-        // part are all the stream asked for, and read, for the first batch. The client cancels at
-        // the last part of the first batch, and grants credit for it before the server reads the
-        // cancel, so the stream builds a second batch.
+        // part of a batch are all the stream asked for, and read, up to that batch. The client
+        // cancels at the first part of the second batch: the stream hears a cancel between two
+        // slices of rows, so one sent sooner could stop it before it has built that batch.
         for (boolean isWillNeed : new boolean[]{true, false}) {
             TestUtils.assertMemoryLeak(() -> {
                 final ReadAheadFilesFacade ff = new ReadAheadFilesFacade(isWillNeed, true);
@@ -1427,11 +1427,11 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
         Assert.assertEquals(desc, inProcessRows(serverMain, desc, "x"), column(descRows, 0));
     }
 
-    // Runs the query with credit for one part of a batch at a time, and cancels it once the first
-    // batch, of firstBatchRows rows, has arrived. Returns the rows that arrived by then, the first
-    // x, the bytes the stream asked the OS for and the bytes it read itself when the first part
-    // arrived, and the same by the end of the query: the client grants credit for the last part
-    // of the first batch before the server reads the cancel, so the stream builds a second batch.
+    // Runs the query with credit for one part of a batch at a time, and cancels it when the first
+    // part of the second batch arrives. Returns the rows of the first batch, which must have
+    // firstBatchRows, its first x, the bytes the stream asked the OS for and the bytes it read
+    // itself when the first part of the first batch arrived, and the same when the first part of
+    // the second batch did.
     private static long[] firstBatchReads(ReadAheadFilesFacade ff, String options, long firstBatchRows, String sql) {
         try (QwpQueryClient client = QwpQueryClient.fromConfig("ws::addr=127.0.0.1:" + HTTP_PORT + ";failover=off;" + options)
                 .withInitialCredit(1)) {
@@ -1450,9 +1450,10 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
                     }
                     if (reads[0] < firstBatchRows) {
                         reads[0] += batch.getRowCount();
-                        if (reads[0] >= firstBatchRows) {
-                            client.cancel();
-                        }
+                    } else if (reads[4] < 0) {
+                        reads[4] = ff.advisedBytes() - advisedBefore;
+                        reads[5] = ff.touchedBytes() - touchedBefore;
+                        client.cancel();
                     }
                 }
 
@@ -1466,8 +1467,6 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
                 }
             });
             Assert.assertEquals(QwpConstants.STATUS_CANCELLED, status[0]);
-            reads[4] = ff.advisedBytes() - advisedBefore;
-            reads[5] = ff.touchedBytes() - touchedBefore;
             return reads;
         }
     }

@@ -1033,10 +1033,8 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                     .I$();
             throw e;
         } catch (Throwable t) {
-            LOG.error().$("Egress resume-send failed [fd=").$(context.getFd())
-                    .$(", requestId=").$(state.getStreamingRequestId())
-                    .$(", error=").$(t).I$();
             long failedRequestId = state.getStreamingRequestId();
+            logQueryFailure("resume-send", context.getFd(), failedRequestId, t);
             // Roll back any connSymbolDict entries committed by the batch that was
             // in flight when the exception fired. The batch frame never reached
             // the wire, so those ids must not leak into the next query's dedup
@@ -1104,6 +1102,24 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             return true;
         }
         return type == CompiledQuery.PSEUDO_SELECT && cq.getRecordCursorFactory() != null;
+    }
+
+    /**
+     * Logs what ended a query, naming the {@code stage} that was running it. A query
+     * that was cancelled, that ran out of time, or whose client has gone is no
+     * failure of the server: it goes to INFO, without a stack trace, as {@code /exec}
+     * logs it.
+     */
+    private static void logQueryFailure(String stage, long fd, long requestId, Throwable e) {
+        if (e instanceof CairoException ce && ce.isInterruption()) {
+            LOG.info().$("Egress ").$(stage).$(" interrupted [fd=").$(fd)
+                    .$(", requestId=").$(requestId)
+                    .$(", reason=").$safe(ce.getFlyweightMessage()).I$();
+        } else {
+            LOG.error().$("Egress ").$(stage).$(" failed [fd=").$(fd)
+                    .$(", requestId=").$(requestId)
+                    .$(", error=").$(e).I$();
+        }
     }
 
     private static int parseClientMaxVersion(HttpRequestHeader requestHeader) {
@@ -1567,8 +1583,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                 state.parkSqlExecutionOwner();
                 throw e;
             } catch (Throwable t) {
-                LOG.error().$("Egress CREDIT resume failed [fd=").$(context.getFd())
-                        .$(", requestId=").$(targetRequestId).$(", error=").$(t).I$();
+                logQueryFailure("CREDIT resume", context.getFd(), targetRequestId, t);
                 // Roll back the in-flight batch's connSymbolDict entries before
                 // endStreaming -- same invariant as the resumeSend catch above
                 // and handleQueryRequest's catch below. Without this, orphan
@@ -1911,9 +1926,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                     .I$();
             throw e;
         } catch (Throwable e) {
-            LOG.error().$("Egress query failed [fd=").$(context.getFd())
-                    .$(", requestId=").$(requestId)
-                    .$(", error=").$(e).I$();
+            logQueryFailure("query", context.getFd(), requestId, e);
             if (state.isStreamingActive()) {
                 // Roll back any connSymbolDict entries committed by the batch that was
                 // in flight when the exception fired. The batch frame never reached the

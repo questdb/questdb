@@ -51,6 +51,7 @@ import io.questdb.cutlass.qwp.websocket.WebSocketOpcode;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.QueryRegistry;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
+import io.questdb.log.LogFactory;
 import io.questdb.network.PlainSocket;
 import io.questdb.network.SocketFactory;
 import io.questdb.std.Chars;
@@ -60,6 +61,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.test.TestServerMain;
+import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
@@ -119,6 +121,8 @@ import java.util.regex.Pattern;
  *   <li>A statement that answers with a row once it has taken effect, such as
  *       {@code COPY}, does so whatever the client sends meanwhile, and past its
  *       timeout.</li>
+ *   <li>The log reports a query that was cancelled, or ran out of time, at INFO,
+ *       whichever path served it.</li>
  * </ul>
  */
 public class QwpEgressCancelTest extends AbstractQwpBootstrapTest {
@@ -947,6 +951,72 @@ public class QwpEgressCancelTest extends AbstractQwpBootstrapTest {
                 }
             }
         });
+    }
+
+    @Test
+    public void testInterruptedQueryIsNotLoggedAsError() throws Exception {
+        // A query that its client cancels, or that runs out of time, is no failure of the
+        // server, whichever path serves it by then. The log reports it at INFO, without a
+        // stack trace, as /exec does. Any other failure stays an ERROR.
+        // Every batch of one row takes more than one 16-byte send, so it parks.
+        sendChunk = 16;
+        LogFactory.enableGuaranteedLogging(QwpEgressUpgradeProcessor.class);
+        final LogCapture capture = new LogCapture();
+        try {
+            TestUtils.assertMemoryLeak(() -> {
+                capture.start();
+                try (
+                        final TestServerMain ignored = startFragmented(
+                                PropertyKey.GRIFFIN_QUERY_CONTINUATION_WAKE_INTERVAL.getEnvVarName(), "100"
+                        );
+                        WireClient wire = new WireClient("X-QWP-Max-Batch-Rows: 1\r\n");
+                        QwpQueryClient client = QwpQueryClient.fromConfig("ws::addr=127.0.0.1:" + HTTP_PORT + ";failover=off;query_timeout_ms=1;")
+                ) {
+                    // cancelled on the path that read the request, computing the first batch
+                    wire.sendBinary(QwpWireTestFixtures.buildQueryRequest(1, "SELECT * FROM sleep(600.0)"));
+                    wire.sendPingAndCancel(1);
+                    wire.assertCancelledThenPong(1);
+
+                    // cancelled on the send path: the first batch parked, and resumeSend runs the stream since
+                    wire.sendBinary(QwpWireTestFixtures.buildQueryRequest(2, "SELECT x FROM long_sequence(1_000_000_000_000)"));
+                    QwpWireTestFixtures.assertQwpMessageKind(wire.readFrame(WebSocketOpcode.BINARY), QwpEgressMsgKind.RESULT_BATCH);
+                    wire.sendPingAndCancel(2);
+                    wire.assertCancelledThenPong(2);
+
+                    // cancelled on the path that read a CREDIT, looking for a second row that never comes
+                    wire.sendBinary(QwpWireTestFixtures.buildQueryRequest(3, "SELECT x FROM long_sequence(1_000_000_000_000) WHERE x = 1", 1));
+                    QwpWireTestFixtures.assertQwpMessageKind(wire.readFrame(WebSocketOpcode.BINARY), QwpEgressMsgKind.RESULT_BATCH);
+                    wire.sendBinary(QwpWireTestFixtures.buildCreditFrame(3, 1_000_000));
+                    wire.sendPingAndCancel(3);
+                    wire.assertCancelledThenPong(3);
+
+                    // failed
+                    wire.sendBinary(QwpWireTestFixtures.buildQueryRequest(4, "SELECT * FROM sleep(-1.0)"));
+                    Assert.assertEquals(QwpEgressMsgKind.QUERY_ERROR, wire.readTerminator(4));
+
+                    // ran out of time
+                    client.connect();
+                    final QueryOutcome timedOut = new QueryOutcome(client, false);
+                    client.execute("SELECT * FROM sleep(600.0)", timedOut);
+                    Assert.assertEquals("message=" + timedOut.message, STATUS_QUERY_TIMEOUT, timedOut.status);
+                }
+                // the server has stopped, so it has logged every line
+                capture.drain();
+                final String info = " I i\\.q\\.c\\.q\\.s\\.e\\.QwpEgressUpgradeProcessor Egress ";
+                final String cancelled = ", reason=cancelled by user \\[fd=\\d+]]\\R";
+                capture.assertOnlyOnce(info + "query interrupted \\[fd=\\d+, requestId=1" + cancelled);
+                capture.assertOnlyOnce(info + "resume-send interrupted \\[fd=\\d+, requestId=2" + cancelled);
+                capture.assertOnlyOnce(info + "CREDIT resume interrupted \\[fd=\\d+, requestId=3" + cancelled);
+                capture.assertOnlyOnce(info + "query interrupted \\[fd=\\d+, requestId=\\d+, reason=timeout, query aborted \\[.*, timeout=1ms]]\\R");
+                // the one failure, and no other line at ERROR
+                final String error = " E i\\.q\\.c\\.q\\.s\\.e\\.QwpEgressUpgradeProcessor ";
+                capture.assertOnlyOnce(error);
+                capture.assertLoggedRE(error + "Egress query failed \\[fd=\\d+, requestId=4, error=.*sleep duration must be a finite non-negative number");
+            });
+        } finally {
+            capture.stop();
+            LogFactory.disableGuaranteedLogging(QwpEgressUpgradeProcessor.class);
+        }
     }
 
     @Test
