@@ -466,14 +466,26 @@ final class PageFrameFiberTask extends FiberTask implements QuietCloseable {
         }
     }
 
-    private void reduceUnorderedFrame(int frameIndex, UnorderedPageFrameSequence<?> frameSequence) {
-        this.unorderedFrameIndex = frameIndex;
+    private void reduceUnorderedFrame(int initialFrameIndex, UnorderedPageFrameSequence<?> frameSequence) {
+        this.unorderedFrameIndex = initialFrameIndex;
         this.unorderedFrameSequence = frameSequence;
-        batch.addRows(frameSequence.getFrameRowCount(frameIndex));
+        frameSequence.onWorkerTaskStarted();
+        batch.addRows(frameSequence.getFrameRowCount(initialFrameIndex));
         try {
             if (frameSequence.isActive()) {
                 circuitBreaker.init(frameSequence.getCircuitBreaker());
-                UnorderedPageFrameReduceJob.reduce(workerId, record, circuitBreaker, frameIndex, frameSequence, null);
+                UnorderedPageFrameReduceJob.reduce(workerId, record, circuitBreaker, initialFrameIndex, frameSequence, null);
+                if (frameSequence.isClaimMode()) {
+                    while (frameSequence.isActive() && batch.shouldContinue()) {
+                        final int nextFrame = frameSequence.tryClaimNextFrame();
+                        if (nextFrame < 0) {
+                            break;
+                        }
+                        this.unorderedFrameIndex = nextFrame;
+                        batch.addRows(frameSequence.getFrameRowCount(nextFrame));
+                        UnorderedPageFrameReduceJob.reduce(workerId, record, circuitBreaker, nextFrame, frameSequence, null);
+                    }
+                }
             }
         } catch (Throwable th) {
             if (frameSequence.isReducerFailureReportable(th)) {
@@ -481,7 +493,7 @@ final class PageFrameFiberTask extends FiberTask implements QuietCloseable {
                 LOG.error()
                         .$("reduce error [error=").$(th)
                         .$(", id=").$(frameSequence.getId())
-                        .$(", frameIndex=").$(frameIndex)
+                        .$(", frameIndex=").$(this.unorderedFrameIndex)
                         .$(", frameCount=").$(frameSequence.getFrameCount())
                         .I$();
             }
@@ -495,9 +507,13 @@ final class PageFrameFiberTask extends FiberTask implements QuietCloseable {
                 MemoryTracker.detachResourceMemoryCurrentThread();
             } finally {
                 try {
-                    frameSequence.onQueuedFrameDone(frameIndex);
+                    frameSequence.onWorkerTaskFinished();
                 } finally {
-                    dispatcher.signalProgress(frameSequence);
+                    try {
+                        frameSequence.onQueuedFrameDone(initialFrameIndex);
+                    } finally {
+                        dispatcher.signalProgress(frameSequence);
+                    }
                 }
             }
         }

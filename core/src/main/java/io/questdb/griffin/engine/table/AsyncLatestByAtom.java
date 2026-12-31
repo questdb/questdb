@@ -67,6 +67,10 @@ public class AsyncLatestByAtom implements StatefulAtom, PerWorkerLockOwner, Reop
     private static final int GLOBAL_OOM_BACKOFF_RUNS = 8;
     // A shard map starts at this fraction of the page and the key capacity of a whole map, see shardPageSize()
     private static final int SHARD_SIZE_DIVISOR = 16;
+    // Exponential backoff bounds after a tracked-memory OOM so transient Resource Group spikes or
+    // unselective bind-variable runs do not permanently lock cached factories to serial execution.
+    private static final int TRACKED_OOM_INITIAL_BACKOFF_RUNS = 8;
+    private static final int TRACKED_OOM_MAX_BACKOFF_RUNS = 64;
     private final CairoConfiguration configuration;
     private final AsyncFilterContext filterCtx;
     // The key columns, which are all a worker reads when there is no filter.
@@ -83,11 +87,14 @@ public class AsyncLatestByAtom implements StatefulAtom, PerWorkerLockOwner, Reop
     private final IntHashSet scanColumnIndexes;
     private final GroupByShardingContext shardingCtx;
     private int globalOomBackoffRemaining;
+    private boolean isLocalSmallDecodedOverflowed;
     private boolean isPreferLocalSmallDecoded;
     private MemoryTracker memoryTracker;
     private long oomFallbackAvailableBytes = -1L;
     private @Nullable Map oomFallbackMap;
     private long oomFallbackMinRows = Long.MAX_VALUE;
+    private int trackedOomBackoffRemaining;
+    private int trackedOomBackoffWindow;
 
     public AsyncLatestByAtom(
             @Transient @NotNull BytecodeAssembler asm,
@@ -194,6 +201,8 @@ public class AsyncLatestByAtom implements StatefulAtom, PerWorkerLockOwner, Reop
         oomFallbackAvailableBytes = -1L;
         oomFallbackMinRows = Long.MAX_VALUE;
         globalOomBackoffRemaining = 0;
+        trackedOomBackoffRemaining = 0;
+        trackedOomBackoffWindow = 0;
     }
 
     @Override
@@ -268,6 +277,10 @@ public class AsyncLatestByAtom implements StatefulAtom, PerWorkerLockOwner, Reop
         ownerRecordB.of(symbolTableSource);
     }
 
+    public boolean isLocalSmallDecodedOverflowed() {
+        return isLocalSmallDecodedOverflowed;
+    }
+
     public boolean isPreferLocalSmallDecoded() {
         return isPreferLocalSmallDecoded;
     }
@@ -298,12 +311,12 @@ public class AsyncLatestByAtom implements StatefulAtom, PerWorkerLockOwner, Reop
         if (availableBytes == Long.MAX_VALUE) {
             globalOomBackoffRemaining = GLOBAL_OOM_BACKOFF_RUNS;
         } else {
-            if (availableBytes > oomFallbackAvailableBytes) {
-                oomFallbackAvailableBytes = availableBytes;
-            }
-            if (maxTotalRows < oomFallbackMinRows) {
-                oomFallbackMinRows = maxTotalRows;
-            }
+            oomFallbackAvailableBytes = availableBytes;
+            oomFallbackMinRows = maxTotalRows;
+            trackedOomBackoffWindow = trackedOomBackoffWindow == 0
+                    ? TRACKED_OOM_INITIAL_BACKOFF_RUNS
+                    : Math.min(trackedOomBackoffWindow << 1, TRACKED_OOM_MAX_BACKOFF_RUNS);
+            trackedOomBackoffRemaining = trackedOomBackoffWindow;
         }
     }
 
@@ -341,6 +354,10 @@ public class AsyncLatestByAtom implements StatefulAtom, PerWorkerLockOwner, Reop
         return oomFallbackMap;
     }
 
+    public void setLocalSmallDecodedOverflowed(boolean isLocalSmallDecodedOverflowed) {
+        this.isLocalSmallDecodedOverflowed = isLocalSmallDecodedOverflowed;
+    }
+
     public void setPreferLocalSmallDecoded(boolean isPreferLocalSmallDecoded) {
         this.isPreferLocalSmallDecoded = isPreferLocalSmallDecoded;
     }
@@ -348,9 +365,14 @@ public class AsyncLatestByAtom implements StatefulAtom, PerWorkerLockOwner, Reop
     public boolean shouldSkipParallelAfterOom(@Nullable MemoryTracker tracker, long maxTotalRows) {
         final long availableBytes = tracker != null ? tracker.getAvailableBytes() : Long.MAX_VALUE;
         if (availableBytes != Long.MAX_VALUE) {
-            return oomFallbackAvailableBytes >= 0
+            if (trackedOomBackoffRemaining > 0
+                    && oomFallbackAvailableBytes >= 0
                     && availableBytes <= oomFallbackAvailableBytes
-                    && maxTotalRows >= (oomFallbackMinRows >>> 1);
+                    && maxTotalRows >= (oomFallbackMinRows >>> 1)) {
+                trackedOomBackoffRemaining--;
+                return true;
+            }
+            return false;
         }
         if (globalOomBackoffRemaining > 0) {
             globalOomBackoffRemaining--;

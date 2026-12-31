@@ -184,6 +184,11 @@ public class UnorderedPageFrameReduceJob implements Job, QuietCloseable {
                     final CancellationBinding.Source previousCancellationSource = isFiberSuspendable
                             ? SuspensionScope.getCancellationSource()
                             : null;
+                    final boolean isWorkerTask = stealingFrameSequence == null;
+                    int currentFrameIndex = frameIndex;
+                    if (isWorkerTask) {
+                        frameSequence.onWorkerTaskStarted();
+                    }
                     try {
                         if (isFiberSuspendable) {
                             frameSequence.enterReducerCancellationScope(frameSequence == stealingFrameSequence);
@@ -198,6 +203,29 @@ public class UnorderedPageFrameReduceJob implements Job, QuietCloseable {
                                     frameSequence,
                                     stealingFrameSequence
                             );
+                            if (isWorkerTask && frameSequence.isClaimMode()) {
+                                int claimedFrames = 1;
+                                long claimedRows = frameSequence.getFrameRowCount(frameIndex);
+                                while (frameSequence.isActive()
+                                        && claimedFrames < PageFrameReduceDispatcher.DEFAULT_BATCH_LIMIT
+                                        && claimedRows < PageFrameReduceDispatcher.DEFAULT_BATCH_CHECK_ROWS) {
+                                    final int nextFrame = frameSequence.tryClaimNextFrame();
+                                    if (nextFrame < 0) {
+                                        break;
+                                    }
+                                    currentFrameIndex = nextFrame;
+                                    claimedFrames++;
+                                    claimedRows += frameSequence.getFrameRowCount(nextFrame);
+                                    reduce(
+                                            workerId,
+                                            record,
+                                            circuitBreaker,
+                                            nextFrame,
+                                            frameSequence,
+                                            null
+                                    );
+                                }
+                            }
                         }
                     } catch (Throwable th) {
                         if (frameSequence.isReducerFailureReportable(th)) {
@@ -205,7 +233,7 @@ public class UnorderedPageFrameReduceJob implements Job, QuietCloseable {
                             LOG.error()
                                     .$("reduce error [error=").$(th)
                                     .$(", id=").$(frameSequence.getId())
-                                    .$(", frameIndex=").$(frameIndex)
+                                    .$(", frameIndex=").$(currentFrameIndex)
                                     .$(", frameCount=").$(frameSequence.getFrameCount())
                                     .I$();
                         }
@@ -229,10 +257,16 @@ public class UnorderedPageFrameReduceJob implements Job, QuietCloseable {
                                 MemoryTracker.detachResourceMemoryCurrentThread();
                             } finally {
                                 try {
-                                    frameSequence.onQueuedFrameDone(frameIndex);
+                                    if (isWorkerTask) {
+                                        frameSequence.onWorkerTaskFinished();
+                                    }
                                 } finally {
-                                    if (dispatcher != null) {
-                                        dispatcher.signalProgress(frameSequence);
+                                    try {
+                                        frameSequence.onQueuedFrameDone(frameIndex);
+                                    } finally {
+                                        if (dispatcher != null) {
+                                            dispatcher.signalProgress(frameSequence);
+                                        }
                                     }
                                 }
                             }

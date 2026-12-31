@@ -100,6 +100,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.attribute.FileTime;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
@@ -112,6 +113,7 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 
@@ -529,12 +531,12 @@ public class DynamicPropServerConfigurationTest extends AbstractTest {
                 Assert.assertTrue(serverMain.getEngine().getConfigReloader().reload());
                 Assert.assertEquals("HTTP/1.1 200 OK", execStatusLine(port, host));
 
-                // an invalid value keeps the previous list in force
+                // an invalid value is rejected and keeps the previous list in force
                 try (FileWriter w = new FileWriter(serverConf)) {
                     w.write(QWP_ORIGINS_TEST_BOOT_CONFIG);
                     w.write("http.allowed.hosts=questdb.example.com:" + port + "\n");
                 }
-                Assert.assertTrue(serverMain.getEngine().getConfigReloader().reload());
+                Assert.assertFalse(serverMain.getEngine().getConfigReloader().reload());
                 Assert.assertEquals("HTTP/1.1 200 OK", execStatusLine(port, host));
 
                 try (FileWriter w = new FileWriter(serverConf)) {
@@ -574,12 +576,12 @@ public class DynamicPropServerConfigurationTest extends AbstractTest {
                 Assert.assertTrue(serverMain.getEngine().getConfigReloader().reload());
                 Assert.assertEquals("HTTP/1.1 200 OK", execStatusLine(port, crossSite));
 
-                // an invalid value keeps the previous list in force
+                // an invalid value is rejected and keeps the previous list in force
                 try (FileWriter w = new FileWriter(serverConf)) {
                     w.write(QWP_ORIGINS_TEST_BOOT_CONFIG);
                     w.write("http.browser.allowed.origins=https://app.example.com/*\n");
                 }
-                Assert.assertTrue(serverMain.getEngine().getConfigReloader().reload());
+                Assert.assertFalse(serverMain.getEngine().getConfigReloader().reload());
                 Assert.assertEquals("HTTP/1.1 200 OK", execStatusLine(port, crossSite));
 
                 try (FileWriter w = new FileWriter(serverConf)) {
@@ -2490,6 +2492,107 @@ public class DynamicPropServerConfigurationTest extends AbstractTest {
                 }
             }
         });
+    }
+
+    @Test
+    public void testSqlParallelLatestByReloadRejectedWithoutBootQueryPool() throws Exception {
+        // Booting without a shared query worker pool (either all 7 parallel SQL flags disabled
+        // or shared.query.worker.count=0) must reject dynamically enabling
+        // cairo.sql.parallel.latest.by.enabled=true cleanly without bumping version, mutating
+        // cached properties, or notifying watchers.
+        final String allParallelDisabled = "cairo.sql.parallel.filter.enabled=false\n"
+                + "cairo.sql.parallel.groupby.enabled=false\n"
+                + "cairo.sql.parallel.horizon.join.enabled=false\n"
+                + "cairo.sql.parallel.latest.by.enabled=false\n"
+                + "cairo.sql.parallel.read.parquet.enabled=false\n"
+                + "cairo.sql.parallel.topk.enabled=false\n"
+                + "cairo.sql.parallel.window.join.enabled=false\n";
+        final String zeroQueryWorkers = "shared.query.worker.count=0\n"
+                + "cairo.sql.parallel.latest.by.enabled=false\n";
+        for (String bootConf : new String[]{allParallelDisabled, zeroQueryWorkers}) {
+            assertMemoryLeak(() -> {
+                try (FileWriter w = new FileWriter(serverConf)) {
+                    w.write(bootConf);
+                }
+                try (ServerMain serverMain = new ServerMain(getBootstrap())) {
+                    serverMain.start();
+                    final DynamicPropServerConfiguration configuration =
+                            (DynamicPropServerConfiguration) serverMain.getConfiguration();
+                    final AtomicInteger latestByWatchHits = new AtomicInteger();
+                    final AtomicInteger pgLimitWatchHits = new AtomicInteger();
+                    final long latestByWatchId = configuration.watch(new ConfigReloader.Listener() {
+                        @Override
+                        public void configChanged() {
+                            latestByWatchHits.incrementAndGet();
+                        }
+
+                        @Override
+                        public ConfigPropertyKey[] getWatchedConfigKeys() {
+                            return new ConfigPropertyKey[]{PropertyKey.CAIRO_SQL_PARALLEL_LATEST_BY_ENABLED};
+                        }
+                    });
+                    final long pgLimitWatchId = configuration.watch(new ConfigReloader.Listener() {
+                        @Override
+                        public void configChanged() {
+                            pgLimitWatchHits.incrementAndGet();
+                        }
+
+                        @Override
+                        public ConfigPropertyKey[] getWatchedConfigKeys() {
+                            return new ConfigPropertyKey[]{PropertyKey.PG_NAMED_STATEMENT_LIMIT};
+                        }
+                    });
+                    try {
+                        Assert.assertEquals(0L, configuration.getVersion());
+                        Assert.assertEquals(0, configuration.getSharedWorkerPoolQueryConfiguration().getWorkerCount());
+                        Assert.assertFalse(configuration.getCairoConfiguration().isSqlParallelLatestByEnabled());
+
+                        // Step 1: Attempt to enable parallel LATEST ON without a running query pool -> rejected.
+                        long previousLastModified = serverConf.lastModified();
+                        try (FileWriter w = new FileWriter(serverConf)) {
+                            w.write(bootConf.replace(
+                                    "cairo.sql.parallel.latest.by.enabled=false",
+                                    "cairo.sql.parallel.latest.by.enabled=true"
+                            ));
+                        }
+                        Files.setLastModifiedTime(serverConf.toPath(), FileTime.fromMillis(previousLastModified + 1_000));
+                        Assert.assertFalse("enabling parallel LATEST ON without a boot query pool must fail", configuration.reload());
+                        Assert.assertEquals(0L, configuration.getVersion());
+                        Assert.assertEquals(0, latestByWatchHits.get());
+                        Assert.assertEquals(0, pgLimitWatchHits.get());
+                        Assert.assertEquals(0, configuration.getSharedWorkerPoolQueryConfiguration().getWorkerCount());
+                        Assert.assertFalse(configuration.getCairoConfiguration().isSqlParallelLatestByEnabled());
+
+                        // Step 2: Revert back to bootConf must be a no-op (properties were not poisoned).
+                        previousLastModified = serverConf.lastModified();
+                        try (FileWriter w = new FileWriter(serverConf)) {
+                            w.write(bootConf);
+                        }
+                        Files.setLastModifiedTime(serverConf.toPath(), FileTime.fromMillis(previousLastModified + 1_000));
+                        Assert.assertFalse("revert-only reload must be a no-op", configuration.reload());
+                        Assert.assertEquals(0L, configuration.getVersion());
+                        Assert.assertEquals(0, latestByWatchHits.get());
+                        Assert.assertEquals(0, pgLimitWatchHits.get());
+
+                        // Step 3: Subsequent unrelated reload succeeds and notifies only its watcher.
+                        previousLastModified = serverConf.lastModified();
+                        try (FileWriter w = new FileWriter(serverConf)) {
+                            w.write(bootConf);
+                            w.write("pg.named.statement.limit=10\n");
+                        }
+                        Files.setLastModifiedTime(serverConf.toPath(), FileTime.fromMillis(previousLastModified + 1_000));
+                        Assert.assertTrue("unrelated reload must succeed", configuration.reload());
+                        Assert.assertEquals(1L, configuration.getVersion());
+                        Assert.assertEquals(0, latestByWatchHits.get());
+                        Assert.assertEquals(1, pgLimitWatchHits.get());
+                        Assert.assertEquals(10, configuration.getPGWireConfiguration().getNamedStatementLimit());
+                    } finally {
+                        configuration.unwatch(pgLimitWatchId);
+                        configuration.unwatch(latestByWatchId);
+                    }
+                }
+            });
+        }
     }
 
     @Test

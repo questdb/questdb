@@ -147,6 +147,7 @@ public class DynamicPropServerConfiguration implements ServerConfiguration, Conf
     private final @Nullable Map<String, String> env;
     private final FilesFacade filesFacade;
     private final FactoryProviderFactory fpf;
+    private final boolean hasBootSharedQueryPool;
     private final HttpServerConfigurationWrapper httpServerConfig;
     private final String installRoot;
     private final LineTcpReceiverConfigurationWrapper lineTcpConfig;
@@ -200,6 +201,7 @@ public class DynamicPropServerConfiguration implements ServerConfiguration, Conf
                 loadAdditionalConfigurations
         );
         this.metrics = serverConfig.getMetrics();
+        this.hasBootSharedQueryPool = serverConfig.getSharedWorkerPoolQueryConfiguration().getWorkerCount() > 0;
         this.serverConfig = new AtomicReference<>(serverConfig);
         this.cairoConfig = new CairoConfigurationWrapper(this.metrics);
         this.minHttpServerConfig = new HttpMinServerConfigurationWrapper(this.metrics);
@@ -494,25 +496,33 @@ public class DynamicPropServerConfiguration implements ServerConfiguration, Conf
                 }
 
                 // Fast-path: skip property comparison if properties are equal
+                Properties candidateProperties = new Properties();
+                candidateProperties.putAll(properties);
                 boolean propsChanged = false;
-                if (!newProperties.equals(properties)) {
-                    propsChanged = updateSupportedProperties(properties, newProperties, dynamicProps, keyResolver, changedKeys, LOG);
+                if (!newProperties.equals(candidateProperties)) {
+                    propsChanged = updateSupportedProperties(candidateProperties, newProperties, dynamicProps, keyResolver, changedKeys, LOG);
                 }
 
                 boolean secretFilesChanged;
                 try {
                     secretFilesChanged = checkSecretFileChanges(newProperties, changedKeys);
                 } catch (CairoException e) {
+                    changedKeys.clear();
                     LOG.error().$("could not read secret file, reload aborted [error=").$((Throwable) e).I$();
                     return false;
                 }
 
                 if (propsChanged || secretFilesChanged) {
-                    reload0();
-                    LOG.info().$("reloaded, [file=").$(confPath).I$();
-                    watchRegistry.notifyWatchers(changedKeys);
-                    LOG.info().$("notified config change listeners").$();
-                    return true;
+                    if (reload0(candidateProperties)) {
+                        properties.clear();
+                        properties.putAll(candidateProperties);
+                        LOG.info().$("reloaded, [file=").$(confPath).I$();
+                        watchRegistry.notifyWatchers(changedKeys);
+                        LOG.info().$("notified config change listeners").$();
+                        return true;
+                    }
+                    changedKeys.clear();
+                    return false;
                 }
                 LOG.info().$("nothing to reload [file=").$(confPath).I$();
             }
@@ -581,12 +591,12 @@ public class DynamicPropServerConfiguration implements ServerConfiguration, Conf
         return changed;
     }
 
-    private void reload0() {
+    private boolean reload0(Properties candidateProperties) {
         PropServerConfiguration newConfig;
         try {
             newConfig = new PropServerConfiguration(
                     installRoot,
-                    properties,
+                    candidateProperties,
                     dynamicProps,
                     env,
                     log,
@@ -598,7 +608,15 @@ public class DynamicPropServerConfiguration implements ServerConfiguration, Conf
             );
         } catch (ServerConfigurationException | JsonException e) {
             log.error().$(e).$();
-            return;
+            return false;
+        }
+
+        if (!hasBootSharedQueryPool && newConfig.getCairoConfiguration().isSqlParallelLatestByEnabled()) {
+            log.error()
+                    .$("reload rejected: cairo.sql.parallel.latest.by.enabled cannot be enabled dynamically ")
+                    .$("without a shared query worker pool; restart the server to apply")
+                    .$();
+            return false;
         }
 
         final PropServerConfiguration oldConfig = serverConfig.get();
@@ -607,6 +625,7 @@ public class DynamicPropServerConfiguration implements ServerConfiguration, Conf
         serverConfig.set(newConfig);
         reloadNestedConfigurations(newConfig);
         version++;
+        return true;
     }
 
     private void reloadNestedConfigurations(PropServerConfiguration serverConfig) {

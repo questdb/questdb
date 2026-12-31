@@ -1348,6 +1348,150 @@ public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testMaxInFlightClaimModeBatchesFramesAndStealsWhenWorkersBusy() throws Exception {
+        // On > MAX_WORKERS (W=16) FIBER_HOST pools with many small frames, claim-mode dispatch
+        // must keep active workers capped at MAX_WORKERS while batching multiple frames per
+        // worker fiber (bounded mounts/launches, 0 saturation), and when all query workers are
+        // occupied the owner must still complete by stealing frames locally.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab_claim (v VARCHAR, x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR");
+            // 120 hourly partitions x 200 rows = 24,000 rows, 50 keys.
+            execute("INSERT INTO tab_claim SELECT ('k' || (x % 50))::VARCHAR, x,"
+                    + " timestamp_sequence('2024-01-01', 18_000_000L) FROM long_sequence(24_000)");
+
+            final String query = "SELECT * FROM tab_claim LATEST ON ts PARTITION BY v";
+            final StringSink expected = new StringSink();
+            sqlExecutionContext.setParallelLatestByEnabled(false);
+            try {
+                TestUtils.printSql(engine, sqlExecutionContext, query, expected);
+            } finally {
+                sqlExecutionContext.setParallelLatestByEnabled(true);
+            }
+
+            final int poolWorkers = 16;
+            final WorkerPool queryPool = new TestWorkerPool("claimQ", poolWorkers, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
+            WorkerPoolUtils.setupQueryJobs(queryPool, engine, true);
+            final WorkerPool ownerPool = new TestWorkerPool("claimOwner", 1, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
+            queryPool.start(LOG);
+            ownerPool.start(LOG);
+            try (
+                    SqlExecutionContextImpl ctx = TestUtils.createSqlExecutionCtx(engine, poolWorkers);
+                    RecordCursorFactory factory = select(query, ctx)
+            ) {
+                assertAsync(factory, query);
+                final AsyncLatestByAtom atom = (AsyncLatestByAtom) TestUtils.findAtom(factory, query);
+
+                // (a) Uncontended W=16 FIBER_HOST run: workers claim batches instead of 1 frame per launch.
+                final long satBefore = queryPool.getFiberRuntime().getSaturationCount();
+                final long launchesBefore = queryPool.getFiberRuntime().getLaunchCount(LaunchResult.LAUNCHED);
+                final long ownerMountsBefore = ownerPool.getFiberRuntime().getMountCount();
+
+                final StringSink actual = new StringSink();
+                final CountDownLatch done = new CountDownLatch(1);
+                final AtomicReference<Throwable> error = new AtomicReference<>();
+                Assert.assertSame(LaunchResult.LAUNCHED, ownerPool.getFiberRuntime().launch(new FiberTask() {
+                    @Override
+                    protected void onDone() {
+                        done.countDown();
+                    }
+
+                    @Override
+                    protected void onError(Throwable th) {
+                        error.compareAndSet(null, th);
+                    }
+
+                    @Override
+                    protected boolean runStep() {
+                        try (RecordCursor cursor = factory.getCursor(ctx)) {
+                            CursorPrinter.println(cursor, factory.getMetadata(), actual);
+                        } catch (Throwable th) {
+                            error.compareAndSet(null, th);
+                        }
+                        return true;
+                    }
+                }));
+                Assert.assertTrue("claim-mode run timed out", done.await(30, TimeUnit.SECONDS));
+                if (error.get() != null) {
+                    throw new AssertionError("owner fiber failed", error.get());
+                }
+                TestUtils.assertEquals(expected, actual);
+                Assert.assertEquals(0, atom.getPerWorkerLocks().getAcquiredSlotCount());
+                Assert.assertEquals(
+                        "claim-mode dispatch must not saturate FiberRuntime",
+                        satBefore,
+                        queryPool.getFiberRuntime().getSaturationCount()
+                );
+                final long queryLaunches = queryPool.getFiberRuntime().getLaunchCount(LaunchResult.LAUNCHED) - launchesBefore;
+                final long ownerMounts = ownerPool.getFiberRuntime().getMountCount() - ownerMountsBefore;
+                Assert.assertTrue(
+                        "expected claim-mode batching to launch far fewer than 120 worker fibers, got " + queryLaunches,
+                        queryLaunches <= 32
+                );
+                Assert.assertTrue(
+                        "expected claim-mode batching to avoid per-frame owner wakeups, got " + ownerMounts,
+                        ownerMounts <= 32
+                );
+
+                // (b) All 16 query carriers blocked: owner must steal work locally and complete while workers remain blocked.
+                final CountDownLatch workersBlocked = new CountDownLatch(poolWorkers);
+                final CountDownLatch releaseWorkers = new CountDownLatch(1);
+                for (int i = 0; i < poolWorkers; i++) {
+                    Assert.assertSame(LaunchResult.LAUNCHED, queryPool.getFiberRuntime().launch(new FiberTask() {
+                        @Override
+                        protected boolean runStep() {
+                            workersBlocked.countDown();
+                            try {
+                                releaseWorkers.await(15, TimeUnit.SECONDS);
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                            }
+                            return true;
+                        }
+                    }));
+                }
+                try {
+                    Assert.assertTrue("query workers did not block", workersBlocked.await(15, TimeUnit.SECONDS));
+                    final StringSink stolenActual = new StringSink();
+                    final CountDownLatch stolenDone = new CountDownLatch(1);
+                    final AtomicReference<Throwable> stolenError = new AtomicReference<>();
+                    Assert.assertSame(LaunchResult.LAUNCHED, ownerPool.getFiberRuntime().launch(new FiberTask() {
+                        @Override
+                        protected void onDone() {
+                            stolenDone.countDown();
+                        }
+
+                        @Override
+                        protected void onError(Throwable th) {
+                            stolenError.compareAndSet(null, th);
+                        }
+
+                        @Override
+                        protected boolean runStep() {
+                            try (RecordCursor cursor = factory.getCursor(ctx)) {
+                                CursorPrinter.println(cursor, factory.getMetadata(), stolenActual);
+                            } catch (Throwable th) {
+                                stolenError.compareAndSet(null, th);
+                            }
+                            return true;
+                        }
+                    }));
+                    Assert.assertTrue("owner stalled instead of stealing while query pool was busy", stolenDone.await(15, TimeUnit.SECONDS));
+                    if (stolenError.get() != null) {
+                        throw new AssertionError("busy-pool owner fiber failed", stolenError.get());
+                    }
+                    TestUtils.assertEquals(expected, stolenActual);
+                    Assert.assertEquals(0, atom.getPerWorkerLocks().getAcquiredSlotCount());
+                } finally {
+                    releaseWorkers.countDown();
+                }
+            } finally {
+                ownerPool.halt();
+                queryPool.halt();
+            }
+        });
+    }
+
+    @Test
     public void testMemoryLimitAtEveryStage() throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 10);
         assertMemoryLeak(() -> {
@@ -1510,6 +1654,131 @@ public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
                         ctx.setMemoryTracker(null);
                     }
                     Assert.assertEquals(0L, tight.getUsed());
+                }
+            });
+        });
+    }
+
+    @Test
+    public void testMultiFrameParquetRespectsCacheBudgetAndFilteredParallelism() throws Exception {
+        // Multi-frame Parquet local-retention shortcut must respect cairo.sql.parquet.cache.memory.size
+        // (including cache=0), avoid serializing filtered exact scans on Run 1, fall back to parallel
+        // when MONOTONIC cache budget evicts decoded frames, and keep narrowRecordAtRows active on
+        // evicted frames during the overflowed run.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 2_000);
+        assertMemoryLeak(() -> {
+            final String pad = "p".repeat(100);
+            execute("CREATE TABLE tab_pq_budget (k STRING, v LONG, payload STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            for (int day = 1; day <= 4; day++) {
+                execute("INSERT INTO tab_pq_budget SELECT ('" + pad + "_" + day + "_' || (x % 1_000))::STRING,"
+                        + " x % 20, ('val_' || x)::STRING,"
+                        + " timestamp_sequence('2024-01-0" + day + "', 1_000_000L) FROM long_sequence(2_000)");
+            }
+            drainWalQueue();
+            execute("ALTER TABLE tab_pq_budget CONVERT PARTITION TO PARQUET WHERE ts >= 0");
+            drainWalQueue();
+
+            withPool(ctx -> {
+                final Sequence reducePubSeq = engine.getMessageBus().getUnorderedPageFrameReducePubSeq();
+                final String narrowUnfiltered = "SELECT k, ts FROM tab_pq_budget LATEST ON ts PARTITION BY k";
+                final String narrowFiltered = "SELECT k, v, ts FROM tab_pq_budget WHERE v = 0 LATEST ON ts PARTITION BY k";
+                final String wideUnfiltered = "SELECT * FROM tab_pq_budget LATEST ON ts PARTITION BY k";
+
+                // 1. cache=0: 4-frame Parquet scan must dispatch parallel rather than running locally with no cache.
+                setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 0L);
+                try (RecordCursorFactory factory = select(narrowUnfiltered, ctx)) {
+                    assertAsync(factory, narrowUnfiltered);
+                    final long reduceBefore = reducePubSeq.current();
+                    assertFactoryMatchesSerial(factory, ctx, narrowUnfiltered);
+                    Assert.assertTrue(
+                            "cache=0 must dispatch parallel instead of local retained scan",
+                            reducePubSeq.current() > reduceBefore
+                    );
+                } finally {
+                    setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 2 * 1024 * 1024L);
+                }
+
+                // 2. Tight cache budget (2 MiB total -> 512 KiB MONOTONIC budget, fits < 2 wide-STRING frames):
+                try {
+                    // 2a. Filtered exact scan dispatches parallel immediately on Run 1.
+                    try (RecordCursorFactory factory = select(narrowFiltered, ctx)) {
+                        assertAsync(factory, narrowFiltered);
+                        final long reduceBefore = reducePubSeq.current();
+                        assertFactoryMatchesSerial(factory, ctx, narrowFiltered);
+                        Assert.assertTrue(
+                                "filtered 4-frame Parquet scan must dispatch parallel on Run 1",
+                                reducePubSeq.current() > reduceBefore
+                        );
+                    }
+
+                    // 2b. Unfiltered narrow scan overflows MONOTONIC cache on Run 1 -> marks overflowed,
+                    // installs row-filtered fallback for evicted frames, and switches to parallel on Run 2.
+                    try (RecordCursorFactory factory = select(narrowUnfiltered, ctx)) {
+                        assertAsync(factory, narrowUnfiltered);
+                        final AsyncLatestByAtom atom = (AsyncLatestByAtom) TestUtils.findAtom(factory, narrowUnfiltered);
+                        final StringSink expected = new StringSink();
+                        ctx.setParallelLatestByEnabled(false);
+                        try {
+                            TestUtils.printSql(engine, ctx, narrowUnfiltered, expected);
+                        } finally {
+                            ctx.setParallelLatestByEnabled(true);
+                        }
+
+                        long reduceBefore = reducePubSeq.current();
+                        try (RecordCursor cursor = factory.getCursor(ctx)) {
+                            final StringSink actual = new StringSink();
+                            CursorPrinter.println(cursor, factory.getMetadata(), actual);
+                            TestUtils.assertEquals(expected, actual);
+                        }
+                        Assert.assertEquals("Run 1 narrow unfiltered starts locally", reduceBefore, reducePubSeq.current());
+                        Assert.assertTrue("Run 1 cache eviction must mark localSmallDecodedOverflowed", atom.isLocalSmallDecodedOverflowed());
+                        Assert.assertFalse("Run 1 cache eviction must clear preferLocalSmallDecoded", atom.isPreferLocalSmallDecoded());
+
+                        reduceBefore = reducePubSeq.current();
+                        try (RecordCursor cursor = factory.getCursor(ctx)) {
+                            final StringSink actual = new StringSink();
+                            CursorPrinter.println(cursor, factory.getMetadata(), actual);
+                            TestUtils.assertEquals(expected, actual);
+                        }
+                        Assert.assertTrue(
+                                "Run 2 must dispatch parallel after Run 1 overflowed MONOTONIC cache",
+                                reducePubSeq.current() > reduceBefore
+                        );
+                    }
+
+                    // 2c. Wide scan (SELECT *, K = 4,000, 20*K >= 8,000) runs parallel on Run 1, observes
+                    // cache eviction at close(), keeps preferLocalSmallDecoded=false, and stays parallel on Run 2.
+                    try (RecordCursorFactory factory = select(wideUnfiltered, ctx)) {
+                        assertAsync(factory, wideUnfiltered);
+                        final AsyncLatestByAtom atom = (AsyncLatestByAtom) TestUtils.findAtom(factory, wideUnfiltered);
+                        final StringSink expected = new StringSink();
+                        ctx.setParallelLatestByEnabled(false);
+                        try {
+                            TestUtils.printSql(engine, ctx, wideUnfiltered, expected);
+                        } finally {
+                            ctx.setParallelLatestByEnabled(true);
+                        }
+
+                        long reduceBefore = reducePubSeq.current();
+                        try (RecordCursor cursor = factory.getCursor(ctx)) {
+                            final StringSink actual = new StringSink();
+                            CursorPrinter.println(cursor, factory.getMetadata(), actual);
+                            TestUtils.assertEquals(expected, actual);
+                        }
+                        Assert.assertTrue("Run 1 wide scan must run parallel", reducePubSeq.current() > reduceBefore);
+                        Assert.assertFalse("wide scan that overflowed cache must not enable preferLocalSmallDecoded", atom.isPreferLocalSmallDecoded());
+                        Assert.assertTrue("wide scan that overflowed cache must mark localSmallDecodedOverflowed", atom.isLocalSmallDecodedOverflowed());
+
+                        reduceBefore = reducePubSeq.current();
+                        try (RecordCursor cursor = factory.getCursor(ctx)) {
+                            final StringSink actual = new StringSink();
+                            CursorPrinter.println(cursor, factory.getMetadata(), actual);
+                            TestUtils.assertEquals(expected, actual);
+                        }
+                        Assert.assertTrue("Run 2 wide scan must remain parallel", reducePubSeq.current() > reduceBefore);
+                    }
+                } finally {
+                    setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 128 * 1024 * 1024L);
                 }
             });
         });

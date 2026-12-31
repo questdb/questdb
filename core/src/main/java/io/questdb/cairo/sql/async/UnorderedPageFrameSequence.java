@@ -74,12 +74,14 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
     private static final Log LOG = LogFactory.getLog(UnorderedPageFrameSequence.class);
     private static final long MAX_TAIL_SPIN_NANOS = 16_000L;
     private static final int TAIL_SPIN_OUTSTANDING_FRAMES = 2;
+    private final AtomicInteger activeWorkerTasks = new AtomicInteger(0);
     private final MillisecondClock clock;
     private final SOUnboundedCountDownLatch doneLatch = new SOUnboundedCountDownLatch();
     private final AsyncQueryErrorState errorState = new AsyncQueryErrorState("unexpected reduce error");
     private final LongList frameRowCounts = new LongList();
     private final int maxInFlight;
     private final MessageBus messageBus;
+    private final AtomicInteger nextFrameIndex = new AtomicInteger(0);
     private final MPSequence reducePubSeq;
     private final RingQueue<UnorderedPageFrameReduceTask> reduceQueue;
     private final AtomicInteger reduceStartedCounter = new AtomicInteger(0);
@@ -88,6 +90,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
     private final long tailSpinTimeoutNanos;
     private final WorkStealingStrategy workStealingStrategy;
     private T atom;
+    private volatile int claimTaskCount;
     private PageFrameAddressCache frameAddressCache;
     private int frameCount;
     private PageFrameCursor frameCursor;
@@ -260,6 +263,9 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
         // Every task counted down, so the next round or the frames start from a clean latch.
         this.roundReducer = null;
         this.roundTaskRowCounts = null;
+        claimTaskCount = 0;
+        activeWorkerTasks.set(0);
+        nextFrameIndex.set(0);
         doneLatch.reset();
         queuedCount = 0;
         reduceStartedCounter.set(0);
@@ -279,6 +285,11 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
         // Initialize the circuit breaker for work stealing and local reduces.
         workStealCircuitBreaker.init(sqlExecutionContext.getCircuitBreaker());
 
+        final boolean isClaimMode = maxInFlight < taskCount;
+        activeWorkerTasks.set(0);
+        nextFrameIndex.set(0);
+        claimTaskCount = isClaimMode ? taskCount : 0;
+
         int queued = 0;
         int localCount = 0;
         final PageFrameReduceDispatcher dispatcher = messageBus.getPageFrameReduceDispatcher();
@@ -295,6 +306,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
         boolean hasPublication = publication == PageFrameReduceDispatcher.PUBLICATION_ACQUIRED;
         try {
             if (!hasPublication) {
+                claimTaskCount = 0;
                 if (publication == PageFrameReduceDispatcher.PUBLICATION_LOCAL) {
                     for (int i = 0; i < taskCount && isActive(); i++) {
                         reduceLocally(i);
@@ -304,136 +316,172 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
                     cancel(SqlExecutionCircuitBreaker.STATE_CANCELLED);
                 }
             } else {
+                int frameIndex = -1;
+                int nextSequentialFrame = 0;
                 DISPATCH:
-                for (int i = 0; i < taskCount; i++) {
-                    while (true) {
-                        if (!isActive()) {
+                while (true) {
+                    if (!isActive()) {
+                        break DISPATCH;
+                    }
+                    if (frameIndex < 0) {
+                        if (isClaimMode) {
+                            if (queued + doneLatch.getCount() >= maxInFlight) {
+                                // All frames may already have been claimed by active worker batches.
+                                if (nextFrameIndex.get() >= taskCount) {
+                                    break DISPATCH;
+                                }
+                                // Bound concurrent tasks in flight to the atom's worker slot cap so excess
+                                // query pool workers/carriers never spin or park fibers on PerWorkerLocks.
+                                if (dispatcher != null && hasPublication) {
+                                    dispatcher.releasePublication();
+                                    hasPublication = false;
+                                }
+                                if (!isUninterruptible
+                                        && hasCircuitBreakerInterruptionBeenSuperseded(workStealCircuitBreaker, false)) {
+                                    break DISPATCH;
+                                }
+                                final int activeWorkers = activeWorkerTasks.get();
+                                if (canPark) {
+                                    if (activeWorkers == 0 && isStealing) {
+                                        workStealingStrategy.onBeforeDirectSteal();
+                                        if (stealWork()) {
+                                            workStealCircuitBreaker.init(sqlExecutionContext.getCircuitBreaker());
+                                            isStealing = isStealingAllowed();
+                                            continue;
+                                        }
+                                    }
+                                    final long observedProgress = getProgressVersion();
+                                    if (queued + doneLatch.getCount() >= maxInFlight
+                                            && nextFrameIndex.get() < taskCount
+                                            && isActive()) {
+                                        awaitProgress(dispatcher, observedProgress, false);
+                                    }
+                                    continue;
+                                }
+                                if (activeWorkers >= maxInFlight) {
+                                    // All maxInFlight slots are actively running on workers; yield/pause briefly
+                                    // so the owner refills the queue as soon as a worker finishes instead
+                                    // of stalling refill with a synchronous local reduce.
+                                    yieldOrPause(isFiberSuspendable);
+                                    continue;
+                                }
+                                if (activeWorkers > 0 && !workStealingStrategy.shouldSteal(localCount - doneLatch.getCount())) {
+                                    yieldOrPause(isFiberSuspendable);
+                                    continue;
+                                }
+                                final int localFrame = nextFrameIndex.getAndIncrement();
+                                if (localFrame >= taskCount) {
+                                    break DISPATCH;
+                                }
+                                reduceLocally(localFrame);
+                                localCount++;
+                                continue;
+                            }
+                            frameIndex = nextFrameIndex.getAndIncrement();
+                            if (frameIndex >= taskCount) {
+                                break DISPATCH;
+                            }
+                        } else {
+                            if (nextSequentialFrame >= taskCount) {
+                                break DISPATCH;
+                            }
+                            frameIndex = nextSequentialFrame++;
+                        }
+                    }
+                    if (dispatcher != null && !hasPublication) {
+                        publication = dispatcher.acquirePublication();
+                        hasPublication = publication == PageFrameReduceDispatcher.PUBLICATION_ACQUIRED;
+                        if (!hasPublication) {
+                            if (publication == PageFrameReduceDispatcher.PUBLICATION_LOCAL) {
+                                reduceLocally(frameIndex);
+                                localCount++;
+                                frameIndex = -1;
+                                continue;
+                            }
+                            cancel(SqlExecutionCircuitBreaker.STATE_CANCELLED);
                             break DISPATCH;
                         }
-                        if (queued + doneLatch.getCount() >= maxInFlight) {
-                            // Bound concurrent tasks in flight to the atom's worker slot cap so excess
-                            // query pool workers/carriers never spin or park fibers on PerWorkerLocks.
-                            if (dispatcher != null && hasPublication) {
-                                dispatcher.releasePublication();
-                                hasPublication = false;
-                            }
-                            if (!isUninterruptible
-                                    && hasCircuitBreakerInterruptionBeenSuperseded(workStealCircuitBreaker, false)) {
-                                break DISPATCH;
-                            }
-                            if (canPark) {
-                                final long observedProgress = getProgressVersion();
-                                if (queued + doneLatch.getCount() >= maxInFlight && isActive()) {
-                                    awaitProgress(dispatcher, observedProgress, false);
-                                }
-                                continue;
-                            }
-                            final int activeWorkers = reduceStartedCounter.get() - localCount + doneLatch.getCount();
-                            if (activeWorkers >= maxInFlight) {
-                                // All maxInFlight slots are actively running on workers; yield/pause briefly
-                                // so the owner refills the queue as soon as a worker finishes instead
-                                // of stalling refill with a synchronous local reduce.
-                                yieldOrPause(isFiberSuspendable);
-                                continue;
-                            }
-                            if (activeWorkers > 0 && !workStealingStrategy.shouldSteal(localCount - doneLatch.getCount())) {
-                                yieldOrPause(isFiberSuspendable);
-                                continue;
-                            }
-                            reduceLocally(i);
+                    }
+                    final long observedProgress = canPark ? getProgressVersion() : 0;
+                    final long observedSlotProgress = canPark
+                            ? dispatcher.getRingProgressVersion(dispatcher.getUnorderedRing())
+                            : 0;
+                    // A claimed slot must be published, so the frame takes its helper permit first.
+                    final FiberDispatchContext permitContext = helperPermitContext;
+                    final boolean isPermitTaken = permitContext != null && takesHelperPermit(permitContext, frameIndex);
+                    if (isPermitTaken && !permitContext.tryAcquireHelperPermit()) {
+                        reduceLocally(frameIndex);
+                        localCount++;
+                        frameIndex = -1;
+                        continue;
+                    }
+                    final long cursor = reducePubSeq.next();
+                    if (cursor > -1) {
+                        reduceQueue.get(cursor).of(this, frameIndex);
+                        reducePubSeq.done(cursor);
+                        queued++;
+                        frameIndex = -1;
+                        continue;
+                    }
+                    if (isPermitTaken) {
+                        permitContext.releaseHelperPermit();
+                    }
+                    if (cursor == -1) {
+                        if (dispatcher != null) {
+                            dispatcher.releasePublication();
+                            hasPublication = false;
+                        }
+                        if (!isStealing) {
+                            // The queue has no room, and the owner may not steal to make some.
+                            reduceLocally(frameIndex);
                             localCount++;
-                            break;
+                            frameIndex = -1;
+                            continue;
                         }
-                        if (dispatcher != null && !hasPublication) {
-                            publication = dispatcher.acquirePublication();
-                            hasPublication = publication == PageFrameReduceDispatcher.PUBLICATION_ACQUIRED;
-                            if (!hasPublication) {
-                                if (publication == PageFrameReduceDispatcher.PUBLICATION_LOCAL) {
-                                    reduceLocally(i);
-                                    localCount++;
-                                    break;
+                        if (dispatcher != null) {
+                            workStealingStrategy.onBeforeDirectSteal();
+                            if (!stealWork()) {
+                                if (!isUninterruptible
+                                        && hasCircuitBreakerInterruptionBeenSuperseded(
+                                        workStealCircuitBreaker,
+                                        false
+                                )) {
+                                    break DISPATCH;
                                 }
-                                cancel(SqlExecutionCircuitBreaker.STATE_CANCELLED);
-                                break DISPATCH;
-                            }
-                        }
-                        final long observedProgress = canPark ? getProgressVersion() : 0;
-                        final long observedSlotProgress = canPark
-                                ? dispatcher.getRingProgressVersion(dispatcher.getUnorderedRing())
-                                : 0;
-                        // A claimed slot must be published, so the frame takes its helper permit first.
-                        final FiberDispatchContext permitContext = helperPermitContext;
-                        final boolean isPermitTaken = permitContext != null && takesHelperPermit(permitContext, i);
-                        if (isPermitTaken && !permitContext.tryAcquireHelperPermit()) {
-                            reduceLocally(i);
-                            localCount++;
-                            break;
-                        }
-                        final long cursor = reducePubSeq.next();
-                        if (cursor > -1) {
-                            reduceQueue.get(cursor).of(this, i);
-                            reducePubSeq.done(cursor);
-                            queued++;
-                            break;
-                        }
-                        if (isPermitTaken) {
-                            permitContext.releaseHelperPermit();
-                        }
-                        if (cursor == -1) {
-                            if (dispatcher != null) {
-                                dispatcher.releasePublication();
-                                hasPublication = false;
-                            }
-                            if (!isStealing) {
-                                // The queue has no room, and the owner may not steal to make some.
-                                reduceLocally(i);
+                                if (canPark) {
+                                    awaitProgress(
+                                            dispatcher,
+                                            observedProgress,
+                                            observedSlotProgress,
+                                            false,
+                                            dispatcher.getUnorderedRing()
+                                    );
+                                    continue;
+                                }
+                                reduceLocally(frameIndex);
                                 localCount++;
-                                break;
+                                frameIndex = -1;
+                                continue;
                             }
-                            if (dispatcher != null) {
-                                workStealingStrategy.onBeforeDirectSteal();
-                                if (!stealWork()) {
-                                    if (!isUninterruptible
-                                            && hasCircuitBreakerInterruptionBeenSuperseded(
-                                            workStealCircuitBreaker,
-                                            false
-                                    )) {
-                                        break DISPATCH;
-                                    }
-                                    if (canPark) {
-                                        awaitProgress(
-                                                dispatcher,
-                                                observedProgress,
-                                                observedSlotProgress,
-                                                false,
-                                                dispatcher.getUnorderedRing()
-                                        );
-                                        continue;
-                                    }
-                                    reduceLocally(i);
-                                    localCount++;
-                                    break;
-                                }
+                            workStealCircuitBreaker.init(sqlExecutionContext.getCircuitBreaker());
+                            isStealing = isStealingAllowed();
+                            continue;
+                        }
+                        if (workStealingStrategy.shouldSteal(localCount)) {
+                            if (stealWork()) {
                                 workStealCircuitBreaker.init(sqlExecutionContext.getCircuitBreaker());
                                 isStealing = isStealingAllowed();
-                                continue;
+                            } else if (isFiberSuspendable) {
+                                yieldOrPause(true);
                             }
-                            if (workStealingStrategy.shouldSteal(localCount)) {
-                                if (stealWork()) {
-                                    workStealCircuitBreaker.init(sqlExecutionContext.getCircuitBreaker());
-                                    isStealing = isStealingAllowed();
-                                } else if (isFiberSuspendable) {
-                                    yieldOrPause(true);
-                                }
-                                continue;
-                            }
-                            // Reduce locally as fallback.
-                            reduceLocally(i);
-                            localCount++;
-                            break;
-                        } else {
-                            Os.pause();
+                            continue;
                         }
+                        // Reduce locally as fallback.
+                        reduceLocally(frameIndex);
+                        localCount++;
+                        frameIndex = -1;
+                    } else {
+                        Os.pause();
                     }
                 }
             }
@@ -647,6 +695,9 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
         unregisterExecutionResources();
 
         frameCount = 0;
+        claimTaskCount = 0;
+        activeWorkerTasks.set(0);
+        nextFrameIndex.set(0);
         helperPermitContext = null;
         helperPermitFrameLo = Integer.MAX_VALUE;
         queuedCount = 0;
@@ -714,6 +765,10 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
         cancelOnReducerError(th);
     }
 
+    boolean isClaimMode() {
+        return claimTaskCount > 0;
+    }
+
     boolean isDoneAfterTailSpin() {
         if (hasTailSpun
                 || tailSpinTimeoutNanos == 0
@@ -743,6 +798,23 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
             permitContext.releaseHelperPermit();
         }
         doneLatch.countDown();
+    }
+
+    void onWorkerTaskFinished() {
+        activeWorkerTasks.decrementAndGet();
+    }
+
+    void onWorkerTaskStarted() {
+        activeWorkerTasks.incrementAndGet();
+    }
+
+    int tryClaimNextFrame() {
+        final int limit = claimTaskCount;
+        if (limit <= 0 || !isActive()) {
+            return -1;
+        }
+        final int next = nextFrameIndex.getAndIncrement();
+        return next < limit ? next : -1;
     }
 
     private void buildAddressCache() {

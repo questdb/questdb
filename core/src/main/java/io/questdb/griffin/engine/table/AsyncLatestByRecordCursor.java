@@ -66,9 +66,12 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSource {
     private static final long CIRCUIT_BREAKER_CHECK_MASK = 4095;
+    private static final int LOCAL_ALL_RETAINED = 2;
+    private static final int LOCAL_PARTIAL_RETAINED = 1;
     // Small multi-frame scans whose exact total row count fits within this cap run locally on the owner
     // thread in backward order, avoiding worker dispatch, fiber suspension, merge, and sort overhead.
     private static final long LOCAL_SCAN_ROW_THRESHOLD = 512;
+    private static final int LOCAL_UNRETAINED = 0;
     private final CairoConfiguration configuration;
     private final MessageBus messageBus;
     // Signals cancellation to the workers that merge the map shards.
@@ -81,6 +84,7 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
     private PageFrameMemoryPool frameMemoryPool;
     private UnorderedPageFrameSequence<AsyncLatestByAtom> frameSequence;
     private boolean hasRewound;
+    private boolean isEvaluatingPreferLocalSmallDecoded;
     private boolean isLocalFramesRetained;
     private boolean isOpen;
     private boolean isOwnRecordAtRowsActive;
@@ -116,6 +120,19 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
         if (isOpen) {
             // of() assigns the frame sequence before it opens the cursor.
             try {
+                if (isEvaluatingPreferLocalSmallDecoded) {
+                    isEvaluatingPreferLocalSmallDecoded = false;
+                    if (isRowsBuilt && rowIndex == rows.size() && rows.size() > 0) {
+                        final AsyncLatestByAtom atom = frameSequence.getAtom();
+                        if (areAllDecodedFramesRetained(frameSequence.getPageFrameAddressCache(), frameSequence.getFrameCount())) {
+                            atom.setLocalSmallDecodedOverflowed(false);
+                            atom.setPreferLocalSmallDecoded(true);
+                        } else {
+                            atom.setPreferLocalSmallDecoded(false);
+                            atom.setLocalSmallDecodedOverflowed(true);
+                        }
+                    }
+                }
                 frameSequence.await();
                 frameSequence.reset();
             } finally {
@@ -280,15 +297,26 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
         return state != 0 && PartitionFrameState.requiresMaterialization(state, addressCache.getParquetRowGroup(frameIndex));
     }
 
+    private boolean areAllDecodedFramesRetained(PageFrameAddressCache addressCache, int frameCount) {
+        for (int i = 0; i < frameCount; i++) {
+            if (isDecodedFrame(addressCache, i) && frameMemoryPool.getFrameRetainedBytes(i) < 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /**
      * Scans a single frame, a small multi-frame scan, or up to {@link ParquetDecodeHint#MONOTONIC}'s
      * cached-buffer window of inexact frames locally on the owner thread in backward order, avoiding
      * worker-pool initialization, queue dispatch, per-row value writes, and the O(K log K) sort.
      *
-     * @return {@code true} when decoded frames were retained with full projection in {@link #frameMemoryPool}
-     * so {@link #hasNext()} reads them directly without a second decode
+     * @return {@link #LOCAL_ALL_RETAINED} when every decoded frame stayed cached with full projection,
+     * {@link #LOCAL_PARTIAL_RETAINED} when some decoded frames stayed cached while others evicted (requiring
+     * narrowed row-filtered decode for misses), or {@link #LOCAL_UNRETAINED} when no full-projection
+     * frames were retained
      */
-    private boolean buildLocalFrames(
+    private int buildLocalFrames(
             AsyncLatestByAtom atom,
             GroupByShardingContext shardingCtx,
             int frameCount,
@@ -302,12 +330,14 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
 
         final boolean isSingleFrame = frameCount == 1;
         final boolean isWithinMonotonicCache = frameCount <= ParquetDecodeHint.MONOTONIC.getMaxCachedBuffers();
+        final long cacheBudgetBytes = parquetDecodeHint.applyTo(configuration.getSqlParquetCacheMemorySize());
         final boolean isExact0 = isSingleFrame && addressCache.isFrameRowCountExact(0);
         final boolean isParquetFrame0 = isSingleFrame && addressCache.getFrameFormat(0) == PartitionFormat.PARQUET;
         final boolean isColdDelta0 = isSingleFrame
                 && addressCache.getPartitionFrameState(0) != 0
                 && PartitionFrameState.requiresMaterialization(addressCache.getPartitionFrameState(0), addressCache.getParquetRowGroup(0));
         final boolean isAllColsInPass1 = isWithinMonotonicCache
+                && (isSingleFrame || !hasFilter)
                 && isCoveredByFullPass(hasFilter ? atom.getScanColumnIndexes() : atom.getKeyColumnIndexes(), addressCache);
         final boolean hasAnyColdDelta = !isSingleFrame
                 && isWithinMonotonicCache
@@ -321,7 +351,7 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
                 && addressCache.hasDecodedFrames()
                 && (isSingleFrame
                 ? (isAllColsInPass1 || !isExact0 || isColdDelta0)
-                : (!isOomFallback && (isAllColsInPass1
+                : (!isOomFallback && cacheBudgetBytes > 0 && (isAllColsInPass1
                 || addressCache.hasInexactFrames()
                 || hasAnyColdDelta
                 || atom.isPreferLocalSmallDecoded()
@@ -338,6 +368,7 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
 
         boolean isCompleted = false;
         boolean isBufferRetained = isRetained;
+        boolean isAllDecodedRetained = true;
         Map map = null;
         PageFrameMemory singleFrameMemory = null;
         try {
@@ -439,14 +470,27 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
                     }
                 }
             }
+            if (isBufferRetained && !isSingleFrame) {
+                isAllDecodedRetained = areAllDecodedFramesRetained(addressCache, frameCount);
+            }
             if (isOomFallback) {
                 shardingCtx.resetPresizeState();
                 atom.setPreferLocalSmallDecoded(false);
             } else if (map != null) {
                 shardingCtx.recordSingleMapStats(map);
-                atom.setPreferLocalSmallDecoded(
-                        !isSingleFrame && isWithinMonotonicCache && addressCache.hasDecodedFrames() && rows.size() * 2L >= maxRows
-                );
+                if (!isSingleFrame && isWithinMonotonicCache && addressCache.hasDecodedFrames()) {
+                    if (isBufferRetained && !isAllDecodedRetained) {
+                        atom.setPreferLocalSmallDecoded(false);
+                        atom.setLocalSmallDecodedOverflowed(true);
+                    } else if (cacheBudgetBytes > 0) {
+                        atom.setLocalSmallDecodedOverflowed(false);
+                        atom.setPreferLocalSmallDecoded(rows.size() * 2L >= maxRows);
+                    } else {
+                        atom.setPreferLocalSmallDecoded(false);
+                    }
+                } else {
+                    atom.setPreferLocalSmallDecoded(false);
+                }
             } else {
                 shardingCtx.resetShardedHint();
                 atom.setPreferLocalSmallDecoded(false);
@@ -482,7 +526,10 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
                 }
             }
         }
-        return isBufferRetained && rows.size() > 0;
+        if (!isBufferRetained || rows.size() == 0) {
+            return LOCAL_UNRETAINED;
+        }
+        return isAllDecodedRetained ? LOCAL_ALL_RETAINED : LOCAL_PARTIAL_RETAINED;
     }
 
     private void buildRows() {
@@ -508,13 +555,15 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
         for (int i = 0; i < frameCount; i++) {
             maxTotalRows += addressCache.getFrameSize(i);
         }
+        final long cacheBudgetBytes = parquetDecodeHint.applyTo(configuration.getSqlParquetCacheMemorySize());
         final boolean isDecodedSmallScan = frameCount <= ParquetDecodeHint.MONOTONIC.getMaxCachedBuffers()
-                && addressCache.hasDecodedFrames();
+                && addressCache.hasDecodedFrames()
+                && cacheBudgetBytes > 0;
+        final boolean hasFilter = atom.getFilterContext().getFilter(-1) != null;
         final boolean isAllColsInPass1 = isDecodedSmallScan
-                && isCoveredByFullPass(
-                atom.getFilterContext().getFilter(-1) != null ? atom.getScanColumnIndexes() : atom.getKeyColumnIndexes(),
-                addressCache
-        );
+                && !hasFilter
+                && !atom.isLocalSmallDecodedOverflowed()
+                && isCoveredByFullPass(atom.getKeyColumnIndexes(), addressCache);
         if (!isParallelExecutionEnabled
                 || frameCount == 1
                 || maxTotalRows <= Math.min(LOCAL_SCAN_ROW_THRESHOLD, shardingThreshold)
@@ -587,7 +636,12 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
             }
             atom.releaseMaps();
             atom.clearParallelOomHint();
-            atom.setPreferLocalSmallDecoded(isDecodedSmallScan && rows.size() * 2L >= maxTotalRows);
+            // Defer setting preferLocalSmallDecoded until close() verifies all decoded frames actually
+            // stayed cached within the Parquet byte budget during Pass 2.
+            atom.setPreferLocalSmallDecoded(false);
+            isEvaluatingPreferLocalSmallDecoded = isDecodedSmallScan
+                    && !atom.isLocalSmallDecodedOverflowed()
+                    && rows.size() * 2L >= maxTotalRows;
             circuitBreaker.statefulThrowExceptionIfTrippedNoThrottle();
         } catch (Throwable th) {
             // Drain any in-flight tasks before freeing maps, worker decoder pools, and presize
@@ -652,22 +706,27 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
             long maxRows,
             boolean isOomFallback
     ) {
-        boolean isRetained;
+        int retainState;
         try {
-            isRetained = buildLocalFrames(atom, shardingCtx, frameCount, maxRows, isOomFallback);
+            retainState = buildLocalFrames(atom, shardingCtx, frameCount, maxRows, isOomFallback);
         } catch (CairoException e) {
             if (!isOomFallback && e.isOutOfMemory()) {
                 atom.releaseMaps();
                 shardingCtx.resetPresizeState();
                 circuitBreaker.statefulThrowExceptionIfTrippedNoThrottle();
                 rows.clear();
-                isRetained = buildLocalFrames(atom, shardingCtx, frameCount, maxRows, true);
+                retainState = buildLocalFrames(atom, shardingCtx, frameCount, maxRows, true);
             } else {
                 throw e;
             }
         }
-        if (isRetained) {
+        if (retainState == LOCAL_ALL_RETAINED) {
             isLocalFramesRetained = true;
+        } else if (retainState == LOCAL_PARTIAL_RETAINED) {
+            // Keep warm frames cached while installing row-filtered slices for evicted frames.
+            frameMemoryPool.narrowRecordAtRows(this);
+            isLocalFramesRetained = true;
+            isOwnRecordAtRowsActive = true;
         } else if (rows.size() > 0) {
             frameMemoryPool.setRecordAtRows(this);
             isOwnRecordAtRowsActive = true;
@@ -709,6 +768,7 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
         parquetDecodeHint = ParquetDecodeHint.MONOTONIC;
         rowIndex = 0;
         hasRewound = false;
+        isEvaluatingPreferLocalSmallDecoded = false;
         isLocalFramesRetained = false;
         isOwnRecordAtRowsActive = false;
         isParallelExecutionEnabled = executionContext.isParallelLatestByEnabled();

@@ -24,8 +24,10 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.Metrics;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.RecordCursor;
@@ -34,13 +36,20 @@ import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.QueryProgress;
+import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
 import io.questdb.griffin.engine.table.AsyncLatestByAtom;
 import io.questdb.griffin.engine.table.AsyncLatestByRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestByAllFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestByAllIndexedRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestByAllSymbolsFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestByRecordCursorFactory;
+import io.questdb.mp.Sequence;
+import io.questdb.mp.WorkerPool;
+import io.questdb.mp.WorkerPoolMode;
+import io.questdb.mp.WorkerPoolUtils;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.LimitedMemoryTracker;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -436,6 +445,181 @@ public class LatestByMemoryTrackerTest extends AbstractCairoTest {
                         Assert.assertEquals(0L, generous.getUsed());
                     }
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testTrackedOomBackoffRecoversAfterTransientSpikeAndPairsThreshold() throws Exception {
+        // Bounded-tracker OOM fallback uses exponential backoff so a transient unselective
+        // bind-variable spike does not permanently lock a cached factory into serial execution,
+        // and pairs (availableBytes, maxTotalRows) instead of merging max(bytes) with min(rows).
+        setProperty(PropertyKey.CAIRO_SQL_SMALL_MAP_PAGE_SIZE, 32 * 1024);
+        setProperty(PropertyKey.CAIRO_SQL_UNORDERED_MAP_MAX_ENTRY_SIZE, 32);
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 1_000);
+        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab_oom_rec (ts TIMESTAMP, grp INT, k VARCHAR, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            for (int day = 1; day <= 4; day++) {
+                execute("INSERT INTO tab_oom_rec SELECT timestamp_sequence('2024-01-0" + day + "', 1_000_000L),"
+                        + " CASE WHEN x <= 50 THEN 0 ELSE 1 END,"
+                        + " CASE WHEN x <= 50 THEN ('small_' || (x % 20))::VARCHAR ELSE ('ORD-' || ((x - 51) % 25_000))::VARCHAR END,"
+                        + " x FROM long_sequence(40_000)");
+            }
+
+            final WorkerPool pool = new TestWorkerPool("oomRec", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
+            WorkerPoolUtils.setupQueryJobs(pool, engine, true);
+            pool.start(LOG);
+            try (SqlExecutionContextImpl ctx = TestUtils.createSqlExecutionCtx(engine, 4)) {
+                final BindVariableServiceImpl bvs = new BindVariableServiceImpl(configuration);
+                ctx.with(configuration.getFactoryProvider().getSecurityContextFactory().getRootContext(), bvs, null);
+                final String query = "SELECT * FROM tab_oom_rec WHERE grp = :g LATEST ON ts PARTITION BY k";
+
+                // Find a tight limit where grp=1 (25K recurring VARCHAR keys across 4 partitions)
+                // fits serially (~1x) but OOMs in 4-worker parallel (~4x replicated across workers).
+                bvs.setInt("g", 1);
+                final StringSink expectedLarge = new StringSink();
+                long lo = 512 * 1024L;
+                long hi = 32 * 1024 * 1024L;
+                ctx.setParallelLatestByEnabled(false);
+                try {
+                    TestUtils.printSql(engine, ctx, query, expectedLarge);
+                    while (hi - lo > 64 * 1024L) {
+                        final long mid = (lo + hi) >>> 1;
+                        boolean isOk;
+                        try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(mid)) {
+                            ctx.setMemoryTracker(tracker);
+                            try (SqlCompiler compiler = engine.getSqlCompiler();
+                                 RecordCursorFactory f = compiler.compile(query, ctx).getRecordCursorFactory()) {
+                                final RecordCursorFactory inner = f instanceof QueryProgress ? f.getBaseFactory() : f;
+                                try (RecordCursor c = inner.getCursor(ctx)) {
+                                    Assert.assertEquals(25_000L, countCursor(c));
+                                    isOk = true;
+                                }
+                            } catch (CairoException e) {
+                                Assert.assertTrue(e.isOutOfMemory());
+                                isOk = false;
+                            } finally {
+                                ctx.setMemoryTracker(null);
+                            }
+                            Assert.assertEquals(0L, tracker.getUsed());
+                        }
+                        if (isOk) {
+                            hi = mid;
+                        } else {
+                            lo = mid;
+                        }
+                    }
+                } finally {
+                    ctx.setParallelLatestByEnabled(true);
+                }
+
+                final long tightLimit = hi + 256 * 1024L;
+                final Sequence reducePubSeq = engine.getMessageBus().getUnorderedPageFrameReducePubSeq();
+                try (SqlCompiler compiler = engine.getSqlCompiler();
+                     RecordCursorFactory factory = compiler.compile(query, ctx).getRecordCursorFactory()) {
+                    assertInTree(factory, AsyncLatestByRecordCursorFactory.class);
+                    final AsyncLatestByAtom atom = (AsyncLatestByAtom) TestUtils.findAtom(factory, query);
+                    final RecordCursorFactory inner = factory instanceof QueryProgress ? factory.getBaseFactory() : factory;
+
+                    // Run 0: selective bind var (g=0, 20 keys) runs parallel under tightLimit.
+                    bvs.setInt("g", 0);
+                    long pubBefore = reducePubSeq.current();
+                    try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(tightLimit)) {
+                        ctx.setMemoryTracker(tracker);
+                        try (RecordCursor cursor = inner.getCursor(ctx)) {
+                            Assert.assertEquals(20L, countCursor(cursor));
+                        } finally {
+                            ctx.setMemoryTracker(null);
+                        }
+                        Assert.assertEquals(0L, tracker.getUsed());
+                    }
+                    Assert.assertTrue("Run 0 selective query should run parallel", reducePubSeq.current() > pubBefore);
+
+                    // Run 1: transient unselective spike (g=1, 79,800 keys) OOMs in parallel and falls back cleanly.
+                    bvs.setInt("g", 1);
+                    pubBefore = reducePubSeq.current();
+                    try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(tightLimit)) {
+                        ctx.setMemoryTracker(tracker);
+                        try (RecordCursor cursor = inner.getCursor(ctx)) {
+                            final StringSink actual = new StringSink();
+                            CursorPrinter.println(cursor, inner.getMetadata(), actual);
+                            TestUtils.assertEquals(expectedLarge, actual);
+                        } finally {
+                            ctx.setMemoryTracker(null);
+                        }
+                        Assert.assertEquals(0L, tracker.getUsed());
+                    }
+                    Assert.assertTrue("Run 1 spike should attempt parallel before OOM fallback", reducePubSeq.current() > pubBefore);
+
+                    // Runs 2..9 (8 backoff runs): selective query (g=0) skips parallel during backoff window.
+                    bvs.setInt("g", 0);
+                    pubBefore = reducePubSeq.current();
+                    for (int run = 0; run < 8; run++) {
+                        try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(tightLimit)) {
+                            ctx.setMemoryTracker(tracker);
+                            try (RecordCursor cursor = inner.getCursor(ctx)) {
+                                Assert.assertEquals(20L, countCursor(cursor));
+                            } finally {
+                                ctx.setMemoryTracker(null);
+                            }
+                            Assert.assertEquals(0L, tracker.getUsed());
+                        }
+                    }
+                    Assert.assertEquals("8 backoff runs should stay local", pubBefore, reducePubSeq.current());
+
+                    // Run 10: backoff exhausted -> re-probes parallel, succeeds, and clears OOM hint.
+                    pubBefore = reducePubSeq.current();
+                    try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(tightLimit)) {
+                        ctx.setMemoryTracker(tracker);
+                        try (RecordCursor cursor = inner.getCursor(ctx)) {
+                            Assert.assertEquals(20L, countCursor(cursor));
+                        } finally {
+                            ctx.setMemoryTracker(null);
+                        }
+                        Assert.assertEquals(0L, tracker.getUsed());
+                    }
+                    Assert.assertTrue("Run 10 must re-probe and recover to parallel", reducePubSeq.current() > pubBefore);
+
+                    // Run 11: stays parallel immediately after recovery.
+                    pubBefore = reducePubSeq.current();
+                    try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(tightLimit)) {
+                        ctx.setMemoryTracker(tracker);
+                        try (RecordCursor cursor = inner.getCursor(ctx)) {
+                            Assert.assertEquals(20L, countCursor(cursor));
+                        } finally {
+                            ctx.setMemoryTracker(null);
+                        }
+                        Assert.assertEquals(0L, tracker.getUsed());
+                    }
+                    Assert.assertTrue("Run 11 must remain parallel after recovery", reducePubSeq.current() > pubBefore);
+
+                    // Paired threshold and exponential backoff check on atom directly:
+                    // OOM 1 at (1000, 10000) followed by OOM 2 at (2000, 50000) must store the paired
+                    // (2000, 50000) threshold rather than merging max(bytes)=2000 with min(rows)=10000.
+                    atom.clearParallelOomHint();
+                    atom.recordParallelOom(1_000L, 10_000L);
+                    atom.recordParallelOom(2_000L, 50_000L);
+                    try (LimitedMemoryTracker tracker1500 = new LimitedMemoryTracker(1_500L)) {
+                        Assert.assertFalse(
+                                "paired threshold (2000, 50000) must not suppress smaller row count 10000",
+                                atom.shouldSkipParallelAfterOom(tracker1500, 10_000L)
+                        );
+                        // Second consecutive OOM doubled the backoff window from 8 to 16.
+                        for (int i = 0; i < 16; i++) {
+                            Assert.assertTrue(
+                                    "expected backoff skip #" + i,
+                                    atom.shouldSkipParallelAfterOom(tracker1500, 50_000L)
+                            );
+                        }
+                        Assert.assertFalse(
+                                "17th call after 2nd OOM must re-probe",
+                                atom.shouldSkipParallelAfterOom(tracker1500, 50_000L)
+                        );
+                    }
+                }
+            } finally {
+                pool.halt();
             }
         });
     }
