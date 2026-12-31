@@ -1565,8 +1565,9 @@ final class RangeSelection extends RowSelection {
         if (isPredicateOnly) {
             windows.countLate();
         }
-        source.frameMemory = isListed ? windows.decodePackedColumns(listedRows, lo, lo + rows, columns, rows == rowHi - row)
-                : windows.decode(columns, lo, lo + rows);
+        source.frameMemory = isListed
+                ? windows.decodePackedColumns(listedRows, lo, lo + rows, columns, rows == rowHi - row, !isPredicateOnly)
+                : windows.decode(columns, lo, lo + rows, !isPredicateOnly);
         isLastWindowPrefilter = false;
         isLastBatchPrefiltered = false;
     }

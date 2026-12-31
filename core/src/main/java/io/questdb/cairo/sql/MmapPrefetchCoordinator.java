@@ -161,8 +161,8 @@ public final class MmapPrefetchCoordinator {
         out.addAll(denseSparseColumnIds);
     }
 
-    public synchronized void enableWarmSparseStart() {
-        this.isWarmSparseStart = true;
+    public synchronized void setWarmSparseStart(boolean isWarmSparseStart) {
+        this.isWarmSparseStart = isWarmSparseStart;
     }
 
     public long getLookaheadBudgetBytes() {
@@ -295,6 +295,18 @@ public final class MmapPrefetchCoordinator {
      * @return the number of newly prefetched row groups (0 when throttled or already covered)
      */
     public int prefetchForSparseDecode(ParquetDecoder decoder, DirectIntList parquetColumns, int rg) {
+        return prefetchForSparseDecode(decoder, parquetColumns, rg, true);
+    }
+
+    /**
+     * Adaptively prefetches sparse or packed late-materialized columns ahead of {@code rg}.
+     * When {@code isPayloadDecode} is {@code false} (e.g. second-stage filter columns decoded via
+     * packed dictionary rows), ramps intra-partition lookahead without promoting cross-partition
+     * Phase-2 payload state.
+     *
+     * @return the number of newly prefetched row groups (0 when throttled or already covered)
+     */
+    public int prefetchForSparseDecode(ParquetDecoder decoder, DirectIntList parquetColumns, int rg, boolean isPayloadDecode) {
         if (!decoder.isMmapBacked() || parquetColumns.size() == 0 || rg < 0) {
             return 0;
         }
@@ -315,26 +327,10 @@ public final class MmapPrefetchCoordinator {
                 return 0;
             }
             final int slot = resolveSlotIndex(hash);
-            final LongList seen = sparseHitMasks.getQuick(slot);
-            if (!isPrefetched(seen, rg)) {
-                markPrefetchedRange(seen, rg, rg + 1);
-                sparseHitCounts[slot]++;
-                if (rg < sparseFirstRg[slot]) {
-                    sparseFirstRg[slot] = rg;
-                }
-                if (rg > sparseLastRg[slot]) {
-                    sparseLastRg[slot] = rg;
-                }
+            if (!recordSparseHitAndIsDense(slot, rg)) {
+                return 0;
             }
             final int hits = sparseHitCounts[slot];
-            final int span = sparseLastRg[slot] - sparseFirstRg[slot] + 1;
-            final int minHits = isWarmSparseStart ? 1 : 3;
-            if (hits < minHits) {
-                return 0;
-            }
-            if (span >= 3 && hits * 2 < span) {
-                return 0;
-            }
             if (isWarmSparseStart && hits < 5) {
                 adaptiveLookahead = Math.min(8, maxLookahead);
             } else if (hits < 5) {
@@ -344,12 +340,14 @@ public final class MmapPrefetchCoordinator {
             } else {
                 adaptiveLookahead = maxLookahead;
             }
-            if (!hasTriggeredSparseLookahead || denseSparseSlotHash != hash) {
-                recordDenseSparseColumns(decoder, parquetColumns, hash);
+            if (isPayloadDecode) {
+                if (!hasTriggeredSparseLookahead || denseSparseSlotHash != hash) {
+                    recordDenseSparseColumns(decoder, parquetColumns, hash);
+                }
+                hasTriggeredSparseLookahead = true;
             }
-            hasTriggeredSparseLookahead = true;
         }
-        return prefetchForDecode0(decoder, parquetColumns, rg, false, adaptiveLookahead, budget);
+        return prefetchForDecode0(decoder, parquetColumns, rg, false, adaptiveLookahead, budget, false);
     }
 
     /**
@@ -463,7 +461,7 @@ public final class MmapPrefetchCoordinator {
      * @return the number of newly prefetched row groups (0 when already covered by a peer worker)
      */
     public int prefetchForDecode(ParquetDecoder decoder, DirectIntList parquetColumns, int rg) {
-        return prefetchForDecode0(decoder, parquetColumns, rg, true, 0, 0L);
+        return prefetchForDecode0(decoder, parquetColumns, rg, true, 0, 0L, false);
     }
 
     /**
@@ -480,7 +478,24 @@ public final class MmapPrefetchCoordinator {
             int lookaheadRgs,
             long lookaheadBudgetBytes
     ) {
-        return prefetchForDecode0(decoder, parquetColumns, rg, false, lookaheadRgs, lookaheadBudgetBytes);
+        return prefetchForDecode0(decoder, parquetColumns, rg, false, lookaheadRgs, lookaheadBudgetBytes, false);
+    }
+
+    /**
+     * Claims the next unprefetched row-group range ahead of {@code rg} for a full-window payload
+     * decode and, when {@code parquetColumns} differs from the Phase-1 primary set, applies the
+     * per-slot RG hit-density gate before promoting cross-partition Phase-2 payload prefetch.
+     *
+     * @return the number of newly prefetched row groups (0 when already covered by a peer worker)
+     */
+    public int prefetchForPayloadDecode(
+            ParquetDecoder decoder,
+            DirectIntList parquetColumns,
+            int rg,
+            int lookaheadRgs,
+            long lookaheadBudgetBytes
+    ) {
+        return prefetchForDecode0(decoder, parquetColumns, rg, false, lookaheadRgs, lookaheadBudgetBytes, true);
     }
 
     private int prefetchForDecode0(
@@ -489,7 +504,8 @@ public final class MmapPrefetchCoordinator {
             int rg,
             boolean useConfiguredLookahead,
             int explicitLookaheadRgs,
-            long explicitLookaheadBudgetBytes
+            long explicitLookaheadBudgetBytes,
+            boolean isTrackPayloadDensity
     ) {
         if (!decoder.isMmapBacked() || parquetColumns.size() == 0 || rg < 0) {
             return 0;
@@ -515,11 +531,14 @@ public final class MmapPrefetchCoordinator {
                 this.rgCount = totalRgs;
             }
             backward = this.isBackward;
-            if (hasPrimarySlot && hash != primarySlotHash && clampedLookahead > 0) {
-                if (!hasTriggeredSparseLookahead || denseSparseSlotHash != hash) {
-                    recordDenseSparseColumns(decoder, parquetColumns, hash);
+            if (isTrackPayloadDensity && hasPrimarySlot && hash != primarySlotHash && clampedLookahead > 0) {
+                final int slot = resolveSlotIndex(hash);
+                if (recordSparseHitAndIsDense(slot, rg)) {
+                    if (!hasTriggeredSparseLookahead || denseSparseSlotHash != hash) {
+                        recordDenseSparseColumns(decoder, parquetColumns, hash);
+                    }
+                    hasTriggeredSparseLookahead = true;
                 }
-                hasTriggeredSparseLookahead = true;
             }
             final LongList mask = resolveMask(hash);
             if (hasPrunedRgs) {
@@ -637,6 +656,24 @@ public final class MmapPrefetchCoordinator {
 
     private boolean isPruned(int rg) {
         return hasPrunedRgs && isPrefetched(prunedRgMask, rg);
+    }
+
+    private boolean recordSparseHitAndIsDense(int slot, int rg) {
+        final LongList seen = sparseHitMasks.getQuick(slot);
+        if (!isPrefetched(seen, rg)) {
+            markPrefetchedRange(seen, rg, rg + 1);
+            sparseHitCounts[slot]++;
+            if (rg < sparseFirstRg[slot]) {
+                sparseFirstRg[slot] = rg;
+            }
+            if (rg > sparseLastRg[slot]) {
+                sparseLastRg[slot] = rg;
+            }
+        }
+        final int hits = sparseHitCounts[slot];
+        final int span = sparseLastRg[slot] - sparseFirstRg[slot] + 1;
+        final int minHits = isWarmSparseStart ? 1 : 3;
+        return hits >= minHits && (span < 3 || hits * 2 >= span);
     }
 
     private void recordDenseSparseColumns(ParquetDecoder decoder, DirectIntList parquetColumns, long hash) {

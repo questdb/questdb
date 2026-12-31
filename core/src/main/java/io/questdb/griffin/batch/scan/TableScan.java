@@ -1210,7 +1210,10 @@ public final class TableScan extends AbstractTableScan {
         if (rowsLeft == 0 || index != null && index.isComplete()) {
             return false;
         }
-        if (frameRow == frameRowHi && !isSinkAdmitting && canDeferSmallNativePartitions(target) && tryClaimDeferredNativePartitions(target, maxRows)) {
+        final boolean isSmallNativeFastPath = frameRow == frameRowHi
+                && canDeferSmallNativePartitions(target)
+                && peekHasSmallNativePartition();
+        if (isSmallNativeFastPath && tryClaimDeferredNativePartitions(target, maxRows)) {
             return true;
         }
         boolean isFreshFrame = false;
@@ -1244,7 +1247,7 @@ public final class TableScan extends AbstractTableScan {
         }
         assert lo < hi;
         final @Nullable MmapPrefetchCoordinator prefetchCoord = isFrameDecoded && !isCoveredFrame
-                ? resolveMmapPrefetchCoordinator(frame, target, isFreshFrame && !isAllLocalOpen)
+                ? resolveMmapPrefetchCoordinator(frame, target, isFreshFrame && !isAllLocalOpen && !isSmallNativeFastPath)
                 : null;
         target.claim(frame, frameSerial, isFrameDecoded, lo, hi, !isTail && requestedRowIds == RowIds.ORDINAL ? claimedScanRows() - lo : -1, prefetchCoord, isCoveredFrame);
         final boolean hasMoreKeyUnits = index != null
@@ -1336,7 +1339,8 @@ public final class TableScan extends AbstractTableScan {
     }
 
     private boolean canDeferSmallNativePartitions(MorselSource target) {
-        if (hasFixedMorsels || isUpdate || index != null || tailCursor != null || liveView != null || retainer != null || analysis != null
+        if (isSinkAdmitting || skipLeft > 0 || hasFixedMorsels || isUpdate || index != null || tailCursor != null
+                || liveView != null || retainer != null || analysis != null
                 || isBriefScan() || target.isWholeFrameRequired() || rowIds() == RowIds.FRAME
                 || peekedFrame != null || isPeekedEmpty) {
             return false;
@@ -2189,9 +2193,7 @@ public final class TableScan extends AbstractTableScan {
                     && fileAddr == pendingPrefetchFileAddr) {
                 activePrefetchCoordinator = pendingPrefetchCoord;
                 clearPendingPrefetch();
-                if (hasDenseSparsePrefetch) {
-                    activePrefetchCoordinator.enableWarmSparseStart();
-                }
+                activePrefetchCoordinator.setWarmSparseStart(hasDenseSparsePrefetch);
                 GLOBAL_CROSS_PARTITION_ADOPTED_COORDINATORS.incrementAndGet();
                 isAdoptedCoordinator = true;
             } else {
@@ -2233,6 +2235,10 @@ public final class TableScan extends AbstractTableScan {
                 || coveredReader != null || isIndexRowsDeferred() || target.chunks != null
                 || index != null || tailCursor != null || topKOrderBy != 0
                 || rowHi != Long.MAX_VALUE || skipLeft > 0 || isBriefScan() || isSinkAdmitting) {
+            return;
+        }
+        final SqlExecutionCircuitBreaker circuitBreaker = openContext != null ? openContext.getCircuitBreaker() : null;
+        if (circuitBreaker != null && circuitBreaker.checkIfTripped()) {
             return;
         }
         if (!(openCursor instanceof TablePageFrameCursor table) || table.isExternal()) {
@@ -2303,7 +2309,7 @@ public final class TableScan extends AbstractTableScan {
         lastCrossPartitionPrefetched = nextPart;
 
         final ParquetMetaFileReader nextMeta = nextDecoder.metadata();
-        final int crossLookaheadRgs = Math.min(lookaheadRgs, nextRgCount);
+        final int crossLookaheadRgs = Math.min(Math.min(lookaheadRgs, MmapPrefetchCoordinator.DEFAULT_MAX_LOOKAHEAD_RGS), nextRgCount);
         final int survivingCount = table.collectPrefetchRowGroups(nextMeta, isBackward, crossLookaheadRgs, pendingPrefetchRgsScratch);
         if (survivingCount <= 0) {
             // All row groups in nextPart are pruned: issue zero MADV_WILLNEED and do not cascade-open nextPart + 1.
@@ -2581,13 +2587,15 @@ public final class TableScan extends AbstractTableScan {
                 && !table.isExternal()
                 && (table.hasActivePushdownFilter() || table.hasIntervalFilter())
                 && decoder instanceof ParquetPartitionDecoder partDecoder) {
-            final int maxRequested = Math.min(effectiveLookahead + 1, partDecoder.getRowGroupCount());
+            final int maxRequested = Math.min(Math.min(effectiveLookahead, MmapPrefetchCoordinator.DEFAULT_MAX_LOOKAHEAD_RGS), partDecoder.getRowGroupCount());
             final int survivingCount = table.collectPrefetchRowGroups(partDecoder.metadata(), isBackward, rg, maxRequested, initialPrefetchRgsScratch);
             if (survivingCount > 0) {
                 markPrunedRowGroups(coord, partDecoder.getRowGroupCount(), isBackward, rg, maxRequested, initialPrefetchRgsScratch);
                 prefetched = coord.prefetchRowGroups(decoder, prefetchColumnsScratch, initialPrefetchRgsScratch, effectiveBudget);
-            } else {
+            } else if (survivingCount == 0) {
                 prefetched = coord.prefetchForDecode(decoder, prefetchColumnsScratch, rg, 0, 0L);
+            } else {
+                prefetched = coord.prefetchForDecode(decoder, prefetchColumnsScratch, rg, effectiveLookahead, effectiveBudget);
             }
         } else {
             prefetched = coord.prefetchForDecode(decoder, prefetchColumnsScratch, rg, effectiveLookahead, effectiveBudget);

@@ -41,12 +41,16 @@ import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.MmapPrefetchCoordinator;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.batch.scan.TableScan;
+import io.questdb.griffin.engine.functions.constants.LongConstant;
+import io.questdb.griffin.engine.table.ParquetFilterState;
 import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
+import io.questdb.griffin.engine.table.PushdownFilterCondition;
 import io.questdb.griffin.engine.table.parquet.ParquetDecodeProgress;
 import io.questdb.griffin.engine.table.parquet.ParquetDecoder;
 import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
@@ -58,7 +62,10 @@ import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
+import io.questdb.std.MemoryTrackerWorkload;
 import io.questdb.std.ObjList;
+import io.questdb.std.Unsafe;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
@@ -426,12 +433,14 @@ public class BatchParquetCrossPartitionMmapPrefetchTest extends AbstractBatchEng
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 1_000);
         try {
-            runWithTrackingFf(trackingFf, (engine, compiler, context) -> {
+            // Single-worker pool makes claim-vs-decode ordering strictly deterministic across partitions so
+            // cross-partition Phase-2 promotion and decay counts never depend on CI thread scheduling.
+            runWithTrackingFf(trackingFf, 1, (engine, compiler, context) -> {
                 createDailyParquetTable(engine, context, "phase2_pq", 6, 10_000);
 
                 // 1. Dense Phase-2 late-materialization query:
                 //    Dictionary/late filter on sym_tag keeps ~87.5% of rows in every RG while late-materializing
-                //    wide `url` column. Once Phase-2 proves dense, subsequent partitions cross-partition prefetch `url`.
+                //    wide `url` column. Once Phase-2 proves dense, all 5 subsequent partitions prefetch `url`.
                 final String denseSql = "SELECT count(), sum(length(url)) FROM phase2_pq WHERE sym_tag <> 'tag_0'";
                 final String expectedDense = executeWithEngine(compiler, context, QueryEngine.LEGACY, denseSql);
                 resetCold(engine, trackingFf);
@@ -439,19 +448,32 @@ public class BatchParquetCrossPartitionMmapPrefetchTest extends AbstractBatchEng
                 Assert.assertEquals(6, trackingFf.openedParquetDirs.size());
                 Assert.assertEquals(5L, TableScan.getGlobalCrossPartitionPrefetchCalls());
                 Assert.assertEquals(5L, TableScan.getGlobalCrossPartitionAdoptedCoordinators());
-                Assert.assertTrue(
-                        "dense Phase-2 query must trigger cross-partition Phase-2 prefetch for late columns, got calls="
-                                + TableScan.getGlobalCrossPartitionPhase2PrefetchCalls(),
-                        TableScan.getGlobalCrossPartitionPhase2PrefetchCalls() >= 4
+                Assert.assertEquals(
+                        "dense Phase-2 dict query must trigger cross-partition Phase-2 prefetch on all 5 transitions",
+                        5L,
+                        TableScan.getGlobalCrossPartitionPhase2PrefetchCalls()
                 );
-                Assert.assertTrue(
-                        "dense Phase-2 query must prefetch positive Phase-2 RGs across partitions",
-                        TableScan.getGlobalCrossPartitionPhase2PrefetchedRgs() >= 32
-                );
+                Assert.assertEquals(40L, TableScan.getGlobalCrossPartitionPhase2PrefetchedRgs());
                 assertBatchIoParity(compiler, context, denseSql, expectedDense);
                 assertBatchQueryReturns(engine, context, denseSql, expectedDense);
 
-                // 2. Moderate-selectivity Phase-2 query (20% rows match in every RG -> sparse decodePacked/decodeRemainingColumns
+                // 2. Dense non-dict late filter (50% selectivity -> full-window payload decode fallback):
+                //    Promotes Phase-2 via per-slot RG hit-density gate and prefetches across all 5 transitions.
+                final String denseLateSql = "SELECT count(), sum(length(url)) FROM phase2_pq WHERE a % 2 = 0";
+                final String expectedDenseLate = executeWithEngine(compiler, context, QueryEngine.LEGACY, denseLateSql);
+                resetCold(engine, trackingFf);
+                assertBatchMmapEquals(compiler, context, denseLateSql, expectedDenseLate);
+                Assert.assertEquals(6, trackingFf.openedParquetDirs.size());
+                Assert.assertEquals(5L, TableScan.getGlobalCrossPartitionPrefetchCalls());
+                Assert.assertEquals(5L, TableScan.getGlobalCrossPartitionAdoptedCoordinators());
+                Assert.assertEquals(
+                        "dense 50% late-filter query must promote Phase-2 across all 5 transitions",
+                        5L,
+                        TableScan.getGlobalCrossPartitionPhase2PrefetchCalls()
+                );
+                assertBatchIoParity(compiler, context, denseLateSql, expectedDenseLate);
+
+                // 3. Moderate-selectivity Phase-2 query (20% rows match in every RG -> sparse decodePacked/decodeRemainingColumns
                 //    ramps adaptive Phase-2 lookahead and triggers cross-partition Phase-2 prefetch for wide `url`).
                 final String moderateSql = "SELECT count(), sum(length(url)) FROM phase2_pq WHERE a % 10 < 2";
                 final String expectedModerate = executeWithEngine(compiler, context, QueryEngine.LEGACY, moderateSql);
@@ -460,14 +482,14 @@ public class BatchParquetCrossPartitionMmapPrefetchTest extends AbstractBatchEng
                 Assert.assertEquals(6, trackingFf.openedParquetDirs.size());
                 Assert.assertEquals(5L, TableScan.getGlobalCrossPartitionPrefetchCalls());
                 Assert.assertEquals(5L, TableScan.getGlobalCrossPartitionAdoptedCoordinators());
-                Assert.assertTrue(
-                        "moderate-selectivity multi-RG Phase-2 query must trigger cross-partition Phase-2 prefetch, got calls="
-                                + TableScan.getGlobalCrossPartitionPhase2PrefetchCalls(),
-                        TableScan.getGlobalCrossPartitionPhase2PrefetchCalls() >= 4
+                Assert.assertEquals(
+                        "moderate-selectivity multi-RG Phase-2 query must trigger cross-partition Phase-2 prefetch on all 5 transitions",
+                        5L,
+                        TableScan.getGlobalCrossPartitionPhase2PrefetchCalls()
                 );
                 assertBatchIoParity(compiler, context, moderateSql, expectedModerate);
 
-                // 3. Ultra-selective Phase-2 query:
+                // 4. Ultra-selective Phase-2 query:
                 //    Matches ONLY 1 row (in RG 0 out of 10 RGs) in each of the 6 partitions.
                 //    Phase-2 density stays < 50% (1 hit < minHits=3 per partition), so 0 Phase-2 cross-partition prefetches occur!
                 final String ultraSelectiveSql = "SELECT a, url FROM phase2_pq WHERE a % 10_000 = 500 ORDER BY a";
@@ -482,7 +504,96 @@ public class BatchParquetCrossPartitionMmapPrefetchTest extends AbstractBatchEng
                 Assert.assertEquals(0L, TableScan.getGlobalCrossPartitionPhase2PrefetchedRgs());
                 assertBatchIoParity(compiler, context, ultraSelectiveSql, expectedSelective);
 
-                // 4. Schema evolution across Phase-2 cross-partition prefetch:
+                // 5. Dict filter + ultra-selective secondary non-dict filter (both dense dict 87.5% and selective dict 12.5%):
+                //    `url` is in the scan's decoded columns (no Sort RowRetention), while `a` is the second-stage
+                //    predicate. Second-stage predicate column `a` MUST NOT falsely promote Phase-2 payload prefetch or
+                //    warm-start `url`!
+                final String dictPlusUltraDenseSql = "SELECT count(), sum(a), sum(length(url)) FROM phase2_pq WHERE sym_tag <> 'tag_0' AND a % 10_000 = 500";
+                final String expectedDictPlusUltraDense = executeWithEngine(compiler, context, QueryEngine.LEGACY, dictPlusUltraDenseSql);
+                resetCold(engine, trackingFf);
+                assertBatchMmapEquals(compiler, context, dictPlusUltraDenseSql, expectedDictPlusUltraDense);
+                Assert.assertEquals(
+                        "dict filter + ultra-selective late filter (full-window stage-2) must issue ZERO Phase-2 cross-partition prefetches",
+                        0L,
+                        TableScan.getGlobalCrossPartitionPhase2PrefetchCalls()
+                );
+                Assert.assertEquals(0L, TableScan.getGlobalCrossPartitionPhase2PrefetchedRgs());
+                assertBatchIoParity(compiler, context, dictPlusUltraDenseSql, expectedDictPlusUltraDense);
+
+                final String dictPlusUltraListedSql = "SELECT count(), sum(a), sum(length(url)) FROM phase2_pq WHERE sym_tag = 'tag_4' AND a % 10_000 = 500";
+                final String expectedDictPlusUltraListed = executeWithEngine(compiler, context, QueryEngine.LEGACY, dictPlusUltraListedSql);
+                resetCold(engine, trackingFf);
+                assertBatchMmapEquals(compiler, context, dictPlusUltraListedSql, expectedDictPlusUltraListed);
+                Assert.assertEquals(
+                        "selective dict filter + ultra-selective late filter (packed stage-2) must issue ZERO Phase-2 cross-partition prefetches",
+                        0L,
+                        TableScan.getGlobalCrossPartitionPhase2PrefetchCalls()
+                );
+                Assert.assertEquals(0L, TableScan.getGlobalCrossPartitionPhase2PrefetchedRgs());
+                assertBatchIoParity(compiler, context, dictPlusUltraListedSql, expectedDictPlusUltraListed);
+
+                // 6. Dense -> 0%-selectivity -> 1-stray-hit warm-sparse-start decay regression:
+                //    P0 dense (promotes Phase-2 for P1); P1 has 0% match (Phase-2 for P2 was already prefetched with
+                //    warmStart=true while finishing P1); on P2 claim, hasDenseSparsePrefetch decays to false AND
+                //    setWarmSparseStart(false) clears stale warmStart so P2's single stray hit at RG 0 does NOT
+                //    re-promote Phase-2 for P3 (total Phase-2 cross-partition calls == 2, never 3).
+                engine.execute(
+                        """
+                                CREATE TABLE decay_pq (
+                                    ts TIMESTAMP,
+                                    k INT,
+                                    url VARCHAR
+                                ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""",
+                        context
+                );
+                // Day 1 (P0): 100% match (10 RGs, k=1 on every row)
+                engine.execute(
+                        "INSERT INTO decay_pq "
+                                + "SELECT ('2024-02-01'::TIMESTAMP + (x - 1) * 8_000_000L)::TIMESTAMP, 1, "
+                                + "rpad('d1_' || x::VARCHAR, 128, 'a') FROM long_sequence(10_000)",
+                        context
+                );
+                // Day 2 (P1): 0% match (k=0 on every row; non-pruned by adding one k=2? No, k % 2 = 1 avoids RG stats pruning!)
+                engine.execute(
+                        "INSERT INTO decay_pq "
+                                + "SELECT ('2024-02-02'::TIMESTAMP + (x - 1) * 8_000_000L)::TIMESTAMP, 2, "
+                                + "rpad('d2_' || x::VARCHAR, 128, 'b') FROM long_sequence(10_000)",
+                        context
+                );
+                // Day 3 (P2): 1 stray matching row in RG 0 only (x=500 -> k=1, all other rows -> k=2)
+                engine.execute(
+                        "INSERT INTO decay_pq "
+                                + "SELECT ('2024-02-03'::TIMESTAMP + (x - 1) * 8_000_000L)::TIMESTAMP, "
+                                + "CASE WHEN x = 500 THEN 1 ELSE 2 END, "
+                                + "rpad('d3_' || x::VARCHAR, 128, 'c') FROM long_sequence(10_000)",
+                        context
+                );
+                // Day 4 (P3): 0% match (k=2 on every row) + tail day 5 so days 1..4 all convert to Parquet
+                engine.execute(
+                        "INSERT INTO decay_pq "
+                                + "SELECT ('2024-02-04'::TIMESTAMP + (x - 1) * 8_000_000L)::TIMESTAMP, 2, "
+                                + "rpad('d4_' || x::VARCHAR, 128, 'd') FROM long_sequence(10_000)",
+                        context
+                );
+                engine.execute("INSERT INTO decay_pq VALUES ('2024-02-05T00:00:00', 0, 'tail')", context);
+                engine.execute("ALTER TABLE decay_pq CONVERT PARTITION TO PARQUET WHERE ts < '2024-02-05'", context);
+                engine.execute("ALTER TABLE decay_pq DROP PARTITION LIST '2024-02-05'", context);
+
+                final String decaySql = "SELECT count(), sum(length(url)) FROM decay_pq WHERE k % 2 = 1";
+                final String expectedDecay = executeWithEngine(compiler, context, QueryEngine.LEGACY, decaySql);
+                resetCold(engine, trackingFf);
+                assertBatchMmapEquals(compiler, context, decaySql, expectedDecay);
+                Assert.assertEquals(4, trackingFf.openedParquetDirs.size());
+                Assert.assertEquals(3L, TableScan.getGlobalCrossPartitionPrefetchCalls());
+                Assert.assertEquals(3L, TableScan.getGlobalCrossPartitionAdoptedCoordinators());
+                Assert.assertEquals(
+                        "stale isWarmSparseStart must be cleared after 0%-match P1 so P2's 1 stray hit does NOT Phase-2 prefetch P3",
+                        2L,
+                        TableScan.getGlobalCrossPartitionPhase2PrefetchCalls()
+                );
+                assertBatchIoParity(compiler, context, decaySql, expectedDecay);
+
+                // 7. Schema evolution across Phase-2 cross-partition prefetch:
                 //    ALTER COLUMN type (url VARCHAR -> STRING) + ADD COLUMN extra LONG on day 7.
                 //    Older partitions resolve url via originalWriterIndex and skip missing extra cleanly!
                 engine.execute("ALTER TABLE phase2_pq ALTER COLUMN url TYPE STRING", context);
@@ -503,14 +614,14 @@ public class BatchParquetCrossPartitionMmapPrefetchTest extends AbstractBatchEng
                 final String expectedEvolvedFwd = executeWithEngine(compiler, context, QueryEngine.LEGACY, evolvedPhase2FwdSql);
                 resetCold(engine, trackingFf);
                 assertBatchMmapEquals(compiler, context, evolvedPhase2FwdSql, expectedEvolvedFwd);
-                Assert.assertTrue(TableScan.getGlobalCrossPartitionPhase2PrefetchCalls() >= 4);
+                Assert.assertEquals(6L, TableScan.getGlobalCrossPartitionPhase2PrefetchCalls());
                 assertBatchIoParity(compiler, context, evolvedPhase2FwdSql, expectedEvolvedFwd);
 
                 final String evolvedPhase2BwdSql = "SELECT a, length(url), extra FROM phase2_pq WHERE sym_tag <> 'tag_0' ORDER BY ts DESC";
                 final String expectedEvolvedBwd = executeWithEngine(compiler, context, QueryEngine.LEGACY, evolvedPhase2BwdSql);
                 resetCold(engine, trackingFf);
                 assertBatchMmapEquals(compiler, context, evolvedPhase2BwdSql, expectedEvolvedBwd);
-                Assert.assertTrue(TableScan.getGlobalCrossPartitionPhase2PrefetchCalls() >= 4);
+                Assert.assertEquals(6L, TableScan.getGlobalCrossPartitionPhase2PrefetchCalls());
                 assertBatchIoParity(compiler, context, evolvedPhase2BwdSql, expectedEvolvedBwd);
             });
         } finally {
@@ -615,12 +726,12 @@ public class BatchParquetCrossPartitionMmapPrefetchTest extends AbstractBatchEng
 
     @Test
     public void testMixedNativeParquetEmptyPartitionsSharedSnapshotCancelFaultInjectionAndRewind() throws Exception {
-        final AtomicBoolean failDay3Open = new AtomicBoolean();
+        final AtomicBoolean failDay4Open = new AtomicBoolean();
         final PartitionOpenTrackingFilesFacade faultFf = new PartitionOpenTrackingFilesFacade() {
             @Override
             public long openRO(LPSZ name) {
                 final String p = Utf8s.stringFromUtf8Bytes(name.ptr(), name.ptr() + name.size());
-                if (failDay3Open.get() && p.contains("2024-01-04") && p.endsWith(Files.SEPARATOR + TableUtils.PARQUET_PARTITION_NAME)) {
+                if (failDay4Open.get() && p.contains("2024-01-04") && p.endsWith(Files.SEPARATOR + TableUtils.PARQUET_PARTITION_NAME)) {
                     return -1;
                 }
                 return super.openRO(name);
@@ -768,7 +879,7 @@ public class BatchParquetCrossPartitionMmapPrefetchTest extends AbstractBatchEng
                 // 5. Fault injection on 2024-01-04/data.parquet openRO:
                 //    - LIMIT 5 (stays on day 1) and interval WHERE ts < '2024-01-04' succeed cleanly!
                 //    - Full scan reaching day 4 surfaces the real CairoException cleanly with zero leaks!
-                failDay3Open.set(true);
+                failDay4Open.set(true);
                 try {
                     resetCold(engine, faultFf);
                     final String ivSafeSql = "SELECT count(), sum(a) FROM mixed_pq WHERE ts < '2024-01-04'";
@@ -792,7 +903,7 @@ public class BatchParquetCrossPartitionMmapPrefetchTest extends AbstractBatchEng
                         context.setQueryEngine(saved);
                     }
                 } finally {
-                    failDay3Open.set(false);
+                    failDay4Open.set(false);
                 }
 
                 // After clearing the fault, full scan succeeds again cleanly.
@@ -897,14 +1008,80 @@ public class BatchParquetCrossPartitionMmapPrefetchTest extends AbstractBatchEng
                 Assert.assertEquals(102, capturedIds.getQuick(0));
                 Assert.assertEquals(103, capturedIds.getQuick(1));
 
-                // enableWarmSparseStart allows triggering on the very first sparse hit on the next partition.
+                // setWarmSparseStart(true) triggers on 1st hit; setWarmSparseStart(false) restores minHits=3.
                 recordedRanges.clear();
                 coord.reset(10, false, false);
-                coord.enableWarmSparseStart();
+                coord.setWarmSparseStart(true);
                 Assert.assertTrue(coord.prefetchForSparseDecode(decoder, phase2Cols, 0) > 0);
                 Assert.assertTrue(coord.hasTriggeredSparseLookahead());
 
-                // 4. prefetchRowGroups boundary & budget guards:
+                recordedRanges.clear();
+                coord.reset(10, false, true);
+                coord.setWarmSparseStart(false);
+                Assert.assertEquals(0, coord.prefetchForSparseDecode(decoder, phase2Cols, 0));
+                Assert.assertFalse(coord.hasTriggeredSparseLookahead());
+
+                // prefetchForDecode never promotes Phase-2; prefetchForPayloadDecode requires >= 3 dense RG hits.
+                recordedRanges.clear();
+                coord.reset(10, false, false);
+                coord.setPrimaryColumnSet(phase1Cols);
+                coord.prefetchForDecode(decoder, phase2Cols, 0, 4, 32L << 20);
+                coord.prefetchForDecode(decoder, phase2Cols, 1, 4, 32L << 20);
+                coord.prefetchForDecode(decoder, phase2Cols, 2, 4, 32L << 20);
+                Assert.assertFalse("plain prefetchForDecode must never promote Phase-2", coord.hasTriggeredSparseLookahead());
+
+                recordedRanges.clear();
+                coord.reset(10, false, false);
+                coord.setPrimaryColumnSet(phase1Cols);
+                coord.prefetchForPayloadDecode(decoder, phase2Cols, 0, 4, 32L << 20);
+                Assert.assertFalse(coord.hasTriggeredSparseLookahead());
+                coord.prefetchForPayloadDecode(decoder, phase2Cols, 1, 4, 32L << 20);
+                Assert.assertFalse(coord.hasTriggeredSparseLookahead());
+                coord.prefetchForPayloadDecode(decoder, phase2Cols, 2, 4, 32L << 20);
+                Assert.assertTrue("3rd dense payload RG must promote Phase-2", coord.hasTriggeredSparseLookahead());
+
+                // 4. Multi-word prunedRgMask (> 64 row groups: 140 RGs spanning words 0, 1, and 2), forward and backward:
+                final RecordingMmapDecoder wideDecoder = new RecordingMmapDecoder(140, 1L << 18, recordedRanges);
+                recordedRanges.clear();
+                coord.reset(140, false, false);
+                coord.setLookahead(8, 32L << 20);
+                coord.markPrunedRowGroup(63);
+                coord.markPrunedRowGroup(64);
+                coord.markPrunedRowGroup(65);
+                coord.markPrunedRowGroup(127);
+                coord.markPrunedRowGroup(128);
+                coord.markPrunedRowGroup(130);
+                // Claiming RG 62 forward stops before pruned RG 63 (claims only [62, 63)).
+                Assert.assertEquals(1, coord.prefetchForDecode(wideDecoder, phase1Cols, 62));
+                Assert.assertEquals("[62,63)fwd", recordedRanges.getQuick(0));
+                // Next call at RG 62 (already prefetched) skips pruned 63, 64, 65 and prefetches [66, 74).
+                Assert.assertEquals(8, coord.prefetchForDecode(wideDecoder, phase1Cols, 62));
+                Assert.assertEquals("[66,74)fwd", recordedRanges.getQuick(1));
+                // Word-2 boundary: RG 126 stops before pruned 127, then skips 127 & 128 to claim [129, 130) stopping before 130!
+                Assert.assertEquals(1, coord.prefetchForDecode(wideDecoder, phase1Cols, 126));
+                Assert.assertEquals("[126,127)fwd", recordedRanges.getQuick(2));
+                Assert.assertEquals(1, coord.prefetchForDecode(wideDecoder, phase1Cols, 126));
+                Assert.assertEquals("[129,130)fwd", recordedRanges.getQuick(3));
+
+                // Backward multi-word prunedRgMask:
+                recordedRanges.clear();
+                coord.reset(140, true, false);
+                coord.setLookahead(8, 32L << 20);
+                coord.markPrunedRowGroup(128);
+                coord.markPrunedRowGroup(127);
+                coord.markPrunedRowGroup(65);
+                coord.markPrunedRowGroup(64);
+                coord.markPrunedRowGroup(63);
+                Assert.assertEquals(1, coord.prefetchForDecode(wideDecoder, phase1Cols, 129));
+                Assert.assertEquals("[129,130)bwd", recordedRanges.getQuick(0));
+                Assert.assertEquals(8, coord.prefetchForDecode(wideDecoder, phase1Cols, 129));
+                Assert.assertEquals("[119,127)bwd", recordedRanges.getQuick(1));
+                Assert.assertEquals(1, coord.prefetchForDecode(wideDecoder, phase1Cols, 66));
+                Assert.assertEquals("[66,67)bwd", recordedRanges.getQuick(2));
+                Assert.assertEquals(8, coord.prefetchForDecode(wideDecoder, phase1Cols, 66));
+                Assert.assertEquals("[55,63)bwd", recordedRanges.getQuick(3));
+
+                // 5. prefetchRowGroups boundary & budget guards:
                 final RecordingMmapDecoder nonMmapDecoder = new RecordingMmapDecoder(10, 1L << 20, recordedRanges, false);
                 final IntList emptyRgs = new IntList();
                 Assert.assertEquals(0, coord.prefetchRowGroups(nonMmapDecoder, phase1Cols, fwdSurviving, 32L << 20));
@@ -935,6 +1112,172 @@ public class BatchParquetCrossPartitionMmapPrefetchTest extends AbstractBatchEng
                 Assert.assertEquals(0, coord.prefetchRowGroups(decoder, phase1Cols, alreadyCovered, 32L << 20));
             }
         });
+    }
+
+    @Test
+    public void testEdgeCasesUnpartitionedEmptySinglePartitionTruncateAlterOffsetAndOom() throws Exception {
+        final PartitionOpenTrackingFilesFacade trackingFf = new PartitionOpenTrackingFilesFacade();
+        final String prevMode = configuration.getBatchReadMode().getName();
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 1_000);
+        try {
+            runWithTrackingFf(trackingFf, (engine, compiler, context) -> {
+                // 1. Unpartitioned table (PARTITION BY NONE): exact parity, 0 cross-partition prefetches.
+                engine.execute("CREATE TABLE unpart_t (ts TIMESTAMP, a LONG, url VARCHAR)", context);
+                engine.execute(
+                        "INSERT INTO unpart_t SELECT ('2024-01-01'::TIMESTAMP + x * 1_000_000L)::TIMESTAMP, x, 'u_' || x::VARCHAR FROM long_sequence(2_500)",
+                        context
+                );
+                final String unpartSql = "SELECT count(), sum(a) FROM unpart_t WHERE a > 100";
+                final String expectedUnpart = executeWithEngine(compiler, context, QueryEngine.LEGACY, unpartSql);
+                resetCold(engine, trackingFf);
+                assertBatchMmapEquals(compiler, context, unpartSql, expectedUnpart);
+                Assert.assertEquals(0L, TableScan.getGlobalCrossPartitionPrefetchCalls());
+                assertBatchIoParity(compiler, context, unpartSql, expectedUnpart);
+
+                // 2. Empty 0-row partitioned table: exact parity, 0 cross-partition prefetches.
+                engine.execute("CREATE TABLE empty_pq (ts TIMESTAMP, a LONG, url VARCHAR) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL", context);
+                final String emptySql = "SELECT count(), sum(a) FROM empty_pq";
+                final String expectedEmpty = executeWithEngine(compiler, context, QueryEngine.LEGACY, emptySql);
+                resetCold(engine, trackingFf);
+                assertBatchMmapEquals(compiler, context, emptySql, expectedEmpty);
+                Assert.assertEquals(0L, TableScan.getGlobalCrossPartitionPrefetchCalls());
+                assertBatchIoParity(compiler, context, emptySql, expectedEmpty);
+
+                // 3. Single-partition Parquet table + compiled factory reuse across TRUNCATE TABLE & ALTER TABLE:
+                createDailyParquetTable(engine, context, "single_pq", 1, 5_000);
+                final String singleSql = "SELECT count(), sum(a) FROM single_pq";
+                final String expectedSingle = executeWithEngine(compiler, context, QueryEngine.LEGACY, singleSql);
+                resetCold(engine, trackingFf);
+                assertBatchMmapEquals(compiler, context, singleSql, expectedSingle);
+                Assert.assertEquals(0L, TableScan.getGlobalCrossPartitionPrefetchCalls());
+                assertBatchIoParity(compiler, context, singleSql, expectedSingle);
+
+                final QueryEngine prevEng = context.getQueryEngine();
+                try {
+                    context.setQueryEngine(QueryEngine.BATCH);
+                    try (RecordCursorFactory factory = compiler.compile(singleSql, context).getRecordCursorFactory()) {
+                        engine.execute("TRUNCATE TABLE single_pq", context);
+                        resetCold(engine, trackingFf);
+                        final StringSink afterTrunc = new StringSink();
+                        try (RecordCursor cursor = factory.getCursor(context)) {
+                            CursorPrinter.println(factory.getMetadata(), afterTrunc);
+                            while (cursor.hasNext()) {
+                                CursorPrinter.println(cursor.getRecord(), factory.getMetadata(), afterTrunc);
+                            }
+                        }
+                        TestUtils.assertEquals("count\tsum\n0\tnull\n", afterTrunc);
+
+                        // Re-populate with 2 Parquet partitions under the same schema and reuse the SAME factory!
+                        engine.execute(
+                                "INSERT INTO single_pq "
+                                        + "SELECT ('2024-03-01'::TIMESTAMP + (x - 1) * 8_000_000L)::TIMESTAMP, x, 'tag_1', 'u' FROM long_sequence(2_000)",
+                                context
+                        );
+                        engine.execute(
+                                "INSERT INTO single_pq "
+                                        + "SELECT ('2024-03-02'::TIMESTAMP + (x - 1) * 8_000_000L)::TIMESTAMP, 2_000 + x, 'tag_2', 'u' FROM long_sequence(2_000)",
+                                context
+                        );
+                        engine.execute("INSERT INTO single_pq VALUES ('2024-03-03T00:00:00', 0, 't', 'u')", context);
+                        engine.execute("ALTER TABLE single_pq CONVERT PARTITION TO PARQUET WHERE ts < '2024-03-03'", context);
+                        engine.execute("ALTER TABLE single_pq DROP PARTITION LIST '2024-03-03'", context);
+
+                        final String expectedAfterReload = executeWithEngine(compiler, context, QueryEngine.LEGACY, singleSql);
+                        resetCold(engine, trackingFf);
+                        final StringSink afterReload = new StringSink();
+                        try (RecordCursor cursor = factory.getCursor(context)) {
+                            CursorPrinter.println(factory.getMetadata(), afterReload);
+                            while (cursor.hasNext()) {
+                                CursorPrinter.println(cursor.getRecord(), factory.getMetadata(), afterReload);
+                            }
+                        }
+                        TestUtils.assertEquals(expectedAfterReload, afterReload);
+                        Assert.assertEquals(1L, TableScan.getGlobalCrossPartitionPrefetchCalls());
+                        Assert.assertEquals(1L, TableScan.getGlobalCrossPartitionAdoptedCoordinators());
+
+                        // After ALTER TABLE ADD COLUMN, reusing the stale factory must throw TableReferenceOutOfDateException
+                        // with zero leaks, and a freshly compiled query succeeds cleanly across old + new partitions.
+                        engine.execute("ALTER TABLE single_pq ADD COLUMN added LONG", context);
+                        try (RecordCursor ignored = factory.getCursor(context)) {
+                            Assert.fail("expected TableReferenceOutOfDateException after ALTER TABLE ADD COLUMN");
+                        } catch (TableReferenceOutOfDateException expected) {
+                            // Expected when table metadata version advances.
+                        }
+                    }
+                    final String afterAlterSql = "SELECT count(), sum(a), sum(added) FROM single_pq";
+                    final String expectedAfterAlter = executeWithEngine(compiler, context, QueryEngine.LEGACY, afterAlterSql);
+                    resetCold(engine, trackingFf);
+                    assertBatchMmapEquals(compiler, context, afterAlterSql, expectedAfterAlter);
+                } finally {
+                    context.setQueryEngine(prevEng);
+                }
+
+                // 4. Mixed small Native + Parquet partitions (>= 36 hourly partitions, triggering COALESCE_MIN_PARTITIONS)
+                //    with OFFSET (LIMIT 500, 100_000 -> skipLeft > 0): draining leading small native partitions into
+                //    Parquet partitions must never open Parquet partitions under synchronized(MorselScheduler).
+                engine.execute(
+                        """
+                                CREATE TABLE coal_off_pq (
+                                    ts TIMESTAMP,
+                                    a LONG,
+                                    url VARCHAR
+                                ) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL""",
+                        context
+                );
+                // 36 hourly partitions of 100 rows each = 3_600 rows; partitions 0..9 stay Native (1_000 rows),
+                // partitions 10..34 convert to Parquet, partition 35 stays Native.
+                engine.execute(
+                        "INSERT INTO coal_off_pq "
+                                + "SELECT ('2024-04-01'::TIMESTAMP + ((x - 1) / 100) * 3_600_000_000L + ((x - 1) % 100) * 1_000L)::TIMESTAMP, "
+                                + "x, 'co_' || x::VARCHAR FROM long_sequence(3_600)",
+                        context
+                );
+                engine.execute(
+                        "ALTER TABLE coal_off_pq CONVERT PARTITION TO PARQUET WHERE ts >= '2024-04-01T10:00:00' AND ts < '2024-04-02T11:00:00'",
+                        context
+                );
+                final String offsetSql = "SELECT a, url FROM coal_off_pq LIMIT 1_050, 100_000";
+                final String expectedOffset = executeWithEngine(compiler, context, QueryEngine.LEGACY, offsetSql);
+                resetCold(engine, trackingFf);
+                assertBatchMmapEquals(compiler, context, offsetSql, expectedOffset);
+                assertBatchIoParity(compiler, context, offsetSql, expectedOffset);
+
+                // 5. MemoryTracker OOM fault injection on ParquetFilterState.collectPrefetchRowGroups:
+                //    Must catch OOM gracefully, return 0 surviving RGs, and leave zero native memory leaks.
+                try (TableReader reader = engine.getReader("single_pq");
+                     TightTestTracker tightTracker = new TightTestTracker(1)) {
+                    final ParquetPartitionDecoder pqDecoder = reader.openAndGetReadyParquetPartitionDecoder(0);
+                    Assert.assertNotNull(pqDecoder);
+                    final PushdownFilterCondition cond = new PushdownFilterCondition(
+                            "a",
+                            reader.getMetadata().getWriterIndex(1),
+                            ColumnType.LONG,
+                            PushdownFilterCondition.OP_GT
+                    );
+                    cond.addValueFunction(LongConstant.newInstance(100));
+                    final ObjList<PushdownFilterCondition> conds = new ObjList<>();
+                    conds.add(cond);
+                    final ParquetFilterState filterState = new ParquetFilterState(conds);
+                    try {
+                        filterState.open(conds, tightTracker);
+                        final IntList outRgs = new IntList();
+                        Assert.assertEquals(
+                                "OOM during speculative prefetch filter prep must return 0 cleanly",
+                                0,
+                                filterState.collectPrefetchRowGroups(pqDecoder.metadata(), false, 16, null, ColumnType.TIMESTAMP_MICRO, outRgs)
+                        );
+                        Assert.assertEquals(0, outRgs.size());
+                    } finally {
+                        CairoException.rethrowCleanupFailure(filterState.releaseExecution(null, true));
+                        cond.close();
+                    }
+                }
+            });
+        } finally {
+            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, prevMode);
+            setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100_000);
+        }
     }
 
     private static void createDailyParquetTable(
@@ -1057,6 +1400,14 @@ public class BatchParquetCrossPartitionMmapPrefetchTest extends AbstractBatchEng
             PartitionOpenTrackingFilesFacade trackingFf,
             CustomisableRunnable task
     ) throws Exception {
+        runWithTrackingFf(trackingFf, 4, task);
+    }
+
+    private void runWithTrackingFf(
+            PartitionOpenTrackingFilesFacade trackingFf,
+            int workerCount,
+            CustomisableRunnable task
+    ) throws Exception {
         final CairoConfiguration cfgWithTrackingFf = new CairoConfigurationWrapper(configuration) {
             @Override
             public FilesFacade getFilesFacade() {
@@ -1064,10 +1415,35 @@ public class BatchParquetCrossPartitionMmapPrefetchTest extends AbstractBatchEng
             }
         };
         runParallel(
-                new TestWorkerPool("batch-cross-prefetch", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST),
+                new TestWorkerPool("batch-cross-prefetch", workerCount, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST),
                 cfgWithTrackingFf,
                 task
         );
+    }
+
+    private static final class TightTestTracker extends MemoryTracker {
+        TightTestTracker(long limitBytes) {
+            if (limitBytes > 0) {
+                Unsafe.putLongVolatile(nativeAddress() + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET, limitBytes);
+            }
+        }
+
+        @Override
+        public void close() {
+            if (nativeAddress() != 0) {
+                destroyNativeBlock();
+            }
+        }
+
+        @Override
+        public long getQueryId() {
+            return 1;
+        }
+
+        @Override
+        public MemoryTrackerWorkload getWorkload() {
+            return MemoryTrackerWorkload.MAT_VIEW_REFRESH;
+        }
     }
 
     private static class PartitionOpenTrackingFilesFacade extends TestFilesFacadeImpl {

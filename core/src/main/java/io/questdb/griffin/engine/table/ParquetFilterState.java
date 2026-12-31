@@ -1341,7 +1341,7 @@ public final class ParquetFilterState implements QuietCloseable {
             prefetchFilterValues = new MemoryCARWImpl(ParquetRowGroupFilter.FILTER_BUFFER_PAGE_SIZE,
                     ParquetRowGroupFilter.FILTER_BUFFER_MAX_PAGES, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
         }
-        prefetchFilterList.setMemoryTracker(tracker);
+        reopenTracked(prefetchFilterList);
         prefetchFilterValues.setMemoryTracker(tracker);
     }
 

@@ -212,6 +212,10 @@ final class DecodeWindows {
      * null, through the progress of the morsel: the batches of the window before it keep its storage.
      */
     PageFrameMemory decode(@Nullable IntHashSet columns, int lo, int hi) {
+        return decode(columns, lo, hi, false);
+    }
+
+    PageFrameMemory decode(@Nullable IntHashSet columns, int lo, int hi, boolean isPayloadDecode) {
         final FrameStorages.FrameStorage storage = source.storages.takeWindow();
         final ParquetMorselDecoder decoder = storage.decoder();
         final long genBefore = decoder.getGeneration();
@@ -221,11 +225,11 @@ final class DecodeWindows {
         beginDecode();
         PageFrameMemory memory;
         try {
-            memory = decoder.decode(source.morselFrame, columns, lo, hi, progress, allowBorrowed, lookaheadRgs, budgetBytes);
+            memory = decoder.decode(source.morselFrame, columns, lo, hi, progress, allowBorrowed, lookaheadRgs, budgetBytes, isPayloadDecode);
         } catch (CairoException e) {
             forgetPagesOver(e);
             beginDecode();
-            memory = decoder.decode(source.morselFrame, columns, lo, hi, progress, allowBorrowed, lookaheadRgs, budgetBytes);
+            memory = decoder.decode(source.morselFrame, columns, lo, hi, progress, allowBorrowed, lookaheadRgs, budgetBytes, isPayloadDecode);
         }
         if (decoder.getGeneration() != genBefore) {
             retainPages(storage);
@@ -268,7 +272,7 @@ final class DecodeWindows {
      * its batches.
      */
     PageFrameMemory decodePacked(DirectIntList selection, int lo, int hi, @Nullable IntHashSet copiedColumns) {
-        return decodePacked(selection, lo, hi, copiedColumns, false, false);
+        return decodePacked(selection, lo, hi, copiedColumns, false, false, true);
     }
 
     /**
@@ -277,7 +281,18 @@ final class DecodeWindows {
      * {@code isLastWindow} tells that the morsel has no window after this one.
      */
     PageFrameMemory decodePackedColumns(DirectIntList selection, int lo, int hi, @Nullable IntHashSet columns, boolean isLastWindow) {
-        return decodePacked(selection, lo, hi, columns, true, isLastWindow);
+        return decodePacked(selection, lo, hi, columns, true, isLastWindow, true);
+    }
+
+    PageFrameMemory decodePackedColumns(
+            DirectIntList selection,
+            int lo,
+            int hi,
+            @Nullable IntHashSet columns,
+            boolean isLastWindow,
+            boolean isPayloadDecode
+    ) {
+        return decodePacked(selection, lo, hi, columns, true, isLastWindow, isPayloadDecode);
     }
 
     /**
@@ -743,7 +758,15 @@ final class DecodeWindows {
      * {@code isInclude}, otherwise the others, or every column when null. {@code isLastWindow} tells that the morsel has no
      * window after this one.
      */
-    private PageFrameMemory decodePacked(DirectIntList selection, int lo, int hi, @Nullable IntHashSet columns, boolean isInclude, boolean isLastWindow) {
+    private PageFrameMemory decodePacked(
+            DirectIntList selection,
+            int lo,
+            int hi,
+            @Nullable IntHashSet columns,
+            boolean isInclude,
+            boolean isLastWindow,
+            boolean isPayloadDecode
+    ) {
         final int count = hi - lo;
         final FrameStorages.FrameStorage storage = source.storages.takeWindow();
         copyRows(selection.getAddress() + (long) lo * Integer.BYTES, count, storage.rows);
@@ -754,11 +777,11 @@ final class DecodeWindows {
         final boolean isSparse = LateFilterRows.isSparseWindow(count, packedRows.get(count - 1) - packedRows.get(0) + 1);
         PageFrameMemory memory;
         try {
-            memory = storage.decoder().decodePacked(source.morselFrame, columns, isInclude, packedRows.getAddress(), count, isSparse, progress, allowBorrowed);
+            memory = storage.decoder().decodePacked(source.morselFrame, columns, isInclude, packedRows.getAddress(), count, isSparse, progress, allowBorrowed, isPayloadDecode);
         } catch (CairoException e) {
             forgetPagesOver(e);
             beginDecode();
-            memory = storage.decoder().decodePacked(source.morselFrame, columns, isInclude, packedRows.getAddress(), count, isSparse, progress, allowBorrowed);
+            memory = storage.decoder().decodePacked(source.morselFrame, columns, isInclude, packedRows.getAddress(), count, isSparse, progress, allowBorrowed, isPayloadDecode);
         }
         retainPages(storage);
         reportDecompressedPages();

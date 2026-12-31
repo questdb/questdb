@@ -215,6 +215,34 @@ public class ParquetFrameBuffers implements QuietCloseable {
             long prefetchBudgetBytes,
             @Nullable MmapPrefetchCoordinator prefetchCoordinator
     ) {
+        decode(
+                rowGroup,
+                rowLo,
+                rowHi,
+                frameRowLo,
+                progress,
+                allowBorrowedData,
+                allowUnalignedBorrowedData,
+                prefetchLookaheadRgs,
+                prefetchBudgetBytes,
+                prefetchCoordinator,
+                false
+        );
+    }
+
+    public void decode(
+            int rowGroup,
+            int rowLo,
+            int rowHi,
+            int frameRowLo,
+            @Nullable ParquetDecodeProgress progress,
+            boolean allowBorrowedData,
+            boolean allowUnalignedBorrowedData,
+            int prefetchLookaheadRgs,
+            long prefetchBudgetBytes,
+            @Nullable MmapPrefetchCoordinator prefetchCoordinator,
+            boolean isPayloadDecode
+    ) {
         if (rowLo < 0 || rowHi < rowLo) {
             throw CairoException.nonCritical()
                     .put("invalid parquet decode row range [rowGroup=").put(rowGroup)
@@ -238,7 +266,11 @@ public class ParquetFrameBuffers implements QuietCloseable {
             }
             final boolean isCoordinated = prefetchCoordinator != null && decoder.isMmapBacked();
             if (isCoordinated) {
-                prefetchCoordinator.prefetchForDecode(decoder, parquetColumns, rowGroup, prefetchLookaheadRgs, prefetchBudgetBytes);
+                if (isPayloadDecode) {
+                    prefetchCoordinator.prefetchForPayloadDecode(decoder, parquetColumns, rowGroup, prefetchLookaheadRgs, prefetchBudgetBytes);
+                } else {
+                    prefetchCoordinator.prefetchForDecode(decoder, parquetColumns, rowGroup, prefetchLookaheadRgs, prefetchBudgetBytes);
+                }
             }
             final int effectiveLookahead = isCoordinated
                     ? ParquetPartitionDecoder.PREFETCH_LOOKAHEAD_SUPPRESSED
@@ -331,6 +363,21 @@ public class ParquetFrameBuffers implements QuietCloseable {
             boolean allowBorrowedData,
             @Nullable MmapPrefetchCoordinator prefetchCoordinator
     ) {
+        decodePacked(rowGroup, rowLo, rowHi, sortedRowsAddr, sortedRowCount, isCopyingVarchars, progress, allowBorrowedData, prefetchCoordinator, true);
+    }
+
+    public void decodePacked(
+            int rowGroup,
+            int rowLo,
+            int rowHi,
+            long sortedRowsAddr,
+            long sortedRowCount,
+            boolean isCopyingVarchars,
+            @Nullable ParquetDecodeProgress progress,
+            boolean allowBorrowedData,
+            @Nullable MmapPrefetchCoordinator prefetchCoordinator,
+            boolean isPayloadDecode
+    ) {
         // This buffer is being repurposed for a new frame; drop the prior frame's pins.
         releaseDecodeResources();
         clearAddresses();
@@ -338,7 +385,7 @@ public class ParquetFrameBuffers implements QuietCloseable {
         if (parquetColumns.size() > 0) {
             final ParquetDecoder decoder = resolver.getActiveDecoder();
             if (prefetchCoordinator != null && decoder.isMmapBacked()) {
-                prefetchCoordinator.prefetchForSparseDecode(decoder, parquetColumns, rowGroup);
+                prefetchCoordinator.prefetchForSparseDecode(decoder, parquetColumns, rowGroup, isPayloadDecode);
             }
             final DirectLongList auxOnlyWords = resolver.getAuxOnlyColumnWords();
             final DirectLongList dictWords = resolver.getDictColumnWords();
