@@ -581,9 +581,9 @@ fn parse_span<S: TickScale>(date: &Units, duration: &Units) -> Parsed<[i64; 2]> 
     };
     let to = spelled(add_duration::<S>(from, duration))?;
     Ok(if to >= from {
-        [from, to - 1]
+        [from, to.wrapping_sub(1)]
     } else {
-        [to, from - 1]
+        [to, from.wrapping_sub(1)]
     })
 }
 
@@ -962,14 +962,14 @@ impl<'a, S: TickScale> Ticks<'a, S> {
             b'm' => <S as Scale>::MINUTE,
             _ => <S as Scale>::SECOND,
         };
-        let mut step = period as i64 * width;
+        let mut step = (period as i64).wrapping_mul(width);
         let mut range = range;
         if step < 0 {
             range = range.map(|bound| bound.wrapping_add(step.wrapping_mul(times as i64)));
             if let Some(last) = self.buffers.ranges.last_mut() {
                 *last = range;
             }
-            step = -step;
+            step = step.wrapping_neg();
         }
         for _ in 0..times {
             range = range.map(|bound| bound.wrapping_add(step));
@@ -1058,7 +1058,9 @@ impl<'a, S: TickScale> Ticks<'a, S> {
             while start <= last {
                 self.step(0)?;
                 if is_kept(start) {
-                    self.buffers.ranges.push([start, start + day - 1])?;
+                    self.buffers
+                        .ranges
+                        .push([start, start.wrapping_add(day - 1)])?;
                 }
                 let Some(next) = start.checked_add(day) else {
                     break;
@@ -2051,5 +2053,83 @@ mod tests {
             }
         }
         assert_eq!(add_business_days::<Nanos>(0, i32::MAX), None);
+    }
+
+    fn utf16(text: &str) -> Vec<[u8; 2]> {
+        text.encode_utf16().map(u16::to_le_bytes).collect()
+    }
+
+    fn empty_settings(epoch: SqlType) -> Settings {
+        use crate::kernel::expr::ops::time::locale::register_date_locale;
+        let locale_id = register_date_locale(&[0u8; 44]).unwrap() as i64;
+        Settings {
+            locale: locale(locale_id).unwrap(),
+            calendars: Arc::default(),
+            max_depth: 16,
+            merge_threshold: 1_000,
+            max_ranges: 100_000,
+            epoch,
+        }
+    }
+
+    #[test]
+    fn tick_intervals_do_not_overflow_at_i64_boundaries() {
+        use crate::allocator::TestAllocatorState;
+
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+
+        // 1. `parse_span::<Nanos>("1677", "")`: `from == to == i64::MIN`, `to - 1` must wrap, not panic.
+        let span = parse_span::<Nanos>(&utf16("1677"), &utf16("")).unwrap();
+        assert_eq!(span, [i64::MIN, i64::MAX]);
+
+        // 2. Repeating interval whose `period * width` overflows i64 (Nanos and Micros).
+        for expr in ["2024-01-01;1h;200000d;2", "2024-01-01;1h;-200000d;2"] {
+            let settings = empty_settings(SqlType::TIMESTAMP_NANO);
+            let mut buffers = Buffers {
+                text: AcVec::new_in(alloc.clone()),
+                ranges: AcVec::new_in(alloc.clone()),
+            };
+            buffers.text.extend_from_slice(&utf16(expr)).unwrap();
+            parse_ticks::<Nanos>(&settings, 0, &mut buffers).unwrap();
+            assert!(!buffers.ranges.is_empty(), "{expr}");
+        }
+        {
+            let settings = empty_settings(SqlType::TIMESTAMP_MICRO);
+            let mut buffers = Buffers {
+                text: AcVec::new_in(alloc.clone()),
+                ranges: AcVec::new_in(alloc.clone()),
+            };
+            buffers
+                .text
+                .extend_from_slice(&utf16("2024-01-01;1h;200000000d;2"))
+                .unwrap();
+            parse_ticks::<Micros>(&settings, 0, &mut buffers).unwrap();
+            assert!(!buffers.ranges.is_empty());
+        }
+
+        // 3. `filter_days` reaching the last representable day (`start_of_day(i64::MAX)`),
+        // where `start + day - 1` wraps past `i64::MAX` (2262-04-11 in Nanos).
+        {
+            let settings = empty_settings(SqlType::TIMESTAMP_NANO);
+            let mut buffers = Buffers {
+                text: AcVec::new_in(alloc.clone()),
+                ranges: AcVec::new_in(alloc.clone()),
+            };
+            let last_day = start_of_day::<Nanos>(i64::MAX);
+            buffers
+                .ranges
+                .push([last_day - <Nanos as Scale>::DAY, i64::MAX])
+                .unwrap();
+            let mut ticks = Ticks::<Nanos>::new(&settings, 0, &mut buffers);
+            // Keep all 7 days of the week so `last_day` is guaranteed to pass `is_kept`.
+            ticks.filter_days(0, 0x7f, false).unwrap();
+            assert_eq!(buffers.ranges.len(), 2);
+            assert_eq!(buffers.ranges[1][0], last_day);
+            assert_eq!(
+                buffers.ranges[1][1],
+                last_day.wrapping_add(<Nanos as Scale>::DAY - 1)
+            );
+        }
     }
 }

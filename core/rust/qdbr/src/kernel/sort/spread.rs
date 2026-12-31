@@ -597,14 +597,14 @@ impl<E: Entry> Spread<E> {
         };
         // SAFETY: forwarded to the caller. The rows are those of a chunk, which no push
         // changes any more, or in the memory of a desk, which no desk uses.
-        let (own, entries) = unsafe {
-            let own = &mut *own.get();
-            let entries = slice::from_raw_parts_mut(own.entries, own.len);
-            (own, entries)
-        };
-        if !own.holds_symbols {
-            own.notice_order(self.tier, entries);
-        }
+        let own = unsafe { &mut *own.get() };
+        // SAFETY: forwarded to the caller. Ranking completes before `entries` borrows the
+        // buffer, eliminating mutable aliasing and letting ordered symbol pieces take the
+        // zero-copy path below.
+        unsafe { own.rank(self.tier, keys) };
+        // SAFETY: as above; `own.rank` no longer holds a reference to the entries.
+        let entries = unsafe { slice::from_raw_parts_mut(own.entries, own.len) };
+        own.notice_order(self.tier, entries);
         if own.key_order == KeyOrder::Rising || own.falls {
             // the ranges follow each other, and few of them have rows
             let range = |entry: Option<&E>| entry.map_or(0, |entry| ranges.of(entry));
@@ -636,7 +636,6 @@ impl<E: Entry> Spread<E> {
         counts.resize(count, [0; LANES])?;
         nexts.clear();
         nexts.resize(count, 0)?;
-        own.rank(self.tier, keys);
         let found = &mut found[..entries.len()];
         ranges.find(self.tier, entries, found);
         let (steps, rest) = found.as_chunks::<LANES>();

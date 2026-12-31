@@ -319,3 +319,379 @@ fn a_sort_that_ends_halfway_frees_its_memory() {
         assert!(ends > 2 * 3 * PIECES_PER_WORKER, "{ends}");
     }
 }
+
+#[test]
+fn spread_ranks_symbols_and_takes_zero_copy_fast_path_when_ordered() {
+    use crate::allocator::AcVec;
+    use crate::kernel::expr::input::ColumnDesc;
+    use crate::kernel::expr::tests::layouts::Column;
+    use crate::kernel::per_driver::PerDriver;
+    use crate::kernel::simd::Tier;
+    use crate::kernel::sort::driver::{Driver, Growth};
+    use crate::kernel::sort::entry::{Entry, Fixed};
+    use crate::kernel::sort::keys::{flags, KeyDesc, GROWING};
+    use crate::kernel::sort::run::KeyOrder;
+    use crate::kernel::sort::spread::{Desk, Spread};
+
+    let tas = TestAllocatorState::new();
+    let alloc = tas.allocator();
+    let tier = Tier::detect();
+
+    // 64 symbols whose raw IDs are scrambled relative to their sorted ranks:
+    // rank(sym) = ((sym * 37 + 11) % 64) + 1  (1..=64; NULL = i32::MIN has rank 0).
+    const SYMS: usize = 64;
+    let rank_of = |sym: usize| ((sym * 37 + 11) % SYMS) as u32 + 1;
+    let mut id_of_rank = [0i32; SYMS + 1];
+    id_of_rank[0] = i32::MIN;
+    for sym in 0..SYMS {
+        id_of_rank[rank_of(sym) as usize] = sym as i32;
+    }
+
+    let make_pending_keys = |is_desc: bool| -> SortKeys {
+        let mut f = flags::IS_RANKED;
+        if is_desc {
+            f |= flags::DESC;
+        }
+        let desc = [KeyDesc {
+            column: 0,
+            ty: SqlType::SYMBOL.code(),
+            flags: f,
+            symbol_count: GROWING,
+        }];
+        SortKeys::new(alloc.clone(), &desc, false).unwrap()
+    };
+
+    // Helper: pushes `raw_syms` while ranks are pending (so `holds_symbols == true`),
+    // sets ranks, runs `Spread::cut` + `Spread::spread` + `Spread::sort`, and returns
+    // `(desk_rows_after_spread, cut_orders, sorted_row_refs)`.
+    let run_spread =
+        |raw_syms: &[i32], is_desc: bool, pre_rank: bool| -> (usize, Vec<KeyOrder>, Vec<u64>) {
+            let mut keys = make_pending_keys(is_desc);
+            assert!(keys.holds_symbols());
+            let bytes: Vec<Option<Vec<u8>>> = raw_syms
+                .iter()
+                .map(|s| Some(s.to_le_bytes().to_vec()))
+                .collect();
+            let col = Column::fixed(SqlType::SYMBOL, &bytes);
+            let cols = [ColumnDesc { ..col.desc() }];
+            let mut drivers: PerDriver<Driver<Fixed<1>>> = PerDriver::new(1, &alloc).unwrap();
+            let input = Input {
+                columns: &cols,
+                batch_rows: raw_syms.len(),
+                from: 0,
+                rows: raw_syms.len(),
+                ordinals: None,
+                ids: None,
+                id_base: 0,
+            };
+            let growth = Growth { expected_rows: raw_syms.len() as u64, rooms: 0 };
+            let bar = crate::kernel::sort::driver::Bar::new(&Limit::NONE);
+            // SAFETY: single thread owns driver 0 and `cols` is valid for `raw_syms.len()`.
+            unsafe {
+                let drv = drivers
+                    .get_or_make(0, || Ok(Driver::new(alloc.clone(), tier)))
+                    .unwrap();
+                drv.push(&keys, &Limit::NONE, &bar, &input, Refs::Rows(0), growth)
+                    .unwrap();
+                assert!(drv.chunks[0].holds_symbols);
+                assert_eq!(drv.chunks[0].key_order, KeyOrder::Unknown);
+            }
+
+            // Now attach ranks before spreading.
+            let mut ranks = AcVec::new_in(alloc.clone());
+            for sym in 0..SYMS {
+                ranks.push(rank_of(sym)).unwrap();
+            }
+            keys.set_ranks(0, ranks).unwrap();
+            assert!(!keys.is_pending());
+
+            let chunk_ptr_range = {
+                let drv = drivers.iter_mut().next().unwrap().1;
+                let entries = &drv.chunks[0].entries;
+                entries.as_ptr() as usize
+                    ..entries.as_ptr() as usize + entries.len() * size_of::<Fixed<1>>()
+            };
+
+            let mut spread = Spread::<Fixed<1>>::new(&alloc, tier);
+            spread.take_chunks(&mut drivers, raw_syms.len()).unwrap();
+            spread.cut(&keys, 8).unwrap();
+            assert!(spread.ranges() > 1, "expected multiple ranges");
+
+            let mut desk = Desk::new(alloc.clone(), tier);
+            if pre_rank {
+                // SAFETY: sole caller for piece 0.
+                unsafe { spread.rank(&keys, 0) }.unwrap();
+            }
+            // SAFETY: sole caller for piece 0.
+            unsafe { spread.spread(&keys, 0, &mut desk) }.unwrap();
+            let desk_rows = desk.rows();
+
+            let mut cut_orders = Vec::new();
+            let mut out_rows = Vec::new();
+            desk.begin_parts(&spread).unwrap();
+            for range in 0..spread.ranges() {
+                spread.cuts(range, &mut desk).unwrap();
+                for cut in desk.range.cuts.iter() {
+                    cut_orders.push(cut.key_order);
+                    if desk_rows == 0 {
+                        let addr = cut.entries as usize;
+                        assert!(
+                            chunk_ptr_range.contains(&addr),
+                            "zero-copy cut must point inside original driver chunk"
+                        );
+                    }
+                }
+                // SAFETY: sole caller for `range`.
+                unsafe { spread.sort(range, &mut desk) }.unwrap();
+                for slice in desk.range.slices(0, usize::MAX).unwrap() {
+                    out_rows.extend(slice.iter().map(Entry::row));
+                }
+            }
+            (desk_rows, cut_orders, out_rows)
+        };
+
+    let expected_order = |raw_syms: &[i32], is_desc: bool| -> Vec<u64> {
+        let mut rows: Vec<u64> = (0..raw_syms.len() as u64).collect();
+        let key_of = |row: u64| {
+            let s = raw_syms[row as usize];
+            if s < 0 {
+                0u32
+            } else {
+                rank_of(s as usize)
+            }
+        };
+        rows.sort_by(|&a, &b| {
+            let ord = key_of(a).cmp(&key_of(b));
+            let ord = if is_desc { ord.reverse() } else { ord };
+            ord.then(a.cmp(&b))
+        });
+        rows
+    };
+
+    // (a1) Strictly ascending after ranking (raw IDs are scrambled, NOT ascending!).
+    let strictly_asc: Vec<i32> = (1..=SYMS).map(|r| id_of_rank[r]).collect();
+    let (desk_rows, orders, got) = run_spread(&strictly_asc, false, false);
+    assert_eq!(
+        desk_rows, 0,
+        "strictly ascending ranked symbols must take zero-copy path"
+    );
+    assert!(orders.iter().all(|&o| o == KeyOrder::Rising));
+    assert_eq!(got, expected_order(&strictly_asc, false));
+
+    // (a2) Non-strictly ascending with NULLs and ties after ranking.
+    let asc_ties: Vec<i32> = (0..=SYMS)
+        .flat_map(|r| std::iter::repeat_n(id_of_rank[r], 6))
+        .collect();
+    let (desk_rows, orders, got) = run_spread(&asc_ties, false, false);
+    assert_eq!(
+        desk_rows, 0,
+        "ascending-with-ties ranked symbols must take zero-copy path"
+    );
+    assert!(orders.iter().all(|&o| o == KeyOrder::Rising));
+    assert_eq!(got, expected_order(&asc_ties, false));
+
+    // (a3) Idempotency: pre-ranking before `Spread::spread` still takes zero-copy path.
+    let (desk_rows, orders, got) = run_spread(&asc_ties, false, true);
+    assert_eq!(
+        desk_rows, 0,
+        "pre-ranked ascending symbols must take zero-copy path"
+    );
+    assert!(orders.iter().all(|&o| o == KeyOrder::Rising));
+    assert_eq!(got, expected_order(&asc_ties, false));
+
+    // (b) Descending with ties (and NULLs) after ranking: takes zero-copy `falls` path AND
+    // preserves stability (original row-reference order for equal keys).
+    let desc_ties: Vec<i32> = (0..=SYMS)
+        .rev()
+        .flat_map(|r| std::iter::repeat_n(id_of_rank[r], 8))
+        .collect();
+    let (desk_rows, orders, got) = run_spread(&desc_ties, false, false);
+    assert_eq!(
+        desk_rows, 0,
+        "descending-with-ties ranked symbols must take zero-copy path"
+    );
+    assert!(orders.iter().all(|&o| o == KeyOrder::Unknown));
+    assert_eq!(got, expected_order(&desc_ties, false));
+
+    // Also test DESC direction where ascending-rank input becomes falling after encoding!
+    let (desk_rows, orders, got) = run_spread(&asc_ties, true, false);
+    assert_eq!(
+        desk_rows, 0,
+        "DESC order on ascending symbols must take zero-copy falls path"
+    );
+    assert!(orders.iter().all(|&o| o == KeyOrder::Unknown));
+    assert_eq!(got, expected_order(&asc_ties, true));
+
+    // (c) Unsorted after ranking: takes scatter path (`desk.rows() > 0`) and sorts stably.
+    let mut rng = StdRng::seed_from_u64(test_seed());
+    let unsorted: Vec<i32> = (0..512)
+        .map(|_| id_of_rank[rng.random_range(0..=SYMS)])
+        .collect();
+    let (desk_rows, _, got) = run_spread(&unsorted, false, false);
+    assert!(
+        desk_rows > 0,
+        "unsorted ranked symbols must take scatter path"
+    );
+    assert_eq!(got, expected_order(&unsorted, false));
+
+    // (d) Composite `ORDER BY ts ASC, sym ASC` (`Fixed<2>`): pre-sorted timestamps + pending
+    // symbol column takes the zero-copy path on ordered pieces and preserves exact order!
+    let n = 512usize;
+    let ts_vals: Vec<i64> = (0..n).map(|i| (i / 4) as i64 * 1_000).collect();
+    let sym_vals: Vec<i32> = (0..n).map(|i| id_of_rank[(i % 4) + 1]).collect();
+    let ts_bytes: Vec<Option<Vec<u8>>> = ts_vals
+        .iter()
+        .map(|v| Some(v.to_le_bytes().to_vec()))
+        .collect();
+    let sym_bytes: Vec<Option<Vec<u8>>> = sym_vals
+        .iter()
+        .map(|v| Some(v.to_le_bytes().to_vec()))
+        .collect();
+    let ts_col = Column::fixed(SqlType::TIMESTAMP_MICRO, &ts_bytes);
+    let sym_col = Column::fixed(SqlType::SYMBOL, &sym_bytes);
+    let cols = [ts_col.desc(), sym_col.desc()];
+    let descs = [
+        KeyDesc {
+            column: 0,
+            ty: SqlType::TIMESTAMP_MICRO.code(),
+            flags: 0,
+            symbol_count: 0,
+        },
+        KeyDesc {
+            column: 1,
+            ty: SqlType::SYMBOL.code(),
+            flags: flags::IS_RANKED,
+            symbol_count: GROWING,
+        },
+    ];
+    let mut keys = SortKeys::new(alloc.clone(), &descs, false).unwrap();
+    assert!(keys.holds_symbols());
+    let mut drivers: PerDriver<Driver<Fixed<2>>> = PerDriver::new(1, &alloc).unwrap();
+    let input = Input {
+        columns: &cols,
+        batch_rows: n,
+        from: 0,
+        rows: n,
+        ordinals: None,
+        ids: None,
+        id_base: 0,
+    };
+    let bar = crate::kernel::sort::driver::Bar::new(&Limit::NONE);
+    let growth = Growth { expected_rows: n as u64, rooms: 0 };
+    // SAFETY: single thread owns driver 0 and `cols` is valid for `n` rows.
+    unsafe {
+        let drv = drivers
+            .get_or_make(0, || Ok(Driver::new(alloc.clone(), tier)))
+            .unwrap();
+        drv.push(&keys, &Limit::NONE, &bar, &input, Refs::Rows(0), growth)
+            .unwrap();
+    }
+    let mut ranks = AcVec::new_in(alloc.clone());
+    for sym in 0..SYMS {
+        ranks.push(rank_of(sym)).unwrap();
+    }
+    keys.set_ranks(1, ranks).unwrap();
+    let mut spread = Spread::<Fixed<2>>::new(&alloc, tier);
+    spread.take_chunks(&mut drivers, n).unwrap();
+    spread.cut(&keys, 8).unwrap();
+    let mut desk = Desk::new(alloc.clone(), tier);
+    // SAFETY: sole caller for piece 0.
+    unsafe { spread.spread(&keys, 0, &mut desk) }.unwrap();
+    assert_eq!(desk.rows(), 0, "ordered (ts, sym) must take zero-copy path");
+    desk.begin_parts(&spread).unwrap();
+    let mut out_rows = Vec::new();
+    for range in 0..spread.ranges() {
+        spread.cuts(range, &mut desk).unwrap();
+        // SAFETY: sole caller for `range`.
+        unsafe { spread.sort(range, &mut desk) }.unwrap();
+        for slice in desk.range.slices(0, usize::MAX).unwrap() {
+            out_rows.extend(slice.iter().map(Entry::row));
+        }
+    }
+    let expected: Vec<u64> = (0..n as u64).collect();
+    assert_eq!(out_rows, expected);
+
+    // (e) Multi-driver, multi-piece descending-with-ties symbol sort: verifies zero-copy
+    // `falls` across multiple pieces and drivers, including `needs_no_sort` heavy-key ranges
+    // and multi-cut `Spread::sort`, with strict tie stability.
+    {
+        let mut keys = make_pending_keys(false);
+        let total = 1_024usize;
+        // Two drivers take interleaved batches of descending-with-ties ranked symbols,
+        // with one heavy rank (rank 32) spanning >50% of rows to trigger `has_one_key`.
+        let raw_syms: Vec<i32> = (0..total)
+            .map(|i| {
+                let rank = if i < 200 {
+                    64 - (i / 10)
+                } else if i < 824 {
+                    32
+                } else {
+                    20 - ((i - 824) / 10)
+                };
+                id_of_rank[rank]
+            })
+            .collect();
+        let bytes: Vec<Option<Vec<u8>>> = raw_syms
+            .iter()
+            .map(|s| Some(s.to_le_bytes().to_vec()))
+            .collect();
+        let col = Column::fixed(SqlType::SYMBOL, &bytes);
+        let cols = [col.desc()];
+        let mut drivers: PerDriver<Driver<Fixed<1>>> = PerDriver::new(2, &alloc).unwrap();
+        let bar = crate::kernel::sort::driver::Bar::new(&Limit::NONE);
+        let growth = Growth { expected_rows: total as u64, rooms: 0 };
+        for (batch, from) in (0..total).step_by(128).enumerate() {
+            let input = Input {
+                columns: &cols,
+                batch_rows: total,
+                from,
+                rows: 128,
+                ordinals: None,
+                ids: None,
+                id_base: 0,
+            };
+            // SAFETY: single thread owns both drivers and `cols` is valid for `total` rows.
+            unsafe {
+                let drv = drivers
+                    .get_or_make(batch % 2, || Ok(Driver::new(alloc.clone(), tier)))
+                    .unwrap();
+                drv.push(&keys, &Limit::NONE, &bar, &input, Refs::Rows(0), growth)
+                    .unwrap();
+            }
+        }
+        let mut ranks = AcVec::new_in(alloc.clone());
+        for sym in 0..SYMS {
+            ranks.push(rank_of(sym)).unwrap();
+        }
+        keys.set_ranks(0, ranks).unwrap();
+        let mut spread = Spread::<Fixed<1>>::new(&alloc, tier);
+        spread.take_chunks(&mut drivers, 128).unwrap();
+        assert!(spread.pieces() >= 8);
+        spread.cut(&keys, 8).unwrap();
+
+        let mut desk = Desk::new(alloc.clone(), tier);
+        for piece in 0..spread.pieces() {
+            // SAFETY: sole caller for `piece`.
+            unsafe { spread.spread(&keys, piece, &mut desk) }.unwrap();
+        }
+        assert_eq!(
+            desk.rows(),
+            0,
+            "all falling/equal multi-driver symbol pieces must take zero-copy path"
+        );
+        desk.begin_parts(&spread).unwrap();
+        let mut out_rows = Vec::new();
+        for range in 0..spread.ranges() {
+            spread.cuts(range, &mut desk).unwrap();
+            // SAFETY: sole caller for `range`.
+            unsafe { spread.sort(range, &mut desk) }.unwrap();
+            for slice in desk.range.slices(0, usize::MAX).unwrap() {
+                out_rows.extend(slice.iter().map(Entry::row));
+            }
+        }
+        assert_eq!(out_rows, expected_order(&raw_syms, false));
+    }
+
+    drop((spread, desk, drivers, keys));
+    assert_eq!(tas.rss_mem_used(), 0);
+}

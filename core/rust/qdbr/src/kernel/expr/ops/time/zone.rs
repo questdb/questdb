@@ -546,7 +546,10 @@ impl Steps {
         }
         let first: Vec<u32> = (0..=span >> shift)
             .map(|bucket| {
-                let start = base + (bucket << shift) as i64;
+                // `bucket << shift <= span = last - base` as unsigned integers, so adding it
+                // mod 2^64 yields the exact signed instant in `base..=last` even when
+                // `base < 0 < last` and `span > i64::MAX as u64`.
+                let start = base.wrapping_add_unsigned(bucket << shift);
                 pieces.partition_point(|piece| piece.start <= start) as u32 - 1
             })
             .collect();
@@ -856,5 +859,325 @@ impl<S: Scale> ParserZone<S> {
             }
             _ => self.rules.offset_in_year(instant, year),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL_FNS: [ZoneFn; ZONE_FNS] = [
+        ZoneFn::ToLocal,
+        ZoneFn::ToLocalWithin,
+        ZoneFn::ToUtc,
+        ZoneFn::ToGapStart,
+        ZoneFn::HighWater,
+        ZoneFn::FirstInstant,
+    ];
+
+    /// Builds local transition pairs matching `java.time.zone.ZoneRules`: lesser local time first.
+    fn local_transitions_of(transitions: &[i64], offsets: &[i32]) -> Vec<i64> {
+        let mut local = Vec::with_capacity(transitions.len() * 2);
+        for (&instant, pair) in transitions.iter().zip(offsets.windows(2)) {
+            let a = instant + pair[0] as i64;
+            let b = instant + pair[1] as i64;
+            local.push(a.min(b));
+            local.push(a.max(b));
+        }
+        local
+    }
+
+    /// Realistic US-Eastern-like zone spanning pre-1970 (1883, 1942, 1945) to recurring DST rules
+    /// through 2200. In `Nanos`, `last - base` exceeds `i64::MAX`.
+    fn us_eastern_rules() -> ZoneRules {
+        let transitions = vec![
+            -2_717_647_200, // 1883-11-18T17:00:00Z (LMT -> EST)
+            -880_218_000,   // 1942-02-09T07:00:00Z (EST -> EWT)
+            -765_396_000,   // 1945-09-30T06:00:00Z (EWT -> EST)
+            1_173_596_400,  // 2007-03-11T07:00:00Z (EST -> EDT)
+            1_194_156_000,  // 2007-11-04T06:00:00Z (EDT -> EST)
+        ];
+        let offsets = vec![-17_762, -18_000, -14_400, -18_000, -14_400, -18_000];
+        let local_transitions = local_transitions_of(&transitions, &offsets);
+        ZoneRules {
+            fixed: None,
+            standard: -18_000,
+            transitions,
+            local_transitions,
+            offsets,
+            rules: vec![
+                // Spring forward: 2nd Sunday of March at 02:00 wall time (-5h -> -4h)
+                TransitionRule {
+                    before: -18_000,
+                    after: -14_400,
+                    standard: -18_000,
+                    day_of_week: 7,
+                    day_of_month: 8,
+                    month: 3,
+                    is_end_of_day: false,
+                    time: 7_200,
+                    definition: Definition::Wall,
+                },
+                // Fall back: 1st Sunday of November at 02:00 wall time (-4h -> -5h)
+                TransitionRule {
+                    before: -14_400,
+                    after: -18_000,
+                    standard: -18_000,
+                    day_of_week: 7,
+                    day_of_month: 1,
+                    month: 11,
+                    is_end_of_day: false,
+                    time: 7_200,
+                    definition: Definition::Wall,
+                },
+            ],
+        }
+    }
+
+    /// Zone with only explicit transitions spanning 1900 (`base < 0`) to 2261 (`last > 0`,
+    /// near 2262) so `span = last.wrapping_sub(base) as u64 > i64::MAX as u64` without rules.
+    fn wide_historical_rules() -> ZoneRules {
+        let transitions = vec![
+            -2_208_988_800, // 1900-01-01T00:00:00Z
+            -946_771_200,   // 1940-01-01T00:00:00Z
+            1_710_054_000,  // 2024-03-10T07:00:00Z
+            9_209_395_200,  // 2261-11-01T00:00:00Z
+        ];
+        let offsets = vec![-18_000, -14_400, -18_000, -14_400, -18_000];
+        let local_transitions = local_transitions_of(&transitions, &offsets);
+        ZoneRules {
+            fixed: None,
+            standard: -18_000,
+            transitions,
+            local_transitions,
+            offsets,
+            rules: Vec::new(),
+        }
+    }
+
+    fn check_table_matches_scalar<S: ZoneScale>(zone: &Zone<S>, samples: &[i64]) {
+        for func in ALL_FNS {
+            let table = zone.table(func);
+            for chunk in samples.chunks(LANES) {
+                let mut lanes = [0i64; LANES];
+                lanes[..chunk.len()].copy_from_slice(chunk);
+                let got = zone.map(table, func, V::from_array(lanes)).to_array();
+                for (lane, &ts) in chunk.iter().enumerate() {
+                    let expected = zone.at(func, ts);
+                    assert_eq!(got[lane], expected, "func={func:?}, ts={ts}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nanos_zone_spanning_pre_1970_to_2262_does_not_overflow_and_matches_scalar() {
+        let eastern = Zone::<Nanos>::new(&us_eastern_rules());
+        let wide = Zone::<Nanos>::new(&wide_historical_rules());
+
+        // Confirm both tables genuinely exercise `span > i64::MAX as u64` (`base < 0`, `last > 0`).
+        for zone in [&eastern, &wide] {
+            let table = zone.table(ZoneFn::ToLocal);
+            assert!(table.base < 0, "expected pre-1970 base, got {}", table.base);
+            let last_start = table.starts[table.starts.len() - 2];
+            assert!(
+                last_start.wrapping_sub(table.base) as u64 > i64::MAX as u64,
+                "expected span > i64::MAX, base={}, last={last_start}",
+                table.base
+            );
+        }
+
+        let sec = <Nanos as Scale>::SECOND;
+        let hour = <Nanos as Scale>::HOUR;
+        let day = <Nanos as Scale>::DAY;
+
+        // 2024-03-10T07:00:00Z: US Eastern spring forward (02:00 -> 03:00 local)
+        let spring_utc = 1_710_054_000 * sec;
+        // 2024-11-03T06:00:00Z: US Eastern fall back (02:00 -> 01:00 local)
+        let fall_utc = 1_730_613_600 * sec;
+
+        let samples = vec![
+            i64::MIN,
+            i64::MIN + 1,
+            i64::MIN + 2 * day - 1,
+            i64::MIN + 2 * day,
+            -2_717_647_200 * sec - 1,
+            -2_717_647_200 * sec,
+            -2_717_647_200 * sec + 1,
+            -2_208_988_800 * sec,
+            -946_771_200 * sec,
+            -1,
+            0,
+            1,
+            spring_utc - 1,
+            spring_utc,
+            spring_utc + 1,
+            spring_utc - 5 * hour, // 02:00 local (start of spring-forward gap)
+            spring_utc - 5 * hour + 1_000, // inside spring-forward gap
+            spring_utc - 4 * hour - 1, // last ns of spring-forward gap
+            spring_utc - 4 * hour, // 03:00 local (end of spring-forward gap)
+            fall_utc - 1,
+            fall_utc,
+            fall_utc + 1,
+            fall_utc - 5 * hour, // 01:00 local (start of fall-back overlap)
+            fall_utc - 4 * hour - 1,
+            fall_utc - 4 * hour, // 02:00 local (after fall-back overlap)
+            7_258_118_400 * sec - day,
+            7_258_118_400 * sec,
+            UPPER_RANGE - 1,
+            UPPER_RANGE,
+            UPPER_RANGE + 1,
+            9_209_395_200 * sec - 1,
+            9_209_395_200 * sec,
+            9_209_395_200 * sec + 1,
+            i64::MAX - 2 * day,
+            i64::MAX - 1,
+            i64::MAX,
+        ];
+
+        check_table_matches_scalar(&eastern, &samples);
+        check_table_matches_scalar(&wide, &samples);
+
+        // Verify `uniform_piece` works when `min > 0` and `min - base > i64::MAX`.
+        let to_local = eastern.table(ZoneFn::ToLocal);
+        let far_lo = 7_000_000_000 * sec;
+        let far_hi = far_lo + day;
+        assert!(far_lo.wrapping_sub(to_local.base) as u64 > i64::MAX as u64);
+        let piece = to_local
+            .uniform_piece(far_lo, far_hi)
+            .expect("one day away from DST should lie in a uniform piece");
+        assert_eq!(
+            (far_lo & piece.0).wrapping_add(piece.1),
+            eastern.at(ZoneFn::ToLocal, far_lo)
+        );
+        assert_eq!(
+            (far_hi & piece.0).wrapping_add(piece.1),
+            eastern.at(ZoneFn::ToLocal, far_hi)
+        );
+        // Straddling the spring-forward transition must return None.
+        assert_eq!(
+            to_local.uniform_piece(spring_utc - hour, spring_utc + hour),
+            None
+        );
+    }
+
+    #[test]
+    fn dst_transitions_match_expected_semantics_in_micros_and_nanos() {
+        fn check<S: ZoneScale>() {
+            let zone = Zone::<S>::new(&us_eastern_rules());
+            let sec = S::SECOND;
+            let hour = S::HOUR;
+            let day = S::DAY;
+
+            // 2024-03-10T07:00:00Z: spring forward EST (-5h) -> EDT (-4h).
+            // Local gap is [02:00, 03:00) = [spring_utc - 5h, spring_utc - 4h).
+            let spring_utc = 1_710_054_000 * sec;
+            let gap_start = spring_utc - 5 * hour;
+            let gap_mid = gap_start + 30 * S::MINUTE;
+            let gap_end = spring_utc - 4 * hour;
+
+            assert_eq!(zone.at(ZoneFn::ToLocal, spring_utc - 1), gap_start - 1);
+            assert_eq!(zone.at(ZoneFn::ToLocal, spring_utc), gap_end);
+            assert_eq!(zone.at(ZoneFn::ToGapStart, gap_start - 1), gap_start - 1);
+            assert_eq!(zone.at(ZoneFn::ToGapStart, gap_start), gap_start);
+            assert_eq!(zone.at(ZoneFn::ToGapStart, gap_mid), gap_start);
+            assert_eq!(zone.at(ZoneFn::ToGapStart, gap_end - 1), gap_start);
+            assert_eq!(zone.at(ZoneFn::ToGapStart, gap_end), gap_end);
+            assert_eq!(zone.at(ZoneFn::FirstInstant, gap_mid), spring_utc);
+            assert_eq!(zone.at(ZoneFn::ToUtc, gap_start - 1), spring_utc - 1);
+            assert_eq!(zone.at(ZoneFn::ToUtc, gap_end), spring_utc);
+
+            // 2024-11-03T06:00:00Z: fall back EDT (-4h) -> EST (-5h).
+            // Local overlap is [01:00, 02:00) = [fall_utc - 5h, fall_utc - 4h).
+            let fall_utc = 1_730_613_600 * sec;
+            let overlap_start = fall_utc - 5 * hour;
+            let overlap_mid = overlap_start + 30 * S::MINUTE;
+            let overlap_end = fall_utc - 4 * hour;
+
+            assert_eq!(zone.at(ZoneFn::ToLocal, fall_utc - 1), overlap_end - 1);
+            assert_eq!(zone.at(ZoneFn::ToLocal, fall_utc), overlap_start);
+            // HighWater during second occurrence stays at the wall-clock high water mark (01:59:59.999...).
+            assert_eq!(zone.at(ZoneFn::HighWater, fall_utc), overlap_end - 1);
+            assert_eq!(
+                zone.at(ZoneFn::HighWater, fall_utc + 30 * S::MINUTE),
+                overlap_end - 1
+            );
+            assert_eq!(zone.at(ZoneFn::HighWater, fall_utc + hour), overlap_end);
+            // FirstInstant in overlap returns the first (EDT) occurrence.
+            assert_eq!(
+                zone.at(ZoneFn::FirstInstant, overlap_mid),
+                overlap_mid + 4 * hour
+            );
+            assert_eq!(zone.at(ZoneFn::ToGapStart, overlap_mid), overlap_mid);
+
+            // Verify table evaluation matches scalar across boundaries and DST transitions.
+            let samples = [
+                i64::MIN,
+                i64::MIN + 1,
+                i64::MIN + 2 * day - 1,
+                i64::MIN + 2 * day,
+                -1,
+                0,
+                1,
+                spring_utc - 1,
+                spring_utc,
+                gap_start,
+                gap_mid,
+                gap_end - 1,
+                gap_end,
+                fall_utc - 1,
+                fall_utc,
+                fall_utc + 30 * S::MINUTE,
+                fall_utc + hour,
+                overlap_start,
+                overlap_mid,
+                overlap_end,
+                i64::MAX - 2 * day,
+                i64::MAX - 1,
+                i64::MAX,
+            ];
+            check_table_matches_scalar(&zone, &samples);
+        }
+
+        check::<Micros>();
+        check::<Nanos>();
+    }
+
+    #[test]
+    fn steps_handles_near_full_i64_range_span() {
+        let from = i64::MIN + 16;
+        let to = i64::MAX - 16;
+        let b1 = i64::MIN + 100;
+        let b2 = i64::MAX - 100;
+        let f = |x: i64| {
+            if x < b1 {
+                x.wrapping_add(10)
+            } else if x < 0 {
+                x.wrapping_sub(5)
+            } else if x < b2 {
+                x.wrapping_add(7)
+            } else {
+                x.wrapping_sub(3)
+            }
+        };
+        let steps = Steps::new(from, to, [b1, 0, b2].into_iter(), f);
+        assert_eq!(steps.base, b1);
+        assert!(
+            steps.starts[steps.starts.len() - 2].wrapping_sub(steps.base) as u64 > i64::MAX as u64
+        );
+
+        let probes = [from, b1 - 1, b1, -1, 0, 1, b2 - 1, b2, to - 1];
+        for chunk in probes.chunks(LANES) {
+            let mut lanes = [0i64; LANES];
+            lanes[..chunk.len()].copy_from_slice(chunk);
+            let (out, covered) = steps.apply(V::from_array(lanes));
+            for (lane, &x) in chunk.iter().enumerate() {
+                assert!(covered.test(lane), "x={x} should be covered");
+                assert_eq!(out[lane], f(x), "x={x}");
+            }
+        }
+        assert_eq!(steps.uniform_piece(0, b2 - 1), Some((-1, 7)));
+        assert_eq!(steps.uniform_piece(b2, to - 1), Some((-1, -3)));
+        assert_eq!(steps.uniform_piece(b1, b2), None);
     }
 }

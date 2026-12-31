@@ -342,7 +342,12 @@ impl<U: ZoneUnit> Lines<U> {
     fn local_of(&self, line: i128) -> i64 {
         match self.steps {
             Steps::Fixed { grid, first } => {
-                let local = first as i128 + line * grid.width() as i128;
+                let Some(local) = line
+                    .checked_mul(grid.width() as i128)
+                    .and_then(|delta| (first as i128).checked_add(delta))
+                else {
+                    return LONG_NULL;
+                };
                 if local <= LONG_NULL as i128 || local > i64::MAX as i128 {
                     LONG_NULL
                 } else {
@@ -350,7 +355,12 @@ impl<U: ZoneUnit> Lines<U> {
                 }
             }
             Steps::Months { grid, first } => {
-                let month = first as i128 + line * grid.stride() as i128;
+                let Some(month) = line
+                    .checked_mul(grid.stride() as i128)
+                    .and_then(|delta| (first as i128).checked_add(delta))
+                else {
+                    return LONG_NULL;
+                };
                 if !(-MAX_MONTH..=MAX_MONTH).contains(&month) {
                     LONG_NULL
                 } else {
@@ -795,5 +805,22 @@ mod tests {
             count: 0,
         };
         assert_eq!(dst.fixed_width(0, 100 * HOUR_US), None);
+    }
+
+    #[test]
+    fn starts_past_representable_range_does_not_overflow_i128() {
+        let huge = Buckets::new(&GridSpec {
+            is_nano: false,
+            unit: b'U',
+            stride: i64::MAX,
+            clock: Clock::Ahead(0),
+            origin: 0,
+            first: i64::MAX,
+            end: LONG_NULL,
+        })
+        .unwrap();
+        let mut out = [0i64; 16];
+        huge.starts(u64::MAX, &mut out);
+        assert!(out.iter().all(|&ts| ts == LONG_NULL));
     }
 }
