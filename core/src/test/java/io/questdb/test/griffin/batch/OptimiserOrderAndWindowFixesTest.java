@@ -130,6 +130,18 @@ public class OptimiserOrderAndWindowFixesTest extends AbstractCairoTest {
                     2024-01-01T00:00:00.000000Z\t10\t20
                     """;
             assertBothEngines(qFirstLast, expectedFirstLast);
+
+            // LIMIT above DISTINCT must NOT push DESC past LIMIT into DistinctPlan:
+            // first 5 distinct (ts, x) rows in ascending ts order are x=1..5, then reversed to 5..1.
+            final String qDistinctInnerLimit = "SELECT ts, x FROM (SELECT DISTINCT ts, x FROM t LIMIT 5) ORDER BY ts DESC";
+            assertBothEngines(qDistinctInnerLimit, """
+                    ts\tx
+                    2024-01-01T01:35:00.000000Z\t5
+                    2024-01-01T01:05:00.000000Z\t4
+                    2024-01-01T00:25:00.000000Z\t3
+                    2024-01-01T00:15:00.000000Z\t2
+                    2024-01-01T00:05:00.000000Z\t1
+                    """);
         }));
     }
 
@@ -398,6 +410,114 @@ public class OptimiserOrderAndWindowFixesTest extends AbstractCairoTest {
                         1\t10
                         1\t50
                         """);
+            } finally {
+                engine.setStorageOrderOverride(null);
+            }
+
+            // FN-5c: 8-byte LONG DESC with LONG_NULL values (QuestDB DESC places NULL last).
+            execute("CREATE TABLE tl (ts TIMESTAMP, k LONG, y INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO tl VALUES
+                        ('2024-01-01T00:00:00.000000Z', 30L, 50),
+                        ('2024-01-01T00:00:00.000000Z', 30L, 10),
+                        ('2024-01-01T00:00:00.000000Z', 20L, 5),
+                        ('2024-01-01T00:00:00.000000Z', 10L, 1),
+                        ('2024-01-01T00:00:00.000000Z', NULL, 20),
+                        ('2024-01-01T00:00:00.000000Z', NULL, 2)
+                    """);
+            // FN-5d: 8-byte DATE key qualifies for FLAG_IS_PRESORTED early stop.
+            execute("CREATE TABLE td (ts TIMESTAMP, d DATE, y INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO td
+                    SELECT '2024-01-01T00:00:00.000000Z'::TIMESTAMP,
+                           dateadd('d', (x - 1)::INT, '2024-01-01'::DATE),
+                           ((x * 3) % 11)::INT
+                    FROM long_sequence(20_000)
+                    """);
+            // FN-5e: DOUBLE key (even 8-byte) MUST NOT set FLAG_IS_PRESORTED because of NaN/-0.0 semantics.
+            execute("CREATE TABLE tf (ts TIMESTAMP, d DOUBLE, y INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO tf VALUES
+                        ('2024-01-01T00:00:00.000000Z', NULL, 90),
+                        ('2024-01-01T00:00:00.000000Z', NULL, 10),
+                        ('2024-01-01T00:00:00.000000Z', -0.0, 5),
+                        ('2024-01-01T00:00:00.000000Z', 0.0, 50),
+                        ('2024-01-01T00:00:00.000000Z', 1.0, 20)
+                    """);
+            execute("""
+                    INSERT INTO tf
+                    SELECT '2024-01-01T00:00:00.000000Z'::TIMESTAMP,
+                           (x + 1)::DOUBLE,
+                           (x % 7)::INT
+                    FROM long_sequence(20_000)
+                    """);
+            engine.setStorageOrderOverride((token, table, order) -> {
+                if ("tl".equals(token.getTableName())) {
+                    order.clear();
+                    order.add(table.getColumnIndex("ts"), false);
+                    order.add(table.getColumnIndex("k"), true); // k DESC
+                    order.setGlobal(true);
+                } else if ("td".equals(token.getTableName())) {
+                    order.clear();
+                    order.add(table.getColumnIndex("ts"), false);
+                    order.add(table.getColumnIndex("d"), false); // DATE ASC
+                    order.setGlobal(true);
+                } else if ("tf".equals(token.getTableName())) {
+                    order.clear();
+                    order.add(table.getColumnIndex("ts"), false);
+                    order.add(table.getColumnIndex("d"), false); // DOUBLE ASC
+                    order.setGlobal(true);
+                }
+            });
+            try {
+                final String qLongDescTop3 = "SELECT k, y FROM tl WHERE ts = '2024-01-01T00:00:00.000000Z' ORDER BY k DESC, y ASC LIMIT 3";
+                assertBothEngines(qLongDescTop3, """
+                        k\ty
+                        30\t10
+                        30\t50
+                        20\t5
+                        """);
+                final String qLongDescNull = "SELECT k, y FROM tl WHERE ts = '2024-01-01T00:00:00.000000Z' ORDER BY k DESC, y ASC LIMIT 5";
+                assertBothEngines(qLongDescNull, """
+                        k\ty
+                        30\t10
+                        30\t50
+                        20\t5
+                        10\t1
+                        null\t2
+                        """);
+
+                final String qDate = "SELECT d, y FROM td WHERE ts = '2024-01-01T00:00:00.000000Z' ORDER BY d ASC, y ASC LIMIT 3";
+                final String expectedDate = """
+                        d\ty
+                        2024-01-01T00:00:00.000Z\t3
+                        2024-01-02T00:00:00.000Z\t6
+                        2024-01-03T00:00:00.000Z\t9
+                        """;
+                assertBothEngines(qDate, expectedDate);
+                final PlanAnalysis dateMetrics = PlanAnalysis.forMetrics();
+                TestUtils.assertEquals(expectedDate, runSql(sqlExecutionContext, QueryEngine.BATCH, qDate, dateMetrics));
+                Assert.assertTrue(
+                        "expected EARLY_STOPPED_SORTS > 0 for presorted 8-byte DATE Top-K",
+                        dateMetrics.getMetric(PlanAnalysis.Metric.EARLY_STOPPED_SORTS) > 0
+                );
+
+                final String qDouble = "SELECT d, y FROM tf WHERE ts = '2024-01-01T00:00:00.000000Z' ORDER BY d ASC, y ASC LIMIT 4";
+                final String expectedDouble = """
+                        d\ty
+                        null\t10
+                        null\t90
+                        -0.0\t5
+                        0.0\t50
+                        """;
+                assertBothEngines(qDouble, expectedDouble);
+                final PlanAnalysis doubleMetrics = PlanAnalysis.forMetrics();
+                TestUtils.assertEquals(expectedDouble, runSql(sqlExecutionContext, QueryEngine.BATCH, qDouble, doubleMetrics));
+                Assert.assertEquals(
+                        "DOUBLE key must not enable FLAG_IS_PRESORTED early stop",
+                        0L,
+                        doubleMetrics.getMetric(PlanAnalysis.Metric.EARLY_STOPPED_SORTS)
+                );
             } finally {
                 engine.setStorageOrderOverride(null);
             }
@@ -1179,6 +1299,555 @@ public class OptimiserOrderAndWindowFixesTest extends AbstractCairoTest {
                     ) WHERE rk <= 3
                     """;
             assertBatch(qEmpty, "id\tk1\trk\n");
+
+            // (k) VARCHAR key column s in table wt with ASC NULLS LAST and DESC NULLS FIRST
+            final String qVarcharRn = """
+                    SELECT id, s, rn FROM (
+                        SELECT id, s, row_number() OVER (ORDER BY s ASC NULLS LAST, id ASC) AS rn FROM wt
+                    ) WHERE rn <= 3
+                    ORDER BY rn
+                    """;
+            assertBatch(qVarcharRn, """
+                    id\ts\trn
+                    4\ta\t1
+                    3\tb\t2
+                    5\tc\t3
+                    """);
+            TestUtils.assertContains(explain(QueryEngine.BATCH, qVarcharRn), "Top K");
+
+            final String qVarcharRankAsc = """
+                    SELECT id, s, rk FROM (
+                        SELECT id, s, rank() OVER (ORDER BY s ASC NULLS LAST) AS rk FROM wt
+                    ) WHERE rk <= 3
+                    ORDER BY rk, id
+                    """;
+            assertBatch(qVarcharRankAsc, """
+                    id\ts\trk
+                    4\ta\t1
+                    3\tb\t2
+                    5\tc\t3
+                    6\tc\t3
+                    """);
+            TestUtils.assertContains(explain(QueryEngine.BATCH, qVarcharRankAsc), "Top K");
+
+            final String qVarcharRankDesc = """
+                    SELECT id, s, rk FROM (
+                        SELECT id, s, rank() OVER (ORDER BY s DESC NULLS FIRST) AS rk FROM wt
+                    ) WHERE rk <= 3
+                    ORDER BY rk, id
+                    """;
+            assertBatch(qVarcharRankDesc, """
+                    id\ts\trk
+                    1\t\t1
+                    2\t\t1
+                    7\td\t3
+                    """);
+            TestUtils.assertContains(explain(QueryEngine.BATCH, qVarcharRankDesc), "Top K");
+
+            // (l) DECIMAL(10, 2) with ASC NULLS LAST and DESC NULLS FIRST
+            execute("CREATE TABLE wt_dec (id INT, d DECIMAL(10, 2))");
+            execute("""
+                    INSERT INTO wt_dec VALUES
+                        (1, NULL),
+                        (2, NULL),
+                        (3, -5.25m),
+                        (4, 0.00m),
+                        (5, 10.50m),
+                        (6, 10.50m),
+                        (7, 25.00m)
+                    """);
+            final String qDecAsc = """
+                    SELECT id, d, rk FROM (
+                        SELECT id, d, rank() OVER (ORDER BY d ASC NULLS LAST) AS rk FROM wt_dec
+                    ) WHERE rk <= 3
+                    ORDER BY rk, id
+                    """;
+            assertBatch(qDecAsc, """
+                    id\td\trk
+                    3\t-5.25\t1
+                    4\t0.00\t2
+                    5\t10.50\t3
+                    6\t10.50\t3
+                    """);
+            TestUtils.assertContains(explain(QueryEngine.BATCH, qDecAsc), "Top K");
+
+            final String qDecDesc = """
+                    SELECT id, d, rk FROM (
+                        SELECT id, d, rank() OVER (ORDER BY d DESC NULLS FIRST) AS rk FROM wt_dec
+                    ) WHERE rk <= 3
+                    ORDER BY rk, id
+                    """;
+            assertBatch(qDecDesc, """
+                    id\td\trk
+                    1\t\t1
+                    2\t\t1
+                    7\t25.00\t3
+                    """);
+            TestUtils.assertContains(explain(QueryEngine.BATCH, qDecDesc), "Top K");
+
+            // (m) DOUBLE and FLOAT with NaN (NULL), -Infinity, -1.5, -0.0, +0.0, 1.5, +Infinity
+            // In QuestDB, NaN and both +/-Infinity are NULL (non-finite) and tie with each other, while -0.0 == +0.0.
+            execute("CREATE TABLE wt_flt (id INT, d DOUBLE, f FLOAT)");
+            execute("""
+                    INSERT INTO wt_flt VALUES
+                        (1, NULL, NULL),
+                        (2, '-Infinity', '-Infinity'),
+                        (3, -1.5, -1.5),
+                        (4, -0.0, -0.0),
+                        (5, 0.0, 0.0),
+                        (6, 1.5, 1.5),
+                        (7, 'Infinity', 'Infinity')
+                    """);
+            final String qDblRnAsc = """
+                    SELECT id, rn FROM (
+                        SELECT id, row_number() OVER (ORDER BY d ASC NULLS LAST, id ASC) AS rn FROM wt_flt
+                    ) WHERE rn <= 4
+                    ORDER BY rn
+                    """;
+            assertBatch(qDblRnAsc, """
+                    id\trn
+                    3\t1
+                    4\t2
+                    5\t3
+                    6\t4
+                    """);
+            TestUtils.assertContains(explain(QueryEngine.BATCH, qDblRnAsc), "Top K");
+
+            final String qDblRnDesc = """
+                    SELECT id, rn FROM (
+                        SELECT id, row_number() OVER (ORDER BY d DESC NULLS FIRST, id ASC) AS rn FROM wt_flt
+                    ) WHERE rn <= 4
+                    ORDER BY rn
+                    """;
+            assertBatch(qDblRnDesc, """
+                    id\trn
+                    1\t1
+                    2\t2
+                    7\t3
+                    6\t4
+                    """);
+            TestUtils.assertContains(explain(QueryEngine.BATCH, qDblRnDesc), "Top K");
+
+            final String qFltRnAsc = """
+                    SELECT id, rn FROM (
+                        SELECT id, row_number() OVER (ORDER BY f ASC NULLS LAST, id ASC) AS rn FROM wt_flt
+                    ) WHERE rn <= 4
+                    ORDER BY rn
+                    """;
+            assertBatch(qFltRnAsc, """
+                    id\trn
+                    3\t1
+                    4\t2
+                    5\t3
+                    6\t4
+                    """);
+            TestUtils.assertContains(explain(QueryEngine.BATCH, qFltRnAsc), "Top K");
+
+            final String qFltRnDesc = """
+                    SELECT id, rn FROM (
+                        SELECT id, row_number() OVER (ORDER BY f DESC NULLS FIRST, id ASC) AS rn FROM wt_flt
+                    ) WHERE rn <= 4
+                    ORDER BY rn
+                    """;
+            assertBatch(qFltRnDesc, """
+                    id\trn
+                    1\t1
+                    2\t2
+                    7\t3
+                    6\t4
+                    """);
+            TestUtils.assertContains(explain(QueryEngine.BATCH, qFltRnDesc), "Top K");
+
+            // rank() over DOUBLE/FLOAT intentionally stays on Cached Window (excluded from threshold predicate),
+            // and must still produce exact ranks with NaN, +/-Infinity, -0.0, +0.0.
+            final String qDblAsc = """
+                    SELECT id, rk FROM (
+                        SELECT id, rank() OVER (ORDER BY d ASC NULLS LAST) AS rk FROM wt_flt
+                    ) WHERE rk <= 2
+                    ORDER BY rk, id
+                    """;
+            assertBatch(qDblAsc, """
+                    id\trk
+                    3\t1
+                    4\t2
+                    5\t2
+                    """);
+
+            final String qDblAscReachesInf = """
+                    SELECT id, rk FROM (
+                        SELECT id, rank() OVER (ORDER BY d ASC NULLS LAST) AS rk FROM wt_flt
+                    ) WHERE rk <= 5
+                    ORDER BY rk, id
+                    """;
+            assertBatch(qDblAscReachesInf, """
+                    id\trk
+                    3\t1
+                    4\t2
+                    5\t2
+                    6\t4
+                    1\t5
+                    2\t5
+                    7\t5
+                    """);
+
+            final String qDblDesc = """
+                    SELECT id, rk FROM (
+                        SELECT id, rank() OVER (ORDER BY d DESC NULLS FIRST) AS rk FROM wt_flt
+                    ) WHERE rk <= 5
+                    ORDER BY rk, id
+                    """;
+            assertBatch(qDblDesc, """
+                    id\trk
+                    1\t1
+                    2\t1
+                    7\t1
+                    6\t4
+                    4\t5
+                    5\t5
+                    """);
+
+            final String qFltAsc = """
+                    SELECT id, rk FROM (
+                        SELECT id, rank() OVER (ORDER BY f ASC NULLS LAST) AS rk FROM wt_flt
+                    ) WHERE rk <= 2
+                    ORDER BY rk, id
+                    """;
+            assertBatch(qFltAsc, """
+                    id\trk
+                    3\t1
+                    4\t2
+                    5\t2
+                    """);
+
+            final String qFltDesc = """
+                    SELECT id, rk FROM (
+                        SELECT id, rank() OVER (ORDER BY f DESC NULLS FIRST) AS rk FROM wt_flt
+                    ) WHERE rk <= 5
+                    ORDER BY rk, id
+                    """;
+            assertBatch(qFltDesc, """
+                    id\trk
+                    1\t1
+                    2\t1
+                    7\t1
+                    6\t4
+                    4\t5
+                    5\t5
+                    """);
+
+            // (n) Explicit default placements: ASC NULLS FIRST and DESC NULLS LAST
+            final String qExplicitDefaultAsc = """
+                    SELECT id, k1, rn FROM (
+                        SELECT id, k1, row_number() OVER (ORDER BY k1 ASC NULLS FIRST, id ASC) AS rn FROM wt
+                    ) WHERE rn <= 3
+                    ORDER BY rn
+                    """;
+            assertBatch(qExplicitDefaultAsc, """
+                    id\tk1\trn
+                    1\tnull\t1
+                    2\tnull\t2
+                    3\t10\t3
+                    """);
+            TestUtils.assertContains(explain(QueryEngine.BATCH, qExplicitDefaultAsc), "Top K");
+
+            final String qExplicitDefaultDesc = """
+                    SELECT id, k1, rk FROM (
+                        SELECT id, k1, rank() OVER (ORDER BY k1 DESC NULLS LAST) AS rk FROM wt
+                    ) WHERE rk <= 3
+                    ORDER BY rk, id
+                    """;
+            assertBatch(qExplicitDefaultDesc, """
+                    id\tk1\trk
+                    7\t30\t1
+                    5\t20\t2
+                    6\t20\t2
+                    """);
+            TestUtils.assertContains(explain(QueryEngine.BATCH, qExplicitDefaultDesc), "Top K");
+        }));
+    }
+
+    @Test
+    public void testSharedMaterializedCteNotReversedOrTruncatedBySiblingConsumer() throws Exception {
+        withParanoia(() -> assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('2024-01-01T00:00:00.000000Z', 10),
+                        ('2024-01-01T00:00:10.000000Z', 20),
+                        ('2024-01-01T00:00:20.000000Z', 30)
+                    """);
+
+            // Blocking #1a: requireAggregate DESC pushdown must NOT reverse shared MATERIALIZED CTE for sibling first(v) / LIMIT 1.
+            final String qAggDesc = """
+                    WITH cte AS MATERIALIZED (
+                        SELECT ts, v FROM t
+                    )
+                    SELECT a.ts, a.s, b.fv
+                    FROM (SELECT ts, sum(v) AS s FROM cte GROUP BY ts ORDER BY ts DESC) a
+                    CROSS JOIN (SELECT first(v) AS fv FROM cte) b
+                    """;
+            assertBothEngines(qAggDesc, """
+                    ts\ts\tfv
+                    2024-01-01T00:00:20.000000Z\t30\t10
+                    2024-01-01T00:00:10.000000Z\t20\t10
+                    2024-01-01T00:00:00.000000Z\t10\t10
+                    """);
+            TestUtils.assertContains(explain(QueryEngine.BATCH, qAggDesc), "Shared Result");
+
+            // Blocking #1b: requireDistinct DESC pushdown must NOT reverse shared MATERIALIZED CTE.
+            final String qDistinctDesc = """
+                    WITH cte AS MATERIALIZED (
+                        SELECT ts, v FROM t
+                    )
+                    SELECT a.ts, a.v, b.fv
+                    FROM (SELECT DISTINCT ts, v FROM cte ORDER BY ts DESC) a
+                    CROSS JOIN (SELECT first(v) AS fv FROM cte) b
+                    """;
+            assertBothEngines(qDistinctDesc, """
+                    ts\tv\tfv
+                    2024-01-01T00:00:20.000000Z\t30\t10
+                    2024-01-01T00:00:10.000000Z\t20\t10
+                    2024-01-01T00:00:00.000000Z\t10\t10
+                    """);
+            TestUtils.assertContains(explain(QueryEngine.BATCH, qDistinctDesc), "Shared Result");
+
+            // Blocking #1c: requireWindow DESC pushdown must NOT reverse shared MATERIALIZED CTE beneath WindowPlan.
+            final String qWindowDesc = """
+                    WITH cte AS MATERIALIZED (
+                        SELECT ts, v FROM t
+                    )
+                    SELECT a.s, b.fv
+                    FROM (SELECT sum(rn) AS s FROM (SELECT row_number() OVER (ORDER BY ts DESC) AS rn FROM cte)) a
+                    CROSS JOIN (SELECT first(v) AS fv FROM cte) b
+                    """;
+            assertBothEngines(qWindowDesc, """
+                    s\tfv
+                    6\t10
+                    """);
+            TestUtils.assertContains(explain(QueryEngine.BATCH, qWindowDesc), "Shared Result");
+
+            // Blocking #1d: sibling LIMIT 1 on DESC consumer must NOT reverse or truncate sibling LIMIT 1 / count() consumer.
+            final String qLimitSibling = """
+                    WITH cte AS MATERIALIZED (
+                        SELECT ts, v FROM t
+                    )
+                    SELECT a.v AS desc_first, b.v AS asc_first
+                    FROM (SELECT ts, v FROM cte ORDER BY ts DESC LIMIT 1) a
+                    CROSS JOIN (SELECT ts, v FROM cte LIMIT 1) b
+                    """;
+            assertBothEngines(qLimitSibling, """
+                    desc_first\tasc_first
+                    30\t10
+                    """);
+            TestUtils.assertContains(explain(QueryEngine.BATCH, qLimitSibling), "Shared Result");
+
+            // Blocking #1e: LIMIT above a shared sorted MATERIALIZED CTE must NOT truncate sibling sum() consumer.
+            final String qSortedLimit = """
+                    WITH s AS MATERIALIZED (
+                        SELECT v, count() AS c FROM t GROUP BY v ORDER BY v DESC
+                    )
+                    SELECT a.v AS top_v, b.sv
+                    FROM (SELECT v FROM s LIMIT 1) a
+                    CROSS JOIN (SELECT sum(v) AS sv FROM s) b
+                    """;
+            assertBothEngines(qSortedLimit, """
+                    top_v\tsv
+                    30\t60
+                    """);
+            TestUtils.assertContains(explain(QueryEngine.BATCH, qSortedLimit), "Shared Result");
+
+            // Blocking #1f: consumer FilterPlan + ORDER BY DESC + LIMIT above a shared ScanPlan must NOT filter,
+            // reverse, or truncate sibling consumers.
+            final String qFilteredScan = """
+                    WITH cte AS MATERIALIZED (
+                        SELECT * FROM t
+                    )
+                    SELECT a.v AS filtered_desc, b.fv, b.cnt
+                    FROM (SELECT ts, v FROM cte WHERE v > 10 ORDER BY ts DESC LIMIT 1) a
+                    CROSS JOIN (SELECT first(v) AS fv, count() AS cnt FROM cte) b
+                    """;
+            assertBothEngines(qFilteredScan, """
+                    filtered_desc\tfv\tcnt
+                    30\t10\t3
+                    """);
+            TestUtils.assertContains(explain(QueryEngine.BATCH, qFilteredScan), "Shared Result");
+        }));
+    }
+
+    @Test
+    public void testSharedReadPlanUnderHorizonJoinMasterAndSlave() throws Exception {
+        withParanoia(() -> assertMemoryLeak(() -> {
+            execute("CREATE TABLE ht (ts TIMESTAMP, sym SYMBOL INDEX, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO ht VALUES
+                        ('2024-01-01T00:00:00.000000Z', 'A', 10),
+                        ('2024-01-01T00:00:05.000000Z', 'B', 100),
+                        ('2024-01-01T00:00:10.000000Z', 'A', 20),
+                        ('2024-01-01T00:00:20.000000Z', 'A', 30)
+                    """);
+
+            // Blocking #2a: HORIZON JOIN sharing a MATERIALIZED filtered indexed scan between master and a scalar subquery
+            // inside slave's WHERE filter (walkHorizon walks slave BEFORE master; AccessPathPlanning must pre-walk
+            // the producer in master before slave's SortPlan runs OperatorPlanning!).
+            final String qHorizonScan = """
+                    WITH cte AS MATERIALIZED (
+                        SELECT ts, sym, v FROM ht WHERE sym = 'A'
+                    )
+                    SELECT h.timestamp, a.v, b.v AS bv
+                    FROM cte a
+                    HORIZON JOIN (
+                        SELECT ts, sym, v FROM ht
+                        WHERE v >= (SELECT min(v) FROM (SELECT ts, v FROM cte ORDER BY ts))
+                    ) b ON (a.sym = b.sym)
+                    LIST (0s, 10s) AS h
+                    ORDER BY h.timestamp, a.v
+                    """;
+            assertBothEngines(qHorizonScan, """
+                    timestamp\tv\tbv
+                    2024-01-01T00:00:00.000000Z\t10\t10
+                    2024-01-01T00:00:10.000000Z\t10\t20
+                    2024-01-01T00:00:10.000000Z\t20\t20
+                    2024-01-01T00:00:20.000000Z\t20\t30
+                    2024-01-01T00:00:20.000000Z\t30\t30
+                    2024-01-01T00:00:30.000000Z\t30\t30
+                    """);
+            TestUtils.assertContains(explain(QueryEngine.BATCH, qHorizonScan), "Shared Result");
+
+            // Blocking #2b: HORIZON JOIN sharing a MATERIALIZED AggregatePlan between master and a slave filter
+            // containing DISTINCT + ORDER BY over the shared AggregatePlan.
+            final String qHorizonAgg = """
+                    WITH agg AS MATERIALIZED (
+                        SELECT ts, sym, sum(v) AS sv FROM ht GROUP BY ts, sym
+                    )
+                    SELECT h.timestamp, a.sv, b.v AS bv
+                    FROM ((SELECT ts, sym, sv FROM agg) TIMESTAMP(ts)) a
+                    HORIZON JOIN (
+                        SELECT ts, sym, v FROM ht
+                        WHERE v >= (SELECT min(sv) FROM (SELECT DISTINCT ts, sym, sv FROM agg ORDER BY ts))
+                    ) b ON (a.sym = b.sym)
+                    LIST (0s, 10s) AS h
+                    ORDER BY h.timestamp, a.sv
+                    """;
+            assertBothEngines(qHorizonAgg, """
+                    timestamp\tsv\tbv
+                    2024-01-01T00:00:00.000000Z\t10\t10
+                    2024-01-01T00:00:05.000000Z\t100\t100
+                    2024-01-01T00:00:10.000000Z\t10\t20
+                    2024-01-01T00:00:10.000000Z\t20\t20
+                    2024-01-01T00:00:15.000000Z\t100\t100
+                    2024-01-01T00:00:20.000000Z\t20\t30
+                    2024-01-01T00:00:20.000000Z\t30\t30
+                    2024-01-01T00:00:30.000000Z\t30\t30
+                    """);
+            TestUtils.assertContains(explain(QueryEngine.BATCH, qHorizonAgg), "Shared Result");
+
+            // Blocking #2c: SharedReadPlan over a MATERIALIZED INNER JoinPlan.
+            execute("CREATE TABLE dim (sym SYMBOL, w INT)");
+            execute("INSERT INTO dim VALUES ('A', 1), ('B', 2)");
+            final String qSharedJoin = """
+                    WITH j AS MATERIALIZED (
+                        SELECT ht.ts, ht.v, dim.w FROM ht INNER JOIN dim ON ht.sym = dim.sym
+                    )
+                    SELECT b.ts, b.v, b.w, a.total
+                    FROM (SELECT sum(v) AS total FROM j) a
+                    CROSS JOIN (SELECT ts, v, w FROM j ORDER BY ts) b
+                    """;
+            assertBothEngines(qSharedJoin, """
+                    ts\tv\tw\ttotal
+                    2024-01-01T00:00:00.000000Z\t10\t1\t160
+                    2024-01-01T00:00:05.000000Z\t100\t2\t160
+                    2024-01-01T00:00:10.000000Z\t20\t1\t160
+                    2024-01-01T00:00:20.000000Z\t30\t1\t160
+                    """);
+            TestUtils.assertContains(explain(QueryEngine.BATCH, qSharedJoin), "Shared Result");
+        }));
+    }
+
+    @Test
+    public void testLatestBySubqueryOrderByTsNotDroppedUnderRangeWindow() throws Exception {
+        withParanoia(() -> assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            // 'A' appears first in hash-key insertion order (ts=00:00:00) and gets updated to ts=00:00:25,
+            // while 'B' stays at ts=00:00:10. Subquery LATEST ON (ASCENDING_LIGHT) emits 'A'(00:00:25) BEFORE 'B'(00:00:10)!
+            execute("""
+                    INSERT INTO t VALUES
+                        ('2024-01-01T00:00:00.000000Z', 'A', 5),
+                        ('2024-01-01T00:00:10.000000Z', 'B', 100),
+                        ('2024-01-01T00:00:25.000000Z', 'A', 20)
+                    """);
+
+            // Blocking #3: TimeOrder.isInTimestampOrder must NOT assume LatestByPlan emits timestamp order;
+            // ORDER BY ts must be preserved so the 15s RANGE window sees B(00:00:10, 100) then A(00:00:25, 20) -> sum(A) = 120.0!
+            final String sql = """
+                    SELECT ts, sym, v, sum(v) OVER (ORDER BY ts RANGE BETWEEN 15 SECOND PRECEDING AND CURRENT ROW) AS s
+                    FROM (
+                        SELECT ts, sym, v
+                        FROM (SELECT ts, sym, v FROM t WHERE v > 0) LATEST ON ts PARTITION BY sym
+                        ORDER BY ts
+                    )
+                    ORDER BY sym
+                    """;
+            assertBothEngines(sql, """
+                    ts\tsym\tv\ts
+                    2024-01-01T00:00:25.000000Z\tA\t20\t120.0
+                    2024-01-01T00:00:10.000000Z\tB\t100\t100.0
+                    """);
+        }));
+    }
+
+    @Test
+    public void testForcedMasterBuildInnerJoinAndUnorderedAggregateOverMarkout() throws Exception {
+        withParanoia(() -> assertMemoryLeak(() -> {
+            execute("CREATE TABLE left_t (ts TIMESTAMP, k INT, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO left_t VALUES
+                        ('2024-01-01T00:00:00.000000Z', 2, 10),
+                        ('2024-01-01T00:00:10.000000Z', 1, 20),
+                        ('2024-01-01T00:00:20.000000Z', 3, 30)
+                    """);
+            execute("CREATE TABLE right_arr (k INT, a DOUBLE[])");
+            execute("""
+                    INSERT INTO right_arr VALUES
+                        (3, ARRAY[3.0]),
+                        (1, ARRAY[1.0]),
+                        (2, ARRAY[2.0])
+                    """);
+
+            // High #4: INNER JOIN with copy-rejected DOUBLE[] slave (non-random-access subquery) forces master build
+            // on LEGACY, emitting rows in slave order (k=3,1,2 -> ts=20,10,0). ORDER BY ts MUST NOT be dropped!
+            final String qForcedMaster = """
+                    SELECT ts, v, sum(v) OVER (ORDER BY ts RANGE BETWEEN 15 SECOND PRECEDING AND CURRENT ROW) AS s
+                    FROM (
+                        SELECT l.ts, l.v
+                        FROM left_t l
+                        INNER JOIN (SELECT k, a FROM right_arr WHERE k > 0) r ON l.k = r.k
+                        ORDER BY l.ts
+                    )
+                    ORDER BY v
+                    """;
+            assertBothEngines(qForcedMaster, """
+                    ts\tv\ts
+                    2024-01-01T00:00:00.000000Z\t10\t10.0
+                    2024-01-01T00:00:10.000000Z\t20\t30.0
+                    2024-01-01T00:00:20.000000Z\t30\t50.0
+                    """);
+
+            // NIT #3: Unordered aggregate (sum/count) over a markout_horizon join must NOT drop ORDER BY off on the offset slave.
+            execute("CREATE TABLE off_t (off LONG)");
+            execute("INSERT INTO off_t VALUES (10_000_000L), (0L)");
+            final String qAggMarkout = """
+                    SELECT count() AS cnt, sum(v) AS sv
+                    FROM (
+                        SELECT /*+ markout_horizon(l o) */ (l.ts + o.off)::TIMESTAMP AS hts, l.v
+                        FROM left_t l
+                        CROSS JOIN (SELECT off FROM off_t ORDER BY off) o
+                        ORDER BY hts
+                    )
+                    """;
+            assertBothEngines(qAggMarkout, """
+                    cnt\tsv
+                    6\t120
+                    """);
         }));
     }
 

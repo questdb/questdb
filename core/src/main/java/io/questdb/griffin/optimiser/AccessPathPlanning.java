@@ -78,6 +78,7 @@ import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.Mutable;
+import io.questdb.std.ObjIntHashMap;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
@@ -106,6 +107,8 @@ final class AccessPathPlanning implements Mutable {
     // The rows of a table a scan filters in the time an index looks one symbol up in one interval.
     private static final int LOOKUP_ROW_COST = 20;
     private static final int MODEL_NONE = -1;
+    private static final int PRODUCER_JOIN_INPUT = 2;
+    private static final int PRODUCER_TIMESTAMP_REQUIRED = 1;
     private final ObjList<LongList> capturedIntervals = new ObjList<>();
     private final IntList capturedTypes;
     private final CairoConfiguration configuration;
@@ -168,10 +171,11 @@ final class AccessPathPlanning implements Mutable {
     private OutputSchema withinOutput;
     private final ExpressionVisitor withinFinder = this::findWithinConjunct;
     /**
-     * The decorrelation domains with reads the walk has planned: the walk plans a domain where it first reaches the
-     * domain or one of its reads, as the generator builds it there, see {@link DomainReadPlan}.
+     * The shared producers and decorrelation domains the walk has already planned: a producer is planned once where
+     * the walk first reaches it or one of its reads, see {@link DomainReadPlan} and {@link SharedReadPlan}.
      */
-    private final ObjList<AggregatePlan> walkedProducers = new ObjList<>();
+    private final ObjList<LogicalPlan> walkedProducers = new ObjList<>();
+    private final ObjIntHashMap<LogicalPlan> sharedProducerContext = new ObjIntHashMap<>(16, 0.5, -1);
     private int captureLevel = -1;
     private int depth;
     private int falseComparisonPosition = -1;
@@ -205,6 +209,7 @@ final class AccessPathPlanning implements Mutable {
         subqueries.clear();
         cursors.clear();
         walkedProducers.clear();
+        sharedProducerContext.clear();
         capturedIntervals.clear();
         captureLevel = -1;
         depth = 0;
@@ -1024,16 +1029,17 @@ final class AccessPathPlanning implements Mutable {
      * node's consumer, then the operators of the node.
      */
     private void walk(LogicalPlan plan, boolean isTimestampRequired) throws SqlException {
-        if (plan instanceof AggregatePlan producer && producer.getReaderCount() > 0) {
-            if (walkedProducers.indexOf(producer) > -1) {
+        if (plan.isSharedProducer() || plan instanceof AggregatePlan producer && producer.getReaderCount() > 0) {
+            if (walkedProducers.indexOf(plan) > -1) {
                 return;
             }
-            walkedProducers.add(producer);
+            walkedProducers.add(plan);
         }
         switch (plan) {
             case ScanPlan scan -> planScan(scan, null, null, isTimestampRequired);
             // A client-side WAL UPDATE does not fuse its predicate, yet raises the bound errors WAL application raises.
-            case FilterPlan filter when filter.getChild() instanceof ScanPlan scan -> {
+            case FilterPlan filter when PlanToFactoryRules.isFusedFilter(filter) -> {
+                final ScanPlan scan = (ScanPlan) filter.getChild();
                 planScan(scan, filter.getPredicate(), null, operatorPlanning.requiresInputTimestamp(filter, 0, isTimestampRequired));
                 if (prunedTimestampIds.size() > 0) {
                     removePrunedFromSchema(filter.getOutput());
@@ -1043,6 +1049,7 @@ final class AccessPathPlanning implements Mutable {
             case LatestByPlan latest -> walkLatestBy(latest, isTimestampRequired);
             case AggregatePlan aggregate -> walkAggregate(aggregate, isTimestampRequired);
             case DomainReadPlan read -> walk(read.getProducer(), false);
+            case SharedReadPlan read -> walkSharedProducer(read.getTarget());
             case JoinPlan join -> walkJoin(join, isTimestampRequired);
             case WindowJoinPlan windowJoin -> walkWindowJoin(windowJoin, isTimestampRequired);
             case HorizonJoinPlan horizon -> walkHorizon(horizon, isTimestampRequired);
@@ -1065,6 +1072,70 @@ final class AccessPathPlanning implements Mutable {
     private void addAllSchemaColumnIds(OutputSchema schema) {
         for (int i = 0, n = schema.getColumnCount(); i < n; i++) {
             nonFusedReadIds.add(schema.getColumnId(i));
+        }
+    }
+
+    private void collectSharedProducerContext(LogicalPlan plan, boolean isTimestampRequired, boolean isJoinInput) {
+        if (nonFusedVisited.indexOf(plan) >= 0) {
+            return;
+        }
+        nonFusedVisited.add(plan);
+        if (plan.isSharedProducer()) {
+            sharedProducerContext.put(
+                    plan,
+                    (isTimestampRequired ? PRODUCER_TIMESTAMP_REQUIRED : 0) | (isJoinInput ? PRODUCER_JOIN_INPUT : 0)
+            );
+        }
+        switch (plan) {
+            case DomainReadPlan read -> collectSharedProducerContext(read.getProducer(), false, false);
+            case SampleByPlan sample -> collectSharedProducerContext(
+                    PlanToFactoryRules.sampleByBase(sample),
+                    operatorPlanning.requiresInputTimestamp(sample, 0, isTimestampRequired),
+                    isJoinInput
+            );
+            case LatestByPlan latest -> {
+                if (LogicalPlans.latestByScan(latest) == null) {
+                    collectSharedProducerContext(
+                            PlanToFactoryRules.latestByBase(latest),
+                            operatorPlanning.requiresInputTimestamp(latest, 0, isTimestampRequired),
+                            isJoinInput
+                    );
+                }
+            }
+            case JoinPlan join -> {
+                final ObjList<JoinInput> ordered = join.getOrderedInputs();
+                for (int i = 0, n = ordered.size(); i < n; i++) {
+                    final LogicalPlan input = ordered.getQuick(i).getInput();
+                    if (input != null) {
+                        collectSharedProducerContext(input, operatorPlanning.requiresInputTimestamp(join, i, isTimestampRequired), true);
+                    }
+                }
+            }
+            default -> {
+                for (int i = 0, n = plan.inputCount(); i < n; i++) {
+                    collectSharedProducerContext(plan.inputAt(i), operatorPlanning.requiresInputTimestamp(plan, i, isTimestampRequired), isJoinInput);
+                }
+            }
+        }
+    }
+
+    private void walkSharedProducer(LogicalPlan target) throws SqlException {
+        if (walkedProducers.indexOf(target) > -1) {
+            return;
+        }
+        final int ctx = sharedProducerContext.get(target);
+        final ScanPlan previousHorizonSlave = horizonSlaveScan;
+        final boolean wasCapturing = isCapturing;
+        final boolean wasJoinInput = isJoinInput;
+        horizonSlaveScan = null;
+        isCapturing = false;
+        isJoinInput = ctx >= 0 && (ctx & PRODUCER_JOIN_INPUT) != 0;
+        try {
+            walk(target, ctx >= 0 && (ctx & PRODUCER_TIMESTAMP_REQUIRED) != 0);
+        } finally {
+            horizonSlaveScan = previousHorizonSlave;
+            isCapturing = wasCapturing;
+            isJoinInput = wasJoinInput;
         }
     }
 
@@ -1403,6 +1474,7 @@ final class AccessPathPlanning implements Mutable {
         subqueries.clear();
         cursors.clear();
         walkedProducers.clear();
+        sharedProducerContext.clear();
         nonFusedReadIds.clear();
         nonFusedVisited.clear();
         prunedTimestampIds.clear();
@@ -1415,6 +1487,8 @@ final class AccessPathPlanning implements Mutable {
         operatorPlanning.clear();
         try {
             collectNonFusedReads(root);
+            nonFusedVisited.clear();
+            collectSharedProducerContext(root, isTimestampRequired, false);
             operatorPlanning.countSharedConsumers(root);
             walk(root, isTimestampRequired);
             operatorPlanning.readUpdateOrder(root);

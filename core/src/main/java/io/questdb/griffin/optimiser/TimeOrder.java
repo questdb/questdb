@@ -44,6 +44,7 @@ import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
+import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ReadPlan;
 import io.questdb.griffin.plan.logical.SampleByPlan;
@@ -200,18 +201,13 @@ final class TimeOrder implements OptimiserPass {
                 case FillPlan fill -> {
                     return direction == SortDirection.ASCENDING && timestampId == fill.getTimestampColumnId();
                 }
-                case LatestByPlan latest -> {
-                    if (!latest.isTimestampOrderInherited()) {
-                        return false;
-                    }
-                    plan = latest.getChild();
-                }
                 case JoinPlan join -> {
                     final ObjList<JoinInput> steps = LogicalPlans.orderedSteps(join);
                     for (int i = 1, n = steps.size(); i < n; i++) {
                         final JoinInput step = steps.getQuick(i);
                         if (step.getJoinType().isMasterNulling() || step.isMasterOrderLost()
-                                || step.isMasterBuildHinted() || step.getMarkoutTimestampColumnId() >= 0) {
+                                || step.isMasterBuildHinted() || step.getMarkoutTimestampColumnId() >= 0
+                                || step.getJoinType() == JoinKind.INNER && PlanToFactoryRules.copyRejectedColumn(step.getInput()) >= 0) {
                             return false;
                         }
                     }

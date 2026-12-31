@@ -266,7 +266,7 @@ public final class PlanRules {
      * on the scan. A sequenced WAL update reads a stub and evaluates the original predicate separately.
      */
     public static @Nullable ScanPlan predicateScan(FilterPlan filter) {
-        return filter.getChild() instanceof ScanPlan scan && scan.getAccessPath() != ScanPlan.AccessPath.UPDATE_STUB ? scan : null;
+        return filter.getChild() instanceof ScanPlan scan && scan.getAccessPath() != ScanPlan.AccessPath.UPDATE_STUB && !scan.isSharedProducer() ? scan : null;
     }
 
     /**

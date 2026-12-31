@@ -275,7 +275,7 @@ public final class PhysicalProperties {
      * True when the relational join step at {@code inputIndex} may run the markout join, see
      * {@link JoinInput.Algorithm#MARKOUT}: the master column its {@code markout_horizon} hint names, see
      * {@link JoinInput#getMarkoutTimestampColumnId}, is the designated timestamp of its master, the first
-     * {@code inputIndex} ordered inputs, which emits it ascending, see {@link #masterScanDirection}, and its slave emits
+     * {@code inputIndex} ordered inputs, which emits it ascending, see {@link #isOrdered}, and its slave emits
      * the offsets ascending, see {@link #isMarkoutOffsetOrdered}. Adds to {@code proof}, when true, the steps the answer
      * relies on.
      */
@@ -1645,6 +1645,9 @@ public final class PhysicalProperties {
             keys.begin();
             switch (plan) {
                 case ScanPlan scan -> {
+                    if (sharedReadHops > 0 && !StorageOrderProof.isAccessPathDecided(scan)) {
+                        return longer(sorted, keys.end(false), mark, proof);
+                    }
                     if (StorageOrderProof.isAccessPathDecided(scan)) {
                         keys.pin(scan.getResidual(), scan);
                     }

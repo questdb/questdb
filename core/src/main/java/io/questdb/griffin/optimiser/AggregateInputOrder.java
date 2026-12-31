@@ -52,7 +52,9 @@ final class AggregateInputOrder {
     static boolean hasTemporalStep(JoinPlan join) {
         final ObjList<JoinInput> ordered = LogicalPlans.orderedSteps(join);
         for (int i = 1, n = ordered.size(); i < n; i++) {
-            if (ordered.getQuick(i).getJoinType().isTemporal()) {
+            final JoinInput step = ordered.getQuick(i);
+            if (step.getJoinType().isTemporal() || step.getMarkoutTimestampColumnId() >= 0
+                    || (step.getHints() & JoinInput.HINT_MARKOUT_HORIZON) != 0) {
                 return true;
             }
         }

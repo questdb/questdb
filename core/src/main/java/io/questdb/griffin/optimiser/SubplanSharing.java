@@ -850,7 +850,9 @@ final class SubplanSharing implements OptimiserPass {
                     || !(innerFilter.getChild() instanceof ScanPlan innerScan)
                     || sharedPlans.contains(innerScan)
                     || reads.get(innerScan) != null
+                    || innerScan.isMaterialized()
                     || innerScan.isNotMaterialized()
+                    || innerScan.isSharedProducer()
                     || innerScan.getTableToken().getTableId() != outerScan.getTableToken().getTableId()
                     || innerScan.getTableToken().isLiveView()
                     || innerScan.isUpdate()) {
