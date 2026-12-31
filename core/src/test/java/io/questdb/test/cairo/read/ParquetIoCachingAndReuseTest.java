@@ -180,6 +180,14 @@ public class ParquetIoCachingAndReuseTest extends AbstractCairoTest {
                         Assert.assertTrue("expected PageIndex in wide file (isDirect=" + isDirect + ")", ioFile.getDecoder().hasPageIndex());
                         Assert.assertTrue("expected cachedTailAddr populated for >64KiB footer (isDirect=" + isDirect + ")", ioFile.hasCachedTail());
                         Assert.assertEquals(rgCount, ioFile.getDecoder().metadata().getRowGroupCount());
+                        final long[] span = new long[2];
+                        final long fileLen = rawBytes.length;
+                        Assert.assertTrue(ioFile.getDecoder().getPageIndexByteSpan(fileLen, span));
+                        Assert.assertTrue(span[0] > 0 && span[0] < span[1] && span[1] <= fileLen);
+                        Assert.assertFalse(ioFile.getDecoder().getPageIndexByteSpan(0, span));
+                        Assert.assertFalse(ioFile.getDecoder().getPageIndexByteSpan(-1, span));
+                        Assert.assertFalse(ioFile.getDecoder().getPageIndexByteSpan(fileLen, null));
+                        Assert.assertFalse(ioFile.getDecoder().getPageIndexByteSpan(fileLen, new long[1]));
                         for (int rg = 0; rg < rgCount; rg++) {
                             final int bufs = ioFile.tryLoadRgIndexBuffersSync(
                                     rg,
@@ -391,6 +399,13 @@ public class ParquetIoCachingAndReuseTest extends AbstractCairoTest {
                         noIdxFile.checkOpen();
                         Assert.assertFalse(noIdxFile.getDecoder().hasPageIndex());
                         Assert.assertFalse(noIdxFile.hasCachedTail());
+                        final long[] noIdxSpan = new long[]{123L, 456L};
+                        Assert.assertFalse(noIdxFile.getDecoder().getPageIndexByteSpan(noIdxRaw.length, noIdxSpan));
+                        Assert.assertEquals(123L, noIdxSpan[0]);
+                        Assert.assertEquals(456L, noIdxSpan[1]);
+                        try (ParquetFileDecoder closed = new ParquetFileDecoder()) {
+                            Assert.assertFalse(closed.getPageIndexByteSpan(noIdxRaw.length, noIdxSpan));
+                        }
                     } finally {
                         noIdxFile.release();
                         noIdxFile.closePath();

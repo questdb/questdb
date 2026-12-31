@@ -30,7 +30,7 @@ use std::ops::Range;
 use std::slice;
 use std::sync::Arc;
 
-use jni::objects::JClass;
+use jni::objects::{JClass, JLongArray};
 use jni::JNIEnv;
 
 use crate::allocator::QdbAllocator;
@@ -567,6 +567,40 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileD
         return false;
     }
     unsafe { &*decoder }.has_page_index()
+}
+
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileDecoder_pageIndexByteSpan0(
+    env: JNIEnv,
+    _class: JClass,
+    decoder: *const ParquetDecoder,
+    file_size: i64,
+    out_span: JLongArray,
+) -> bool {
+    if decoder.is_null() || !decoder.is_aligned() || file_size <= 0 || out_span.is_null() {
+        return false;
+    }
+    let Ok(len) = env.get_array_length(&out_span) else {
+        let _ = env.exception_clear();
+        return false;
+    };
+    if len < 2 {
+        return false;
+    }
+    let decoder = unsafe { &*decoder };
+    let Some(span) = decoder.page_index_byte_span(file_size as u64) else {
+        return false;
+    };
+    // `checked_index_range` guarantees `0 < span.start < span.end <= file_size as u64 <= i64::MAX as u64`.
+    let pair = [span.start as i64, span.end as i64];
+    match env.set_long_array_region(&out_span, 0, &pair) {
+        Ok(()) => true,
+        Err(_) => {
+            let _ = env.exception_clear();
+            false
+        }
+    }
 }
 
 #[no_mangle]

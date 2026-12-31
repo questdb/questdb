@@ -6509,4 +6509,298 @@ mod tests {
             base_bytes.len()
         );
     }
+
+    #[test]
+    fn test_fixed_width_32k_page_sizing_flba_and_small_rg() {
+        use crate::parquet_write::encoders::helpers::DEFAULT_PRIMITIVE_PAGE_ROWS;
+        use crate::parquet_write::schema::ParquetEncodingConfig;
+        use parquet2::compression::Compression;
+
+        const N: usize = 262_144;
+        let expected_pages = N / DEFAULT_PRIMITIVE_PAGE_ROWS;
+        assert_eq!(expected_pages, 8);
+
+        // Seeded xorshift64 for incompressible high-entropy values (forces non-dict PLAIN/BSS
+        // and exercises the >= 32 KiB Page-0 high-entropy short-circuit).
+        let mut rng = 0xD1B5_4A32_D192_ED03u64;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let ints: Vec<i32> = (0..N)
+            .map(|_| {
+                let v = next_u64() as i32;
+                if v == i32::MIN {
+                    1
+                } else {
+                    v
+                }
+            })
+            .collect();
+        let longs: Vec<i64> = (0..N)
+            .map(|_| {
+                let v = next_u64() as i64;
+                if v == i64::MIN {
+                    1
+                } else {
+                    v
+                }
+            })
+            .collect();
+        let timestamps: Vec<i64> = (0..N)
+            .map(|i| 1_700_000_000_000_000 + (i as i64) * 10)
+            .collect();
+        let doubles: Vec<f64> = (0..N)
+            .map(|i| (next_u64() as f64) * 1e-12 + (i as f64) * 0.125)
+            .collect();
+        let uuids: Vec<[u8; 16]> = (0..N)
+            .map(|i| {
+                let mut b = [0u8; 16];
+                b[..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+                b[8..].copy_from_slice(&next_u64().to_le_bytes());
+                b
+            })
+            .collect();
+        let long256s: Vec<[u8; 32]> = (0..N)
+            .map(|i| {
+                let mut b = [0u8; 32];
+                b[..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+                b[8..16].copy_from_slice(&next_u64().to_le_bytes());
+                b[16..24].copy_from_slice(&next_u64().to_le_bytes());
+                b[24..32].copy_from_slice(&next_u64().to_le_bytes());
+                b
+            })
+            .collect();
+
+        let make_cols = |rows: usize| -> Vec<Column> {
+            vec![
+                Column::from_raw_data(
+                    0,
+                    "i32_plain",
+                    ColumnTypeTag::Int.into_type().code(),
+                    0,
+                    rows,
+                    ints.as_ptr() as *const u8,
+                    rows * 4,
+                    null(),
+                    0,
+                    null(),
+                    0,
+                    false,
+                    false,
+                    0,
+                )
+                .unwrap(),
+                Column::from_raw_data(
+                    1,
+                    "i64_plain",
+                    ColumnTypeTag::Long.into_type().code(),
+                    0,
+                    rows,
+                    longs.as_ptr() as *const u8,
+                    rows * 8,
+                    null(),
+                    0,
+                    null(),
+                    0,
+                    false,
+                    false,
+                    0,
+                )
+                .unwrap(),
+                Column::from_raw_data(
+                    2,
+                    "ts",
+                    ColumnTypeTag::Timestamp.into_type().code(),
+                    0,
+                    rows,
+                    timestamps.as_ptr() as *const u8,
+                    rows * 8,
+                    null(),
+                    0,
+                    null(),
+                    0,
+                    true,
+                    false,
+                    0,
+                )
+                .unwrap(),
+                Column::from_raw_data(
+                    3,
+                    "f64_bss",
+                    ColumnTypeTag::Double.into_type().code(),
+                    0,
+                    rows,
+                    doubles.as_ptr() as *const u8,
+                    rows * 8,
+                    null(),
+                    0,
+                    null(),
+                    0,
+                    false,
+                    false,
+                    ParquetEncodingConfig::new(5, 0, -1).raw(),
+                )
+                .unwrap(),
+                Column::from_raw_data(
+                    4,
+                    "uuid_16",
+                    ColumnTypeTag::Uuid.into_type().code(),
+                    0,
+                    rows,
+                    uuids.as_ptr() as *const u8,
+                    rows * 16,
+                    null(),
+                    0,
+                    null(),
+                    0,
+                    false,
+                    false,
+                    0,
+                )
+                .unwrap(),
+                Column::from_raw_data(
+                    5,
+                    "l256_32",
+                    ColumnTypeTag::Long256.into_type().code(),
+                    0,
+                    rows,
+                    long256s.as_ptr() as *const u8,
+                    rows * 32,
+                    null(),
+                    0,
+                    null(),
+                    0,
+                    false,
+                    false,
+                    0,
+                )
+                .unwrap(),
+            ]
+        };
+
+        // 1. 262,144-row RG with default data_page_size (None): every fixed-width column splits
+        //    into 8 uniform 32,768-row pages, UUID/LONG256 stay <= 512 KiB / 1 MiB per page,
+        //    and high-entropy INT32/INT64 still trigger the >= 32 KiB Page-0 short-circuit.
+        let mut buf = Cursor::new(Vec::new());
+        ParquetWriter::new(&mut buf)
+            .with_statistics(true)
+            .with_compression(parquet2::compression::CompressionOptions::Lz4Raw)
+            .with_min_compression_ratio(1.2)
+            .with_row_group_size(Some(N))
+            .finish(Partition {
+                table: "page_32k_test".to_string(),
+                columns: make_cols(N),
+            })
+            .expect("write 262k");
+        let bytes: Bytes = buf.into_inner().into();
+        let meta = parquet2::read::read_metadata_with_size(
+            &mut Cursor::new(bytes.as_ref()),
+            bytes.len() as u64,
+        )
+        .unwrap();
+        assert_eq!(meta.row_groups.len(), 1);
+
+        for (col_idx, name) in [
+            (0, "i32_plain"),
+            (1, "i64_plain"),
+            (2, "ts"),
+            (3, "f64_bss"),
+            (4, "uuid_16"),
+            (5, "l256_32"),
+        ] {
+            let (has_dict, _, data_pages) = inspect_column_pages(&bytes, 0, col_idx);
+            assert!(!has_dict, "{name} expected non-dict");
+            assert_eq!(
+                data_pages, expected_pages,
+                "{name} expected {expected_pages} pages of 32_768 rows, got {data_pages}"
+            );
+            // Verify OffsetIndex & ColumnIndex exist for every column chunk.
+            let cc = meta.row_groups[0].columns()[col_idx].column_chunk();
+            assert!(
+                cc.offset_index_offset.unwrap_or(0) > 0,
+                "{name} missing OffsetIndex"
+            );
+            assert!(
+                cc.column_index_offset.unwrap_or(0) > 0,
+                "{name} missing ColumnIndex"
+            );
+        }
+        // High-entropy random INT32 & INT64 (128 KiB & 256 KiB per page >= 32 KiB threshold)
+        // must still trigger Page-0 short-circuit to Uncompressed under min_compression_ratio = 1.2.
+        assert_eq!(
+            meta.row_groups[0].columns()[0].compression(),
+            Compression::Uncompressed,
+            "high-entropy 32K INT32 page (128 KiB) must preserve 32 KiB compression short-circuit"
+        );
+        assert_eq!(
+            meta.row_groups[0].columns()[1].compression(),
+            Compression::Uncompressed,
+            "high-entropy 32K INT64 page (256 KiB) must preserve 32 KiB compression short-circuit"
+        );
+
+        // Verify exact Arrow round-trip across all 8 pages.
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
+            .unwrap()
+            .with_batch_size(32_768)
+            .build()
+            .unwrap();
+        let mut seen = 0usize;
+        for batch in reader {
+            let batch = batch.unwrap();
+            let c0 = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::Int32Array>()
+                .unwrap();
+            let c1 = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<arrow::array::Int64Array>()
+                .unwrap();
+            let c4 = batch
+                .column(4)
+                .as_any()
+                .downcast_ref::<arrow::array::FixedSizeBinaryArray>()
+                .unwrap();
+            let c5 = batch
+                .column(5)
+                .as_any()
+                .downcast_ref::<arrow::array::FixedSizeBinaryArray>()
+                .unwrap();
+            for j in 0..batch.num_rows() {
+                assert_eq!(c0.value(j), ints[seen]);
+                assert_eq!(c1.value(j), longs[seen]);
+                // UUID is stored big-endian (byte-reversed) in Parquet.
+                let mut rev_uuid = uuids[seen];
+                rev_uuid.reverse();
+                assert_eq!(c4.value(j), rev_uuid.as_slice());
+                assert_eq!(c5.value(j), long256s[seen].as_slice());
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, N);
+
+        // 2. Small partition (1,000 rows, < 32 KiB for INT32/INT64/UUID/LONG256) must stay 1 page.
+        let mut small_buf = Cursor::new(Vec::new());
+        ParquetWriter::new(&mut small_buf)
+            .with_statistics(true)
+            .with_compression(parquet2::compression::CompressionOptions::Lz4Raw)
+            .finish(Partition {
+                table: "small_rg_test".to_string(),
+                columns: make_cols(1_000),
+            })
+            .expect("write small");
+        let small_bytes: Bytes = small_buf.into_inner().into();
+        for col_idx in 0..6 {
+            let (_, _, data_pages) = inspect_column_pages(&small_bytes, 0, col_idx);
+            assert_eq!(
+                data_pages, 1,
+                "small 1,000-row partition col {col_idx} must stay 1 page"
+            );
+        }
+    }
 }

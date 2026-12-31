@@ -27,7 +27,6 @@ package io.questdb.cairo.read;
 import io.questdb.cairo.CairoException;
 import io.questdb.griffin.engine.functions.table.ParquetFooterCache;
 import io.questdb.griffin.engine.functions.table.ParquetFooterCache.CachedParquetFile;
-import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
 import io.questdb.griffin.engine.table.parquet.ParquetFileDecoder;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -608,46 +607,14 @@ public final class IoParquetFile implements ChunkSource {
             long[] outTailMeta
     ) {
         final long cap = maxCachedTailBytes;
-        final int rgCount = target.metadata().getRowGroupCount();
-        final int colCount = target.getColumnCount();
-        if (cap <= 0 || rgCount <= 0 || colCount <= 0) {
+        if (cap <= 0 || !target.getPageIndexByteSpan(fileSize, outTailMeta)) {
             return;
         }
-        long minLo = Long.MAX_VALUE;
-        long maxHi = 0;
-        final long stubLongs = (long) colCount * ParquetRowGroupFilter.LONGS_PER_FILTER;
-        try (
-                DirectLongList filterStubs = new DirectLongList(stubLongs, MemoryTag.NATIVE_TABLE_READER);
-                DirectLongList tmpRanges = new DirectLongList(16, MemoryTag.NATIVE_TABLE_READER)
-        ) {
-            filterStubs.setPos(stubLongs);
-            filterStubs.zero();
-            for (int c = 0; c < colCount; c++) {
-                filterStubs.set((long) c * ParquetRowGroupFilter.LONGS_PER_FILTER, c);
-            }
-            for (int rg = 0; rg < rgCount; rg++) {
-                final int n = target.planRgIndexRanges(rg, filterStubs, null, fileSize, fileSize, tmpRanges);
-                for (int i = 0; i < n; i++) {
-                    final long lo = tmpRanges.get(2L * i);
-                    final long hi = tmpRanges.get(2L * i + 1);
-                    if (lo < minLo) {
-                        minLo = lo;
-                    }
-                    if (hi > maxHi) {
-                        maxHi = hi;
-                    }
-                }
-                if (minLo < maxHi && (maxHi - minLo) > cap) {
-                    return;
-                }
-            }
-        } catch (CairoException e) {
-            if (e.isOutOfMemory()) {
-                return;
-            }
-            throw e;
-        }
-        if (minLo < 0 || minLo >= maxHi || maxHi > fileSize) {
+        final long minLo = outTailMeta[0];
+        final long maxHi = outTailMeta[1];
+        outTailMeta[0] = 0;
+        outTailMeta[1] = 0;
+        if (minLo < 0 || minLo >= maxHi || maxHi > fileSize || (maxHi - minLo) > cap) {
             return;
         }
         final long alignedLo = minLo & -alignment;

@@ -933,9 +933,52 @@ fn expect_type(actual: u8, expected: u8) -> Result<()> {
     }
 }
 
+/// Raw Parquet Thrift `ColumnChunk` Page Index byte locations extracted during Pass-1 footer scan.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PageIndexLocation {
+    pub offset_index_offset: i64,
+    pub offset_index_length: i32,
+    pub column_index_offset: i64,
+    pub column_index_length: i32,
+}
+
+/// Optional Pass-1 receiver for `(row_group, column)` [`PageIndexLocation`]s collected while
+/// [`deserialize_metadata_lazy_with_page_index`] scans `ColumnChunk` structs, eliminating any
+/// second Thrift footer pass.
+pub trait PageIndexSink {
+    /// Resets any previously collected entries (called when field 4 `row_groups` starts).
+    fn clear(&mut self);
+    /// Returns a checkpoint length before scanning a `RowGroup`'s `columns` list.
+    fn mark(&self) -> usize;
+    /// Truncates back to `mark` if a duplicate `RowGroup.columns` field overwrites an earlier list.
+    fn truncate(&mut self, mark: usize);
+    /// Provides a hostile-input-bounded estimate of the total chunk count (`rg_count * col_count`).
+    fn hint_total_chunks(&mut self, total: usize);
+    /// Appends one `ColumnChunk`'s page index location in row-major `(rg, col)` order.
+    fn push(&mut self, loc: PageIndexLocation);
+}
+
+struct NoopPageIndexSink;
+
+impl PageIndexSink for NoopPageIndexSink {
+    #[inline(always)]
+    fn clear(&mut self) {}
+    #[inline(always)]
+    fn mark(&self) -> usize {
+        0
+    }
+    #[inline(always)]
+    fn truncate(&mut self, _mark: usize) {}
+    #[inline(always)]
+    fn hint_total_chunks(&mut self, _total: usize) {}
+    #[inline(always)]
+    fn push(&mut self, _loc: PageIndexLocation) {}
+}
+
 struct ChunkScanFlags {
     has_page_index: bool,
     has_bloom_filter: bool,
+    page_index_loc: PageIndexLocation,
 }
 
 struct ScannedRowGroup {
@@ -1356,15 +1399,23 @@ impl CompactSliceReader<'_> {
         Ok(ChunkScanFlags {
             has_page_index,
             has_bloom_filter,
+            page_index_loc: PageIndexLocation {
+                offset_index_offset,
+                offset_index_length,
+                column_index_offset,
+                column_index_length,
+            },
         })
     }
 
     /// Scans a `RowGroup` struct: validates and records byte boundaries for every `ColumnChunk`
     /// into `chunk_offsets` without allocating any `ColumnChunk`s, while parsing `total_byte_size`,
     /// `num_rows`, and `sorting_columns`.
-    fn scan_row_group(
+    fn scan_row_group<S: PageIndexSink>(
         &mut self,
         chunk_offsets: &mut Vec<u32>,
+        page_index_sink: &mut S,
+        rg_count_hint: usize,
         depth: u8,
     ) -> Result<ScannedRowGroup> {
         if depth == 0 {
@@ -1373,6 +1424,7 @@ impl CompactSliceReader<'_> {
         self.charge::<i16>(1)?;
         let mut last_field_id: i16 = 0;
         let offsets_mark = chunk_offsets.len();
+        let page_index_mark = page_index_sink.mark();
         let mut col_count: Option<usize> = None;
         let mut total_byte_size: Option<i64> = None;
         let mut num_rows: Option<i64> = None;
@@ -1395,6 +1447,7 @@ impl CompactSliceReader<'_> {
                     }
                     // Handle duplicate field 1 in malformed/non-canonical Thrift by overwriting.
                     chunk_offsets.truncate(offsets_mark);
+                    page_index_sink.truncate(page_index_mark);
                     has_bloom_filter = false;
                     has_page_index = false;
                     let count_usize = count as usize;
@@ -1404,6 +1457,13 @@ impl CompactSliceReader<'_> {
                             .ok_or_else(|| Error::oos("row group column count overflow"))?;
                         let init_cap = self.bounded_initial_cap(count_usize, 8).saturating_add(1);
                         chunk_offsets.try_reserve(init_cap)?;
+                        if page_index_mark == 0 {
+                            // Bound total hint by physical wire minimum (~16 bytes/ColumnChunk)
+                            // so a forged rg_count/col_count can never trigger huge upfront malloc.
+                            let max_possible = self.remaining_input() / 16;
+                            let hint = rg_count_hint.saturating_mul(count_usize).min(max_possible);
+                            page_index_sink.hint_total_chunks(hint);
+                        }
                         for _ in 0..count_usize {
                             let start = u32::try_from(self.pos)
                                 .map_err(|_| Error::oos("footer exceeds 4 GiB offset limit"))?;
@@ -1411,6 +1471,7 @@ impl CompactSliceReader<'_> {
                             let flags = self.scan_column_chunk(depth - 1)?;
                             has_bloom_filter |= flags.has_bloom_filter;
                             has_page_index |= flags.has_page_index;
+                            page_index_sink.push(flags.page_index_loc);
                         }
                         let end = u32::try_from(self.pos)
                             .map_err(|_| Error::oos("footer exceeds 4 GiB offset limit"))?;
@@ -2071,6 +2132,18 @@ pub fn deserialize_metadata_lazy(
     raw_bytes: SharedFooterBytes,
     max_size: usize,
 ) -> Result<FileMetaData> {
+    let mut noop = NoopPageIndexSink;
+    deserialize_metadata_lazy_with_page_index(raw_bytes, max_size, &mut noop)
+}
+
+/// Parses a Parquet Thrift footer lazily from [`SharedFooterBytes`] while streaming every
+/// `(row_group, column)` [`PageIndexLocation`] into `page_index_sink` during the same single
+/// Thrift pass.
+pub fn deserialize_metadata_lazy_with_page_index<S: PageIndexSink>(
+    raw_bytes: SharedFooterBytes,
+    max_size: usize,
+    page_index_sink: &mut S,
+) -> Result<FileMetaData> {
     if raw_bytes.len() > u32::MAX as usize {
         return Err(Error::oos("parquet footer exceeds 4 GiB limit"));
     }
@@ -2125,13 +2198,19 @@ pub fn deserialize_metadata_lazy(
                         expect_type(elem_type, COMPACT_STRUCT)?;
                     }
                     chunk_offsets.clear();
+                    page_index_sink.clear();
                     let rg_count_usize = rg_count as usize;
                     let mut rgs = Vec::new();
                     rgs.try_reserve(reader.bounded_initial_cap(rg_count_usize, 4))?;
                     for _ in 0..rg_count_usize {
                         try_push(
                             &mut rgs,
-                            reader.scan_row_group(&mut chunk_offsets, MAX_NESTING_DEPTH - 1)?,
+                            reader.scan_row_group(
+                                &mut chunk_offsets,
+                                page_index_sink,
+                                rg_count_usize,
+                                MAX_NESTING_DEPTH - 1,
+                            )?,
                         )?;
                     }
                     scanned_row_groups = Some(rgs);
@@ -2261,7 +2340,20 @@ pub fn deserialize_metadata_projected(
     max_size: usize,
     needed_cols: Option<&[bool]>,
 ) -> Result<FileMetaData> {
-    let metadata = deserialize_metadata_lazy(raw_bytes, max_size)?;
+    let mut noop = NoopPageIndexSink;
+    deserialize_metadata_projected_with_page_index(raw_bytes, max_size, needed_cols, &mut noop)
+}
+
+/// Parses a Parquet Thrift footer lazily in a single pass — simultaneously streaming
+/// [`PageIndexLocation`]s into `page_index_sink` — and optionally pre-parses only the columns
+/// marked `true` in `needed_cols` across all row groups.
+pub fn deserialize_metadata_projected_with_page_index<S: PageIndexSink>(
+    raw_bytes: SharedFooterBytes,
+    max_size: usize,
+    needed_cols: Option<&[bool]>,
+    page_index_sink: &mut S,
+) -> Result<FileMetaData> {
+    let metadata = deserialize_metadata_lazy_with_page_index(raw_bytes, max_size, page_index_sink)?;
     if let Some(mask) = needed_cols {
         let col_count = metadata.schema_descr.columns().len();
         let needed_count = mask

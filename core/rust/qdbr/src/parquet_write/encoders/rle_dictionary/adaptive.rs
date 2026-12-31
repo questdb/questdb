@@ -70,9 +70,13 @@ const PROBE_TABLE_MASK: usize = PROBE_TABLE_SLOTS - 1;
 /// on small row groups (avoids false bailout on heavily-NULL columns).
 const MIN_PROPORTIONAL_NON_NULL_SAMPLES: usize = 32;
 
-/// Maximum dictionary entries for adaptive encoding, strictly matching QuestDB's
-/// `MAX_DICT_CACHE_ENTRIES = 65_536` so every adaptively dictionary-encoded
-/// column activates zero-materialization `LAYOUT_DICT` and `DictionaryFilter`.
+/// Maximum dictionary entries for adaptive encoding (`<= 16`-bit codes).
+/// Keeps adaptive dictionaries within `MAX_DICT_STATS_BITMAP_KEYS` (65,536),
+/// runtime-filter dictionary probe caches (65,536), fast `u16` SIMD unpacking,
+/// bounded `DictGroupCache` memory (<= 256 KiB/driver), and strictly within
+/// `kernel::group::dict_cache::MAX_DICT_CACHE_ENTRIES` (262,144) so every
+/// adaptively dictionary-encoded column activates zero-materialization
+/// `LAYOUT_DICT` and `DictionaryFilter`.
 pub const MAX_ADAPTIVE_DICT_ENTRIES: usize = 65_536;
 
 /// Default minimum uncompressed dictionary payload cap in bytes (1 MiB, matching

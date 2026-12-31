@@ -142,6 +142,22 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
         return ptr != 0 && hasPageIndex0(ptr);
     }
 
+    /**
+     * Computes the global {@code [minLo, maxHi)} byte span covering all valid Page Index
+     * ({@code OffsetIndex} + {@code ColumnIndex}) entries across all row groups and columns
+     * in a single lock-free, allocation-free native pass.
+     *
+     * @param fileSize file length in bytes (must be positive)
+     * @param outSpan  output array of length {@code >= 2}; receives {@code [minLo, maxHi]} when returning {@code true}
+     * @return {@code true} if at least one valid Page Index range lies within {@code fileSize}
+     */
+    public boolean getPageIndexByteSpan(long fileSize, long[] outSpan) {
+        if (ptr == 0 || fileSize <= 0 || outSpan == null || outSpan.length < 2) {
+            return false;
+        }
+        return pageIndexByteSpan0(ptr, fileSize, outSpan);
+    }
+
     public boolean hasBloomFilters() {
         return ptr != 0 && hasBloomFilters0(ptr);
     }
@@ -1211,6 +1227,8 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
     ) throws CairoException;
 
     private static native boolean hasPageIndex0(long decoderPtr);
+
+    private static native boolean pageIndexByteSpan0(long decoderPtr, long fileSize, long[] outSpan);
 
     private static native boolean hasBloomFilters0(long decoderPtr);
 

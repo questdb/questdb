@@ -35,6 +35,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use parquet2::metadata::FileMetaData;
+use parquet2::read::{PageIndexLocation, PageIndexSink};
 use parquet2::schema::types::PhysicalType;
 use parquet_format_safe::thrift::protocol::TCompactInputProtocol;
 use parquet_format_safe::{ColumnIndex, OffsetIndex};
@@ -311,6 +312,198 @@ impl FooterIndexDirectory {
             return None;
         }
         self.locs.get(row_group * self.col_count + col).copied()
+    }
+
+    /// Computes the exact global `[min_lo, max_hi)` file byte span covering all valid
+    /// `OffsetIndex` and `ColumnIndex` entries in a single lock-free, allocation-free pass.
+    ///
+    /// Mirrors [`FilePageIndex::plan_rg_index_ranges`]: a chunk's `ColumnIndex` is included only
+    /// when its `OffsetIndex` is also valid within `file_size`, since `ColumnIndex` cannot map
+    /// pages to row ranges without a valid `OffsetIndex`.
+    /// Returns `None` if `file_size == 0` or no valid index ranges lie within `file_size`.
+    pub fn byte_span(&self, file_size: u64) -> Option<Range<u64>> {
+        if file_size == 0 || !self.has_any_offset_index {
+            return None;
+        }
+        let mut min_lo = u64::MAX;
+        let mut max_hi = 0u64;
+        for loc in self.locs.as_slice() {
+            let Some(off_range) = loc.offset_index_range(file_size) else {
+                continue;
+            };
+            if off_range.start < min_lo {
+                min_lo = off_range.start;
+            }
+            if off_range.end > max_hi {
+                max_hi = off_range.end;
+            }
+            if let Some(col_range) = loc.column_index_range(file_size) {
+                if col_range.start < min_lo {
+                    min_lo = col_range.start;
+                }
+                if col_range.end > max_hi {
+                    max_hi = col_range.end;
+                }
+            }
+        }
+        if min_lo < max_hi {
+            Some(min_lo..max_hi)
+        } else {
+            None
+        }
+    }
+}
+
+/// Memory-tracked Pass-1 [`PageIndexSink`] that captures `(row_group, column)` [`ChunkIndexLoc`]s
+/// while `parquet2` scans the Thrift footer, eliminating any redundant Pass-2 footer scan.
+///
+/// Allocates zero bytes for files without Page Indexes and degrades silently to `None` on OOM
+/// (clearing `take_last_alloc_error()`), matching [`FooterIndexDirectory::parse_thrift_footer`].
+pub struct AcPageIndexSink {
+    allocator: QdbAllocator,
+    locs: AcVec<ChunkIndexLoc>,
+    total_seen: usize,
+    total_hint: usize,
+    has_any_offset_index: bool,
+    has_any_column_index: bool,
+    oom: bool,
+}
+
+impl AcPageIndexSink {
+    pub fn new(allocator: QdbAllocator) -> Self {
+        let locs = AcVec::new_in(allocator.clone());
+        Self {
+            allocator,
+            locs,
+            total_seen: 0,
+            total_hint: 0,
+            has_any_offset_index: false,
+            has_any_column_index: false,
+            oom: false,
+        }
+    }
+
+    #[cold]
+    fn abort_oom(&mut self) {
+        let _ = take_last_alloc_error();
+        self.locs = AcVec::new_in(self.allocator.clone());
+        self.has_any_offset_index = false;
+        self.has_any_column_index = false;
+        self.oom = true;
+    }
+
+    /// Finalizes the collected locations into a [`FilePageIndex`] if at least one valid
+    /// `OffsetIndex` or `ColumnIndex` was seen and no OOM or dimension mismatch occurred.
+    pub fn into_file_page_index(
+        self,
+        row_group_count: usize,
+        col_count: usize,
+    ) -> Option<Arc<FilePageIndex>> {
+        if self.oom
+            || (!self.has_any_offset_index && !self.has_any_column_index)
+            || row_group_count == 0
+            || col_count == 0
+        {
+            return None;
+        }
+        let total = row_group_count.checked_mul(col_count)?;
+        if self.locs.len() != total {
+            return None;
+        }
+        let directory = FooterIndexDirectory {
+            row_group_count,
+            col_count,
+            locs: self.locs,
+            has_any_offset_index: self.has_any_offset_index,
+            has_any_column_index: self.has_any_column_index,
+        };
+        FilePageIndex::with_directory(directory, self.allocator)
+    }
+}
+
+impl PageIndexSink for AcPageIndexSink {
+    fn clear(&mut self) {
+        self.locs.clear();
+        self.total_seen = 0;
+        self.total_hint = 0;
+        self.has_any_offset_index = false;
+        self.has_any_column_index = false;
+        self.oom = false;
+    }
+
+    #[inline(always)]
+    fn mark(&self) -> usize {
+        self.total_seen
+    }
+
+    fn truncate(&mut self, mark: usize) {
+        if mark < self.total_seen {
+            self.total_seen = mark;
+            if !self.locs.is_empty() {
+                self.locs.truncate(mark);
+                let mut any_off = false;
+                let mut any_col = false;
+                for loc in self.locs.as_slice() {
+                    any_off |= loc.offset_index_offset > 0 && loc.offset_index_length > 0;
+                    any_col |= loc.column_index_offset > 0 && loc.column_index_length > 0;
+                }
+                self.has_any_offset_index = any_off;
+                self.has_any_column_index = any_col;
+                if !any_off && !any_col {
+                    self.locs.clear();
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn hint_total_chunks(&mut self, total: usize) {
+        self.total_hint = total;
+    }
+
+    #[inline]
+    fn push(&mut self, raw: PageIndexLocation) {
+        let idx = self.total_seen;
+        self.total_seen += 1;
+        if self.oom {
+            return;
+        }
+        let loc = ChunkIndexLoc {
+            offset_index_offset: raw.offset_index_offset,
+            offset_index_length: raw.offset_index_length,
+            column_index_offset: raw.column_index_offset,
+            column_index_length: raw.column_index_length,
+        };
+        let has_off = loc.offset_index_offset > 0 && loc.offset_index_length > 0;
+        let has_col = loc.column_index_offset > 0 && loc.column_index_length > 0;
+
+        if self.locs.is_empty() {
+            if !has_off && !has_col {
+                return;
+            }
+            let cap = self.total_hint.max(idx.saturating_add(1));
+            match AcVec::with_capacity_in(cap, self.allocator.clone()) {
+                Ok(mut v) => {
+                    for _ in 0..idx {
+                        if v.push(ChunkIndexLoc::default()).is_err() {
+                            self.abort_oom();
+                            return;
+                        }
+                    }
+                    self.locs = v;
+                }
+                Err(_) => {
+                    self.abort_oom();
+                    return;
+                }
+            }
+        }
+
+        self.has_any_offset_index |= has_off;
+        self.has_any_column_index |= has_col;
+        if self.locs.push(loc).is_err() {
+            self.abort_oom();
+        }
     }
 }
 
@@ -4667,5 +4860,143 @@ pub(crate) mod tests {
             ..stats_ext_short_oob
         };
         assert!(can_skip_stats_by_rf(&rf_short5, &stats_ext_short_in_range));
+    }
+
+    #[test]
+    fn byte_span_handles_empty_partial_corrupt_overflow_and_matches_plan_rg() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+
+        let make_dir = |rgs: usize, cols: usize, entries: &[ChunkIndexLoc]| {
+            let mut sink = AcPageIndexSink::new(alloc.clone());
+            sink.hint_total_chunks(rgs * cols);
+            for &loc in entries {
+                sink.push(PageIndexLocation {
+                    offset_index_offset: loc.offset_index_offset,
+                    offset_index_length: loc.offset_index_length,
+                    column_index_offset: loc.column_index_offset,
+                    column_index_length: loc.column_index_length,
+                });
+            }
+            sink.into_file_page_index(rgs, cols)
+        };
+
+        // 1. No page index at all -> sink returns None.
+        assert!(make_dir(2, 2, &[ChunkIndexLoc::default(); 4]).is_none());
+
+        // 2. ColumnIndex-only (no OffsetIndex) -> directory exists, but byte_span returns None
+        //    (matches plan_rg_index_ranges which requires a valid OffsetIndex).
+        let col_only = make_dir(
+            1,
+            2,
+            &[
+                ChunkIndexLoc {
+                    offset_index_offset: 0,
+                    offset_index_length: 0,
+                    column_index_offset: 500,
+                    column_index_length: 64,
+                },
+                ChunkIndexLoc::default(),
+            ],
+        )
+        .unwrap();
+        assert!(col_only.directory().has_any_column_index());
+        assert!(!col_only.directory().has_any_offset_index());
+        assert_eq!(col_only.directory().byte_span(4096), None);
+
+        // 3. OffsetIndex-only (no ColumnIndex) -> returns exact offset span; file_size == 0 -> None.
+        let off_only = make_dir(
+            2,
+            2,
+            &[
+                ChunkIndexLoc::default(),
+                ChunkIndexLoc {
+                    offset_index_offset: 1200,
+                    offset_index_length: 80,
+                    column_index_offset: 0,
+                    column_index_length: 0,
+                },
+                ChunkIndexLoc {
+                    offset_index_offset: 900,
+                    offset_index_length: 50,
+                    column_index_offset: 0,
+                    column_index_length: 0,
+                },
+                ChunkIndexLoc::default(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(off_only.directory().byte_span(0), None);
+        assert_eq!(off_only.directory().byte_span(1279), Some(900..950));
+        assert_eq!(off_only.directory().byte_span(1280), Some(900..1280));
+
+        // 4. Corrupt / negative / zero / overflowing offsets mixed with valid entries.
+        let mixed = make_dir(
+            2,
+            3,
+            &[
+                // Negative offset & length -> ignored.
+                ChunkIndexLoc {
+                    offset_index_offset: -10,
+                    offset_index_length: 100,
+                    column_index_offset: 10,
+                    column_index_length: -5,
+                },
+                // Overflowing offset + length (i64::MAX + 100) -> ignored safely under overflow-checks.
+                ChunkIndexLoc {
+                    offset_index_offset: i64::MAX,
+                    offset_index_length: 100,
+                    column_index_offset: i64::MAX - 10,
+                    column_index_length: 100,
+                },
+                // Valid OffsetIndex + corrupt/OOB ColumnIndex -> OffsetIndex kept, ColumnIndex ignored.
+                ChunkIndexLoc {
+                    offset_index_offset: 2000,
+                    offset_index_length: 100,
+                    column_index_offset: 999_999,
+                    column_index_length: 50,
+                },
+                // Corrupt OffsetIndex + valid ColumnIndex -> whole chunk skipped (matches plan_rg_index_ranges).
+                ChunkIndexLoc {
+                    offset_index_offset: 999_999,
+                    offset_index_length: 50,
+                    column_index_offset: 100,
+                    column_index_length: 50,
+                },
+                // Valid both (lowest col_idx, highest off_idx).
+                ChunkIndexLoc {
+                    offset_index_offset: 3000,
+                    offset_index_length: 250,
+                    column_index_offset: 1500,
+                    column_index_length: 120,
+                },
+                // Zero offset (PAR1 header sentinel) -> ignored.
+                ChunkIndexLoc {
+                    offset_index_offset: 0,
+                    offset_index_length: 50,
+                    column_index_offset: 0,
+                    column_index_length: 50,
+                },
+            ],
+        )
+        .unwrap();
+        let file_size = 4096u64;
+        assert_eq!(mixed.directory().byte_span(file_size), Some(1500..3250));
+
+        // Must match union of plan_rg_index_ranges across all RGs and columns identically.
+        let mut min_lo = u64::MAX;
+        let mut max_hi = 0u64;
+        let mut ranges = Vec::new();
+        for rg in 0..2 {
+            mixed.plan_rg_index_ranges(rg, &[0, 1, 2], &[], file_size, file_size, &mut ranges);
+            for r in &ranges {
+                min_lo = min_lo.min(r.lo);
+                max_hi = max_hi.max(r.hi);
+            }
+        }
+        assert_eq!(mixed.directory().byte_span(file_size), Some(min_lo..max_hi));
+
+        // 5. All offsets exceed file_size -> None.
+        assert_eq!(mixed.directory().byte_span(1000), None);
     }
 }

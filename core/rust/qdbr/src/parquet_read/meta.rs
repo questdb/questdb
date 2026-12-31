@@ -3,12 +3,12 @@ use crate::parquet::error::{ParquetError, ParquetErrorReason, ParquetResult};
 use crate::parquet::qdb_metadata::{
     column_top_evidence, extract_qdb_meta, ColumnTopEvidence, QdbMeta,
 };
-use crate::parquet_read::page_index::FilePageIndex;
+use crate::parquet_read::page_index::{AcPageIndexSink, FilePageIndex};
 use crate::parquet_read::{ColumnMeta, ParquetDecoder};
 use nonmax::NonMaxU32;
 use parquet2::error::Error as Parquet2Error;
 use parquet2::metadata::{ColumnDescriptor, FileMetaData};
-use parquet2::read::{deserialize_metadata_projected, SharedFooterBytes};
+use parquet2::read::{deserialize_metadata_projected_with_page_index, SharedFooterBytes};
 use parquet2::schema::types::{
     IntegerType, PhysicalType, PrimitiveConvertedType, PrimitiveLogicalType, TimeUnit,
 };
@@ -1012,20 +1012,20 @@ impl ParquetDecoder {
         // Mirror parquet2::read::read_metadata_with_size's Thrift allocation guard.
         let max_size = raw_footer.len().saturating_mul(2).saturating_add(1024);
         let shared = SharedFooterBytes::new(TrackedFooterBytes(raw_footer));
-        let metadata = deserialize_metadata_projected(shared.clone(), max_size, needed_cols)?;
-        // Pre-initialize `page_index` directly from the pre-scanned flag / raw footer stream so
-        // `get_or_init_page_index()` never triggers `FooterIndexDirectory::from_file_metadata`
-        // across all lazy `ColumnChunk`s.
-        let prebuilt_page_index = if metadata.has_page_index() {
-            FilePageIndex::from_thrift_footer(
-                shared.as_slice(),
-                metadata.row_groups.len(),
-                metadata.schema_descr.columns().len(),
-                allocator.clone(),
-            )
-        } else {
-            None
-        };
+        // Extract `(OffsetIndex, ColumnIndex)` locations during the Pass-1 Thrift scan so
+        // `page_index` is pre-initialized without a second full-footer Thrift pass or parsing
+        // any lazy `ColumnChunk`s.
+        let mut page_index_sink = AcPageIndexSink::new(allocator.clone());
+        let metadata = deserialize_metadata_projected_with_page_index(
+            shared,
+            max_size,
+            needed_cols,
+            &mut page_index_sink,
+        )?;
+        let prebuilt_page_index = page_index_sink.into_file_page_index(
+            metadata.row_groups.len(),
+            metadata.schema_descr.columns().len(),
+        );
         Self::from_metadata(allocator, metadata, Some(prebuilt_page_index))
     }
 
@@ -4673,5 +4673,238 @@ mod tests {
             );
             assert_eq!(out[0].non_null_count, 2);
         }
+    }
+
+    #[test]
+    fn single_pass_page_index_matches_thrift_footer_across_shapes() {
+        use crate::parquet_read::page_index::FilePageIndex;
+        use std::io::Cursor;
+
+        let tas = TestAllocatorState::new().with_memory_tracker();
+        let allocator = tas.allocator();
+
+        let assert_dir_matches_thrift = |raw_footer: &[u8], rg_count: usize, col_count: usize| {
+            let dec_footer =
+                ParquetDecoder::read_from_footer(allocator.clone(), raw_footer).unwrap();
+            assert_eq!(dec_footer.metadata.parsed_column_chunk_count(), 0);
+
+            let file_bytes = wrap_footer_as_parquet(raw_footer);
+            let file_len = file_bytes.len() as u64;
+            let dec_file =
+                ParquetDecoder::read(allocator.clone(), &mut Cursor::new(&file_bytes), file_len)
+                    .unwrap();
+            assert_eq!(dec_file.metadata.parsed_column_chunk_count(), 0);
+
+            let expected = FilePageIndex::from_thrift_footer(
+                raw_footer,
+                rg_count,
+                col_count,
+                allocator.clone(),
+            );
+
+            for (label, dec) in [("from_footer", &dec_footer), ("from_file", &dec_file)] {
+                let actual = dec.get_or_init_page_index();
+                assert_eq!(
+                    dec.metadata.parsed_column_chunk_count(),
+                    0,
+                    "{label}: get_or_init_page_index must not parse lazy ColumnChunks"
+                );
+                assert_eq!(actual.is_some(), expected.is_some(), "{label}: presence");
+                assert_eq!(
+                    dec.has_page_index(),
+                    expected.is_some(),
+                    "{label}: has_page_index"
+                );
+                if let (Some(a), Some(e)) = (actual, expected.as_ref()) {
+                    let ad = a.directory();
+                    let ed = e.directory();
+                    assert_eq!(ad.row_group_count(), ed.row_group_count());
+                    assert_eq!(ad.col_count(), ed.col_count());
+                    assert_eq!(ad.has_any_offset_index(), ed.has_any_offset_index());
+                    assert_eq!(ad.has_any_column_index(), ed.has_any_column_index());
+                    for rg in 0..rg_count {
+                        for col in 0..col_count {
+                            assert_eq!(
+                                ad.get(rg, col),
+                                ed.get(rg, col),
+                                "{label}: mismatch at ({rg}, {col})"
+                            );
+                        }
+                    }
+                    assert_eq!(
+                        dec.page_index_byte_span(file_len),
+                        ed.byte_span(file_len),
+                        "{label}: byte_span mismatch"
+                    );
+                } else {
+                    assert_eq!(dec.page_index_byte_span(file_len), None);
+                }
+            }
+        };
+
+        // 1. Full Page Index across multiple RGs and columns.
+        let full = build_synthetic_thrift_footer(6, 4, 250, true, true);
+        assert_dir_matches_thrift(&serialize_thrift_footer(&full), 4, 6);
+
+        // 2. No Page Index at all (zero locs allocation).
+        let none = build_synthetic_thrift_footer(6, 4, 250, false, false);
+        assert_dir_matches_thrift(&serialize_thrift_footer(&none), 4, 6);
+
+        // 3. Partial Page Index: only first, only middle, only last, offset-only, column-only.
+        for (rg_i, col_i, set_off, set_col) in [
+            (0usize, 0usize, true, true),
+            (1, 3, true, true),
+            (3, 5, true, true),
+            (2, 1, true, false),
+            (2, 4, false, true),
+        ] {
+            let mut partial = build_synthetic_thrift_footer(6, 4, 250, false, false);
+            let cc = &mut partial.row_groups[rg_i].columns[col_i];
+            if set_off {
+                cc.offset_index_offset = Some(1024);
+                cc.offset_index_length = Some(64);
+            }
+            if set_col {
+                cc.column_index_offset = Some(1088);
+                cc.column_index_length = Some(48);
+            }
+            assert_dir_matches_thrift(&serialize_thrift_footer(&partial), 4, 6);
+        }
+
+        // 4. Zero row groups (empty file).
+        let empty = build_synthetic_thrift_footer(4, 0, 0, false, false);
+        assert_dir_matches_thrift(&serialize_thrift_footer(&empty), 0, 4);
+
+        // 5. Duplicate RowGroup.columns field 1 in non-canonical Thrift:
+        //    (a) first list has page index, second list has none -> must yield has_page_index() == false.
+        //    (b) first list has none, second list has page index -> must yield exact second list locs.
+        {
+            use parquet_format_safe::thrift::protocol::TCompactOutputProtocol;
+            // Helper to encode a single RowGroup with two field-1 (columns) lists back-to-back.
+            let build_dup_rg_footer = |first_has_pi: bool, second_has_pi: bool| -> Vec<u8> {
+                let base = build_synthetic_thrift_footer(2, 1, 10, first_has_pi, false);
+                let second_rg = build_synthetic_thrift_footer(2, 1, 10, second_has_pi, false)
+                    .row_groups
+                    .remove(0);
+                // Serialize `base` manually up to RowGroup[0], injecting duplicate field 1 inside RG 0.
+                let mut rg_bytes = Vec::new();
+                {
+                    let mut p = TCompactOutputProtocol::new(&mut rg_bytes);
+                    base.row_groups[0].write_to_out_protocol(&mut p).unwrap();
+                }
+                let mut second_rg_bytes = Vec::new();
+                {
+                    let mut p = TCompactOutputProtocol::new(&mut second_rg_bytes);
+                    second_rg.write_to_out_protocol(&mut p).unwrap();
+                }
+                // Extract the first field (field 1: columns list) of `second_rg_bytes` by writing
+                // only `columns` via a minimal RowGroup prefix:
+                // In Thrift Compact, field 1 starts with byte 0x19 (delta=1, type=LIST=9),
+                // and field 2 starts after the list ends. Find where field 1 ends in `second_rg_bytes`.
+                // Simpler: encode `FileMetaData` normally, then locate RG0's trailing 0x00 stop byte
+                // and splice an extra field 1 (header delta=0 + zigzag(1)=0x02 + type=LIST=9 -> [0x09, 0x02])
+                // followed by the list body from `second_rg_bytes`!
+                let list_len_pos = 1usize; // byte 0 is 0x19 (field_id=1, LIST)
+                                           // Find the end of field 1 in `second_rg_bytes` by encoding a copy with different total_byte_size
+                                           // — field 2 immediately follows field 1!
+                let mut probe_rg = second_rg.clone();
+                probe_rg.total_byte_size = 0x1234_5678;
+                let mut probe_bytes = Vec::new();
+                {
+                    let mut p = TCompactOutputProtocol::new(&mut probe_bytes);
+                    probe_rg.write_to_out_protocol(&mut p).unwrap();
+                }
+                let field1_end = second_rg_bytes
+                    .iter()
+                    .zip(probe_bytes.iter())
+                    .position(|(a, b)| a != b)
+                    .unwrap()
+                    - 1; // byte before diff is field 2 header (0x16)
+                assert_eq!(second_rg_bytes[0], 0x19);
+                assert_eq!(second_rg_bytes[field1_end], 0x16);
+
+                // Build a modified RG0 with duplicate field 1 appended right before its stop byte (0x00).
+                assert_eq!(*rg_bytes.last().unwrap(), 0x00);
+                rg_bytes.pop();
+                // Explicit field header: delta=0 (low nibble = COMPACT_LIST = 9), then zigzag(1) = 2.
+                rg_bytes.push(0x09);
+                rg_bytes.push(0x02);
+                rg_bytes.extend_from_slice(&second_rg_bytes[list_len_pos..field1_end]);
+                rg_bytes.push(0x00);
+
+                // Splice modified RG0 into serialized `base`: locate original RG0 inside `base_bytes`.
+                let mut orig_rg_bytes = Vec::new();
+                {
+                    let mut p = TCompactOutputProtocol::new(&mut orig_rg_bytes);
+                    base.row_groups[0].write_to_out_protocol(&mut p).unwrap();
+                }
+                let base_bytes = serialize_thrift_footer(&base);
+                let pos = base_bytes
+                    .windows(orig_rg_bytes.len())
+                    .position(|w| w == orig_rg_bytes.as_slice())
+                    .unwrap();
+                let mut out = Vec::with_capacity(base_bytes.len() + rg_bytes.len());
+                out.extend_from_slice(&base_bytes[..pos]);
+                out.extend_from_slice(&rg_bytes);
+                out.extend_from_slice(&base_bytes[pos + orig_rg_bytes.len()..]);
+                out
+            };
+
+            let dup_cleared = build_dup_rg_footer(true, false);
+            let dec_cleared =
+                ParquetDecoder::read_from_footer(allocator.clone(), &dup_cleared).unwrap();
+            assert!(!dec_cleared.metadata.has_page_index());
+            assert!(!dec_cleared.has_page_index());
+            assert!(dec_cleared.get_or_init_page_index().is_none());
+
+            let dup_added = build_dup_rg_footer(false, true);
+            let dec_added =
+                ParquetDecoder::read_from_footer(allocator.clone(), &dup_added).unwrap();
+            assert!(dec_added.metadata.has_page_index());
+            assert!(dec_added.has_page_index());
+            let dir = dec_added.get_or_init_page_index().unwrap().directory();
+            assert_eq!(dir.row_group_count(), 1);
+            assert_eq!(dir.col_count(), 2);
+            assert!(dir.get(0, 0).unwrap().offset_index_offset > 0);
+            assert!(dir.get(0, 1).unwrap().offset_index_offset > 0);
+        }
+
+        // 6. OOM inside AcPageIndexSink degrades gracefully: metadata still parses cleanly,
+        //    has_page_index() == false, thread-local alloc error is cleared, zero RSS leak.
+        {
+            let big = build_synthetic_thrift_footer(16, 16, 100, true, false);
+            let raw_big = serialize_thrift_footer(&big);
+            let mut saw_oom_degrade = false;
+            // Sweep RSS limits above raw_footer size so raw_footer succeeds while AcPageIndexSink OOMs.
+            let base = raw_big.len() + 2048;
+            for limit in (base..base + 16_384).step_by(512) {
+                tas.set_mem_rss_limit(limit);
+                let res = ParquetDecoder::read_from_footer(allocator.clone(), &raw_big);
+                tas.set_mem_rss_limit(usize::MAX);
+                assert!(
+                    crate::allocator::take_last_alloc_error().is_none(),
+                    "thread-local alloc error must be cleared"
+                );
+                if let Ok(dec) = res {
+                    if !dec.has_page_index() {
+                        assert!(dec.metadata.has_page_index());
+                        assert_eq!(dec.col_count, 16);
+                        assert_eq!(dec.row_group_count, 16);
+                        assert_eq!(dec.page_index_byte_span(1_000_000), None);
+                        saw_oom_degrade = true;
+                        drop(dec);
+                        break;
+                    }
+                    drop(dec);
+                }
+            }
+            assert!(
+                saw_oom_degrade,
+                "expected RSS sweep to trigger graceful AcPageIndexSink OOM degradation"
+            );
+        }
+
+        drop(allocator);
+        assert_eq!(tas.rss_mem_used(), 0);
     }
 }

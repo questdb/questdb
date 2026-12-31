@@ -26,7 +26,9 @@ pub use page::{
     SlicedDataPage, SlicedDictPage, SlicedPage,
 };
 pub use thrift_fast::{
-    deserialize_metadata_lazy, deserialize_metadata_projected, SharedFooterBytes,
+    deserialize_metadata_lazy, deserialize_metadata_lazy_with_page_index,
+    deserialize_metadata_projected, deserialize_metadata_projected_with_page_index,
+    PageIndexLocation, PageIndexSink, SharedFooterBytes,
 };
 
 #[cfg(feature = "async")]

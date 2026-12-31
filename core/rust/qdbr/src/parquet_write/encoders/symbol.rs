@@ -1321,22 +1321,54 @@ mod tests {
             }
         }
 
-        assert_eq!(pages.len(), 2); // 1 dict + 1 data: 40_100 rows fit a 1 MiB page
+        // 40_100 rows at DEFAULT_PRIMITIVE_PAGE_ROWS (32_768) -> 1 dict + 2 data pages (32_768 + 7_332).
+        assert_eq!(pages.len(), 3);
         let dict = dict_page(&pages[0]);
         assert_eq!(dict.num_values, 20_100);
         assert_eq!(dict.buffer, dictionary_bytes(&model_dictionary));
-        assert_eq!(page_v2_num_values(&pages[1]), 40_100);
-        // frame 1's rows 6, 13, ..., 19_998
+        assert_eq!(page_v2_num_values(&pages[1]), 32_768);
+        assert_eq!(page_v2_num_values(&pages[2]), 7_332);
+        // frame 1's rows 6, 13, ..., 19_998 all fall inside page 1.
         assert_eq!(page_v2_num_nulls(&pages[1]), 2_857);
-        // 37_243 non-NULL rows; the largest index, 20_099, takes 15 bits
-        assert_eq!(
-            data_page_dictionary_indices(&pages[1], 37_243),
-            (15, model_indices)
-        );
-        assert_eq!(
-            page_binary_stats(&pages[1]),
-            (b"s0".to_vec(), b"s9999".to_vec(), 2_857)
-        );
+        assert_eq!(page_v2_num_nulls(&pages[2]), 0);
+        // 37_243 non-NULL rows split as 29_911 (page 1) + 7_332 (page 2); max index 20_099 takes 15 bits.
+        let (bw1, idx1) = data_page_dictionary_indices(&pages[1], 32_768 - 2_857);
+        let (bw2, idx2) = data_page_dictionary_indices(&pages[2], 7_332);
+        assert_eq!(bw1, 15);
+        assert_eq!(bw2, 15);
+        let mut decoded_indices = idx1;
+        decoded_indices.extend_from_slice(&idx2);
+        assert_eq!(decoded_indices, model_indices);
+        let (p1_min, p1_max, p1_nulls) = page_binary_stats(&pages[1]);
+        let (p2_min, p2_max, p2_nulls) = page_binary_stats(&pages[2]);
+        assert_eq!(p1_nulls, 2_857);
+        assert_eq!(p2_nulls, 0);
+        let expected_p1_min = model_indices[..32_768 - 2_857]
+            .iter()
+            .map(|&idx| model_dictionary[idx as usize].as_bytes())
+            .min()
+            .unwrap();
+        let expected_p1_max = model_indices[..32_768 - 2_857]
+            .iter()
+            .map(|&idx| model_dictionary[idx as usize].as_bytes())
+            .max()
+            .unwrap();
+        let expected_p2_min = model_indices[32_768 - 2_857..]
+            .iter()
+            .map(|&idx| model_dictionary[idx as usize].as_bytes())
+            .min()
+            .unwrap();
+        let expected_p2_max = model_indices[32_768 - 2_857..]
+            .iter()
+            .map(|&idx| model_dictionary[idx as usize].as_bytes())
+            .max()
+            .unwrap();
+        assert_eq!(p1_min.as_slice(), expected_p1_min);
+        assert_eq!(p1_max.as_slice(), expected_p1_max);
+        assert_eq!(p2_min.as_slice(), expected_p2_min);
+        assert_eq!(p2_max.as_slice(), expected_p2_max);
+        assert_eq!(p1_min.min(p2_min), b"s0".to_vec());
+        assert_eq!(p1_max.max(p2_max), b"s9999".to_vec());
     }
 
     #[test]

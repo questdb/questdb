@@ -3846,6 +3846,15 @@ impl ParquetDecoder {
         })
     }
 
+    /// Computes the global `[min_lo, max_hi)` file byte span covering all valid Page Index
+    /// (`OffsetIndex` + `ColumnIndex`) entries across all row groups and columns in a single
+    /// lock-free, allocation-free pass.
+    pub fn page_index_byte_span(&self, file_size: u64) -> Option<std::ops::Range<u64>> {
+        self.get_or_init_page_index()?
+            .directory()
+            .byte_span(file_size)
+    }
+
     /// Plans coalesced file byte ranges for the `ColumnIndex` (for `filter_cols`) and unloaded
     /// `OffsetIndex` (for `filter_cols` + `offset_cols`) of `row_group_index`.
     pub fn plan_rg_index_ranges(
