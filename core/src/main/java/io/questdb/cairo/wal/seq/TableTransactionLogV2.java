@@ -331,7 +331,7 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
                 ? (TransactionLogCursorImpl) cursorHolder.getTransactionLogCursor(WAL_SEQUENCER_FORMAT_VERSION_V2)
                 : tlTransactionLogCursor.get();
         if (cursor == null) {
-            cursor = new TransactionLogCursorImpl(ff, configuration.getBypassWalFdCache(), txnLo, path, partTransactionCount);
+            cursor = new TransactionLogCursorImpl(configuration, txnLo, path, partTransactionCount);
             if (cursorHolder != null) {
                 cursorHolder.registerTransactionLogCursor(WAL_SEQUENCER_FORMAT_VERSION_V2, cursor);
             } else {
@@ -340,7 +340,7 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
             return cursor;
         }
         try {
-            return cursor.of(ff, configuration.getBypassWalFdCache(), txnLo, path, partTransactionCount);
+            return cursor.of(configuration, txnLo, path, partTransactionCount);
         } catch (Throwable th) {
             cursor.close();
             throw th;
@@ -877,9 +877,9 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
     private static class TransactionLogCursorImpl implements TransactionLogCursor {
         private final Path rootPath;
         private long address;
-        private boolean bypassFdCache;
+        private CairoConfiguration configuration;
         private FilesFacade ff;
-        private long headerFd;
+        private long headerFd = -1;
         private long partFd = -1;
         private long partId = -1;
         private long partMapSize;
@@ -889,10 +889,10 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
         private long txnLo;
         private long txnOffset;
 
-        public TransactionLogCursorImpl(FilesFacade ff, boolean bypassWalFdCache, long txnLo, final @Transient Path path, int partTransactionCount) {
+        public TransactionLogCursorImpl(CairoConfiguration configuration, long txnLo, final @Transient Path path, int partTransactionCount) {
             rootPath = new Path();
             try {
-                of(ff, bypassWalFdCache, txnLo, path, partTransactionCount);
+                of(configuration, txnLo, path, partTransactionCount);
             } catch (Throwable th) {
                 close();
                 throw th;
@@ -912,6 +912,7 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
             }
             closePart();
             rootPath.close();
+            configuration = null;
         }
 
         @Override
@@ -1083,13 +1084,13 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
         }
 
         @NotNull
-        private TransactionLogCursorImpl of(FilesFacade ff, boolean bypassFdCache, long txnLo, @Transient Path path, int partTransactionCount) {
-            this.ff = ff;
+        private TransactionLogCursorImpl of(CairoConfiguration configuration, long txnLo, @Transient Path path, int partTransactionCount) {
             close();
+            this.configuration = configuration;
+            this.ff = configuration.getFilesFacade();
             this.partTransactionCount = partTransactionCount;
             partMapSize = partTransactionCount * RECORD_SIZE;
-            this.headerFd = openFileRO(ff, path, bypassFdCache);
-            this.bypassFdCache = bypassFdCache;
+            this.headerFd = openFileRO(ff, path, configuration.getBypassWalFdCache());
             long newTxnCount = ff.readNonNegativeLong(headerFd, MAX_TXN_OFFSET_64);
             rootPath.of(path);
 
@@ -1111,7 +1112,7 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
                 int size = rootPath.size();
                 try {
                     rootPath.concat(TXNLOG_PARTS_DIR).slash().put(part);
-                    partFd = openPartFileRO(ff, rootPath.$(), bypassFdCache);
+                    partFd = openPartFileRO(ff, rootPath.$(), configuration.getBypassWalFdCache());
                     long newAddr = ff.mmap(partFd, partMapSize, 0, Files.MAP_RO, MemoryTag.MMAP_TX_LOG_CURSOR);
                     if (newAddr == FilesFacade.MAP_FAILED) {
                         throw CairoException.critical(ff.errno())

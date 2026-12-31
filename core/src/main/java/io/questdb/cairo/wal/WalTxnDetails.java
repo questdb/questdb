@@ -703,6 +703,7 @@ public class WalTxnDetails implements QuietCloseable {
                     copyTasks.addSegment(lastWalId, lastSegmentId, segmentLo, roHi, isLastSegmentUse);
                     copyTaskCount++;
                     segmentLo = roLo;
+                    isLastSegmentUse = false;
 
                     lastWalId = walId;
                     lastSegmentId = segmentId;
@@ -959,9 +960,7 @@ public class WalTxnDetails implements QuietCloseable {
                 int lastWalId = -1;
                 int lastSegmentId = -1;
                 int lastSegmentTxn = -2;
-                int lastDataWalId = -1;
-                int lastDataSegmentId = -1;
-                int lastDataMetaOffset = -1;
+                int lastDataTxnMetaOffset = -1;
 
                 int incrementalLoadStartIndex = transactionMeta.size();
 
@@ -997,6 +996,10 @@ public class WalTxnDetails implements QuietCloseable {
                                 lastSegmentTxn = segmentTxn;
                             }
                         } else {
+                            if (lastDataTxnMetaOffset > -1) {
+                                markLastSegmentUsage(lastDataTxnMetaOffset);
+                                lastDataTxnMetaOffset = -1;
+                            }
                             tempPath.trimTo(rootLen).concat(WAL_NAME_BASE).put(walId).slash().put(segmentId);
                             walEventCursor = openWalEFile(tempPath, eventReader, segmentTxn, seqTxn);
                             lastWalId = walId;
@@ -1014,32 +1017,11 @@ public class WalTxnDetails implements QuietCloseable {
                             transactionMeta.set(txnMetaOffset + WAL_TXN_MAX_TIMESTAMP_OFFSET, commitInfo.getMaxTimestamp());
                             transactionMeta.set(txnMetaOffset + WAL_TXN_ROW_LO_OFFSET, commitInfo.getStartRowID());
                             transactionMeta.set(txnMetaOffset + WAL_TXN_ROW_HI_OFFSET, commitInfo.getEndRowID());
-                            final long rowCount = commitInfo.getEndRowID() - commitInfo.getStartRowID();
-                            totalRowsLoaded += rowCount;
+                            totalRowsLoaded += commitInfo.getEndRowID() - commitInfo.getStartRowID();
                             int flags = commitInfo.isOutOfOrder() ? FLAG_IS_OOO : 0x0;
-                            // The records are sorted by (walId, segmentId). Mark the last data transaction
-                            // of each segment that opens segment files (any row-bearing commit, or any
-                            // non-REPLACE_RANGE commit) with FLAG_IS_LAST_SEGMENT_USAGE so TableWriter
-                            // closes its cached segment FDs even when trailing non-data or 0-row
-                            // REPLACE_RANGE events share the segment.
-                            if (rowCount > 0 || commitInfo.getDedupMode() != WAL_DEDUP_MODE_REPLACE_RANGE) {
-                                if (lastDataMetaOffset >= 0 && (lastDataWalId != walId || lastDataSegmentId != segmentId)) {
-                                    final int prevIdx = lastDataMetaOffset + WAL_TXN_ROW_IN_ORDER_DATA_TYPE;
-                                    final long prevVal = transactionMeta.get(prevIdx);
-                                    transactionMeta.set(
-                                            prevIdx,
-                                            Numbers.encodeLowHighInts(
-                                                    Numbers.decodeLowInt(prevVal) | FLAG_IS_LAST_SEGMENT_USAGE,
-                                                    Numbers.decodeHighInt(prevVal)
-                                            )
-                                    );
-                                }
-                                lastDataWalId = walId;
-                                lastDataSegmentId = segmentId;
-                                lastDataMetaOffset = txnMetaOffset;
-                            }
                             flags |= (commitInfo.getDedupMode() << 24);
                             transactionMeta.set(txnMetaOffset + WAL_TXN_ROW_IN_ORDER_DATA_TYPE, Numbers.encodeLowHighInts(flags, walTxnType));
+                            lastDataTxnMetaOffset = txnMetaOffset;
                             transactionMeta.set(txnMetaOffset + WAL_TXN_SYMBOL_DIFF_OFFSET, saveSymbols(commitInfo, seqTxn, walId, segmentId));
                             if (walTxnType == WalTxnType.MAT_VIEW_DATA) {
                                 WalEventCursor.MatViewDataInfo matViewDataInfo = walEventCursor.getMatViewDataInfo();
@@ -1065,6 +1047,9 @@ public class WalTxnDetails implements QuietCloseable {
                             continue;
                         }
                     } else {
+                        // loadTxns() sorts walId <= 0 strictly ahead of walId > 0 via (walId - MIN_WAL_ID). Only a
+                        // transaction that a SKIP record names comes here from among those of a segment.
+                        assert lastDataTxnMetaOffset == -1 || walId == WalUtils.SKIP_WAL_ID;
                         walTxnType = NONE;
                     }
                     // If there is ALTER or UPDATE, we have to flush everything without keeping anything in the lag.
@@ -1083,16 +1068,8 @@ public class WalTxnDetails implements QuietCloseable {
                     transactionMeta.set(txnMetaOffset + WAL_TXN_REPLACE_RANGE_TS_HI, -1); // replace range high boundary
                     transactionMeta.set(txnMetaOffset + WAL_TXN_MAT_VIEW_PERIOD_HI, -1); // mat view last period high boundary
                 }
-                if (lastDataMetaOffset >= 0) {
-                    final int prevIdx = lastDataMetaOffset + WAL_TXN_ROW_IN_ORDER_DATA_TYPE;
-                    final long prevVal = transactionMeta.get(prevIdx);
-                    transactionMeta.set(
-                            prevIdx,
-                            Numbers.encodeLowHighInts(
-                                    Numbers.decodeLowInt(prevVal) | FLAG_IS_LAST_SEGMENT_USAGE,
-                                    Numbers.decodeHighInt(prevVal)
-                            )
-                    );
+                if (lastDataTxnMetaOffset > -1) {
+                    markLastSegmentUsage(lastDataTxnMetaOffset);
                 }
             }
         } finally {
@@ -1100,6 +1077,13 @@ public class WalTxnDetails implements QuietCloseable {
             txnOrder.resetCapacity();
         }
         return totalRowsLoaded;
+    }
+
+    private void markLastSegmentUsage(int txnMetaOffset) {
+        long typeAndFlags = transactionMeta.getQuick(txnMetaOffset + WAL_TXN_ROW_IN_ORDER_DATA_TYPE);
+        int flags = Numbers.decodeLowInt(typeAndFlags) | FLAG_IS_LAST_SEGMENT_USAGE;
+        int walTxnType = Numbers.decodeHighInt(typeAndFlags);
+        transactionMeta.setQuick(txnMetaOffset + WAL_TXN_ROW_IN_ORDER_DATA_TYPE, Numbers.encodeLowHighInts(flags, walTxnType));
     }
 
     private long saveSymbols(SymbolMapDiffCursor commitInfo, long seqTxn, int walId, int segmentId) {

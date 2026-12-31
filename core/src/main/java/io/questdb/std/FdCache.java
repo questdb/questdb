@@ -25,6 +25,7 @@
 package io.questdb.std;
 
 import io.questdb.std.str.LPSZ;
+import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8String;
 import org.jetbrains.annotations.Nullable;
@@ -79,7 +80,10 @@ public class FdCache {
 
         fdCacheRecord.count--;
         if (fdCacheRecord.count == 0) {
-            openFdMapByPath.remove(fdCacheRecord.path);
+            int pathKey = openFdMapByPath.keyIndex(fdCacheRecord.path);
+            if (pathKey < 0 && openFdMapByPath.valueAtQuick(pathKey) == fdCacheRecord) {
+                openFdMapByPath.removeAt(pathKey);
+            }
             int res = Files.close0(fdCacheRecord.osFd);
 
             if (res != 0) {
@@ -241,17 +245,39 @@ public class FdCache {
         return rename0(oldName, newName, true);
     }
 
+    /**
+     * Removes an empty directory and evicts its path (both with and without trailing separator) from the cache.
+     */
+    public synchronized boolean rmdir(Path path) {
+        openFdMapByPath.remove(path.$());
+        final int len = path.size();
+        if (len > 1 && path.byteAt(len - 1) == Files.SEPARATOR) {
+            openFdMapByPath.remove(path.trimTo(len - 1).$());
+            path.slash().$();
+        } else if (len > 0 && path.byteAt(len - 1) != Files.SEPARATOR) {
+            openFdMapByPath.remove(path.slash().$());
+            path.trimTo(len).$();
+        }
+        return Files.rmdir(path.ptr());
+    }
+
     private int rename0(LPSZ oldName, LPSZ newName, boolean isDurable) {
         int keyIndex = openFdMapByPath.keyIndex(oldName);
         int result = isDurable
                 ? Files.renameDurable0(oldName.ptr(), newName.ptr())
                 : Files.rename(oldName.ptr(), newName.ptr());
-        if (result == 0 && keyIndex < 0) {
-            FdCacheRecord record = openFdMapByPath.valueAt(keyIndex);
-            openFdMapByPath.removeAt(keyIndex);
-            Utf8String path = Utf8String.newInstance(newName);
-            openFdMapByPath.put(path, record);
-            record.path = path;
+        if (result == 0) {
+            if (keyIndex < 0) {
+                FdCacheRecord record = openFdMapByPath.valueAt(keyIndex);
+                openFdMapByPath.removeAt(keyIndex);
+                Utf8String path = Utf8String.newInstance(newName);
+                openFdMapByPath.put(path, record);
+                record.path = path;
+            } else {
+                // The caller did not cache oldName (e.g. an RW temp file atomically swapped over newName);
+                // evict any stale RO entry for newName so future opens see the new inode.
+                openFdMapByPath.remove(newName);
+            }
         }
         return result;
     }
@@ -288,6 +314,14 @@ public class FdCache {
     public int toOsFd(long fd, boolean write) {
         assert !write || (Numbers.decodeLowInt(fd) >>> 30) != 0 : "RO fd cannot be used for writing: " + fd;
         return toOsFd(fd);
+    }
+
+    /**
+     * Unlinks a soft link and removes its path from the cache.
+     */
+    public synchronized int unlink(LPSZ softLink) {
+        openFdMapByPath.remove(softLink);
+        return Files.unlink(softLink.ptr());
     }
 
     private FdCacheRecord createFdCacheRecord(Utf8String path, long mmapCacheKey) {
