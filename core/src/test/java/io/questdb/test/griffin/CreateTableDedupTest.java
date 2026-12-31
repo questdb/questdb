@@ -269,11 +269,11 @@ public class CreateTableDedupTest extends AbstractCairoTest {
     @Test
     public void testCreateTableAsSelectWithArrayDedupKey() throws Exception {
         assertMemoryLeak(() -> assertQuery("""
-                    CREATE TABLE x AS (
-                        SELECT timestamp_sequence(0, 1_000_000) ts, ARRAY[1.0, 2.0] arr
-                        FROM long_sequence(3)
-                    ) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts, arr)
-                    """)
+                CREATE TABLE x AS (
+                    SELECT timestamp_sequence(0, 1_000_000) ts, ARRAY[1.0, 2.0] arr
+                    FROM long_sequence(3)
+                ) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts, arr)
+                """)
                 .fails(173, "dedup key columns cannot include ARRAY [column=arr, type=DOUBLE[]]"));
     }
 
