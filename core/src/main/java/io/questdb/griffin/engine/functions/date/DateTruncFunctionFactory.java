@@ -53,7 +53,16 @@ public class DateTruncFunctionFactory implements FunctionFactory, MonotonicTimes
             CairoConfiguration configuration,
             BindCallContext bindContext
     ) throws SqlException {
-        unit(((ConstantExpression) args.getQuick(0)).getStr(), argPositions.getQuick(0));
+        final ConstantExpression unitArg = (ConstantExpression) args.getQuick(0);
+        final String unit = unit(unitArg.getStr(), argPositions.getQuick(0));
+        final BoundExpression arg = args.getQuick(1);
+        final int argType = arg.getDataType();
+        if (!ColumnType.isTimestamp(argType) && isIdentity(unit, ColumnType.getImplicitTimestampType(argType))) {
+            if (unitArg.isInAllFolded() || unitArg.hasInAllFoldedColumns()) {
+                bindContext.markInAllFoldedDecision();
+            }
+            return arg;
+        }
         return null;
     }
 

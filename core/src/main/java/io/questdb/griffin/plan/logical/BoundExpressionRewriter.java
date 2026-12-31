@@ -1599,6 +1599,9 @@ public final class BoundExpressionRewriter implements Mutable {
      * has built the call.
      */
     private BoundExpression map(BoundExpression expression, ExpressionMap rule, boolean isCopying) {
+        if (expression == null) {
+            return null;
+        }
         if (!(expression instanceof FunctionExpression call)) {
             final BoundExpression mapped = rule.mapLeaf(expression);
             if (mapped == expression && rule.hasRemappedInAllColumn(expression)) {

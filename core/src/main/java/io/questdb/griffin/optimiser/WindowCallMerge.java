@@ -302,21 +302,21 @@ final class WindowCallMerge implements OptimiserPass, PlanExpressionVisitor, Exp
         }
         lowerWindows.clear();
         lowerCallIndexes.clear();
-            final LogicalPlan scope = window.getChild();
-            final boolean isPreservingView = context.getRewriter().isPreservingViewSubqueries();
-            for (LogicalPlan plan = scope; plan instanceof ProjectPlan || plan instanceof WindowPlan; plan = plan.inputAt(0)) {
-                if (plan instanceof WindowPlan lower) {
-                    for (int i = 0, n = lower.getFunctions().size(); i < n; i++) {
-                        final FunctionExpression lowerCall = lower.getFunctions().getQuick(i);
-                        if (scope.getOutput().getColumnIndexById(lower.getFunctionColumnIds().getQuick(i)) >= 0
-                                && !LogicalPlans.isVolatile(lowerCall)
-                                && (!isPreservingView || !hasInAllFoldedColumns(lowerCall, lower.getSpecs().getQuick(i)))) {
-                            lowerWindows.add(lower);
-                            lowerCallIndexes.add(i);
-                        }
+        final LogicalPlan scope = window.getChild();
+        final boolean isPreservingView = context.getRewriter().isPreservingViewSubqueries();
+        for (LogicalPlan plan = scope; plan instanceof ProjectPlan || plan instanceof WindowPlan; plan = plan.inputAt(0)) {
+            if (plan instanceof WindowPlan lower) {
+                for (int i = 0, n = lower.getFunctions().size(); i < n; i++) {
+                    final FunctionExpression lowerCall = lower.getFunctions().getQuick(i);
+                    if (scope.getOutput().getColumnIndexById(lower.getFunctionColumnIds().getQuick(i)) >= 0
+                            && !LogicalPlans.isVolatile(lowerCall)
+                            && (!isPreservingView || !hasInAllFoldedColumns(lowerCall, lower.getSpecs().getQuick(i)))) {
+                        lowerWindows.add(lower);
+                        lowerCallIndexes.add(i);
                     }
                 }
             }
+        }
         final int count = window.getFunctions().size();
         callNext.setPos(count + lowerWindows.size());
         for (int i = 0, n = lowerWindows.size(); i < n; i++) {

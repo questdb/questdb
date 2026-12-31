@@ -1632,6 +1632,18 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
                     "{x=[a, b, k, ts], y=[c, k, ts]}",
                     readsB
             );
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @b := ALL SELECT date_trunc(CASE WHEN b IN @b THEN 'nanosecond' ELSE 'day' END, k) AS d FROM x",
+                    "{x=[b, k]}",
+                    "SELECT * FROM v"
+            );
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @b := ALL SELECT date_trunc(CASE WHEN b IN @b THEN 'microsecond' ELSE 'day' END, a) AS d FROM x",
+                    "{x=[a, b]}",
+                    "SELECT * FROM v"
+            );
         });
     }
 
