@@ -117,6 +117,7 @@ public abstract class OperationDispatcher<T extends AbstractOperation> {
                 && engine.getConfiguration().isWalApplySuspendedWriteDenied()
                 && engine.isWalApplySuspended(tableToken));
         try {
+            operation.authorize();
             operation.validate();
             try (TableWriterAPI writer = !forceWalBypass ? engine.getTableWriterAPI(tableToken, lockReason) : engine.getWriter(tableToken, FORCE_OPERATION_APPLY_REASON)) {
                 // Both-trees pre-externalization fire-point: fire the role-switch mint observer here, before

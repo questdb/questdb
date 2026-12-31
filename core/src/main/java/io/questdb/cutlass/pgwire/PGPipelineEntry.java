@@ -1919,43 +1919,48 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                         final int index = pendingWriters.keyIndex(tableToken);
                         if (index < 0) {
                             updateOperation.withContext(sqlExecutionContext);
-                            // A statement that fails here leaves the parked writer and its rows to the
-                            // transaction, as any statement that fails before it writes does.
-                            updateOperation.validate();
-                            // cached writers to remain in the list until transaction end
-                            @SuppressWarnings("resource")
-                            TableWriterAPI tableWriterAPI = pendingWriters.valueAt(index);
-                            if (tableToken.isDelta() || tableWriterAPI.getTableToken().isDelta()) {
-                                throw CairoException.nonCritical()
-                                        .put("cannot update table with delta partitions [table=").put(tableToken.getTableName())
-                                        .put("]; delta tables are read-only for UPDATE");
-                            }
-                            // Demote write-fence for the parked-writer UPDATE, mirroring the sibling
-                            // commit(pendingWriters) fence. The UPDATE implicitly commits the parked
-                            // writer mid-transaction (commit() + apply() below) -- so the explicit COMMIT
-                            // fence never sees these writes. Acquire the writer was done while PRIMARY; a
-                            // demote landing before commit()/apply() would externalize an unreplicated
-                            // change the drain never waited on. Hold the role-switch READ lock across an
-                            // authoritative in-lock re-check and the commit()/apply(): either the flip ran
-                            // first (we see read-only and refuse, rolling back the parked writers) or this
-                            // runs fully as PRIMARY while the flip's write acquire waits for the read hold.
-                            if (engine.isReadOnlyMode()) {
-                                rollback(pendingWriters);
-                                throw CairoException.readOnlyAccess();
-                            }
-                            final Lock lock = engine.getRoleSwitchReadLock();
-                            lock.lock();
                             try {
+                                // A statement that fails here leaves the parked writer and its rows to the
+                                // transaction, as any statement that fails before it writes does.
+                                updateOperation.authorize();
+                                updateOperation.validate();
+                                // cached writers to remain in the list until transaction end
+                                @SuppressWarnings("resource")
+                                TableWriterAPI tableWriterAPI = pendingWriters.valueAt(index);
+                                if (tableToken.isDelta() || tableWriterAPI.getTableToken().isDelta()) {
+                                    throw CairoException.nonCritical()
+                                            .put("cannot update table with delta partitions [table=").put(tableToken.getTableName())
+                                            .put("]; delta tables are read-only for UPDATE");
+                                }
+                                // Demote write-fence for the parked-writer UPDATE, mirroring the sibling
+                                // commit(pendingWriters) fence. The UPDATE implicitly commits the parked
+                                // writer mid-transaction (commit() + apply() below) -- so the explicit COMMIT
+                                // fence never sees these writes. Acquire the writer was done while PRIMARY; a
+                                // demote landing before commit()/apply() would externalize an unreplicated
+                                // change the drain never waited on. Hold the role-switch READ lock across an
+                                // authoritative in-lock re-check and the commit()/apply(): either the flip ran
+                                // first (we see read-only and refuse, rolling back the parked writers) or this
+                                // runs fully as PRIMARY while the flip's write acquire waits for the read hold.
                                 if (engine.isReadOnlyMode()) {
                                     rollback(pendingWriters);
                                     throw CairoException.readOnlyAccess();
                                 }
-                                // Update implicitly commits. WAL table cannot do 2 commits in 1 call and require commits to be made upfront.
-                                fireParkedUpdateMintObserver();
-                                tableWriterAPI.commit();
-                                sqlAffectedRowCount = tableWriterAPI.apply(updateOperation);
+                                final Lock lock = engine.getRoleSwitchReadLock();
+                                lock.lock();
+                                try {
+                                    if (engine.isReadOnlyMode()) {
+                                        rollback(pendingWriters);
+                                        throw CairoException.readOnlyAccess();
+                                    }
+                                    // Update implicitly commits. WAL table cannot do 2 commits in 1 call and require commits to be made upfront.
+                                    fireParkedUpdateMintObserver();
+                                    tableWriterAPI.commit();
+                                    sqlAffectedRowCount = tableWriterAPI.apply(updateOperation);
+                                } finally {
+                                    lock.unlock();
+                                }
                             } finally {
-                                lock.unlock();
+                                updateOperation.clearSecurityContext();
                             }
                         } else {
                             try (OperationFuture fut = compiledQuery.execute(sqlExecutionContext, tempSequence, false)) {

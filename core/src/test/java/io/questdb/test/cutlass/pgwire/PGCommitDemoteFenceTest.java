@@ -28,14 +28,28 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.DefaultCairoConfiguration;
+import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriterAPI;
+import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.cairo.vm.api.MemoryMARW;
 import io.questdb.cutlass.pgwire.PGMessageProcessingException;
 import io.questdb.cutlass.pgwire.PGPipelineEntry;
+import io.questdb.cutlass.pgwire.TypesAndInsert;
+import io.questdb.griffin.CharacterStore;
+import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.CompiledQueryImpl;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
 import io.questdb.griffin.engine.ops.UpdateOperation;
+import io.questdb.std.DirectBinarySequence;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjObjHashMap;
+import io.questdb.std.ObjectPool;
+import io.questdb.std.WeakSelfReturningObjectPool;
+import io.questdb.std.str.DirectUtf8String;
+import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -256,6 +270,83 @@ public class PGCommitDemoteFenceTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testParkedUpdateAuthorizesBeforeValidateCommitAndClearsSecurityContext() throws Exception {
+        assertMemoryLeak(() -> {
+            try (CairoEngine primaryEngine = buildPrimaryEngine()) {
+                final TableToken walToken = new TableToken("upd_acl_wal", "upd_acl_wal~1", null, 1, true, false, false);
+                final AtomicInteger validateCalls = new AtomicInteger();
+                final AtomicInteger commitCalls = new AtomicInteger();
+                final AtomicInteger applyCalls = new AtomicInteger();
+                final TableWriterAPI walWriter = (TableWriterAPI) Proxy.newProxyInstance(
+                        TableWriterAPI.class.getClassLoader(),
+                        new Class[]{TableWriterAPI.class},
+                        (proxy, method, args) -> switch (method.getName()) {
+                            case "getTableToken" -> walToken;
+                            case "commit" -> {
+                                commitCalls.incrementAndGet();
+                                yield null;
+                            }
+                            case "apply" -> {
+                                applyCalls.incrementAndGet();
+                                yield 1L;
+                            }
+                            case "close", "rollback" -> null;
+                            default -> throw new UnsupportedOperationException(method.getName() + " not stubbed");
+                        }
+                );
+                final ObjList<CharSequence> cols = new ObjList<>();
+                cols.add("x");
+                final UpdateOperation updateOp = new UpdateOperation(walToken, walToken.getTableId(), 0, 0, cols) {
+                    @Override
+                    public void validate() {
+                        validateCalls.incrementAndGet();
+                    }
+                };
+                final CompiledQueryImpl cq = new CompiledQueryImpl(primaryEngine, false);
+                cq.ofUpdate(updateOp);
+                final ObjObjHashMap<TableToken, TableWriterAPI> pendingWriters = new ObjObjHashMap<>();
+                pendingWriters.put(walToken, walWriter);
+
+                final SecurityContext denyUpdate = new AllowAllSecurityContext() {
+                    @Override
+                    public void authorizeTableUpdate(TableToken token, ObjList<CharSequence> columnNames) {
+                        throw CairoException.authorization().put("Access denied [UPDATE on ").put(token.getTableName()).put(']');
+                    }
+                };
+                final SqlExecutionContext deniedCtx = new SqlExecutionContextImpl(primaryEngine, 1)
+                        .with(denyUpdate, null, null, -1, null);
+
+                final PGPipelineEntry entry = new PGPipelineEntry(primaryEngine);
+                try {
+                    final CairoException ex = Assert.assertThrows(
+                            CairoException.class,
+                            () -> entry.testExecuteParkedUpdate(cq, deniedCtx, pendingWriters)
+                    );
+                    TestUtils.assertContains(ex.getFlyweightMessage(), "Access denied");
+                    Assert.assertEquals("authorize() must reject before validate()", 0, validateCalls.get());
+                    Assert.assertEquals("unauthorized parked UPDATE must not commit parked writer", 0, commitCalls.get());
+                    Assert.assertEquals("unauthorized parked UPDATE must not apply", 0, applyCalls.get());
+
+                    // SecurityContext must be cleared in finally on refusal paths so cached UpdateOperation does not retain it.
+                    final CairoException clearedEx = Assert.assertThrows(CairoException.class, updateOp::authorize);
+                    TestUtils.assertContains(clearedEx.getFlyweightMessage(), "update security context is empty");
+
+                    // Authorized parked UPDATE succeeds and also clears SecurityContext on normal return.
+                    final SqlExecutionContext allowCtx = TestUtils.createSqlExecutionCtx(primaryEngine);
+                    entry.testExecuteParkedUpdate(cq, allowCtx, pendingWriters);
+                    Assert.assertEquals(1, validateCalls.get());
+                    Assert.assertEquals(1, commitCalls.get());
+                    Assert.assertEquals(1, applyCalls.get());
+                    final CairoException clearedAfterOk = Assert.assertThrows(CairoException.class, updateOp::authorize);
+                    TestUtils.assertContains(clearedAfterOk.getFlyweightMessage(), "update security context is empty");
+                } finally {
+                    entry.close();
+                }
+            }
+        });
+    }
+
+    @Test
     public void testParkedUpdateHoldsSingleRoleFenceAndRefusesDelta() throws Exception {
         assertMemoryLeak(() -> {
             try (CairoEngine primaryEngine = buildPrimaryEngine()) {
@@ -317,6 +408,97 @@ public class PGCommitDemoteFenceTest extends AbstractCairoTest {
                 );
                 TestUtils.assertContains(ex.getFlyweightMessage(), "delta tables are read-only for UPDATE");
                 Assert.assertEquals("Delta parked writer must not commit before UPDATE refusal", 0, deltaCommits.get());
+            }
+        });
+    }
+
+    @Test
+    public void testPreparedRenameTableExecutesUnfencedAndRefusesReadOnlyToctou() throws Exception {
+        assertMemoryLeak(() -> {
+            // 1. Re-executing a prepared RENAME TABLE through msgExecute() runs outside executeFenced()
+            //    (roleSwitchReadLock is NOT held by PGPipelineEntry so EntCairoEngine.rename can own its own fence).
+            final AtomicBoolean writeLockFreeDuringRename = new AtomicBoolean(false);
+            final AtomicInteger readOnlyCalls = new AtomicInteger();
+            final AtomicBoolean flipOnSecondCheck = new AtomicBoolean(false);
+            final String dir = temp.newFolder().getAbsolutePath();
+            final CairoConfiguration cfg = new DefaultCairoConfiguration(dir);
+            try (CairoEngine localEngine = new CairoEngine(cfg) {
+                @Override
+                public boolean isReadOnlyMode() {
+                    if (!flipOnSecondCheck.get()) {
+                        return false;
+                    }
+                    return readOnlyCalls.incrementAndGet() >= 2;
+                }
+
+                @Override
+                public TableToken rename(
+                        SecurityContext securityContext,
+                        Path path,
+                        MemoryMARW memory,
+                        CharSequence tableName,
+                        Path otherPath,
+                        CharSequence newName
+                ) {
+                    final Lock writeLock = getRoleSwitchWriteLock();
+                    final boolean acquired = writeLock.tryLock();
+                    if (acquired) {
+                        writeLock.unlock();
+                    }
+                    writeLockFreeDuringRename.set(acquired);
+                    return super.rename(securityContext, path, memory, tableName, otherPath, newName);
+                }
+            }) {
+                final SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(localEngine, new BindVariableServiceImpl(cfg));
+                localEngine.execute("CREATE TABLE pg_ren_src (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL", ctx);
+
+                final PGPipelineEntry entry = new PGPipelineEntry(localEngine);
+                final WeakSelfReturningObjectPool<TypesAndInsert> taiPool =
+                        new WeakSelfReturningObjectPool<>(TypesAndInsert::new, 2);
+                final ObjObjHashMap<TableToken, TableWriterAPI> pendingWriters = new ObjObjHashMap<>();
+                final CharacterStore charStore = new CharacterStore(16, 16);
+                final DirectUtf8String directUtf8 = new DirectUtf8String();
+                final ObjectPool<DirectBinarySequence> binPool = new ObjectPool<>(DirectBinarySequence::new, 2);
+                try {
+                    // Parse executes the first RENAME (stateParseExecuted = true); first msgExecute clears that flag.
+                    entry.compileNewSQL("RENAME TABLE pg_ren_src TO pg_ren_dst", localEngine, ctx, taiPool, false);
+                    Assert.assertEquals(CompiledQuery.RENAME_TABLE, entry.getSqlType());
+                    Assert.assertNotNull(localEngine.getTableTokenIfExists("pg_ren_dst"));
+
+                    entry.msgExecute(ctx, 0, taiPool, pendingWriters, null, charStore, directUtf8, binPool, null, name -> {
+                    });
+
+                    // Recreate source table, drop target, and re-execute the prepared RENAME via msgExecute().
+                    localEngine.execute("DROP TABLE pg_ren_dst", ctx);
+                    localEngine.execute("CREATE TABLE pg_ren_src (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL", ctx);
+                    writeLockFreeDuringRename.set(false);
+                    entry.msgExecute(ctx, 0, taiPool, pendingWriters, null, charStore, directUtf8, binPool, null, name -> {
+                    });
+                    Assert.assertFalse("prepared RENAME TABLE must succeed on primary", entry.isError());
+                    Assert.assertTrue("RENAME_TABLE must bypass executeFenced() so rename owns its own role fence",
+                            writeLockFreeDuringRename.get());
+                    Assert.assertNull(localEngine.getTableTokenIfExists("pg_ren_src"));
+                    Assert.assertNotNull(localEngine.getTableTokenIfExists("pg_ren_dst"));
+
+                    // 2. TOCTOU flip to read-only between top-of-msgExecute ReadOnlyStatementGate check (call 1)
+                    //    and the RENAME_TABLE re-check in the default arm (call 2) must refuse with readOnlyAccess.
+                    localEngine.execute("DROP TABLE pg_ren_dst", ctx);
+                    localEngine.execute("CREATE TABLE pg_ren_src (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL", ctx);
+                    readOnlyCalls.set(0);
+                    flipOnSecondCheck.set(true);
+                    entry.msgExecute(ctx, 0, taiPool, pendingWriters, null, charStore, directUtf8, binPool, null, name -> {
+                    });
+                    Assert.assertTrue("read-only TOCTOU must record an error on the pipeline entry", entry.isError());
+                    TestUtils.assertContains(entry.getErrorMessageSink(), "replica access is read-only");
+                    Assert.assertTrue("isReadOnlyMode() must be checked at least twice (gate + RENAME_TABLE guard)",
+                            readOnlyCalls.get() >= 2);
+                    flipOnSecondCheck.set(false);
+                    Assert.assertNotNull("table must remain un-renamed after read-only refusal",
+                            localEngine.getTableTokenIfExists("pg_ren_src"));
+                    Assert.assertNull(localEngine.getTableTokenIfExists("pg_ren_dst"));
+                } finally {
+                    entry.close();
+                }
             }
         });
     }

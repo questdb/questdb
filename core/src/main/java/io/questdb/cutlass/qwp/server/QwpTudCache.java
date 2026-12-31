@@ -1563,13 +1563,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
             hasCommittedNonDedupInLastBatch = true;
             return;
         }
-        final TableToken token = tud.getTableToken();
-        for (int i = 0, n = committedTablesInLastBatch.size(); i < n; i++) {
-            if (committedTablesInLastBatch.getQuick(i) == token) {
-                return;
-            }
-        }
-        committedTablesInLastBatch.add(token);
+        committedTablesInLastBatch.add(tud.getTableToken());
     }
 
     // Every entry that leaves the map passes through here: getCachedTableUpdateDetails()
