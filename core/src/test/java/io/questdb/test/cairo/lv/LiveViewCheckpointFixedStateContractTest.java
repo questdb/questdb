@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.lv.IncrementalWindowFactory;
 import io.questdb.cairo.lv.LiveViewAccumulatorProjection;
 import io.questdb.cairo.lv.LiveViewCheckpointContracts;
 import io.questdb.cairo.lv.LiveViewCheckpointDependency;
@@ -58,7 +59,6 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.functions.window.BaseWindowFunction;
 import io.questdb.griffin.engine.window.WindowFunction;
-import io.questdb.griffin.engine.window.WindowRecordCursorFactory;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Path;
@@ -436,11 +436,11 @@ public class LiveViewCheckpointFixedStateContractTest extends AbstractLiveViewTe
              SqlCompiler compiler = engine.getSqlCompiler();
              RecordCursorFactory factory = select(compiler, sql, context)) {
             RecordCursorFactory root = factory;
-            while (root instanceof QueryProgress) {
+            while (root != null && !(root instanceof IncrementalWindowFactory)) {
                 root = root.getBaseFactory();
             }
-            Assert.assertTrue(sql, root instanceof WindowRecordCursorFactory);
-            final ObjList<WindowFunction> functions = ((WindowRecordCursorFactory) root).getWindowFunctions();
+            Assert.assertTrue(sql, root instanceof IncrementalWindowFactory);
+            final ObjList<WindowFunction> functions = ((IncrementalWindowFactory) root).getWindowFunctions();
             Assert.assertEquals(sql, 1, functions.size());
             return functions.getQuick(0);
         }
@@ -449,16 +449,12 @@ public class LiveViewCheckpointFixedStateContractTest extends AbstractLiveViewTe
     private static ObjList<WindowFunction> windowFunctions(LiveViewInstance instance) {
         RecordCursorFactory factory = instance.getCompiledFactory();
         while (factory != null) {
-            if (factory instanceof WindowRecordCursorFactory windowFactory) {
+            if (factory instanceof IncrementalWindowFactory windowFactory) {
                 return windowFactory.getWindowFunctions();
             }
-            if (factory instanceof QueryProgress) {
-                factory = factory.getBaseFactory();
-                continue;
-            }
-            break;
+            factory = factory.getBaseFactory();
         }
-        throw new IllegalStateException("compiled factory does not contain a WindowRecordCursorFactory");
+        throw new IllegalStateException("compiled factory does not contain an IncrementalWindowFactory");
     }
 
     /**

@@ -260,6 +260,17 @@ final class ColumnReads implements Mutable {
             }
             case FillPlan fill -> {
                 readColumnIds.add(fill.getTimestampColumnId());
+                LogicalPlan input = fill.getChild();
+                while (input instanceof FilterPlan || input instanceof LimitPlan || input instanceof SortPlan) {
+                    input = input.inputAt(0);
+                }
+                if (input instanceof GroupingPlan grouping) {
+                    final OutputSchema groupOutput = grouping.getOutput();
+                    final int keyCount = Math.min(grouping.getGroupingExpressions().size(), groupOutput.getColumnCount());
+                    for (int i = 0; i < keyCount; i++) {
+                        readColumnIds.add(groupOutput.getColumnId(i));
+                    }
+                }
                 final IntList targets = fill.getTargetColumnIds();
                 for (int i = 0, n = targets.size(); i < n; i++) {
                     if (fill.getModes().getQuick(i) == FillMode.KEY) {

@@ -5108,10 +5108,15 @@ public class GroupingSetsTest extends AbstractCairoTest {
                         "SELECT ts, s, sum(v) sv, count() grouping_set_fill_key FROM t SAMPLE BY 12h ROLLUP(s)" + range +
                                 "FILL(0, 1) ORDER BY ts, s, sv, grouping_set_fill_key"
                 );
-                // The fill key stays hidden when the query is a subquery.
+                // The fill key stays hidden when the query is a subquery, and grouping keys
+                // defining FILL series must not be pruned by an outer row count.
                 assertSqlCursors(
                         "SELECT count() n FROM (" + rollupReference + ")",
                         "SELECT count() n FROM (SELECT ts, s, sum(v) sv, count() c FROM t SAMPLE BY 12h ROLLUP(s)" + range + "FILL(0, 1))"
+                );
+                assertSqlCursors(
+                        "SELECT count() n FROM (SELECT ts, s, sum(v) sv, count() c FROM t SAMPLE BY 12h" + range + "FILL(0, 1) ORDER BY ts, s)",
+                        "SELECT count() n FROM (SELECT ts, s, sum(v) sv, count() c FROM t SAMPLE BY 12h" + range + "FILL(0, 1))"
                 );
             }
 

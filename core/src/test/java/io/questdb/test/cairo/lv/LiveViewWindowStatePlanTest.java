@@ -26,6 +26,7 @@ package io.questdb.test.cairo.lv;
 
 import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.lv.IncrementalWindowFactory;
 import io.questdb.cairo.lv.LiveViewAccumulatorDescriptor;
 import io.questdb.cairo.lv.LiveViewAccumulatorProjection;
 import io.questdb.cairo.lv.LiveViewCheckpointContracts;
@@ -45,7 +46,6 @@ import io.questdb.griffin.engine.functions.window.BaseWindowFunction;
 import io.questdb.griffin.engine.window.WindowAccumulatorDescriptor;
 import io.questdb.griffin.engine.window.WindowAccumulatorProjection;
 import io.questdb.griffin.engine.window.WindowFunction;
-import io.questdb.griffin.engine.window.WindowRecordCursorFactory;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -1475,11 +1475,11 @@ public class LiveViewWindowStatePlanTest extends AbstractLiveViewTest {
             // rendered expression are computed once and selected twice - so the search walks
             // the whole chain rather than unwrapping only QueryProgress.
             RecordCursorFactory root = factory;
-            while (root != null && !(root instanceof WindowRecordCursorFactory)) {
+            while (root != null && !(root instanceof IncrementalWindowFactory)) {
                 root = root.getBaseFactory();
             }
             Assert.assertNotNull(sql, root);
-            check.run(((WindowRecordCursorFactory) root).getCheckpointWindowStatePlan());
+            check.run(((IncrementalWindowFactory) root).getCheckpointWindowStatePlan());
         } finally {
             sqlExecutionContext.setLiveViewCompileMode(LiveViewCompileMode.NONE);
         }

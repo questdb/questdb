@@ -106,8 +106,10 @@ public class BatchGroupLimitTest extends AbstractCairoTest {
                 }
 
                 // Verify that LIMIT $1 = 10 actually caps native peak memory (proving bind variables stay capped).
+                // Clear smallDataShared so Phase-1 single-driver admission lead runs as in production.
                 final long savedLimit = configuration.getQueryMemoryLimitBytes();
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L << 20);
+                engine.getBatchTestHooks().setSmallDataShared(false);
                 try {
                     final BindVariableServiceImpl memBvs = new BindVariableServiceImpl(configuration);
                     final SqlExecutionContextImpl memCtx = new SqlExecutionContextImpl(engine, 4);
@@ -126,6 +128,7 @@ public class BatchGroupLimitTest extends AbstractCairoTest {
                             cappedBindPeak < uncappedPeak / 2
                     );
                 } finally {
+                    engine.getBatchTestHooks().setSmallDataShared(true);
                     setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, savedLimit);
                 }
 
@@ -554,7 +557,9 @@ public class BatchGroupLimitTest extends AbstractCairoTest {
                 }
 
                 // 3. Deterministic memory-cap property: LIMIT 10 uses far less peak native memory than uncapped GROUP BY.
+                // Clear smallDataShared so Phase-1 single-driver admission lead runs as in production.
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L << 20);
+                engine.getBatchTestHooks().setSmallDataShared(false);
                 try {
                     final SqlExecutionContext memCtx = TestUtils.createSqlExecutionCtx(engine, 4);
                     memCtx.setQueryEngine(QueryEngine.BATCH);
@@ -565,6 +570,7 @@ public class BatchGroupLimitTest extends AbstractCairoTest {
                             cappedPeak < uncappedPeak / 2
                     );
                 } finally {
+                    engine.getBatchTestHooks().setSmallDataShared(true);
                     setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, savedLimit);
                 }
 

@@ -29,8 +29,10 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.lv.IncrementalWindowFactory;
 import io.questdb.cairo.lv.LiveViewAccumulatorDescriptor;
 import io.questdb.cairo.lv.LiveViewCheckpointContracts;
+import io.questdb.cairo.lv.LiveViewCheckpointFunctionIdentity;
 import io.questdb.cairo.lv.LiveViewCheckpointLayout;
 import io.questdb.cairo.lv.LiveViewCheckpointTimelineStoreReader;
 import io.questdb.cairo.lv.LiveViewInstance;
@@ -45,6 +47,7 @@ import io.questdb.cairo.map.MapKey;
 import io.questdb.cairo.map.MapRecord;
 import io.questdb.cairo.map.MapRecordCursor;
 import io.questdb.cairo.map.MapValue;
+import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.engine.window.WindowAccumulatorDescriptor;
@@ -60,6 +63,7 @@ import org.junit.Before;
 import org.junit.Test;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 
 /**
@@ -858,13 +862,13 @@ public class LiveViewWindowStateRuntimeTest extends AbstractLiveViewTest {
             // partition key would read that row count instead.
             execute("create table tx (created_at timestamp, account_id symbol, br_code symbol, amount double) "
                     + "timestamp(created_at) partition by hour wal");
-            execute("create live view lv flush every 100ms start from beginning as "
-                    + "select created_at, account_id, sum(amount) over w as s, "
+            final String selectSql = "select created_at, account_id, sum(amount) over w as s, "
                     + "count(br_code) over w as c, count(*) over w as r, "
                     + "stddev_samp(amount) over w as sd, ksum(amount) over w as k, "
                     + "max(amount) over w as mx, min(amount) over w as mn, "
                     + "max(created_at) over w as mt "
-                    + "from tx window w as (partition by account_id order by created_at anchor daily '00:00')");
+                    + "from tx window w as (partition by account_id order by created_at anchor daily '00:00')";
+            execute("create live view lv flush every 100ms start from beginning as " + selectSql);
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 driveSeedToCompletion(job, "lv");
                 insertBranchAccount(job, DAILY_ANCHOR + "09:00:00.000000Z", "acct-1", "br-1", 5.0);
@@ -877,8 +881,22 @@ public class LiveViewWindowStateRuntimeTest extends AbstractLiveViewTest {
                         8,
                         plan.getComponentCount()
                 );
-                for (int c = 0, n = plan.getComponentCount(); c < n; c++) {
-                    assertComponentCodecMatchesContributor(plan, c);
+                if (isBatchLiveView(instance())) {
+                    // Add a third row with null br_code and sub-ULP amount (relative to 16.0)
+                    // so every field across all 8 families (including Kahan compensation and
+                    // distinct count(br_code) vs count(*)) carries a distinct non-zero value.
+                    execute("insert into tx values ('" + DAILY_ANCHOR + "09:00:20.000000Z', 'acct-1', null, 1e-15)");
+                    drainWalQueue();
+                    driveRefreshToQuiescence(job);
+
+                    for (int c = 0, n = plan.getComponentCount(); c < n; c++) {
+                        assertComponentCodecRoundTrip(plan, c);
+                    }
+                    assertBatchFusedComponentsMatchUnfusedKernels(job, plan, selectSql);
+                } else {
+                    for (int c = 0, n = plan.getComponentCount(); c < n; c++) {
+                        assertComponentCodecMatchesContributor(plan, c);
+                    }
                 }
             }
         });
@@ -1429,6 +1447,7 @@ public class LiveViewWindowStateRuntimeTest extends AbstractLiveViewTest {
      */
     private static String describeDeclinedGroupState(LiveViewWindowStatePlan plan) {
         final ArrayList<String> lines = new ArrayList<>();
+        final LiveViewStatePageWriter writer = new LiveViewStatePageWriter();
         try (MemoryCARW image = Vm.getCARWInstance(1024, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT)) {
             for (int i = 0, n = plan.getProjectionCount(); i < n; i++) {
                 final WindowFunction function = plan.getProjectionFunction(i);
@@ -1437,12 +1456,13 @@ public class LiveViewWindowStateRuntimeTest extends AbstractLiveViewTest {
                 Assert.assertTrue("projection " + i + " must own an open map again", map.isOpen());
                 final LiveViewAccumulatorDescriptor component = plan.getProjection(i).getFunctionComponent();
                 final int stateLength = component.getStateLength();
-                image.jumpTo(stateLength);
                 final MapRecordCursor cursor = map.getCursor();
                 final MapRecord record = map.getRecord();
                 final int keyIndex = function.getCheckpointKeyStartIndex();
                 while (cursor.hasNext()) {
-                    component.freezeStateInto(record.getValue(), 0, image.addressOf(0), stateLength, 0);
+                    image.truncate();
+                    final long written = writer.of(image).freeze(function, record.getValue());
+                    Assert.assertEquals(stateLength, written);
                     final StringBuilder line = new StringBuilder();
                     line.append(i).append('|').append(record.getStrA(keyIndex)).append('|');
                     for (int b = 0; b < stateLength; b++) {
@@ -1706,6 +1726,140 @@ public class LiveViewWindowStateRuntimeTest extends AbstractLiveViewTest {
             }
         } finally {
             Misc.free(scratch);
+        }
+    }
+
+    /**
+     * Batch live view kernel contributors store an 8-byte native state address in their
+     * private map rather than raw descriptor slots, so synthetic slot maps cannot be
+     * passed straight into {@code freezeCheckpointState}. Verify the descriptor codec's own
+     * width and freeze/restore round-trip on distinct synthetic values here, and verify
+     * byte-for-byte parity with unfused batch kernels on real accumulated state in
+     * {@link #assertBatchFusedComponentsMatchUnfusedKernels}.
+     */
+    private void assertComponentCodecRoundTrip(LiveViewWindowStatePlan plan, int componentIndex) {
+        final LiveViewAccumulatorDescriptor component = plan.getComponent(componentIndex);
+        final WindowFunction contributor = plan.getContributor(componentIndex);
+        Assert.assertEquals(
+                "the contributor's declared width matches the component's width",
+                component.getStateLength(),
+                contributor.checkpointStateFixedLength()
+        );
+        final int slotCount = component.getSlotCount();
+        final ArrayColumnTypes valueTypes = new ArrayColumnTypes();
+        for (int i = 0; i < slotCount; i++) {
+            valueTypes.add(component.getSlotColumnType(i));
+        }
+        final ArrayColumnTypes keyTypes = new ArrayColumnTypes();
+        keyTypes.add(ColumnType.LONG);
+        Map scratch = MapFactory.createUnorderedMap(configuration, keyTypes, valueTypes);
+        try (MemoryCARW descriptorImage = Vm.getCARWInstance(1024, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT)) {
+            final MapKey key = scratch.withKey();
+            key.putLong(1);
+            final MapValue value = key.createValue();
+            for (int i = 0; i < slotCount; i++) {
+                if (component.getSlotColumnType(i) == ColumnType.DOUBLE) {
+                    value.putDouble(i, 17.5 + i);
+                } else {
+                    value.putLong(i, 3L + i);
+                }
+            }
+
+            final int stateLength = component.getStateLength();
+            descriptorImage.jumpTo(stateLength);
+            component.freezeStateInto(value, 0, descriptorImage.addressOf(0), stateLength, 0);
+
+            for (int i = 0; i < slotCount; i++) {
+                if (component.getSlotColumnType(i) == ColumnType.DOUBLE) {
+                    value.putDouble(i, 0.0);
+                } else {
+                    value.putLong(i, 0L);
+                }
+            }
+            component.restoreStateFrom(new LiveViewStatePageReader().of(descriptorImage, 0, stateLength), 0, value, 0);
+            for (int i = 0; i < slotCount; i++) {
+                if (component.getSlotColumnType(i) == ColumnType.DOUBLE) {
+                    Assert.assertEquals(17.5 + i, value.getDouble(i), 0.0);
+                } else {
+                    Assert.assertEquals(3L + i, value.getLong(i));
+                }
+            }
+        } finally {
+            Misc.free(scratch);
+        }
+    }
+
+    private void assertBatchFusedComponentsMatchUnfusedKernels(
+            LiveViewRefreshJob job,
+            LiveViewWindowStatePlan plan,
+            String selectSql
+    ) throws Exception {
+        final LiveViewWindow fusedWindow = window();
+        Assert.assertEquals(1, fusedWindow.getAnchorMapSize());
+        final byte[] fusedSnapshot = snapshotWindow(fusedWindow);
+        final int totalRuntimeBytes = plan.getTotalRuntimeStateBytes();
+        Assert.assertTrue(fusedSnapshot.length >= totalRuntimeBytes);
+        final int runtimeImageStart = fusedSnapshot.length - totalRuntimeBytes;
+
+        setProperty(PropertyKey.CAIRO_SQL_WINDOW_MAP_FUSION_ENABLED, "false");
+        try {
+            execute("create live view lv_unfused flush every 100ms start from beginning as " + selectSql);
+            driveSeedToCompletion(job, "lv_unfused");
+            driveRefreshToQuiescence(job);
+
+            final LiveViewInstance unfusedInstance = engine.getLiveViewRegistry().getViewInstance("lv_unfused");
+            Assert.assertNotNull(unfusedInstance);
+            Assert.assertTrue(isBatchLiveView(unfusedInstance));
+            Assert.assertNull(unfusedInstance.getAnchorWindow().getCheckpointWindowStatePlan());
+            final ObjList<WindowFunction> unfusedFunctions = unwrapWindowFunctions(unfusedInstance);
+
+            int componentOffset = 0;
+            for (int c = 0, n = plan.getComponentCount(); c < n; c++) {
+                final LiveViewAccumulatorDescriptor component = plan.getComponent(c);
+                final int stateLength = component.getStateLength();
+                final byte[] fromDescriptor = Arrays.copyOfRange(
+                        fusedSnapshot,
+                        runtimeImageStart + componentOffset,
+                        runtimeImageStart + componentOffset + stateLength
+                );
+                componentOffset += stateLength;
+
+                final LiveViewCheckpointFunctionIdentity expectedId = plan.getContributor(c).checkpointFunctionIdentity();
+                Assert.assertNotNull(expectedId);
+                WindowFunction unfusedContributor = null;
+                for (int i = 0, m = unfusedFunctions.size(); i < m; i++) {
+                    final WindowFunction candidate = unfusedFunctions.getQuick(i);
+                    final LiveViewCheckpointFunctionIdentity candidateId = candidate.checkpointFunctionIdentity();
+                    if (candidateId != null && Arrays.equals(expectedId.getEncoded(), candidateId.getEncoded())) {
+                        unfusedContributor = candidate;
+                        break;
+                    }
+                }
+                Assert.assertNotNull("unfused contributor for component " + c, unfusedContributor);
+                final Map partitionMap = unfusedContributor.getPartitionMap();
+                Assert.assertNotNull(partitionMap);
+                Assert.assertEquals(1, partitionMap.size());
+
+                final MapRecordCursor cursor = partitionMap.getCursor();
+                Assert.assertTrue(cursor.hasNext());
+                final MapValue unfusedValue = partitionMap.getRecord().getValue();
+                try (MemoryCARW sink = Vm.getCARWInstance(1024, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT)) {
+                    final long emitted = new LiveViewStatePageWriter().of(sink).freeze(unfusedContributor, unfusedValue);
+                    Assert.assertEquals(stateLength, emitted);
+                    final byte[] fromContributor = new byte[(int) emitted];
+                    for (int i = 0; i < emitted; i++) {
+                        fromContributor[i] = sink.getByte(i);
+                    }
+                    Assert.assertArrayEquals(
+                            "component " + c + " fused descriptor codec differs from unfused batch kernel codec",
+                            fromContributor,
+                            fromDescriptor
+                    );
+                }
+            }
+            Assert.assertEquals(totalRuntimeBytes, componentOffset);
+        } finally {
+            setProperty(PropertyKey.CAIRO_SQL_WINDOW_MAP_FUSION_ENABLED, (String) null);
         }
     }
 
@@ -2045,6 +2199,17 @@ public class LiveViewWindowStateRuntimeTest extends AbstractLiveViewTest {
                 + "'acct-' || (" + from + " + x), 1.0 FROM long_sequence(" + (to - from) + ")");
         drainWalQueue();
         driveRefreshToQuiescence(job);
+    }
+
+    private static boolean isBatchLiveView(LiveViewInstance instance) {
+        RecordCursorFactory factory = instance.getCompiledFactory();
+        while (factory != null) {
+            if (factory instanceof IncrementalWindowFactory windowFactory) {
+                return windowFactory.getBatchWindow() != null;
+            }
+            factory = factory.getBaseFactory();
+        }
+        return false;
     }
 
     private LiveViewInstance instance() {

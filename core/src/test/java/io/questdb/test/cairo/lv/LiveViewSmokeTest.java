@@ -15397,9 +15397,10 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
                         1L,
                         (long) window.getFunctions().size()
                 );
+                final WindowFunction anchorFn = window.getFunctions().getQuick(0);
                 Assert.assertTrue(
                         "the bounded ROWS sum must not be in the anchor reset set",
-                        window.getFunctions().getQuick(0).getClass().getSimpleName().contains("RowNumber")
+                        "row_number".equals(anchorFn.getName()) || anchorFn.getName().contains("RowNumber")
                 );
 
                 // rn resets at the day boundary; s (ROWS 1 PRECEDING) spans it:

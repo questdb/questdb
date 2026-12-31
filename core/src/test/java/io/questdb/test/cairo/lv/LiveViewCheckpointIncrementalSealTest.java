@@ -2480,7 +2480,10 @@ public class LiveViewCheckpointIncrementalSealTest extends AbstractLiveViewTest 
                 Assert.assertEquals("the EMA's dirty keys", emaDirtyKeys, dirty.size());
             } else {
                 rowNumberCount++;
-                Assert.assertEquals("RowNumberFunction", function.getClass().getSimpleName());
+                Assert.assertTrue(
+                        "expected row_number window function, got " + function.getName(),
+                        "row_number".equals(function.getName()) || function.getName().contains("RowNumber")
+                );
                 Assert.assertNull("row_number keeps no checkpoint dirty set", dirty);
                 Assert.assertFalse("row_number claims no checkpoint dirty set", function.isCheckpointDirtyTracked());
             }

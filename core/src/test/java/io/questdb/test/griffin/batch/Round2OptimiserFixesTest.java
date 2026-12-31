@@ -1297,7 +1297,12 @@ public class Round2OptimiserFixesTest extends AbstractCairoTest {
                 }
                 // Genuine non-zero corruption must still be rejected by compareWindowMoment.
                 final String corrupted = covarBatch.toString().replaceFirst("\t[^\t\n]+\t\n", "\t1.25\t\n");
-                Assert.assertThrows(AssertionError.class, () -> oracle.compareWindowMoment(covarZeroSql, covarExact, corrupted));
+                Assert.assertFalse(oracle.compareWindowMoment(covarZeroSql, covarExact, corrupted));
+                // Non-moment column corruption (while moment column still canonicalizes) must still fail comparison.
+                if (!io.questdb.std.Chars.equals(covarExact, covarBatch)) {
+                    final String corruptedKey = covarBatch.toString().replaceFirst("^[^\t]+\t", "999\t");
+                    Assert.assertThrows(AssertionError.class, () -> oracle.compareWindowMoment(covarZeroSql, covarExact, corruptedKey));
+                }
             } finally {
                 sqlExecutionContext.setQueryEngine(prevEngine);
             }
