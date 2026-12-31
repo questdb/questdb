@@ -667,6 +667,84 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDynamicBranchWithStaticAndPromotionInOr() throws Exception {
+        assertMemoryLeak(() -> {
+            createStandardTableWithNonDesignatedColumn("t");
+
+            final long t1 = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
+            final long t2 = MicrosFormatUtils.parseTimestamp("2024-01-02T00:00:00.000000Z");
+            final long t3 = MicrosFormatUtils.parseTimestamp("2024-01-03T00:00:00.000000Z");
+            final long t5 = MicrosFormatUtils.parseTimestamp("2024-01-05T00:00:00.000000Z");
+            final long t6 = MicrosFormatUtils.parseTimestamp("2024-01-06T00:00:00.000000Z");
+
+            // 2 dynamic bounds + 1 static bound inside an OR branch promotes through
+            // IntervalExpr.andAppendPreserveDynamic with andExpr.staticIntervals == null.
+            final String oneStaticSql = "SELECT v, ts FROM t WHERE (ts >= $1 AND ts <= $2 AND ts <= '2024-01-04T00:00:00.000000Z') OR ts = '2024-01-06T00:00:00.000000Z'";
+            final String oneStaticOracle = "SELECT v, ts FROM t WHERE (nts >= $1 AND nts <= $2 AND nts <= '2024-01-04T00:00:00.000000Z') OR nts = '2024-01-06T00:00:00.000000Z'";
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, t2);
+            bindVariableService.setTimestamp(1, t5);
+            assertQuery(oneStaticSql)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t")
+                    .withPlanNotContaining("Filter", "filter:")
+                    .returns("""
+                            v\tts
+                            3\t2024-01-02T00:00:00.000000Z
+                            4\t2024-01-02T12:00:00.000000Z
+                            5\t2024-01-03T00:00:00.000000Z
+                            6\t2024-01-03T12:00:00.000000Z
+                            7\t2024-01-04T00:00:00.000000Z
+                            11\t2024-01-06T00:00:00.000000Z
+                            """);
+            assertFactoryMatchesNonDesignatedOracle(
+                    oneStaticSql,
+                    oneStaticOracle,
+                    new long[][]{
+                            {t2, t5},
+                            {t5, t6},
+                            {t1, t2},
+                            {t3, t2},
+                            {Numbers.LONG_NULL, t3},
+                            {t2, Numbers.LONG_NULL}
+                    }
+            );
+
+            // 2 dynamic bounds + 2 static bounds inside an OR branch exercises both the null and
+            // non-null staticIntervals branches of IntervalExpr.andAppendPreserveDynamic.
+            final String twoStaticSql = "SELECT v, ts FROM t WHERE (ts >= $1 AND ts <= $2 AND ts <= '2024-01-04T00:00:00.000000Z' AND ts >= '2024-01-02T12:00:00.000000Z') OR ts = '2024-01-06T00:00:00.000000Z'";
+            final String twoStaticOracle = "SELECT v, ts FROM t WHERE (nts >= $1 AND nts <= $2 AND nts <= '2024-01-04T00:00:00.000000Z' AND nts >= '2024-01-02T12:00:00.000000Z') OR nts = '2024-01-06T00:00:00.000000Z'";
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, t1);
+            bindVariableService.setTimestamp(1, t5);
+            assertQuery(twoStaticSql)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t")
+                    .withPlanNotContaining("Filter", "filter:")
+                    .returns("""
+                            v\tts
+                            4\t2024-01-02T12:00:00.000000Z
+                            5\t2024-01-03T00:00:00.000000Z
+                            6\t2024-01-03T12:00:00.000000Z
+                            7\t2024-01-04T00:00:00.000000Z
+                            11\t2024-01-06T00:00:00.000000Z
+                            """);
+            assertFactoryMatchesNonDesignatedOracle(
+                    twoStaticSql,
+                    twoStaticOracle,
+                    new long[][]{
+                            {t1, t5},
+                            {t3, t5},
+                            {t5, t6},
+                            {Numbers.LONG_NULL, t5}
+                    }
+            );
+        });
+    }
+
+    @Test
     public void testEmptyBranchesAndIssue8115() throws Exception {
         assertMemoryLeak(() -> {
             createStandardTable("t", "DAY", "TIMESTAMP");
@@ -1960,6 +2038,121 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNotBetweenNullAndDynamicOrSubqueryInsideOr() throws Exception {
+        assertMemoryLeak(() -> {
+            createStandardTableWithNonDesignatedColumn("t");
+            execute("CREATE TABLE one_row (ts TIMESTAMP)");
+            execute("INSERT INTO one_row VALUES ('2024-01-03T00:00:00.000000Z')");
+            execute("CREATE TABLE two_rows (ts TIMESTAMP)");
+            execute("INSERT INTO two_rows VALUES ('2024-01-02T00:00:00.000000Z'), ('2024-01-04T00:00:00.000000Z')");
+
+            final long t3 = MicrosFormatUtils.parseTimestamp("2024-01-03T00:00:00.000000Z");
+
+            // NOT BETWEEN with constant NULL and a runtime bind variable inside OR must decline as
+            // unconstrained (Frame forward scan + residual filter) and match the non-designated oracle.
+            final String[] bindTemplates = {
+                    "SELECT v, ts FROM t WHERE %s NOT BETWEEN NULL AND $1 OR %s = '2024-01-02T00:00:00.000000Z'",
+                    "SELECT v, ts FROM t WHERE %s NOT BETWEEN $1 AND NULL OR %s = '2024-01-02T00:00:00.000000Z'",
+                    "SELECT v, ts FROM t WHERE %s NOT BETWEEN NULL::TIMESTAMP AND $1 OR %s = '2024-01-02T00:00:00.000000Z'",
+                    "SELECT v, ts FROM t WHERE %s NOT BETWEEN $1 AND NULL::TIMESTAMP OR %s = '2024-01-02T00:00:00.000000Z'"
+            };
+            for (String template : bindTemplates) {
+                final String sql = template.replace("%s", "ts");
+                final String oracle = template.replace("%s", "nts");
+                bindVariableService.clear();
+                bindVariableService.setTimestamp(0, t3);
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .assertsPlanContaining("Frame forward scan on: t", "filter:");
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .assertsPlanNotContaining("Interval forward scan");
+                assertFactoryMatchesNonDesignatedOracle(sql, oracle, new long[][]{{t3}, {Numbers.LONG_NULL}});
+            }
+
+            // Single-row scalar subquery paired with constant NULL inside NOT BETWEEN ... OR
+            final String[] oneRowTemplates = {
+                    "SELECT v, ts FROM t WHERE %s NOT BETWEEN NULL AND (SELECT ts FROM one_row) OR %s = '2024-01-02T00:00:00.000000Z'",
+                    "SELECT v, ts FROM t WHERE %s NOT BETWEEN (SELECT ts FROM one_row) AND NULL OR %s = '2024-01-02T00:00:00.000000Z'"
+            };
+            for (String template : oneRowTemplates) {
+                final String sql = template.replace("%s", "ts");
+                final String oracle = template.replace("%s", "nts");
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .assertsPlanContaining("Frame forward scan on: t", "filter:");
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .assertsPlanNotContaining("Interval forward scan");
+                assertMatchesOracle(sql, oracle);
+            }
+
+            // Multi-row scalar subquery paired with constant NULL inside NOT BETWEEN ... OR must
+            // still execute and report the multi-row error (never silently dropped as an exact tautology).
+            final String[] multiRowTemplates = {
+                    "SELECT v, ts FROM t WHERE %s NOT BETWEEN NULL AND (SELECT ts FROM two_rows) OR %s = '2024-01-02T00:00:00.000000Z'",
+                    "SELECT v, ts FROM t WHERE %s NOT BETWEEN (SELECT ts FROM two_rows) AND NULL OR %s = '2024-01-02T00:00:00.000000Z'",
+                    "SELECT v, ts FROM t WHERE %s NOT BETWEEN NULL::TIMESTAMP AND (SELECT ts FROM two_rows) OR %s = '2024-01-02T00:00:00.000000Z'"
+            };
+            for (String template : multiRowTemplates) {
+                final String sql = template.replace("%s", "ts");
+                final String oracle = template.replace("%s", "nts");
+                assertExceptionNoLeakCheck(oracle, oracle.indexOf("(SELECT") + 1, "scalar sub-query returned more than one row");
+                assertExceptionNoLeakCheck(sql, sql.indexOf("(SELECT") + 1, "scalar sub-query returned more than one row");
+            }
+        });
+    }
+
+    @Test
+    public void testNotInNullAndSingleTypedConstantInsideOr() throws Exception {
+        assertMemoryLeak(() -> {
+            createStandardTableWithNonDesignatedColumn("t");
+
+            // Single-element NOT IN (NULL) inside OR declines as unconstrained (Frame forward scan +
+            // residual filter) rather than producing a [LONG_NULL+1, MAX] interval scan.
+            final String[] notInNullTemplates = {
+                    "SELECT v, ts FROM t WHERE %s NOT IN (NULL) OR %s = '2024-01-02T00:00:00.000000Z'",
+                    "SELECT v, ts FROM t WHERE %s NOT IN (NULL::TIMESTAMP) OR %s = '2024-01-02T00:00:00.000000Z'",
+                    "SELECT v, ts FROM t WHERE %s NOT IN (NULL::LONG) OR %s = '2024-01-02T00:00:00.000000Z'",
+                    "SELECT v, ts FROM t WHERE (%s NOT IN (NULL) AND sym = 'A') OR %s = '2024-01-02T00:00:00.000000Z'"
+            };
+            for (String template : notInNullTemplates) {
+                final String sql = template.replace("%s", "ts");
+                final String oracle = template.replace("%s", "nts");
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .assertsPlanContaining("Frame forward scan on: t", "filter:");
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .assertsPlanNotContaining("Interval forward scan");
+                assertMatchesOracle(sql, oracle);
+            }
+
+            // Single non-NULL typed constant NOT IN inside OR still extracts cleanly.
+            final String notInPointSql = "SELECT v, ts FROM t WHERE ts NOT IN ('2024-01-02T00:00:00.000000Z'::TIMESTAMP) OR ts = '2024-01-05T00:00:00.000000Z'";
+            final String notInPointOracle = "SELECT v, ts FROM t WHERE nts NOT IN ('2024-01-02T00:00:00.000000Z'::TIMESTAMP) OR nts = '2024-01-05T00:00:00.000000Z'";
+            assertQuery(notInPointSql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Interval forward scan on: t");
+            assertQuery(notInPointSql)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("Filter", "filter:");
+            assertMatchesOracle(notInPointSql, notInPointOracle);
+
+            // Complementary point restores the full domain -> Frame forward scan with no filter.
+            final String notInFullDomainSql = "SELECT v, ts FROM t WHERE ts NOT IN ('2024-01-02T00:00:00.000000Z'::TIMESTAMP) OR ts = '2024-01-02T00:00:00.000000Z'";
+            final String notInFullDomainOracle = "SELECT v, ts FROM t WHERE nts NOT IN ('2024-01-02T00:00:00.000000Z'::TIMESTAMP) OR nts = '2024-01-02T00:00:00.000000Z'";
+            assertQuery(notInFullDomainSql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Frame forward scan on: t");
+            assertQuery(notInFullDomainSql)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("Interval forward scan", "Filter", "filter:");
+            assertMatchesOracle(notInFullDomainSql, notInFullDomainOracle);
+        });
+    }
+
+    @Test
     public void testOrWithNonTimestampFunctionBoundsMatchesOracle() throws Exception {
         assertMemoryLeak(() -> {
             execute("""
@@ -2656,6 +2849,117 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSelfComparisonsAndNegationsInsideOrAndTopLevel() throws Exception {
+        assertMemoryLeak(() -> {
+            createStandardTableWithNonDesignatedColumn("t");
+
+            // 1. Contradictory self-comparisons inside OR collapse that branch to empty so the
+            //    surviving branch extracts an exact interval scan with no residual filter.
+            final String[] emptyBranchPredicates = {
+                    "%s < %s OR %s = '2024-01-02T00:00:00.000000Z'",
+                    "%s > %s OR %s = '2024-01-02T00:00:00.000000Z'",
+                    "NOT (%s <= %s) OR %s = '2024-01-02T00:00:00.000000Z'",
+                    "NOT (%s >= %s) OR %s = '2024-01-02T00:00:00.000000Z'"
+            };
+            for (String template : emptyBranchPredicates) {
+                final String sql = "SELECT v, ts FROM t WHERE " + template.replace("%s", "ts");
+                final String oracle = "SELECT v, ts FROM t WHERE " + template.replace("%s", "nts");
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("Interval forward scan on: t")
+                        .withPlanNotContaining("Filter", "filter:")
+                        .returns("""
+                                v\tts
+                                3\t2024-01-02T00:00:00.000000Z
+                                """);
+                assertMatchesOracle(sql, oracle);
+            }
+
+            // All-contradictory self-comparison OR collapses to Empty table
+            final String[] allEmptyPredicates = {
+                    "%s < %s OR %s > %s",
+                    "NOT (%s <= %s) OR NOT (%s >= %s)"
+            };
+            for (String template : allEmptyPredicates) {
+                final String sql = "SELECT v, ts FROM t WHERE " + template.replace("%s", "ts");
+                final String oracle = "SELECT v, ts FROM t WHERE " + template.replace("%s", "nts");
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlan("Empty table\n")
+                        .returns("v\tts\n");
+                assertMatchesOracle(sql, oracle);
+            }
+
+            // 2. Tautological self-comparisons inside OR collapse the OR to an unfiltered Frame forward scan.
+            final String[] tautologyBranchPredicates = {
+                    "%s <= %s OR %s = '2024-01-02T00:00:00.000000Z'",
+                    "%s >= %s OR %s = '2024-01-02T00:00:00.000000Z'",
+                    "NOT (%s < %s) OR %s = '2024-01-02T00:00:00.000000Z'",
+                    "NOT (%s > %s) OR %s = '2024-01-02T00:00:00.000000Z'"
+            };
+            for (String template : tautologyBranchPredicates) {
+                final String sql = "SELECT v, ts FROM t WHERE " + template.replace("%s", "ts");
+                final String oracle = "SELECT v, ts FROM t WHERE " + template.replace("%s", "nts");
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .assertsPlanContaining("Frame forward scan on: t");
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .assertsPlanNotContaining("Interval forward scan", "Filter", "filter:");
+                assertMatchesOracle(sql, oracle);
+            }
+
+            // 3. Self-comparisons inside AND inside OR (both conjunct orders)
+            final String[] andInOrPredicates = {
+                    "(NOT (%s < %s) AND %s = '2024-01-02T00:00:00.000000Z') OR %s = '2024-01-05T00:00:00.000000Z'",
+                    "(%s = '2024-01-02T00:00:00.000000Z' AND %s <= %s) OR %s = '2024-01-05T00:00:00.000000Z'",
+                    "(%s = '2024-01-02T00:00:00.000000Z' AND NOT (%s <= %s)) OR %s = '2024-01-05T00:00:00.000000Z'"
+            };
+            for (String template : andInOrPredicates) {
+                final String sql = "SELECT v, ts FROM t WHERE " + template.replace("%s", "ts");
+                final String oracle = "SELECT v, ts FROM t WHERE " + template.replace("%s", "nts");
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .assertsPlanContaining("Interval forward scan on: t");
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .assertsPlanNotContaining("Filter", "filter:");
+                assertMatchesOracle(sql, oracle);
+            }
+
+            // 4. Top-level self-comparisons (not inside OR) stay consistent with the full-scan oracle.
+            final String[] topLevelFalsePredicates = {
+                    "ts < ts",
+                    "ts > ts",
+                    "NOT (ts <= ts)",
+                    "NOT (ts >= ts)"
+            };
+            for (String pred : topLevelFalsePredicates) {
+                assertMatchesOracleOn("t", pred);
+                assertQuery("SELECT v, ts FROM t WHERE " + pred)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .returns("v\tts\n");
+            }
+            final String[] topLevelTruePredicates = {
+                    "ts <= ts",
+                    "ts >= ts",
+                    "NOT (ts < ts)",
+                    "NOT (ts > ts)"
+            };
+            for (String pred : topLevelTruePredicates) {
+                assertMatchesOracleOn("t", pred);
+                assertMatchesOracle(
+                        "SELECT v, ts FROM t WHERE " + pred,
+                        "SELECT v, ts FROM t WHERE " + pred.replace("ts", "nts")
+                );
+            }
+        });
+    }
+
+    @Test
     public void testSharedScalarBoundSurvivesCollapseAndExplainAndReuse() throws Exception {
         assertMemoryLeak(() -> {
             createStandardTableWithNonDesignatedColumn("t");
@@ -3144,6 +3448,97 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                     );
                 }
             }
+        });
+    }
+
+    @Test
+    public void testTreeModeDeterminismWithSubqueryAndNowBounds() throws Exception {
+        assertMemoryLeak(() -> {
+            createStandardTableWithNonDesignatedColumn("t");
+            execute("CREATE TABLE ref_lo (ts TIMESTAMP)");
+            execute("INSERT INTO ref_lo VALUES ('2024-01-02T00:00:00.000000Z')");
+            execute("CREATE TABLE ref_hi (ts TIMESTAMP)");
+            execute("INSERT INTO ref_hi VALUES ('2024-01-04T00:00:00.000000Z')");
+
+            final long t1 = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
+            final long t3 = MicrosFormatUtils.parseTimestamp("2024-01-03T00:00:00.000000Z");
+            final long t5 = MicrosFormatUtils.parseTimestamp("2024-01-05T00:00:00.000000Z");
+            setCurrentMicros(t3);
+
+            // 1. BETWEEN now() AND (SELECT ts FROM ref_lo) inside OR:
+            //    (SELECT ts FROM ref_lo) is a deterministic full table scan (func1.isNonDeterministic() == false),
+            //    while now() sits in func2 (func2.isNonDeterministic() == true), so DynamicLeafExpr.isNonDeterministic()
+            //    must inspect func2 without short-circuiting on func1 and return true.
+            final String nowFirstSql = "SELECT v, ts FROM t WHERE (ts BETWEEN now() AND (SELECT ts FROM ref_lo)) OR ts = '2024-01-06T00:00:00.000000Z'";
+            final String nowFirstOracle = "SELECT v, ts FROM t WHERE (nts BETWEEN now() AND (SELECT ts FROM ref_lo)) OR nts = '2024-01-06T00:00:00.000000Z'";
+            try (
+                    RecordCursorFactory actual = select(nowFirstSql);
+                    RecordCursorFactory oracle = select(nowFirstOracle)
+            ) {
+                Assert.assertTrue(actual.getBaseFactory().isNonDeterministic());
+                assertOracleHasNoIntervalScan(oracle, nowFirstOracle);
+                for (long nowTs : new long[]{t1, t3, t5}) {
+                    setCurrentMicros(nowTs);
+                    assertCompiledFactoriesEqual(oracle, actual);
+                }
+            }
+            assertQuery(nowFirstSql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Interval forward scan on: t");
+            assertQuery(nowFirstSql)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("Filter", "filter:");
+
+            // 2. Reversed order: BETWEEN (SELECT ts FROM ref_lo) AND now() inside OR
+            final String nowSecondSql = "SELECT v, ts FROM t WHERE (ts BETWEEN (SELECT ts FROM ref_lo) AND now()) OR ts = '2024-01-06T00:00:00.000000Z'";
+            final String nowSecondOracle = "SELECT v, ts FROM t WHERE (nts BETWEEN (SELECT ts FROM ref_lo) AND now()) OR nts = '2024-01-06T00:00:00.000000Z'";
+            try (
+                    RecordCursorFactory actual = select(nowSecondSql);
+                    RecordCursorFactory oracle = select(nowSecondOracle)
+            ) {
+                Assert.assertTrue(actual.getBaseFactory().isNonDeterministic());
+                assertOracleHasNoIntervalScan(oracle, nowSecondOracle);
+                for (long nowTs : new long[]{t1, t3, t5}) {
+                    setCurrentMicros(nowTs);
+                    assertCompiledFactoriesEqual(oracle, actual);
+                }
+            }
+
+            // 3. All-deterministic OrExpr with 2-function BETWEEN scalar subqueries -> isNonDeterministic() == false
+            final String detOrSql = "SELECT v, ts FROM t WHERE (ts BETWEEN (SELECT ts FROM ref_lo) AND (SELECT ts FROM ref_hi)) OR ts = '2024-01-06T00:00:00.000000Z'";
+            final String detOrOracle = "SELECT v, ts FROM t WHERE (nts BETWEEN (SELECT ts FROM ref_lo) AND (SELECT ts FROM ref_hi)) OR nts = '2024-01-06T00:00:00.000000Z'";
+            try (
+                    RecordCursorFactory actual = select(detOrSql);
+                    RecordCursorFactory oracle = select(detOrOracle)
+            ) {
+                Assert.assertFalse(actual.getBaseFactory().isNonDeterministic());
+                assertOracleHasNoIntervalScan(oracle, detOrOracle);
+                assertCompiledFactoriesEqual(oracle, actual);
+            }
+            assertQuery(detOrSql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Interval forward scan on: t");
+            assertQuery(detOrSql)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("Filter", "filter:");
+
+            // 4. All-deterministic AndExpr wrapping a dynamic OR -> isNonDeterministic() == false
+            final String detAndSql = "SELECT v, ts FROM t WHERE ts >= (SELECT ts FROM ref_lo) AND (ts <= (SELECT ts FROM ref_hi) OR ts = '2024-01-06T00:00:00.000000Z')";
+            final String detAndOracle = "SELECT v, ts FROM t WHERE nts >= (SELECT ts FROM ref_lo) AND (nts <= (SELECT ts FROM ref_hi) OR nts = '2024-01-06T00:00:00.000000Z')";
+            try (
+                    RecordCursorFactory actual = select(detAndSql);
+                    RecordCursorFactory oracle = select(detAndOracle)
+            ) {
+                Assert.assertFalse(actual.getBaseFactory().isNonDeterministic());
+                assertOracleHasNoIntervalScan(oracle, detAndOracle);
+                assertCompiledFactoriesEqual(oracle, actual);
+            }
+            assertQuery(detAndSql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Interval forward scan on: t");
+            assertQuery(detAndSql)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("Filter", "filter:");
         });
     }
 

@@ -348,6 +348,145 @@ public class RuntimeIntervalModelTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testIntervalExprAndAppendPreserveDynamic() throws Exception {
+        assertMemoryLeak(() -> {
+            // 1. Two dynamic bounds followed by a static interval inside flat mode, promoted to
+            //    tree mode via OR: exercises AndExpr.staticIntervals == null in andAppendPreserveDynamic.
+            final RuntimeIntervalModelBuilder branch1 = new RuntimeIntervalModelBuilder();
+            branch1.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            branch1.intersect(new IndexedParameterLinkFunction(0, ColumnType.TIMESTAMP, 0), Long.MAX_VALUE, (short) 0, 0);
+            branch1.intersect(Long.MIN_VALUE, new IndexedParameterLinkFunction(1, ColumnType.TIMESTAMP, 0), (short) 0, 0);
+            branch1.intersect(Long.MIN_VALUE, 500L);
+
+            final RuntimeIntervalModelBuilder branch2 = new RuntimeIntervalModelBuilder();
+            branch2.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            branch2.intersect(1_000L, 1_000L);
+
+            branch1.unionBuilder(branch2, 0);
+
+            try (RuntimeIntrinsicIntervalModel model = branch1.build()) {
+                branch1.clear();
+                bindVariableService.clear();
+                // Static upper bound 500 clips $2 = 700
+                bindVariableService.setTimestamp(0, 100L);
+                bindVariableService.setTimestamp(1, 700L);
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 100L, 500L, 1_000L, 1_000L);
+
+                // Dynamic lower bound 600 exceeds static upper bound 500 -> branch1 empty, branch2 survives
+                bindVariableService.setTimestamp(0, 600L);
+                bindVariableService.setTimestamp(1, 700L);
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 1_000L, 1_000L);
+
+                // Dynamic $2 = 300 narrower than static upper bound 500
+                bindVariableService.setTimestamp(0, 100L);
+                bindVariableService.setTimestamp(1, 300L);
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 100L, 300L, 1_000L, 1_000L);
+
+                // NULL dynamic bound collapses branch1 -> branch2 survives
+                bindVariableService.setTimestamp(0, Numbers.LONG_NULL);
+                bindVariableService.setTimestamp(1, 300L);
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 1_000L, 1_000L);
+            }
+
+            // 2. Two dynamic bounds followed by two static intervals (non-empty and disjoint intersections)
+            final RuntimeIntervalModelBuilder twoStaticBranch = new RuntimeIntervalModelBuilder();
+            twoStaticBranch.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            twoStaticBranch.intersect(new IndexedParameterLinkFunction(0, ColumnType.TIMESTAMP, 0), Long.MAX_VALUE, (short) 0, 0);
+            twoStaticBranch.intersect(Long.MIN_VALUE, new IndexedParameterLinkFunction(1, ColumnType.TIMESTAMP, 0), (short) 0, 0);
+            twoStaticBranch.intersect(Long.MIN_VALUE, 500L);
+            twoStaticBranch.intersect(200L, Long.MAX_VALUE);
+
+            final RuntimeIntervalModelBuilder twoStaticOther = new RuntimeIntervalModelBuilder();
+            twoStaticOther.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            twoStaticOther.intersect(1_000L, 1_000L);
+
+            twoStaticBranch.unionBuilder(twoStaticOther, 0);
+
+            try (RuntimeIntrinsicIntervalModel model = twoStaticBranch.build()) {
+                twoStaticBranch.clear();
+                bindVariableService.clear();
+                bindVariableService.setTimestamp(0, 100L);
+                bindVariableService.setTimestamp(1, 700L);
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 200L, 500L, 1_000L, 1_000L);
+            }
+
+            final RuntimeIntervalModelBuilder disjointStaticBranch = new RuntimeIntervalModelBuilder();
+            disjointStaticBranch.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            disjointStaticBranch.intersect(new IndexedParameterLinkFunction(0, ColumnType.TIMESTAMP, 0), Long.MAX_VALUE, (short) 0, 0);
+            disjointStaticBranch.intersect(Long.MIN_VALUE, new IndexedParameterLinkFunction(1, ColumnType.TIMESTAMP, 0), (short) 0, 0);
+            disjointStaticBranch.intersect(600L, 700L);
+            disjointStaticBranch.intersect(100L, 200L);
+
+            final RuntimeIntervalModelBuilder disjointOther = new RuntimeIntervalModelBuilder();
+            disjointOther.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            disjointOther.intersect(1_000L, 1_000L);
+
+            disjointStaticBranch.unionBuilder(disjointOther, 0);
+
+            try (RuntimeIntrinsicIntervalModel model = disjointStaticBranch.build()) {
+                disjointStaticBranch.clear();
+                bindVariableService.clear();
+                bindVariableService.setTimestamp(0, 0L);
+                bindVariableService.setTimestamp(1, 900L);
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 1_000L, 1_000L);
+            }
+
+            // 3. Dirty OrExpr (dynamic union + two out-of-order static unions) followed by a static
+            //    intersect inside flat mode, promoted to tree mode via OR: exercises sortStaticInPlace()
+            //    in andAppendPreserveDynamic before intersecting.
+            final RuntimeIntervalModelBuilder dirtyOrBranch = new RuntimeIntervalModelBuilder();
+            dirtyOrBranch.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            dirtyOrBranch.unionRuntimeTimestamp(new IndexedParameterLinkFunction(0, ColumnType.TIMESTAMP, 0), 0);
+            dirtyOrBranch.union(300L, 400L);
+            dirtyOrBranch.union(100L, 200L);
+            dirtyOrBranch.intersect(150L, 350L);
+
+            final RuntimeIntervalModelBuilder dirtyOrOther = new RuntimeIntervalModelBuilder();
+            dirtyOrOther.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            dirtyOrOther.intersect(900L, 900L);
+
+            dirtyOrBranch.unionBuilder(dirtyOrOther, 0);
+
+            try (RuntimeIntrinsicIntervalModel model = dirtyOrBranch.build()) {
+                dirtyOrBranch.clear();
+                bindVariableService.clear();
+                bindVariableService.setTimestamp(0, 250L);
+                assertIntervals(
+                        model.calculateIntervals(sqlExecutionContext),
+                        150L, 200L, 250L, 250L, 300L, 350L, 900L, 900L
+                );
+
+                bindVariableService.setTimestamp(0, 50L);
+                assertIntervals(
+                        model.calculateIntervals(sqlExecutionContext),
+                        150L, 200L, 300L, 350L, 900L, 900L
+                );
+            }
+
+            // 4. Clean OrExpr (dynamic union + single static union, isStaticDirty == false) followed
+            //    by a static intersect inside flat mode, promoted to tree mode via OR.
+            final RuntimeIntervalModelBuilder cleanOrBranch = new RuntimeIntervalModelBuilder();
+            cleanOrBranch.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            cleanOrBranch.unionRuntimeTimestamp(new IndexedParameterLinkFunction(0, ColumnType.TIMESTAMP, 0), 0);
+            cleanOrBranch.union(100L, 200L);
+            cleanOrBranch.intersect(150L, 350L);
+
+            final RuntimeIntervalModelBuilder cleanOrOther = new RuntimeIntervalModelBuilder();
+            cleanOrOther.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            cleanOrOther.intersect(900L, 900L);
+
+            cleanOrBranch.unionBuilder(cleanOrOther, 0);
+
+            try (RuntimeIntrinsicIntervalModel model = cleanOrBranch.build()) {
+                cleanOrBranch.clear();
+                bindVariableService.clear();
+                bindVariableService.setTimestamp(0, 250L);
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 150L, 200L, 250L, 250L, 900L, 900L);
+            }
+        });
+    }
+
+    @Test
     public void testIntervalExprAndShortCircuitStillInitializesSharedBoundHolder() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table bound_tbl as (select 5000::timestamp ts from long_sequence(1))");
@@ -512,6 +651,138 @@ public class RuntimeIntervalModelTest extends AbstractCairoTest {
     @Test
     public void testIntervalExprDeterminismAndReuse() throws Exception {
         assertMemoryLeak(() -> {
+            // 1. All-deterministic OrExpr returns false
+            final RuntimeIntervalModelBuilder detOr1 = new RuntimeIntervalModelBuilder();
+            detOr1.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            detOr1.intersectRuntimeTimestamp(TimestampConstant.newInstance(100L, ColumnType.TIMESTAMP), 0);
+
+            final RuntimeIntervalModelBuilder detOr2 = new RuntimeIntervalModelBuilder();
+            detOr2.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            detOr2.intersectRuntimeTimestamp(TimestampConstant.newInstance(200L, ColumnType.TIMESTAMP), 0);
+
+            detOr1.unionBuilder(detOr2, 0);
+            try (RuntimeIntrinsicIntervalModel model = detOr1.build()) {
+                detOr1.clear();
+                Assert.assertFalse(model.isNonDeterministic());
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 100L, 100L, 200L, 200L);
+            }
+
+            // 2. OrExpr with deterministic child first, non-deterministic child second (no i=0 short-circuit)
+            final RuntimeIntervalModelBuilder mixedOr1 = new RuntimeIntervalModelBuilder();
+            mixedOr1.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            mixedOr1.intersectRuntimeTimestamp(TimestampConstant.newInstance(100L, ColumnType.TIMESTAMP), 0);
+
+            final RuntimeIntervalModelBuilder mixedOr2 = new RuntimeIntervalModelBuilder();
+            mixedOr2.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            mixedOr2.intersectRuntimeTimestamp(new NonDeterministicFunction(), 0);
+
+            mixedOr1.unionBuilder(mixedOr2, 0);
+            try (RuntimeIntrinsicIntervalModel model = mixedOr1.build()) {
+                mixedOr1.clear();
+                Assert.assertTrue(model.isNonDeterministic());
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 0L, 0L, 100L, 100L);
+            }
+
+            // 3. All-deterministic AndExpr returns false; deterministic + non-deterministic AndExpr returns true
+            final RuntimeIntervalModelBuilder detAndLeft = new RuntimeIntervalModelBuilder();
+            detAndLeft.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            detAndLeft.intersect(TimestampConstant.newInstance(100L, ColumnType.TIMESTAMP), Long.MAX_VALUE, (short) 0, 0);
+            detAndLeft.intersect(Long.MIN_VALUE, TimestampConstant.newInstance(500L, ColumnType.TIMESTAMP), (short) 0, 0);
+
+            final RuntimeIntervalModelBuilder detAndRight1 = new RuntimeIntervalModelBuilder();
+            detAndRight1.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            detAndRight1.intersectRuntimeTimestamp(TimestampConstant.newInstance(200L, ColumnType.TIMESTAMP), 0);
+
+            final RuntimeIntervalModelBuilder detAndRight2 = new RuntimeIntervalModelBuilder();
+            detAndRight2.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            detAndRight2.intersectRuntimeTimestamp(TimestampConstant.newInstance(600L, ColumnType.TIMESTAMP), 0);
+
+            detAndRight1.unionBuilder(detAndRight2, 0);
+            detAndLeft.intersectBuilder(detAndRight1);
+            try (RuntimeIntrinsicIntervalModel model = detAndLeft.build()) {
+                detAndLeft.clear();
+                Assert.assertFalse(model.isNonDeterministic());
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 200L, 200L);
+            }
+
+            final RuntimeIntervalModelBuilder mixedAndLeft = new RuntimeIntervalModelBuilder();
+            mixedAndLeft.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            mixedAndLeft.intersect(TimestampConstant.newInstance(0L, ColumnType.TIMESTAMP), Long.MAX_VALUE, (short) 0, 0);
+
+            final RuntimeIntervalModelBuilder mixedAndRight1 = new RuntimeIntervalModelBuilder();
+            mixedAndRight1.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            mixedAndRight1.intersectRuntimeTimestamp(TimestampConstant.newInstance(200L, ColumnType.TIMESTAMP), 0);
+
+            final RuntimeIntervalModelBuilder mixedAndRight2 = new RuntimeIntervalModelBuilder();
+            mixedAndRight2.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            mixedAndRight2.intersectRuntimeTimestamp(new NonDeterministicFunction(), 0);
+
+            mixedAndRight1.unionBuilder(mixedAndRight2, 0);
+            mixedAndLeft.intersectBuilder(mixedAndRight1);
+            try (RuntimeIntrinsicIntervalModel model = mixedAndLeft.build()) {
+                mixedAndLeft.clear();
+                Assert.assertTrue(model.isNonDeterministic());
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 0L, 0L, 200L, 200L);
+            }
+
+            // 4. 2-function DynamicLeafExpr (BETWEEN): both deterministic -> false;
+            //    func1 deterministic + func2 non-deterministic -> true;
+            //    func1 non-deterministic + func2 deterministic -> true.
+            //    Note: setBetweenBoundary stores the first boundary in func2 and the second in func1.
+            final RuntimeIntervalModelBuilder detBetweenBranch = new RuntimeIntervalModelBuilder();
+            detBetweenBranch.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            detBetweenBranch.setBetweenBoundary(TimestampConstant.newInstance(100L, ColumnType.TIMESTAMP), 0);
+            detBetweenBranch.setBetweenBoundary(TimestampConstant.newInstance(300L, ColumnType.TIMESTAMP), 0);
+            detBetweenBranch.clearBetweenParsing();
+
+            final RuntimeIntervalModelBuilder detBetweenOther = new RuntimeIntervalModelBuilder();
+            detBetweenOther.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            detBetweenOther.intersectRuntimeTimestamp(TimestampConstant.newInstance(500L, ColumnType.TIMESTAMP), 0);
+
+            detBetweenOther.unionBuilder(detBetweenBranch, 0);
+            try (RuntimeIntrinsicIntervalModel model = detBetweenOther.build()) {
+                detBetweenOther.clear();
+                Assert.assertFalse(model.isNonDeterministic());
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 100L, 300L, 500L, 500L);
+            }
+
+            final RuntimeIntervalModelBuilder func2NonDetBranch = new RuntimeIntervalModelBuilder();
+            func2NonDetBranch.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            // First boundary -> func2 (non-deterministic); second boundary -> func1 (deterministic)
+            func2NonDetBranch.setBetweenBoundary(new NonDeterministicFunction(), 0);
+            func2NonDetBranch.setBetweenBoundary(TimestampConstant.newInstance(300L, ColumnType.TIMESTAMP), 0);
+            func2NonDetBranch.clearBetweenParsing();
+
+            final RuntimeIntervalModelBuilder func2NonDetOther = new RuntimeIntervalModelBuilder();
+            func2NonDetOther.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            func2NonDetOther.intersectRuntimeTimestamp(TimestampConstant.newInstance(500L, ColumnType.TIMESTAMP), 0);
+
+            func2NonDetOther.unionBuilder(func2NonDetBranch, 0);
+            try (RuntimeIntrinsicIntervalModel model = func2NonDetOther.build()) {
+                func2NonDetOther.clear();
+                Assert.assertTrue(model.isNonDeterministic());
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 0L, 300L, 500L, 500L);
+            }
+
+            final RuntimeIntervalModelBuilder func1NonDetBranch = new RuntimeIntervalModelBuilder();
+            func1NonDetBranch.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            // First boundary -> func2 (deterministic); second boundary -> func1 (non-deterministic)
+            func1NonDetBranch.setBetweenBoundary(TimestampConstant.newInstance(300L, ColumnType.TIMESTAMP), 0);
+            func1NonDetBranch.setBetweenBoundary(new NonDeterministicFunction(), 0);
+            func1NonDetBranch.clearBetweenParsing();
+
+            final RuntimeIntervalModelBuilder func1NonDetOther = new RuntimeIntervalModelBuilder();
+            func1NonDetOther.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            func1NonDetOther.intersectRuntimeTimestamp(TimestampConstant.newInstance(500L, ColumnType.TIMESTAMP), 0);
+
+            func1NonDetOther.unionBuilder(func1NonDetBranch, 0);
+            try (RuntimeIntrinsicIntervalModel model = func1NonDetOther.build()) {
+                func1NonDetOther.clear();
+                Assert.assertTrue(model.isNonDeterministic());
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 0L, 300L, 500L, 500L);
+            }
+
+            // 5. 3-branch reuse with bind variables and non-deterministic leaf
             final RuntimeIntervalModelBuilder b1 = new RuntimeIntervalModelBuilder();
             b1.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
             b1.intersectRuntimeTimestamp(new IndexedParameterLinkFunction(0, ColumnType.TIMESTAMP, 0), 0);
