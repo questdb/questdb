@@ -4,9 +4,10 @@
 #
 # The expected values follow PostgreSQL and DuckDB, which evaluate these frames the same way, and are computed by
 # hand. QuestDB differs deliberately:
-# - It evaluates the bounded FOLLOWING end of ROWS frames only. A RANGE or GROUPS frame that ends at an offset
-#   FOLLOWING, a frame that starts FOLLOWING, a frame that starts at an offset PRECEDING and ends UNBOUNDED FOLLOWING,
-#   and EXCLUDE CURRENT ROW with a frame that ends FOLLOWING fail, where PostgreSQL and DuckDB evaluate them.
+# - On the legacy engine, it evaluates the bounded FOLLOWING end of ROWS frames only. A RANGE or GROUPS frame that ends
+#   at an offset FOLLOWING, a frame that starts FOLLOWING, a frame that starts at an offset PRECEDING and ends UNBOUNDED
+#   FOLLOWING, and EXCLUDE CURRENT ROW with a frame that ends FOLLOWING fail, where PostgreSQL, DuckDB, and the batch
+#   engine evaluate them.
 # - sum() and avg() of an INT column are DOUBLE, where PostgreSQL returns BIGINT and NUMERIC.
 # - A ROWS frame bound counts at most 2147483646 rows, so that a frame and its current row fit an int; PostgreSQL
 #   takes any BIGINT offset.
@@ -83,27 +84,79 @@ FROM (SELECT x, sum(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING
 10000 10000
 
 statement error
-SELECT sum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) FROM t
+SELECT /*+ query_engine(legacy) */ sum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) FROM t
 ----
 db error: ERROR: frame end supports _number_ PRECEDING and CURRENT ROW only
 
 
+query IR
+SELECT /*+ query_engine(batch) */ id, sum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) FROM t ORDER BY id
+----
+1 NULL
+2 30.000000
+3 NULL
+4 25.000000
+5 30.000000
+6 0.000000
+7 37.000000
+8 -5.000000
+
+
 statement error
-SELECT sum(v) OVER (ORDER BY id GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t
+SELECT /*+ query_engine(legacy) */ sum(v) OVER (ORDER BY id GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t
 ----
 db error: ERROR: frame end supports _number_ PRECEDING and CURRENT ROW only
 
 
+query IR
+SELECT /*+ query_engine(batch) */ id, sum(v) OVER (ORDER BY id GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t ORDER BY id
+----
+1 10.000000
+2 30.000000
+3 20.000000
+4 25.000000
+5 35.000000
+6 30.000000
+7 32.000000
+8 2.000000
+
+
 statement error
-SELECT sum(v) OVER (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) FROM t
+SELECT /*+ query_engine(legacy) */ sum(v) OVER (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) FROM t
 ----
 db error: ERROR: frame start supports UNBOUNDED PRECEDING, _number_ PRECEDING and CURRENT ROW only
 
 
+query IR
+SELECT /*+ query_engine(batch) */ id, sum(v) OVER (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) FROM t ORDER BY id
+----
+1 20.000000
+2 20.000000
+3 5.000000
+4 35.000000
+5 25.000000
+6 2.000000
+7 7.000000
+8 NULL
+
+
 statement error
-SELECT sum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND UNBOUNDED FOLLOWING) FROM t
+SELECT /*+ query_engine(legacy) */ sum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND UNBOUNDED FOLLOWING) FROM t
 ----
 db error: ERROR: frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING
+
+
+query IR
+SELECT /*+ query_engine(batch) */ id, sum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND UNBOUNDED FOLLOWING) FROM t ORDER BY id
+----
+1 67.000000
+2 67.000000
+3 57.000000
+4 57.000000
+5 37.000000
+6 37.000000
+7 32.000000
+8 2.000000
 
 
 statement error

@@ -1069,6 +1069,20 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         return ce.isAuthorizationError() || ce.isOutOfMemory() || ce.isInterruption() || ce.isCancellation();
     }
 
+    private static boolean isSymbolCursorLhsType(int type) {
+        return type == ColumnType.NULL
+                || type == ColumnType.UNDEFINED
+                || type == ColumnType.STRING
+                || type == ColumnType.VARCHAR;
+    }
+
+    private static boolean isSymbolCursorRhsType(int type) {
+        return ColumnType.isSymbol(type)
+                || type == ColumnType.NULL
+                || type == ColumnType.STRING
+                || type == ColumnType.VARCHAR;
+    }
+
     private static boolean isTimestampConvertible(OutputSchema output, int timestampType) {
         if (output.getColumnCount() != 1) {
             return false;
@@ -2151,7 +2165,8 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         if (SqlKeywords.isInKeyword(name) && count >= 2) {
             for (int i = 1; i < count; i++) {
                 if (args.getQuick(i) instanceof CursorExpression cursor) {
-                    if (count == 2 && ColumnType.isSymbol(args.getQuick(0).getDataType())) {
+                    final int lhsType = args.getQuick(0).getDataType();
+                    if (count == 2 && ColumnType.isSymbol(lhsType)) {
                         return;
                     }
                     if (count > 2) {
@@ -2159,13 +2174,18 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
                     }
                     final OutputSchema cursorOutput = cursor.getPlan().getOutput();
                     int visibleCount = 0;
+                    int visibleColumnType = ColumnType.UNDEFINED;
                     for (int j = 0, m = cursorOutput.getColumnCount(); j < m; j++) {
                         if (cursorOutput.isVisible(j)) {
                             visibleCount++;
+                            visibleColumnType = cursorOutput.getColumnType(j);
                         }
                     }
                     if (visibleCount != 1) {
                         throw SqlException.$(positions.getQuick(1), "select must provide exactly one column");
+                    }
+                    if (isSymbolCursorLhsType(lhsType) && isSymbolCursorRhsType(visibleColumnType)) {
+                        return;
                     }
                     throw SqlException.$(positions.getQuick(1), "IN (sub-query) is not supported in this context");
                 }

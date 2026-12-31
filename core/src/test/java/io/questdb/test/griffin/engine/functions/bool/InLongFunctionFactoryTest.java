@@ -207,19 +207,20 @@ public class InLongFunctionFactoryTest extends AbstractCairoTest {
                             """);
 
             final String batchPlan = """
-                    -----------------------------------------
-                    | Id | Operation      | Table | Workers |
-                    -----------------------------------------
-                    |  0 | Top K          |       |       1 |
-                    |  1 | └─Group By     |       |       1 |
-                    |* 2 |   └─Table Scan | bench |       1 |
-                    -----------------------------------------
+                    ---------------------------------------
+                    | Id | Operation    | Table | Workers |
+                    ---------------------------------------
+                    |  0 | Top K        |       |       1 |
+                    |* 1 | └─Table Scan | bench |       1 |
+                    ---------------------------------------
                     
                       0 - keys: [l]
                           limit: 5
-                      1 - keys: [l]
-                          values: []
-                      2 - filter: l IN ($1, $2, $3, $4, $5)
+                          keys: [l]
+                      1 - filter: l IN ($1, $2, $3, $4, $5)
+                    
+                    Note
+                      - operation 0 fuses partition merge into top-N
                     """;
             if (engine.getConfiguration().getSqlJitMode() == SqlJitMode.JIT_MODE_ENABLED) {
                 assertQuery(sink)
@@ -297,19 +298,17 @@ public class InLongFunctionFactoryTest extends AbstractCairoTest {
             assertQuery(sink)
                     .noLeakCheck()
                     .withBatchPlan("""
-                            -----------------------------------------
-                            | Id | Operation      | Table | Workers |
-                            -----------------------------------------
-                            |  0 | Top K          |       |       1 |
-                            |  1 | └─Group By     |       |       1 |
-                            |* 2 |   └─Table Scan | bench |       1 |
-                            -----------------------------------------
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Top K        |       |       1 |
+                            |* 1 | └─Table Scan | bench |       1 |
+                            ---------------------------------------
                             
                               0 - keys: [l]
                                   limit: 5
-                              1 - keys: [l]
-                                  values: []
-                              2 - filter: l IN (""" + batchBindList + ")\n")
+                                  keys: [l]
+                              1 - filter: l IN (""" + batchBindList + ")\n\nNote\n  - operation 0 fuses partition merge into top-N\n")
                     .assertsPlan("""
                             Long Top K lo: 5
                               keys: [l asc]

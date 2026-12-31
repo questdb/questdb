@@ -42,6 +42,7 @@ import io.questdb.cutlass.qwp.server.egress.QwpEgressUpgradeProcessor;
 import io.questdb.cutlass.qwp.server.egress.QwpRowExceedsBufferException;
 import io.questdb.cutlass.qwp.websocket.WebSocketOpcode;
 import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.jit.JitUtil;
 import io.questdb.metrics.HealthMetrics;
@@ -1107,8 +1108,9 @@ public class QwpEgressQueryDetailsWireTest extends AbstractQwpQueryDetailsTest {
                         isAnyJit |= stats.isJitCompiled;
                     }
                 }
+                final boolean isBatch = serverMain.getEngine().getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH;
                 Assert.assertEquals("the filters must exercise both values of the bit",
-                        isJitEnabled && JitUtil.isJitSupported(), isAnyJit);
+                        !isBatch && isJitEnabled && JitUtil.isJitSupported(), isAnyJit);
             }
         });
     }

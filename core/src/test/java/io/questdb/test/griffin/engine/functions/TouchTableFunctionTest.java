@@ -886,7 +886,7 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
                                 .withContext(ctx)
                                 .noLeakCheck()
                                 .expectSize()
-                                .withBatchPlanContaining("Group By", "keys: [length_bytes(touch((subquery #1))) AS len]")
+                                .withBatchPlanContaining("Projection", "Group By", "columns: [length_bytes(touch((subquery #1))) AS len, count]")
                                 .withPlanContaining("Async Group By workers: 4")
                                 .returns("len\tcount\n" + initialLenU + "\t" + rows + "\n");
 
@@ -895,7 +895,7 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
                                 .withContext(ctx)
                                 .noLeakCheck()
                                 .expectSize()
-                                .withBatchPlanContaining("Group By", "keys: [coalesce(touch((subquery #1)), '') AS k]")
+                                .withBatchPlanContaining("Projection", "Group By", "columns: [coalesce(touch((subquery #1)), '') AS k, count]")
                                 .withPlanContaining("Async Group By workers: 4")
                                 .returns("k\tcount\n" + initialTouchT + "\t" + rows + "\n");
 
@@ -904,7 +904,7 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
                                 .withContext(ctx)
                                 .noLeakCheck()
                                 .expectSize()
-                                .withBatchPlanContaining("Group By", "keys: [id % 8 AS grp, coalesce(touch((subquery #1)), '') AS k]")
+                                .withBatchPlanContaining("Projection", "Group By", "keys: [id % 8 AS grp]", "coalesce(touch((subquery #1)), '') AS k")
                                 .withPlanContaining("Async Group By workers: 4")
                                 .returns(expectedOrdered.toString());
                     }

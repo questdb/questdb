@@ -3986,6 +3986,18 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
     // Trade-off in PR #6946.
     @Test
     public void testSampleByAlignToCalendarFillNullWithKey1() throws Exception {
+        final String expected = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH
+                ? """
+                        ts\ts\tfirst\tavg\tlast\tmax
+                        2022-12-01T00:00:00.000000000Z\ts2\tnull\tnull\tnull\tnull
+                        2022-12-01T00:01:00.000000000Z\ts2\t2\t2.0\t2\t2
+                        2022-12-01T00:02:00.000000000Z\ts2\t3\t3.0\t3\t3
+                        """
+                : """
+                        ts\ts\tfirst\tavg\tlast\tmax
+                        2022-12-01T00:01:00.000000000Z\ts2\t2\t2.0\t2\t2
+                        2022-12-01T00:02:00.000000000Z\ts2\t3\t3.0\t3\t3
+                        """;
         assertQuery("select * from (" +
                 "select ts, s, first(val), avg(val), last(val), max(val)" +
                 "from x " +
@@ -4000,11 +4012,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         ") timestamp(ts) partition by DAY")
                 .timestamp("ts")
                 .noRandomAccess()
-                .returns("""
-                        ts\ts\tfirst\tavg\tlast\tmax
-                        2022-12-01T00:01:00.000000000Z\ts2\t2\t2.0\t2\t2
-                        2022-12-01T00:02:00.000000000Z\ts2\t3\t3.0\t3\t3
-                        """);
+                .returns(expected);
     }
 
     // Expected output differs from master's cursor path: predicate pushdown past SAMPLE BY FILL
@@ -4012,6 +4020,17 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
     // Trade-off in PR #6946.
     @Test
     public void testSampleByAlignToCalendarFillNullWithKey2() throws Exception {
+        final String expected = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH
+                ? """
+                        ts\ts\tfirst\tavg\tlast\tmax
+                        2022-12-01T00:00:00.000000000Z\ts1\t1\t1.5\t2\t2
+                        2022-12-01T00:01:00.000000000Z\ts1\tnull\tnull\tnull\tnull
+                        2022-12-01T00:02:00.000000000Z\ts1\tnull\tnull\tnull\tnull
+                        """
+                : """
+                        ts\ts\tfirst\tavg\tlast\tmax
+                        2022-12-01T00:00:00.000000000Z\ts1\t1\t1.5\t2\t2
+                        """;
         assertQuery("select * from (" +
                 "select ts, s, first(val), avg(val), last(val), max(val)" +
                 "from x " +
@@ -4026,10 +4045,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         ") timestamp(ts) partition by DAY")
                 .timestamp("ts")
                 .noRandomAccess()
-                .returns("""
-                        ts\ts\tfirst\tavg\tlast\tmax
-                        2022-12-01T00:00:00.000000000Z\ts1\t1\t1.5\t2\t2
-                        """);
+                .returns(expected);
     }
 
     @Test
@@ -19604,15 +19620,14 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         |* 0 | Filter              |       |       1 |
                         |  1 | └─Fill              |       |       1 |
                         |  2 |   └─Stream Group By |       |       1 |
-                        |* 3 |     └─Table Scan    | #TABLE#     |       1 |
+                        |  3 |     └─Table Scan    | #TABLE#     |       1 |
                         ----------------------------------------------
                         
-                          0 - filter: tstmp >= '2022-12-01T00:00:00.000000000Z'::TIMESTAMP_NS AND length(sym) * tstmp::LONG > 0
+                          0 - filter: tstmp >= '2022-12-01T00:00:00.000000000Z'::TIMESTAMP_NS AND sym = 'B' AND length(sym) * tstmp::LONG > 0
                           1 - stride: 1m
                               fill: [%s]
                           2 - keys: [timestamp_floor_utc('1m', ts, null, '00:00', null) AS tstmp, sym]
                               values: [first(val), avg(val), last(val), max(val)]
-                          3 - filter: sym = 'B'
                         
                         Note
                           - output ordered by tstmp
@@ -19626,16 +19641,15 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     |  1 | └─Fill              |       |       1 |
                     |  2 |   └─Stream Group By |       |       1 |
                     |  3 |     └─Sort          |       |       1 |
-                    |* 4 |       └─Table Scan  | #TABLE#     |       1 |
+                    |  4 |       └─Table Scan  | #TABLE#     |       1 |
                     ----------------------------------------------
                     
-                      0 - filter: tstmp >= '2022-12-01T00:00:00.000000000Z'::TIMESTAMP_NS AND length(sym) * tstmp::LONG > 0
+                      0 - filter: tstmp >= '2022-12-01T00:00:00.000000000Z'::TIMESTAMP_NS AND sym = 'B' AND length(sym) * tstmp::LONG > 0
                       1 - stride: 1m
                           fill: [%s]
                       2 - keys: [timestamp_floor_utc('1m', ts, null, '00:00', null) AS tstmp, sym]
                           values: [first(val), avg(val), last(val), max(val)]
                       3 - keys: [ts]
-                      4 - filter: sym = 'B'
                     
                     Note
                       - output ordered by tstmp

@@ -163,7 +163,13 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.Timeout;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
@@ -3272,7 +3278,11 @@ public class IODispatcherTest extends AbstractTest {
                             \r
                             """;
 
-                    sendAndReceive(nf, request, expectedResponse, 10, 100L, false);
+                    if (engine.getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH) {
+                        sendAndReceiveChunked(request, expectedResponse, 10, 100L);
+                    } else {
+                        sendAndReceive(nf, request, expectedResponse, 10, 100L, false);
+                    }
                 } finally {
                     workerPool.halt();
                 }
@@ -8601,6 +8611,84 @@ public class IODispatcherTest extends AbstractTest {
 
     private static void sendAndReceive(NetworkFacade nf, String request, CharSequence response, int requestCount, long pauseBetweenSendAndReceive, boolean print, boolean expectReceiveDisconnect) {
         new SendAndReceiveRequestBuilder().withNetworkFacade(nf).withExpectReceiveDisconnect(expectReceiveDisconnect).withPrintOnly(print).withRequestCount(requestCount).withPauseBetweenSendAndReceive(pauseBetweenSendAndReceive).execute(request, response);
+    }
+
+    private static void sendAndReceiveChunked(
+            String request,
+            String expectedChunkedResponse,
+            int requestCount,
+            long pauseBetweenSendAndReceive
+    ) throws IOException {
+        final byte[] expectedBytes = expectedChunkedResponse.getBytes(StandardCharsets.UTF_8);
+        final ByteArrayInputStream expectedIn = new ByteArrayInputStream(expectedBytes);
+        final String expectedHeaders = readRawHttpHeaders(expectedIn);
+        final String expectedBody = readRawChunkedHttpBody(expectedIn);
+        final byte[] reqBytes = request.getBytes(StandardCharsets.UTF_8);
+        try (Socket socket = new Socket("127.0.0.1", 9001)) {
+            socket.setTcpNoDelay(true);
+            socket.setSoTimeout(30_000);
+            final OutputStream out = socket.getOutputStream();
+            final InputStream in = socket.getInputStream();
+            for (int i = 0; i < requestCount; i++) {
+                out.write(reqBytes);
+                out.flush();
+                if (pauseBetweenSendAndReceive > 0) {
+                    Os.sleep(pauseBetweenSendAndReceive);
+                }
+                TestUtils.assertEquals(expectedHeaders, readRawHttpHeaders(in));
+                TestUtils.assertEquals(expectedBody, readRawChunkedHttpBody(in));
+            }
+        }
+    }
+
+    private static String readRawHttpHeaders(InputStream in) throws IOException {
+        final ByteArrayOutputStream headers = new ByteArrayOutputStream();
+        int state = 0;
+        while (state < 4) {
+            final int b = in.read();
+            if (b < 0) {
+                Assert.fail("unexpected EOF reading HTTP headers");
+            }
+            headers.write(b);
+            if ((state == 0 || state == 2) && b == '\r') {
+                state++;
+            } else if ((state == 1 || state == 3) && b == '\n') {
+                state++;
+            } else {
+                state = b == '\r' ? 1 : 0;
+            }
+        }
+        return headers.toString(StandardCharsets.UTF_8);
+    }
+
+    private static String readRawChunkedHttpBody(InputStream in) throws IOException {
+        final ByteArrayOutputStream body = new ByteArrayOutputStream();
+        final StringBuilder sizeLine = new StringBuilder();
+        while (true) {
+            sizeLine.setLength(0);
+            while (true) {
+                final int b = in.read();
+                if (b < 0) {
+                    Assert.fail("unexpected EOF reading HTTP chunk size");
+                }
+                if (b == '\r') {
+                    Assert.assertEquals('\n', in.read());
+                    break;
+                }
+                sizeLine.append((char) b);
+            }
+            final int chunkSize = Integer.parseInt(sizeLine.toString().trim(), 16);
+            if (chunkSize == 0) {
+                Assert.assertEquals('\r', in.read());
+                Assert.assertEquals('\n', in.read());
+                return body.toString(StandardCharsets.UTF_8);
+            }
+            final byte[] chunk = in.readNBytes(chunkSize);
+            Assert.assertEquals("truncated HTTP chunk", chunkSize, chunk.length);
+            body.write(chunk);
+            Assert.assertEquals('\r', in.read());
+            Assert.assertEquals('\n', in.read());
+        }
     }
 
     private static void sendRequest(long fd, long buffer) {

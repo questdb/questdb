@@ -25,6 +25,7 @@
 package io.questdb.test.griffin.engine.window;
 
 import io.questdb.PropertyKey;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Test;
 
@@ -465,6 +466,52 @@ public class WindowRangeFrameOverflowTest extends AbstractCairoTest {
                             assertQuery(sql)
                                     .noLeakCheck()
                                     .fails(sql.indexOf("9_223"), "frame end exceeds maximum supported size of 2147483646");
+                        } else if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                            // Batch evaluates SQL:2011 RANGE FOLLOWING frames; both Long.MAX_VALUE and
+                            // Long.MAX_VALUE - 1 FOLLOWING must produce the same result without colliding
+                            // with the UNBOUNDED FOLLOWING sentinel.
+                            final String expected;
+                            if (frame.contains("UNBOUNDED PRECEDING")) {
+                                expected = exclusion.isEmpty()
+                                        ? """
+                                                ts\tsum
+                                                1970-01-01T00:00:00.000000Z\t6.0
+                                                1970-01-01T00:00:01.000000Z\t6.0
+                                                1970-01-01T00:00:02.000000Z\t6.0
+                                                """
+                                        : """
+                                                ts\tsum
+                                                1970-01-01T00:00:00.000000Z\t5.0
+                                                1970-01-01T00:00:01.000000Z\t4.0
+                                                1970-01-01T00:00:02.000000Z\t3.0
+                                                """;
+                            } else if (frame.startsWith("ROWS ")) {
+                                expected = """
+                                        ts\tsum
+                                        1970-01-01T00:00:00.000000Z\t5.0
+                                        1970-01-01T00:00:01.000000Z\t4.0
+                                        1970-01-01T00:00:02.000000Z\t2.0
+                                        """;
+                            } else {
+                                expected = exclusion.isEmpty()
+                                        ? """
+                                                ts\tsum
+                                                1970-01-01T00:00:00.000000Z\t6.0
+                                                1970-01-01T00:00:01.000000Z\t5.0
+                                                1970-01-01T00:00:02.000000Z\t3.0
+                                                """
+                                        : """
+                                                ts\tsum
+                                                1970-01-01T00:00:00.000000Z\t5.0
+                                                1970-01-01T00:00:01.000000Z\t3.0
+                                                1970-01-01T00:00:02.000000Z\tnull
+                                                """;
+                            }
+                            assertQuery(sql)
+                                    .noLeakCheck()
+                                    .timestamp("ts")
+                                    .expectSize()
+                                    .returns(expected);
                         } else {
                             assertQuery(sql)
                                     .noLeakCheck()

@@ -2591,14 +2591,16 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             }
             // beginBatch wires the columnDefs + symbol-table source onto the
             // scratch pool. It MUST fire when the buffer is logically empty
-            // (no suffix carried over from a prior partial emit). Suffix-
-            // carryover iterations skip it -- the scratches are already
-            // partially filled and re-running beginBatch would clear them.
-            final boolean hasCarriedRows = batchBuffer.getRowCount() > 0;
+            // (no rows left from either a prior partial emit or a mid-fill
+            // ResultBatch PENDING pause). Re-running beginBatch would clear
+            // the buffered rows and reset the delta-dict watermark.
+            final boolean hasBufferedRows = batchBuffer.getRowCount() > 0;
+            final boolean isCarryover = state.isPartialEmitCarryover();
+            assert !isCarryover || hasBufferedRows;
             // Settle a pending open before reading symbol tables. Keep the result of the first poll,
             // including END for an empty query, and drain any carried suffix before polling again.
             boolean batchReady = false;
-            if (!hasCarriedRows && resultBatch != null) {
+            if (!isCarryover && resultBatch != null) {
                 batchReady = hasBatchRows(resultBatch);
                 while (batchReady && state.getRowWindowToSkip() > 0) {
                     final int skipped = (int) Math.min(state.getRowWindowToSkip(), resultBatch.remaining());
@@ -2609,7 +2611,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                     }
                 }
             }
-            if (!hasCarriedRows) {
+            if (!hasBufferedRows) {
                 batchBuffer.beginBatch(columnDefs, state.getStreamingSymbolTableSource(), state.getConnSymbolDict());
             }
             // Effective cap = server MAX clamped against any client preference
@@ -2624,8 +2626,11 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             // The row window of QUERY_FLAG_MAX_ROWS caps the rows taken from the
             // cursor too. Once it is full the loops below take none, so the
             // cursor is never read past the window. Without the flag the window
-            // is effectively unbounded.
-            final int rowsRequested = hasCarriedRows ? 0 : (int) Math.min(batchCap, state.getRowWindowRemaining());
+            // is effectively unbounded. On resume after a mid-fill PENDING pause
+            // (!isCarryover && hasBufferedRows), keep filling only up to batchCap.
+            final int rowsRequested = isCarryover
+                    ? 0
+                    : (int) Math.min(Math.max(0, batchCap - batchBuffer.getRowCount()), state.getRowWindowRemaining());
             int rowsToAdd = rowsRequested;
             // Dict ships as one wire unit; cap on wire bytes (heap + per-entry
             // varint headers). 60% leaves room for prelude + schema + table block.
@@ -2675,17 +2680,22 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                     }
                 }
                 isCursorExhausted = rowsToAdd > 0 && frame == null;
+                state.onRowWindowRowsAppended(rowsRequested - rowsToAdd);
             } else if (resultBatch != null) {
                 while (batchReady && rowsToAdd > 0) {
                     final int rows = Math.min(rowsToAdd, resultBatch.remaining());
-                    rowsToAdd -= batchBuffer.appendBatch(resultBatch, rows, dictBudgetWireBytes);
+                    final int appended = batchBuffer.appendBatch(resultBatch, rows, dictBudgetWireBytes);
+                    rowsToAdd -= appended;
+                    // Account for appended rows before hasBatchRows() can park on PENDING,
+                    // so resuming mid-fill does not double-budget the row window.
+                    state.onRowWindowRowsAppended(appended);
                     dictCapHit = batchBuffer.currentBatchDeltaWireBytes() > dictBudgetWireBytes;
                     if (dictCapHit) {
                         break;
                     }
                     batchReady = rowsToAdd > 0 && hasBatchRows(resultBatch);
                 }
-                isCursorExhausted = !dictCapHit && (rowsToAdd > 0 || (!hasCarriedRows && rowsRequested == 0 && !batchReady));
+                isCursorExhausted = !dictCapHit && !isCarryover && (rowsToAdd > 0 || (rowsRequested == 0 && !batchReady));
             } else {
                 boolean hasMore = true;
                 while (rowsToAdd > 0 && (hasMore = cursor.hasNext())) {
@@ -2697,8 +2707,8 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                     }
                 }
                 isCursorExhausted = !hasMore;
+                state.onRowWindowRowsAppended(rowsRequested - rowsToAdd);
             }
-            state.onRowWindowRowsAppended(rowsRequested - rowsToAdd);
             // The stream ends when the cursor runs dry or the row window fills
             // up, whichever comes first.
             final boolean isStreamComplete = isCursorExhausted || state.getRowWindowRemaining() == 0;
@@ -2781,10 +2791,13 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                 long totalRows = state.getStreamingRowsEmitted();
                 // sendResultBatchAndEnd ends streaming and caches the factory for the
                 // next query with this SQL text.
+                state.setPartialEmitCarryover(false);
                 sendResultBatchAndEnd(context, state, requestId, currentSeq,
                         batchBuffer, isFirstBatch, totalRows, rowsToShip);
                 return;
             }
+            // Commit carryover state before sendResultBatch can park on PISR.
+            state.setPartialEmitCarryover(isPartialEmit);
             sendResultBatch(context, state, requestId, currentSeq, batchBuffer,
                     isFirstBatch, rowsToShip);
             // Credit debit, metric update and advanceStartRow

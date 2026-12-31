@@ -1894,7 +1894,7 @@ public class PercentileWindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
                             
-                              0 - columns: [l, null AS p, null AS qk]
+                              0 - columns: [l, p, qk]
                             """)
                     .returns("""
                             l\tp\tqk
@@ -2667,7 +2667,7 @@ public class PercentileWindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
                             
-                              0 - columns: [v, NaN AS qd]
+                              0 - columns: [v, qd]
                             """)
                     .returns("""
                             v\tqd

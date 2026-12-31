@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.engine.functions.LongFunction;
 import io.questdb.griffin.engine.functions.date.GenerateSeriesLongRecordCursorFactory;
 import io.questdb.std.IntList;
@@ -1064,15 +1065,15 @@ public class GenerateSeriesFunctionFactoryTest extends BaseFunctionFactoryTest {
             bindVariableService.setDouble("stepDouble", 0.5);
             assertScanDirection(RecordCursorFactory.SCAN_DIRECTION_OTHER, "generate_series(1.0, 2.0, :stepDouble)");
 
-            // once opened, the string-step factory reports the direction of the step it opened with
+            // once opened, the string-step cursor reports the direction of the step it opened with
             try (RecordCursorFactory factory = engine.select("generate_series('2025-01-01', '2025-02-01', :stepStr)", sqlExecutionContext)) {
                 bindVariableService.setStr("stepStr", "-1d");
-                try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
-                    Assert.assertEquals(RecordCursorFactory.SCAN_DIRECTION_BACKWARD, factory.getScanDirection());
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertEquals(RecordCursorFactory.SCAN_DIRECTION_BACKWARD, BatchRecordCursorFactory.getScanDirection(factory, cursor));
                 }
                 bindVariableService.setStr("stepStr", "1M");
-                try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
-                    Assert.assertEquals(RecordCursorFactory.SCAN_DIRECTION_FORWARD, factory.getScanDirection());
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertEquals(RecordCursorFactory.SCAN_DIRECTION_FORWARD, BatchRecordCursorFactory.getScanDirection(factory, cursor));
                 }
                 // a step that failed to open leaves the direction to the step function
                 bindVariableService.setStr("stepStr", "0d");

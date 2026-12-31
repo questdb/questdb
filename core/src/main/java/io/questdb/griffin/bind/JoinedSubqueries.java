@@ -530,7 +530,8 @@ final class JoinedSubqueries implements Mutable {
             add(node, conjunct, VALUE, DETACHED, null, parent);
             return;
         }
-        if (node.type == ExpressionNode.FUNCTION && SqlKeywords.isExistsKeyword(node.token)) {
+        if (node.type == ExpressionNode.FUNCTION
+                && (SqlKeywords.isExistsKeyword(node.token) || Chars.equalsIgnoreCase(node.token, "wait_wal_table"))) {
             return;
         }
         // a PENDING_NESTED IN binds its own LHS inside JoinBinder.resolveNestedIn(); skip both operands so scalar

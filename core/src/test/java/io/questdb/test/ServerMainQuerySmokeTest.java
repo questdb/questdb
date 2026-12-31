@@ -638,25 +638,21 @@ public class ServerMainQuerySmokeTest extends AbstractBootstrapTest {
                         """,
                 """
                         QUERY PLAN[VARCHAR]
-                        -------------------------------------------------------
-                        | Id | Seg | Operation              | Table | Workers |
-                        -------------------------------------------------------
-                        |  0 | S0  | Top K                  |       |       1 |
-                        -------------------------------------------------------
-                        |  1 | S1  | └─Partial Top K        |       |       4 |
-                        |  2 | S1  |   └─Group By           |       |       4 |
-                        -------------------------------------------------------
-                        |  3 | S2  |     └─Partial Group By |       |       4 |
-                        |  4 | S2  |       └─Table Scan     | tab   |       4 |
-                        -------------------------------------------------------
+                        ---------------------------------------------------
+                        | Id | Seg | Operation          | Table | Workers |
+                        ---------------------------------------------------
+                        |  0 | S0  | Top K              |       |       1 |
+                        ---------------------------------------------------
+                        |  1 | S1  | └─Partial Group By |       |       4 |
+                        |  2 | S1  |   └─Table Scan     | tab   |       4 |
+                        ---------------------------------------------------
                         
                           0 - keys: [day, key]
                               limit: 10
-                          2 - keys: [day_of_week(ts) AS day, key]
-                              values: [vwap(price, quantity) AS vwap(price, quantity)]
+                              keys: [day_of_week(ts) AS day, key]
                         
                         Note
-                          - operation 2 merges partial groups
+                          - operation 0 fuses partition merge into top-N; merges partial groups
                         """,
                 """
                         day[INTEGER],key[VARCHAR],vwap(price, quantity)[DOUBLE]
@@ -696,25 +692,21 @@ public class ServerMainQuerySmokeTest extends AbstractBootstrapTest {
                         """,
                 """
                         QUERY PLAN[VARCHAR]
-                        -------------------------------------------------------
-                        | Id | Seg | Operation              | Table | Workers |
-                        -------------------------------------------------------
-                        |  0 | S0  | Top K                  |       |       1 |
-                        -------------------------------------------------------
-                        |  1 | S1  | └─Partial Top K        |       |       4 |
-                        |  2 | S1  |   └─Group By           |       |       4 |
-                        -------------------------------------------------------
-                        |  3 | S2  |     └─Partial Group By |       |       4 |
-                        |  4 | S2  |       └─Table Scan     | tab   |       4 |
-                        -------------------------------------------------------
+                        ---------------------------------------------------
+                        | Id | Seg | Operation          | Table | Workers |
+                        ---------------------------------------------------
+                        |  0 | S0  | Top K              |       |       1 |
+                        ---------------------------------------------------
+                        |  1 | S1  | └─Partial Group By |       |       4 |
+                        |  2 | S1  |   └─Table Scan     | tab   |       4 |
+                        ---------------------------------------------------
                         
                           0 - keys: [key]
                               limit: 10
-                          2 - keys: [key]
-                              values: [count_distinct(x) AS count_distinct(x)]
+                              keys: [key]
                         
                         Note
-                          - operation 2 merges partial groups
+                          - operation 0 fuses partition merge into top-N; merges partial groups
                         """,
                 """
                         key[VARCHAR],count_distinct(x)[BIGINT]

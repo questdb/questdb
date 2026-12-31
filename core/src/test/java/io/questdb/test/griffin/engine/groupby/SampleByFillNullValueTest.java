@@ -8,6 +8,7 @@ package io.questdb.test.griffin.engine.groupby;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.ObjList;
 import io.questdb.std.datetime.DateLocaleFactory;
@@ -2615,37 +2616,43 @@ public class SampleByFillNullValueTest extends AbstractCairoTest {
                     "SAMPLE BY 1m FILL(NULL) ALIGN TO CALENDAR) " +
                     "WHERE s = 's2'";
 
-            // s2 only has real data in the 00:01 bucket. No leading NULL-fill at 00:00
-            // and no trailing NULL-fill at 00:02 for s2 -- both would be present on the
-            // cursor path because s1 populates those buckets in the base cartesian.
+            // Legacy pushes the outer key predicate below FILL(NULL), shrinking the fill range
+            // to s2's observed 00:01 bucket. Batch keeps the filter above Fill when the range is
+            // not fixed by FROM..TO, preserving the full 00:00..00:02 fill grid for s2.
+            final String expected = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH
+                    ? """
+                            ts\ts\tv
+                            2024-01-01T00:00:00.000000Z\ts2\tnull
+                            2024-01-01T00:01:00.000000Z\ts2\t10.0
+                            2024-01-01T00:02:00.000000Z\ts2\tnull
+                            """
+                    : """
+                            ts\ts\tv
+                            2024-01-01T00:01:00.000000Z\ts2\t10.0
+                            """;
             assertQuery(sql)
                     .timestamp("ts")
                     .noRandomAccess()
                     .noLeakCheck()
-                    .returns("""
-                            ts\ts\tv
-                            2024-01-01T00:01:00.000000Z\ts2\t10.0
-                            """);
+                    .returns(expected);
 
-            // The key invariant: filter: s='s2' appears inside the inner Async Group By,
-            // nested below the outer Sample By Fill. This is the mechanism -- the inner
-            // cartesian only sees s2 rows, so no s1-driven buckets enter the fill grid.
             assertQuery(sql)
                     .noLeakCheck()
                     .withBatchPlan("""
-                            --------------------------------------------
-                            | Id | Operation         | Table | Workers |
-                            --------------------------------------------
-                            |  0 | Fill              |       |       1 |
-                            |  1 | └─Stream Group By |       |       1 |
-                            |* 2 |   └─Table Scan    | t     |       1 |
-                            --------------------------------------------
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |* 0 | Filter              |       |       1 |
+                            |  1 | └─Fill              |       |       1 |
+                            |  2 |   └─Stream Group By |       |       1 |
+                            |  3 |     └─Table Scan    | t     |       1 |
+                            ----------------------------------------------
                             
-                              0 - stride: 1m
+                              0 - filter: s = 's2'
+                              1 - stride: 1m
                                   fill: [NULL]
-                              1 - keys: [timestamp_floor_utc('1m', ts, null, '00:00', null) AS ts, s]
+                              2 - keys: [timestamp_floor_utc('1m', ts, null, '00:00', null) AS ts, s]
                                   values: [first(v) AS v]
-                              2 - filter: s = 's2'
                             
                             Note
                               - output ordered by ts

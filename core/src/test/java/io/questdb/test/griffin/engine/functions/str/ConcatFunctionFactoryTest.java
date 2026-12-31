@@ -28,6 +28,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Utf8String;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.CreateTableTestUtils;
 import io.questdb.test.tools.BindVarTuple;
@@ -155,9 +156,28 @@ public class ConcatFunctionFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testCursor() throws Exception {
-        assertQuery("select concat('hehe', select max(a) from test), concat('hoho', 'haha')")
-                .ddl("create table test as (select cast(x as varchar) a, timestamp_sequence(0, 1000000) ts from long_sequence(100))")
-                .fails(22, "unsupported type: CURSOR");
+        assertMemoryLeak(() -> {
+            execute("create table test as (select cast(x as varchar) a, timestamp_sequence(0, 1000000) ts from long_sequence(100))");
+            // Multi-row cursor is rejected on both engines
+            assertQuery("select concat('hehe', select a from test), concat('hoho', 'haha')")
+                    .noLeakCheck()
+                    .fails(22, "unsupported type: CURSOR");
+            // Single-row scalar subquery is lifted in BATCH, rejected as CURSOR in LEGACY
+            final String scalarSql = "select concat('hehe', select max(a) from test), concat('hoho', 'haha')";
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                assertQuery(scalarSql)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                concat\tconcat1
+                                hehe99\thohohaha
+                                """);
+            } else {
+                assertQuery(scalarSql)
+                        .noLeakCheck()
+                        .fails(22, "unsupported type: CURSOR");
+            }
+        });
     }
 
     @Test

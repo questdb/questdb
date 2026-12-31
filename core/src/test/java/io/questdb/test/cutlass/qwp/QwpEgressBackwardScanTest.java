@@ -34,6 +34,7 @@ import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.cutlass.qwp.server.egress.QwpBackwardReadAhead;
 import io.questdb.cutlass.qwp.server.egress.QwpEgressMetrics;
 import io.questdb.cutlass.qwp.server.egress.QwpEgressUpgradeProcessor;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.Files;
@@ -195,6 +196,9 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
                 final TestServerMain server = new TestServerMain(newBootstrapWithEnvVariables(
                         root,
                         Map.of(
+                                // PageFrameCursor.setScanProfile(SEQUENTIAL_CACHED) runs on the legacy page-frame
+                                // streaming path; batch streams columnar ResultBatches directly.
+                                PropertyKey.CAIRO_SQL_QUERY_ENGINE.getEnvVarName(), QueryEngine.LEGACY.getName(),
                                 PropertyKey.CAIRO_INACTIVE_READER_MAX_OPEN_PARTITIONS.getEnvVarName(), "1",
                                 PropertyKey.METRICS_ENABLED.getEnvVarName(), "true"
                         ),
@@ -306,7 +310,11 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
                     return true;
                 }
             };
-            try (TestServerMain serverMain = startServer(ff, PropertyKey.METRICS_ENABLED.getEnvVarName(), "true")) {
+            try (TestServerMain serverMain = startServer(
+                    ff,
+                    PropertyKey.CAIRO_SQL_QUERY_ENGINE.getEnvVarName(), QueryEngine.LEGACY.getName(),
+                    PropertyKey.METRICS_ENABLED.getEnvVarName(), "true"
+            )) {
                 serverMain.execute("CREATE TABLE t (x LONG, d DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
                 // 60 days of 1,000 rows, a small frame a day
                 serverMain.execute("INSERT INTO t SELECT x, x * 0.5, ((x - 1) * 86_400_000L)::TIMESTAMP FROM long_sequence(60_000)");
@@ -383,6 +391,7 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
                 final String table = isWillNeed ? "t_advised" : "t_read";
                 try (TestServerMain serverMain = startServer(
                         ff,
+                        PropertyKey.CAIRO_SQL_QUERY_ENGINE.getEnvVarName(), QueryEngine.LEGACY.getName(),
                         PropertyKey.METRICS_ENABLED.getEnvVarName(), "true",
                         PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS.getEnvVarName(), "64",
                         PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS.getEnvVarName(), "128"
@@ -432,7 +441,11 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
             TestUtils.assertMemoryLeak(() -> {
                 final ReadAheadFilesFacade ff = new ReadAheadFilesFacade(isWillNeed, true);
                 final String table = isWillNeed ? "t_long_advised" : "t_long_read";
-                try (TestServerMain serverMain = startServer(ff, PropertyKey.METRICS_ENABLED.getEnvVarName(), "true")) {
+                try (TestServerMain serverMain = startServer(
+                        ff,
+                        PropertyKey.CAIRO_SQL_QUERY_ENGINE.getEnvVarName(), QueryEngine.LEGACY.getName(),
+                        PropertyKey.METRICS_ENABLED.getEnvVarName(), "true"
+                )) {
                     serverMain.execute("CREATE TABLE " + table + " (x LONG, v VARCHAR, s STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
                     // one day of 2,100 rows, one frame, whose 8,192-byte VARCHARs take 17.2 MB:
                     // more than the 16 MiB a read-ahead window holds
@@ -688,6 +701,7 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
                 // every chunk of them.
                 try (TestServerMain serverMain = startServerWithRetry(() -> startWithEnvVariables(
                         ff,
+                        PropertyKey.CAIRO_SQL_QUERY_ENGINE.getEnvVarName(), QueryEngine.LEGACY.getName(),
                         PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS.getEnvVarName(), "1000000",
                         PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS.getEnvVarName(), "1000000"
                 ))) {
@@ -1544,14 +1558,18 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
      * 200,000-row partition of LONG x, DOUBLE d and the timestamp, in one page frame.
      */
     private TestServerMain startReadAheadServer(ReadAheadFilesFacade ff, String... extraEnv) {
-        final String[] env = new String[extraEnv.length + 6];
-        env[0] = PropertyKey.METRICS_ENABLED.getEnvVarName();
-        env[1] = "true";
-        env[2] = PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS.getEnvVarName();
-        env[3] = "1000000";
-        env[4] = PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS.getEnvVarName();
+        // QwpBackwardReadAhead drives MADV_WILLNEED / prefetch windows on the legacy PageFrameCursor
+        // streaming path; BatchRecordCursorFactory streams columnar ResultBatches directly.
+        final String[] env = new String[extraEnv.length + 8];
+        env[0] = PropertyKey.CAIRO_SQL_QUERY_ENGINE.getEnvVarName();
+        env[1] = QueryEngine.LEGACY.getName();
+        env[2] = PropertyKey.METRICS_ENABLED.getEnvVarName();
+        env[3] = "true";
+        env[4] = PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS.getEnvVarName();
         env[5] = "1000000";
-        System.arraycopy(extraEnv, 0, env, 6, extraEnv.length);
+        env[6] = PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS.getEnvVarName();
+        env[7] = "1000000";
+        System.arraycopy(extraEnv, 0, env, 8, extraEnv.length);
         final TestServerMain serverMain = startServer(ff, env);
         try {
             // a test that boots a server per read-ahead way finds the table of the previous one

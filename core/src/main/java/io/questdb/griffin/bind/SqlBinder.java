@@ -1156,7 +1156,8 @@ public final class SqlBinder implements Mutable {
         if (SqlKeywords.isCastKeyword(node.token) || Chars.equals(node.token, "::")) {
             return;
         }
-        if (node.type == ExpressionNode.FUNCTION && SqlKeywords.isExistsKeyword(node.token)) {
+        if (node.type == ExpressionNode.FUNCTION
+                && (SqlKeywords.isExistsKeyword(node.token) || Chars.equalsIgnoreCase(node.token, "wait_wal_table"))) {
             return;
         }
         final boolean isIn = (node.type == ExpressionNode.FUNCTION || node.type == ExpressionNode.SET_OPERATION)

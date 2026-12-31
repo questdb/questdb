@@ -2063,6 +2063,41 @@ final class WindowBinder implements Mutable {
         return value;
     }
 
+    private static long readNonNegativeTemporalLiteral(ConstantExpression constant, int exprPos, int orderType) throws SqlException {
+        final int constType = constant.getDataType();
+        final long value;
+        try {
+            value = switch (ColumnType.tagOf(constType)) {
+                case ColumnType.BYTE -> constant.getByteValue();
+                case ColumnType.SHORT -> constant.getShortValue();
+                case ColumnType.INT -> constant.getIntValue();
+                case ColumnType.LONG -> constant.getLongValue();
+                case ColumnType.CHAR -> {
+                    final long digit = constant.getCharValue() - '0';
+                    if (digit < 0 || digit > 9) {
+                        throw SqlException.$(exprPos, "integer offset expected for RANGE frame [orderType=")
+                                .put(ColumnType.nameOf(orderType)).put(", offsetType=").put(ColumnType.nameOf(constType)).put(']');
+                    }
+                    yield digit;
+                }
+                case ColumnType.STRING, ColumnType.VARCHAR -> constant.getLong();
+                default -> throw SqlException.$(exprPos, "integer offset expected for RANGE frame [orderType=")
+                        .put(ColumnType.nameOf(orderType)).put(", offsetType=").put(ColumnType.nameOf(constType)).put(']');
+            };
+        } catch (UnsupportedOperationException | ImplicitCastException e) {
+            throw SqlException.$(exprPos, "integer offset expected for RANGE frame [orderType=")
+                    .put(ColumnType.nameOf(orderType)).put(", offsetType=").put(ColumnType.nameOf(constType)).put(']');
+        }
+        if (value == Numbers.LONG_NULL) {
+            throw SqlException.$(exprPos, "integer offset expected for RANGE frame [orderType=")
+                    .put(ColumnType.nameOf(orderType)).put(", offsetType=").put(ColumnType.nameOf(constType)).put(']');
+        }
+        if (value < 0) {
+            throw SqlException.$(exprPos, "non-negative RANGE frame offset expected");
+        }
+        return value;
+    }
+
     private static double readNonNegativeDoubleOffset(ConstantExpression constant, int exprPos, int orderType) throws SqlException {
         final int constType = constant.getDataType();
         final double value = switch (ColumnType.tagOf(constType)) {
@@ -2089,7 +2124,9 @@ final class WindowBinder implements Mutable {
             boolean isLower,
             int orderType
     ) throws SqlException {
-        final long val = readNonNegativeIntegralOffset(constant, exprPos, orderType);
+        final long val = timeUnit != 0
+                ? readNonNegativeTemporalLiteral(constant, exprPos, orderType)
+                : readNonNegativeIntegralOffset(constant, exprPos, orderType);
         if (timeUnit == 0) {
             return val;
         }

@@ -164,7 +164,7 @@ public class FirstLastNotNullBatchedGroupByTest extends AbstractCairoTest {
                             .noLeakCheck()
                             .withCompiler(compiler)
                             .withContext(ctx)
-                            .withBatchPlanContaining(batchGroupOp, "keys: [g]", "last_not_null(vFirstIPv4)")
+                            .withBatchPlanContaining(batchGroupOp, "keys: [g]", "count(aLastIPv4) AS LastIPv4", "count(aFirstIPv4) AS FirstIPv4")
                             .assertsPlanContaining("Async Group By");
                     // The filter routes the reduce through filterAndAggregate, whose batch comes
                     // from probeBatchFiltered. The plan node is "Async JIT Group By" when the

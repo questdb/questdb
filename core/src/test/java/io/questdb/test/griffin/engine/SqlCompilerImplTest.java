@@ -7551,7 +7551,7 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
                             |* 3 |     ├─Hash Left Join |       |       1 |
                             |* 4 |     │ ├─Table Scan   | tab   |       1 |
                             |  5 |     │ └─Hash Build   |       |       1 |
-                            |  6 |     │   └─Table Scan | tab   |       1 |
+                            |* 6 |     │   └─Table Scan | tab   |       1 |
                             |  7 |     └─Build          |       |       1 |
                             |  8 |       └─Limit        |       |       1 |
                             |  9 |         └─Table Scan | tab   |       1 |
@@ -7561,6 +7561,7 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
                               1 - filter: T1.created < T2.created
                               3 - condition: T2.created = T3.created
                               4 - filter: T2.created IN (now(), now())
+                              6 - filter: T3.created IN (now(), now())
                               8 - limit: 0
                             """)
                     .assertsPlan("""

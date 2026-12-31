@@ -1188,35 +1188,35 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
     @Test
     public void testCorrRejectsFollowingFrame() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, x double, y double) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select corr(y, x) over (order by ts rows between 1 following and 2 following) from tab")
                     .noLeakCheck()
                     .failsWith("frame start supports UNBOUNDED PRECEDING");
-        });
+        }));
     }
 
     @Test
     public void testCorrRejectsGroupsFrame() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, x double, y double) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select corr(y, x) over (order by ts groups between 1 preceding and current row) from tab")
                     .noLeakCheck()
                     .failsWith("function not implemented for given window parameters");
-        });
+        }));
     }
 
     @Test
     public void testCorrRejectsRangeOnNonDesignatedTimestamp() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table nodts(ts #TIMESTAMP, x double, y double)", timestampType.getTypeName());
 
             assertQuery("select corr(y, x) over (order by ts range between 1 microsecond preceding and current row) from nodts")
                     .noLeakCheck()
                     .failsWith("RANGE is supported only for queries ordered by designated timestamp");
-        });
+        }));
     }
 
     @Test
@@ -1770,35 +1770,35 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
     @Test
     public void testCovarRejectsFollowingFrame() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, x double, y double) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select covar_pop(y, x) over (order by ts rows between 1 following and 2 following) from tab")
                     .noLeakCheck()
                     .failsWith("frame start supports UNBOUNDED PRECEDING");
-        });
+        }));
     }
 
     @Test
     public void testCovarRejectsGroupsFrame() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, x double, y double) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select covar_pop(y, x) over (order by ts groups between 1 preceding and current row) from tab")
                     .noLeakCheck()
                     .failsWith("function not implemented for given window parameters");
-        });
+        }));
     }
 
     @Test
     public void testCovarRejectsRangeOnNonDesignatedTimestamp() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table nodts(ts #TIMESTAMP, x double, y double)", timestampType.getTypeName());
 
             assertQuery("select covar_pop(y, x) over (order by ts range between 1 microsecond preceding and current row) from nodts")
                     .noLeakCheck()
                     .failsWith("RANGE is supported only for queries ordered by designated timestamp");
-        });
+        }));
     }
 
     @Test
@@ -1992,35 +1992,35 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
     @Test
     public void testCovarSampRejectsFollowingFrame() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, x double, y double) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select covar_samp(y, x) over (order by ts rows between 1 following and 2 following) from tab")
                     .noLeakCheck()
                     .failsWith("frame start supports UNBOUNDED PRECEDING");
-        });
+        }));
     }
 
     @Test
     public void testCovarSampRejectsGroupsFrame() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, x double, y double) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select covar_samp(y, x) over (order by ts groups between 1 preceding and current row) from tab")
                     .noLeakCheck()
                     .failsWith("function not implemented for given window parameters");
-        });
+        }));
     }
 
     @Test
     public void testCovarSampRejectsRangeOnNonDesignatedTimestamp() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table nodts(ts #TIMESTAMP, x double, y double)", timestampType.getTypeName());
 
             assertQuery("select covar_samp(y, x) over (order by ts range between 1 microsecond preceding and current row) from nodts")
                     .noLeakCheck()
                     .failsWith("RANGE is supported only for queries ordered by designated timestamp");
-        });
+        }));
     }
 
     @Test
@@ -2147,7 +2147,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
                             
-                              0 - columns: [1.0 AS cume_dist]
+                              0 - columns: [cume_dist]
                             """)
                     .assertsPlan("""
                             Window
@@ -2166,7 +2166,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
                             
-                              0 - columns: [1.0 AS cume_dist]
+                              0 - columns: [cume_dist]
                             """)
                     .assertsPlan("""
                             Window
@@ -2967,7 +2967,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
     @Test
     public void testFrameFunctionDoesNotAcceptFollowingInNonDefaultFrameDefinition() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, i long, j long, s symbol, d double, c VARCHAR) timestamp(ts)", timestampType.getTypeName());
 
             for (int i = 0, size = FRAME_FUNCTIONS.size(); i < size; i++) {
@@ -2982,7 +2982,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             .fails(89, "frame end supports _number_ PRECEDING and CURRENT ROW only");
                 }
             }
-        });
+        }));
     }
 
     @Test
@@ -4710,7 +4710,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
     @Test
     public void testFrameFunctionOverRangeIsOnlySupportedOverDesignatedTimestamp() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             // table without designated timestamp
             executeWithRewriteTimestamp("create table nodts(ts #TIMESTAMP, i long, j long, s symbol, d double, c VARCHAR)", timestampType.getTypeName());
 
@@ -4776,12 +4776,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             .assertsPlanContaining("Frame backward scan on: tab");
                 }
             }
-        });
+        }));
     }
 
     @Test
     public void testFrameFunctionRejectsExclusionModesOtherThanDefault() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table xyz (a int, b int, c int, ts #TIMESTAMP) timestamp(ts)", timestampType.getTypeName());
 
             for (String function : FRAME_FUNCTIONS) {
@@ -4812,12 +4812,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                         "EXCLUDE CURRENT ROW not supported with UNBOUNDED FOLLOWING frame boundary"
                 );
             }
-        });
+        }));
     }
 
     @Test
     public void testFrameFunctionRejectsFramesThatUseFollowing() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, i long, j long, s symbol, d double, c VARCHAR) timestamp(ts)", timestampType.getTypeName());
             execute("insert into tab select x::timestamp, x/4, x%5, 'k' || (x%5) ::symbol, x*2::double, 'k' || x from long_sequence(7)");
 
@@ -4856,7 +4856,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             .fails(120, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
                 }
             }
-        });
+        }));
     }
 
     @Test
@@ -4963,7 +4963,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
     @Test
     public void testFrameFunctionsDontSupportGroupFrames() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, i long, j long, s symbol, d double, c VARCHAR) timestamp(ts)", timestampType.getTypeName());
             execute("insert into tab select x::timestamp, x/4, x%5, 'k' || (x%5) ::symbol, x*2::double, 'k' || x from long_sequence(7)");
 
@@ -4975,7 +4975,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             .fails(17, "function not implemented for given window parameters");
                 }
             }
-        });
+        }));
     }
 
     @Test
@@ -5898,7 +5898,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
     @Test
     public void testFrameStartUnfollowingUnsupported() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, i long, j long, s symbol, d double, c VARCHAR) timestamp(ts)", timestampType.getTypeName());
 
             for (int i = 0, size = FRAME_FUNCTIONS.size(); i < size; i++) {
@@ -5909,7 +5909,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             .fails(96, "frame start supports UNBOUNDED PRECEDING, _number_ PRECEDING and CURRENT ROW only");
                 }
             }
-        });
+        }));
     }
 
     @Test
@@ -8506,10 +8506,22 @@ public class WindowFunctionTest extends AbstractCairoTest {
             execute("create table tab (ts timestamp, other_ts timestamp, val int) timestamp(ts)");
             execute("insert into tab values ('2021-01-01T00:00:00.000000Z', '2021-01-01T12:00:00.000000Z', 1)");
 
-            // This should fail because we're using RANGE with ORDER BY on a non-designated timestamp
-            assertQuery("SELECT ts, other_ts, val, max(ts) OVER (ORDER BY other_ts RANGE BETWEEN '1' HOUR PRECEDING AND CURRENT ROW) FROM tab")
-                    .noLeakCheck()
-                    .fails(49, "RANGE is supported only for queries ordered by designated timestamp");
+            final String sql = "SELECT ts, other_ts, val, max(ts) OVER (ORDER BY other_ts RANGE BETWEEN '1' HOUR PRECEDING AND CURRENT ROW) FROM tab";
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
+                                ts\tother_ts\tval\tmax
+                                2021-01-01T00:00:00.000000Z\t2021-01-01T12:00:00.000000Z\t1\t2021-01-01T00:00:00.000000Z
+                                """);
+            } else {
+                // Legacy rejects RANGE with ORDER BY on a non-designated timestamp
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .fails(49, "RANGE is supported only for queries ordered by designated timestamp");
+            }
         });
     }
 
@@ -9641,9 +9653,21 @@ public class WindowFunctionTest extends AbstractCairoTest {
             execute("create table tab (ts timestamp, other_ts timestamp, val int) timestamp(ts)");
             execute("insert into tab values ('2021-01-01T00:00:00.000000Z', '2021-01-01T12:00:00.000000Z', 1)");
 
-            assertQuery("SELECT ts, other_ts, val, min(ts) OVER (ORDER BY other_ts RANGE BETWEEN '1' HOUR PRECEDING AND CURRENT ROW) FROM tab")
-                    .noLeakCheck()
-                    .fails(49, "RANGE is supported only for queries ordered by designated timestamp");
+            final String sql = "SELECT ts, other_ts, val, min(ts) OVER (ORDER BY other_ts RANGE BETWEEN '1' HOUR PRECEDING AND CURRENT ROW) FROM tab";
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
+                                ts\tother_ts\tval\tmin
+                                2021-01-01T00:00:00.000000Z\t2021-01-01T12:00:00.000000Z\t1\t2021-01-01T00:00:00.000000Z
+                                """);
+            } else {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .fails(49, "RANGE is supported only for queries ordered by designated timestamp");
+            }
         });
     }
 
@@ -12841,7 +12865,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
         // sites in NthValueLongWindowFunctionFactory (partitioned + non-partitioned)
         // require dedicated coverage; the existing Double test does not reach the Long
         // factory because its val column is double.
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table nodts (ts #TIMESTAMP, i long, val long)", timestampType.getTypeName());
 
             // Non-partitioned path.
@@ -12853,7 +12877,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
             assertQuery("select nth_value(val, 1) over (partition by i order by val range between 1 preceding and current row) from nodts")
                     .noLeakCheck()
                     .fails(55, "RANGE is supported only for queries ordered by designated timestamp");
-        });
+        }));
     }
 
     @Test
@@ -13007,13 +13031,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
         // Long-type analogue of testNthValueRejectsIgnoreNulls. supportNullsDesc()
         // returns false for the Long factory; windowContext.validate() rejects
         // IGNORE NULLS at the same offset as the Double and Timestamp factories.
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, val long) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select nth_value(val, 2) ignore nulls over (order by ts) from tab")
                     .noLeakCheck()
                     .fails(25, "RESPECT/IGNORE NULLS is not supported for current window function");
-        });
+        }));
     }
 
     @Test
@@ -13077,13 +13101,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
     public void testNthValueLongRejectsRespectNulls() throws Exception {
         // Long-type analogue of testNthValueRejectsRespectNulls. The Long factory does
         // not support RESPECT NULLS / IGNORE NULLS; windowContext.validate() rejects.
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, val long) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select nth_value(val, 2) respect nulls over (order by ts) from tab")
                     .noLeakCheck()
                     .fails(25, "RESPECT/IGNORE NULLS is not supported for current window function");
-        });
+        }));
     }
 
     @Test
@@ -13309,7 +13333,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
                             
-                              0 - columns: [ts, null AS nth_value]
+                              0 - columns: [ts, nth_value]
                             
                             Note
                               - output ordered by ts
@@ -14719,7 +14743,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
         // aggregate-style functions), so the two throw sites that reject RANGE over
         // a non-designated-timestamp ORDER BY in NthValueDoubleWindowFunctionFactory
         // require dedicated coverage.
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             // Table without a designated timestamp exercises both non-partitioned
             // and partitioned branches (isOrderedByDesignatedTimestamp() is false).
             executeWithRewriteTimestamp("create table nodts (ts #TIMESTAMP, i long, val double)", timestampType.getTypeName());
@@ -14733,7 +14757,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
             assertQuery("select nth_value(val, 1) over (partition by i order by val range between 1 preceding and current row) from nodts")
                     .noLeakCheck()
                     .fails(55, "RANGE is supported only for queries ordered by designated timestamp");
-        });
+        }));
     }
 
     @Test
@@ -14883,26 +14907,26 @@ public class WindowFunctionTest extends AbstractCairoTest {
         // nth_value goes through windowContext.validate(), which allows EXCLUDE_NO_OTHERS and
         // EXCLUDE_CURRENT_ROW but rejects EXCLUDE_GROUP / EXCLUDE_TIES. testNthValueRejects-
         // ExcludeTies exercises the parallel TIES path.
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, val double) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select nth_value(val, 1) over (order by ts " +
                     "rows between 3 preceding and current row exclude group) from tab")
                     .noLeakCheck()
                     .fails(84, "only EXCLUDE NO OTHERS and EXCLUDE CURRENT ROW exclusion modes are supported");
-        });
+        }));
     }
 
     @Test
     public void testNthValueRejectsExcludeTies() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, val double) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select nth_value(val, 1) over (order by ts " +
                     "rows between 3 preceding and current row exclude ties) from tab")
                     .noLeakCheck()
                     .fails(84, "only EXCLUDE NO OTHERS and EXCLUDE CURRENT ROW exclusion modes are supported");
-        });
+        }));
     }
 
     @Test
@@ -14910,14 +14934,14 @@ public class WindowFunctionTest extends AbstractCairoTest {
         // FOLLOWING bounds are not in the FRAME_FUNCTIONS rejection loop because nth_value
         // lives in WINDOW_ONLY_FUNCTIONS. Cover the path explicitly: a frame that ends at an
         // offset FOLLOWING has a hole without the current row.
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, val double) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select nth_value(val, 1) over (order by ts " +
                     "rows between current row and 1 following exclude current row) from tab")
                     .noLeakCheck()
                     .fails(74, "frame end supports _number_ PRECEDING and CURRENT ROW only");
-        });
+        }));
     }
 
     @Test
@@ -14944,25 +14968,25 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
     @Test
     public void testNthValueRejectsGroupFraming() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, val double) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select nth_value(val, 1) over (order by ts " +
                     "groups between unbounded preceding and current row) from tab")
                     .noLeakCheck()
                     .fails(7, "function not implemented for given window parameters");
-        });
+        }));
     }
 
     @Test
     public void testNthValueRejectsIgnoreNulls() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, val double) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select nth_value(val, 2) ignore nulls over (order by ts) from tab")
                     .noLeakCheck()
                     .fails(25, "RESPECT/IGNORE NULLS is not supported for current window function");
-        });
+        }));
     }
 
     @Test
@@ -15016,13 +15040,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
     @Test
     public void testNthValueRejectsRespectNulls() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, val double) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select nth_value(val, 2) respect nulls over (order by ts) from tab")
                     .noLeakCheck()
                     .fails(25, "RESPECT/IGNORE NULLS is not supported for current window function");
-        });
+        }));
     }
 
     @Test
@@ -16396,7 +16420,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
         // Timestamp-type analogue of testNthValueRangeRequiresDesignatedTimestamp. Both
         // throw sites in NthValueTimestampWindowFunctionFactory (partitioned + non-
         // partitioned) require dedicated coverage.
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table nodts (ts #TIMESTAMP, i long, val timestamp)", timestampType.getTypeName());
 
             // Non-partitioned path.
@@ -16408,7 +16432,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
             assertQuery("select nth_value(val, 1) over (partition by i order by val range between 1 preceding and current row) from nodts")
                     .noLeakCheck()
                     .fails(55, "RANGE is supported only for queries ordered by designated timestamp");
-        });
+        }));
     }
 
     @Test
@@ -16555,13 +16579,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
     @Test
     public void testNthValueTimestampRejectsIgnoreNulls() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, val timestamp) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select nth_value(val, 1) ignore nulls over (order by ts) from tab")
                     .noLeakCheck()
                     .fails(25, "RESPECT/IGNORE NULLS is not supported for current window function");
-        });
+        }));
     }
 
     @Test
@@ -16627,13 +16651,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
         // Timestamp-type analogue of testNthValueRejectsRespectNulls. The Timestamp
         // factory does not support RESPECT NULLS / IGNORE NULLS; windowContext.validate()
         // rejects.
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, val timestamp) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select nth_value(val, 2) respect nulls over (order by ts) from tab")
                     .noLeakCheck()
                     .fails(25, "RESPECT/IGNORE NULLS is not supported for current window function");
-        });
+        }));
     }
 
     @Test
@@ -16893,7 +16917,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
                             
-                              0 - columns: [ts, null::TIMESTAMP AS nth_value]
+                              0 - columns: [ts, nth_value]
                             
                             Note
                               - output ordered by ts
@@ -17417,7 +17441,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
                             
-                              0 - columns: [ts, NaN AS nth_value]
+                              0 - columns: [ts, nth_value]
                             
                             Note
                               - output ordered by ts
@@ -18796,7 +18820,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
     @Test
     public void testOrderByNullsIsRejected() throws Exception {
         // the ORDER BY of a window takes no NULL placement
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE tab (x INT)");
             assertException(
                     "SELECT row_number() OVER (ORDER BY x NULLS FIRST) FROM tab",
@@ -18808,7 +18832,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     42,
                     "'rows', 'range', 'groups', 'cumulative' or ')' expected"
             );
-        });
+        }));
     }
 
     @Test
@@ -19004,13 +19028,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                                   partition by: [i]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-                                  functions: [avg(j), sum(j), first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls]
-                                  partition by: [i]
-                                  order by: [ts desc]
-                                  frame: rows between unbounded preceding and current row
-                                  functions: [last_value(j)]
-                                  frame: rows between current row and current row
-                                  functions: [last_value(j) ignore nulls AS last_value_ignore_nulls, count(), count(j) AS count1, count(s) AS count2, count(d) AS count3, count(c) AS count4, max(j), min(j)]
+                                  functions: [avg(j), sum(j), first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls, last_value(j), last_value(j) ignore nulls AS last_value_ignore_nulls, count(), count(j) AS count1, count(s) AS count2, count(d) AS count3, count(c) AS count4, max(j), min(j)]
                                   partition by: [i]
                                   order by: [ts desc]
                                   frame: rows between unbounded preceding and current row
@@ -20153,8 +20171,11 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
                             
-                              0 - columns: [ts, i, j, NaN AS avg, NaN AS sum, null AS first_value, null AS last_value, 0 AS count, 0 AS count1, 0 AS count2, 0 AS count3, NaN AS max, NaN AS min, lead, lag]
-                              1 - functions: [lead(ts), lag(ts)]
+                              0 - columns: [ts, i, j, avg, sum, first_value, last_value, count, count1, count2, count3, max, min, lead, lag]
+                              1 - functions: [avg(d)]
+                                  order by: [ts]
+                                  frame: range between 2 preceding and 4 preceding
+                                  functions: [sum(d), first_value(j), last_value(j), count(), count(d) AS count1, count(s) AS count2, count(c) AS count3, max(d), min(d), lead(ts), lag(ts)]
                                   order by: [ts]
                                   frame: rows between 2 preceding and 4 preceding
                             
@@ -20207,8 +20228,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
                             
-                              0 - columns: [ts, i, j, NaN AS avg, NaN AS sum, null AS first_value, null AS last_value, 0 AS count, 0 AS count1, 0 AS count2, 0 AS count3, NaN AS max, NaN AS min, lead, lag]
-                              1 - functions: [lead(ts), lag(ts)]
+                              0 - columns: [ts, i, j, avg, sum, first_value, last_value, count, count1, count2, count3, max, min, lead, lag]
+                              1 - functions: [avg(d)]
+                                  partition by: [s]
+                                  order by: [ts]
+                                  frame: range between 2 preceding and 4 preceding
+                                  functions: [sum(d), first_value(j), last_value(j), count(), count(d) AS count1, count(s) AS count2, count(c) AS count3, max(d), min(d), lead(ts), lag(ts)]
                                   partition by: [s]
                                   order by: [ts]
                                   frame: rows between 2 preceding and 4 preceding
@@ -20997,24 +21022,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
     @Test
     public void testStdDevPopRejectsGroupsFrame() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, j double) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select stddev_pop(j) over (order by ts groups between 1 preceding and current row) from tab")
                     .noLeakCheck()
                     .failsWith("function not implemented for given window parameters");
-        });
+        }));
     }
 
     @Test
     public void testStdDevPopRejectsRangeOnNonDesignatedTimestamp() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table nodts(ts #TIMESTAMP, j double)", timestampType.getTypeName());
 
             assertQuery("select stddev_pop(j) over (order by ts range between 1 microsecond preceding and current row) from nodts")
                     .noLeakCheck()
                     .failsWith("RANGE is supported only for queries ordered by designated timestamp");
-        });
+        }));
     }
 
     @Test
@@ -21481,24 +21506,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
     @Test
     public void testStdDevSampRejectsGroupsFrame() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, j double) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select stddev_samp(j) over (order by ts groups between 1 preceding and current row) from tab")
                     .noLeakCheck()
                     .failsWith("function not implemented for given window parameters");
-        });
+        }));
     }
 
     @Test
     public void testStdDevSampRejectsRangeOnNonDesignatedTimestamp() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table nodts(ts #TIMESTAMP, j double)", timestampType.getTypeName());
 
             assertQuery("select stddev_samp(j) over (order by ts range between 1 microsecond preceding and current row) from nodts")
                     .noLeakCheck()
                     .failsWith("RANGE is supported only for queries ordered by designated timestamp");
-        });
+        }));
     }
 
     @Test
@@ -21693,24 +21718,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
     @Test
     public void testVarPopRejectsRangeOnNonDesignatedTimestamp() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table nodts(ts #TIMESTAMP, j double)", timestampType.getTypeName());
 
             assertQuery("select var_pop(j) over (order by ts range between 1 microsecond preceding and current row) from nodts")
                     .noLeakCheck()
                     .failsWith("RANGE is supported only for queries ordered by designated timestamp");
-        });
+        }));
     }
 
     @Test
     public void testVarRejectsGroupsFrame() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, j double) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select var_pop(j) over (order by ts groups between 1 preceding and current row) from tab")
                     .noLeakCheck()
                     .failsWith("function not implemented for given window parameters");
-        });
+        }));
     }
 
     @Test
@@ -21798,18 +21823,18 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
     @Test
     public void testVarSampRejectsGroupsFrame() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, j double) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select var_samp(j) over (order by ts groups between 1 preceding and current row) from tab")
                     .noLeakCheck()
                     .failsWith("function not implemented for given window parameters");
-        });
+        }));
     }
 
     @Test
     public void testVarSampRejectsRangeOnNonDesignatedTimestamp() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table nodts(ts #TIMESTAMP, j double)", timestampType.getTypeName());
 
             assertQuery("select var_samp(j) over (order by ts range between 1 microsecond preceding and current row) from nodts")
@@ -21819,7 +21844,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
             assertQuery("select variance(j) over (order by ts range between 1 microsecond preceding and current row) from nodts")
                     .noLeakCheck()
                     .failsWith("RANGE is supported only for queries ordered by designated timestamp");
-        });
+        }));
     }
 
     @Test
@@ -22178,8 +22203,8 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
                             
-                              0 - columns: [ts, i, j, first_value, first_value_ignore_nulls, last_value, last_value_ignore_nulls, avg, sum, count, count1, count2, count3, max, min, row_number, 1 AS rank, 1 AS dense_rank, lag, lead, lag_ignore_nulls, lead_ignore_nulls]
-                              1 - functions: [first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls, last_value(j), last_value(j) ignore nulls AS last_value_ignore_nulls, avg(j), sum(j), count(j), count() AS count1, count(c) AS count2, count(sym) AS count3, max(j), min(j), row_number(), lag(j), lead(j), lag(j) ignore nulls AS lag_ignore_nulls, lead(j) ignore nulls AS lead_ignore_nulls]
+                              0 - columns: [ts, i, j, first_value, first_value_ignore_nulls, last_value, last_value_ignore_nulls, avg, sum, count, count1, count2, count3, max, min, row_number, rank, dense_rank, lag, lead, lag_ignore_nulls, lead_ignore_nulls]
+                              1 - functions: [first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls, last_value(j), last_value(j) ignore nulls AS last_value_ignore_nulls, avg(j), sum(j), count(j), count() AS count1, count(c) AS count2, count(sym) AS count3, max(j), min(j), row_number(), rank(), dense_rank(), lag(j), lead(j), lag(j) ignore nulls AS lag_ignore_nulls, lead(j) ignore nulls AS lead_ignore_nulls]
                                   frame: range between unbounded preceding and current row
                             
                             Note
@@ -22256,12 +22281,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             -----------------------------------------
                             
                               0 - columns: [ts, i, j, first_value, first_value_ignore_nulls, last_value, last_value_ignore_nulls, avg, sum, count, count1, count2, count3, max, min]
-                              1 - functions: [first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls]
-                                  order by: [ts]
-                                  frame: range between unbounded preceding and current row
-                                  functions: [last_value(j)]
-                                  frame: rows between current row and current row
-                                  functions: [last_value(j) ignore nulls AS last_value_ignore_nulls, avg(j), sum(j), count(), count(j) AS count1, count(sym) AS count2, count(c) AS count3, max(j), min(j)]
+                              1 - functions: [first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls, last_value(j), last_value(j) ignore nulls AS last_value_ignore_nulls, avg(j), sum(j), count(), count(j) AS count1, count(sym) AS count2, count(c) AS count3, max(j), min(j)]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
                             
@@ -22306,12 +22326,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             -----------------------------------------
                             
                               0 - columns: [ts, i, j, first_value, first_value_ignore_nulls, last_value, last_value_ignore_nulls, avg, sum, count, count1, count2, count3, max, min]
-                              1 - functions: [first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls]
-                                  order by: [ts desc]
-                                  frame: range between unbounded preceding and current row
-                                  functions: [last_value(j)]
-                                  frame: rows between current row and current row
-                                  functions: [last_value(j) ignore nulls AS last_value_ignore_nulls, avg(j), sum(j), count(), count(j) AS count1, count(sym) AS count2, count(c) AS count3, max(j), min(j)]
+                              1 - functions: [first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls, last_value(j), last_value(j) ignore nulls AS last_value_ignore_nulls, avg(j), sum(j), count(), count(j) AS count1, count(sym) AS count2, count(c) AS count3, max(j), min(j)]
                                   order by: [ts desc]
                                   frame: range between unbounded preceding and current row
                               2 - order: ts desc
@@ -22446,13 +22461,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             -----------------------------------------
                             
                               0 - columns: [ts, i, j, first_value, first_value_ignore_nulls, last_value, last_value_ignore_nulls, avg, sum, count, count1, count2, count3, max, min]
-                              1 - functions: [first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls]
-                                  partition by: [i]
-                                  order by: [ts]
-                                  frame: range between unbounded preceding and current row
-                                  functions: [last_value(j)]
-                                  frame: rows between current row and current row
-                                  functions: [last_value(j) ignore nulls AS last_value_ignore_nulls, avg(j), sum(j), count(), count(j) AS count1, count(sym) AS count2, count(c) AS count3, max(j), min(j)]
+                              1 - functions: [first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls, last_value(j), last_value(j) ignore nulls AS last_value_ignore_nulls, avg(j), sum(j), count(), count(j) AS count1, count(sym) AS count2, count(c) AS count3, max(j), min(j)]
                                   partition by: [i]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
@@ -22498,13 +22507,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             -----------------------------------------
                             
                               0 - columns: [ts, i, j, first_value, first_value_ignore_nulls, last_value, last_value_ignore_nulls, avg, sum, count, count1, count2, count3, max, min]
-                              1 - functions: [first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls]
-                                  partition by: [i]
-                                  order by: [ts desc]
-                                  frame: range between unbounded preceding and current row
-                                  functions: [last_value(j)]
-                                  frame: rows between current row and current row
-                                  functions: [last_value(j) ignore nulls AS last_value_ignore_nulls, avg(j), sum(j), count(), count(j) AS count1, count(sym) AS count2, count(c) AS count3, max(j), min(j)]
+                              1 - functions: [first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls, last_value(j), last_value(j) ignore nulls AS last_value_ignore_nulls, avg(j), sum(j), count(), count(j) AS count1, count(sym) AS count2, count(c) AS count3, max(j), min(j)]
                                   partition by: [i]
                                   order by: [ts desc]
                                   frame: range between unbounded preceding and current row
@@ -22551,13 +22554,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             -----------------------------------------
                             
                               0 - columns: [i, j, first_value, first_value_ignore_nulls, last_value, last_value_ignore_nulls, avg, sum, count, count1, count2, count3, max, min]
-                              1 - functions: [first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls]
-                                  partition by: [i]
-                                  order by: [ts]
-                                  frame: range between unbounded preceding and current row
-                                  functions: [last_value(j)]
-                                  frame: rows between current row and current row
-                                  functions: [last_value(j) ignore nulls AS last_value_ignore_nulls, avg(j), sum(j), count(), count(j) AS count1, count(sym) AS count2, count(c) AS count3, max(j), min(j)]
+                              1 - functions: [first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls, last_value(j), last_value(j) ignore nulls AS last_value_ignore_nulls, avg(j), sum(j), count(), count(j) AS count1, count(sym) AS count2, count(c) AS count3, max(j), min(j)]
                                   partition by: [i]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
@@ -22601,13 +22598,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             -----------------------------------------
                             
                               0 - columns: [i, j, first_value, first_value_ignore_nulls, last_value, last_value_ignore_nulls, avg, sum, count, count1, count2, count3, max, min]
-                              1 - functions: [first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls]
-                                  partition by: [i]
-                                  order by: [ts desc]
-                                  frame: range between unbounded preceding and current row
-                                  functions: [last_value(j)]
-                                  frame: rows between current row and current row
-                                  functions: [last_value(j) ignore nulls AS last_value_ignore_nulls, avg(j), sum(j), count(), count(j) AS count1, count(sym) AS count2, count(c) AS count3, max(j), min(j)]
+                              1 - functions: [first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls, last_value(j), last_value(j) ignore nulls AS last_value_ignore_nulls, avg(j), sum(j), count(), count(j) AS count1, count(sym) AS count2, count(c) AS count3, max(j), min(j)]
                                   partition by: [i]
                                   order by: [ts desc]
                                   frame: range between unbounded preceding and current row
@@ -22651,13 +22642,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             -----------------------------------------
                             
                               0 - columns: [i, j, first_value, first_value_ignore_nulls, last_value, last_value_ignore_nulls, avg, sum, count, count1, count2, count3, max, min, ts]
-                              1 - functions: [first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls]
-                                  partition by: [i]
-                                  order by: [ts]
-                                  frame: range between 10s preceding and current row
-                                  functions: [last_value(j)]
-                                  frame: rows between current row and current row
-                                  functions: [last_value(j) ignore nulls AS last_value_ignore_nulls, avg(j), sum(j), count(), count(j) AS count1, count(sym) AS count2, count(c) AS count3, max(j), min(j)]
+                              1 - functions: [first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls, last_value(j), last_value(j) ignore nulls AS last_value_ignore_nulls, avg(j), sum(j), count(), count(j) AS count1, count(sym) AS count2, count(c) AS count3, max(j), min(j)]
                                   partition by: [i]
                                   order by: [ts]
                                   frame: range between 10s preceding and current row
@@ -23485,16 +23470,9 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     replace = "count(*)";
                 }
                 replace = replace.replace(" respect nulls", "");
-                // BATCH simplifies respect-nulls last_value() ending at CURRENT ROW to a streaming current-row Window.
-                final boolean isSimpleLastValue = func.trim().startsWith("last_value(") && !func.contains("ignore nulls");
-
                 assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by ts desc rows between 1 preceding and current row) from tab".replace("#FUNCT_NAME", func).replace("#COLUMN", "1"))
                         .noLeakCheck()
-                        .withBatchPlanContaining(
-                                isSimpleLastValue
-                                        ? new String[]{"└─Window ", "frame: rows between current row and current row"}
-                                        : new String[]{"Cached Window", "order by: [ts desc]", "frame: rows between 1 preceding and current row"}
-                        )
+                        .withBatchPlanContaining("Cached Window", "order by: [ts desc]", "frame: rows between 1 preceding and current row")
                         .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
                                 "  orderedFunctions: [[ts desc] => [#FUNCT_NAME(1) over (partition by [i] rows between 1 preceding and current row)]]\n".replace("#FUNCT_NAME(1)", replace) +
                                 "    PageFrame\n" +
@@ -23503,11 +23481,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
                 assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by ts asc rows between 1 preceding and current row)  from tab order by ts desc".replace("#FUNCT_NAME", func).replace("#COLUMN", "1"))
                         .noLeakCheck()
-                        .withBatchPlanContaining(
-                                isSimpleLastValue
-                                        ? new String[]{"└─Window ", "frame: rows between current row and current row", "order: ts desc"}
-                                        : new String[]{"Cached Window", "order by: [ts]", "frame: rows between 1 preceding and current row", "order: ts desc"}
-                        )
+                        .withBatchPlanContaining("Cached Window", "order by: [ts]", "frame: rows between 1 preceding and current row", "order: ts desc")
                         .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
                                 "  orderedFunctions: [[ts] => [#FUNCT_NAME(1) over (partition by [i] rows between 1 preceding and current row)]]\n".replace("#FUNCT_NAME(1)", replace) +
                                 "    PageFrame\n" +
@@ -23530,11 +23504,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
                 assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by ts desc rows between 1 preceding and current row)  from tab where sym = 'A'".replace("#FUNCT_NAME", func).replace("#COLUMN", "1"))
                         .noLeakCheck()
-                        .withBatchPlanContaining(
-                                isSimpleLastValue
-                                        ? new String[]{"└─Window ", "Index Scan", "keys: sym = 'A'", "frame: rows between current row and current row"}
-                                        : new String[]{"Cached Window", "Index Scan", "keys: sym = 'A'", "order by: [ts desc]"}
-                        )
+                        .withBatchPlanContaining("Cached Window", "Index Scan", "keys: sym = 'A'", "order by: [ts desc]")
                         .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
                                 "  orderedFunctions: [[ts desc] => [#FUNCT_NAME(1) over (partition by [i] rows between 1 preceding and current row)]]\n".replace("#FUNCT_NAME(1)", replace) +
                                 "    DeferredSingleSymbolFilterPageFrame\n" +

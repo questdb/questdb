@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
@@ -2542,15 +2543,9 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                         .withBatchPlan(batchWindowPlan(true, "last_value", "last_value(" + col + ")", null, null, "range between unbounded preceding and current row"))
                         .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") + "  unorderedFunctions: [last_value(" + col + ") over ()]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 for (String fn : new String[]{"first_value", "last_value"}) {
-                    // BATCH simplifies respect-nulls last_value() ending at CURRENT ROW to a current-row Window.
-                    final boolean isSimpleLastValue = fn.equals("last_value");
                     assertQuery("SELECT " + fn + "(" + col + ") OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t")
                             .noLeakCheck()
-                            .withBatchPlan(
-                                    isSimpleLastValue
-                                            ? batchWindowPlan(false, fn, fn + "(" + col + ")", null, null, "rows between current row and current row")
-                                            : batchWindowPlan(false, fn, fn + "(" + col + ")", "grp", "ts", "rows between 1 preceding and current row")
-                            )
+                            .withBatchPlan(batchWindowPlan(false, fn, fn + "(" + col + ")", "grp", "ts", "rows between 1 preceding and current row"))
                             .assertsPlan("Window\n  functions: [" + fn + "(" + col + ") over (partition by [grp] rows between 1 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                     assertQuery("SELECT " + fn + "(" + col + ") IGNORE NULLS OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t")
                             .noLeakCheck()
@@ -2807,7 +2802,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                 // inherits base toPlan with "over ()" suffix
                 assertQuery("SELECT avg(" + col + ", 5) OVER (ORDER BY ts ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t")
                         .noLeakCheck()
-                        .withBatchPlan(batchWindowPlan(false, "avg", "avg(" + col + ", 5)", null, null, "rows between current row and current row"))
+                        .withBatchPlan(batchWindowPlan(false, "avg", "avg(" + col + ", 5)", null, "ts", "rows between current row and current row"))
                         .assertsPlan("Window\n  functions: [avg(" + col + ") over ()]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             }
         });
@@ -2890,7 +2885,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
                             
-                              0 - columns: [DECIMAL(18,1) constant AS sum]
+                              0 - columns: [sum]
                             """)
                     .assertsPlan("""
                             Window
@@ -2918,7 +2913,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
                             
-                              0 - columns: [DECIMAL(18,1) constant AS sum]
+                              0 - columns: [sum]
                             """)
                     .assertsPlan("""
                             Window
@@ -3541,6 +3536,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             
                               0 - columns: [nth_value]
                               1 - functions: [nth_value(v8, 1)]
+                                  order by: [ts]
                                   frame: rows between current row and current row
                             """)
                     .assertsPlan("""
@@ -3563,6 +3559,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             
                               0 - columns: [nth_value]
                               1 - functions: [nth_value(v16, 1)]
+                                  order by: [ts]
                                   frame: rows between current row and current row
                             """)
                     .assertsPlan("""
@@ -3585,6 +3582,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             
                               0 - columns: [nth_value]
                               1 - functions: [nth_value(v32, 1)]
+                                  order by: [ts]
                                   frame: rows between current row and current row
                             """)
                     .assertsPlan("""
@@ -3607,6 +3605,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             
                               0 - columns: [nth_value]
                               1 - functions: [nth_value(v64, 1)]
+                                  order by: [ts]
                                   frame: rows between current row and current row
                             """)
                     .assertsPlan("""
@@ -3629,6 +3628,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             
                               0 - columns: [nth_value]
                               1 - functions: [nth_value(v128, 1)]
+                                  order by: [ts]
                                   frame: rows between current row and current row
                             """)
                     .assertsPlan("""
@@ -3651,6 +3651,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             
                               0 - columns: [nth_value]
                               1 - functions: [nth_value(v256, 1)]
+                                  order by: [ts]
                                   frame: rows between current row and current row
                             """)
                     .assertsPlan("""
@@ -9269,7 +9270,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
                             
-                              0 - columns: [ts, DECIMAL(18,1) constant AS s]
+                              0 - columns: [ts, s]
                             
                             Note
                               - output ordered by ts
@@ -11824,15 +11825,15 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             for (String col : new String[]{"v8", "v16", "v32", "v64", "v128", "v256"}) {
                 assertQuery("SELECT last_value(" + col + ") OVER (PARTITION BY grp ORDER BY ts RANGE BETWEEN 60 second PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
-                        .withBatchPlan(batchWindowPlan(false, "last_value", "last_value(" + col + ")", null, null, "rows between current row and current row"))
+                        .withBatchPlan(batchWindowPlan(false, "last_value", "last_value(" + col + ")", "grp", "ts", "range between 60s preceding and current row"))
                         .assertsPlan("Window\n  functions: [last_value(" + col + ") over (partition by [grp] range between 60000000 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT last_value(" + col + ") OVER (ORDER BY ts RANGE BETWEEN 60 second PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
-                        .withBatchPlan(batchWindowPlan(false, "last_value", "last_value(" + col + ")", null, null, "rows between current row and current row"))
+                        .withBatchPlan(batchWindowPlan(false, "last_value", "last_value(" + col + ")", null, "ts", "range between 60s preceding and current row"))
                         .assertsPlan("Window\n  functions: [last_value(" + col + ") over (range between 60000000 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT last_value(" + col + ") OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
-                        .withBatchPlan(batchWindowPlan(false, "last_value", "last_value(" + col + ")", null, null, "rows between current row and current row"))
+                        .withBatchPlan(batchWindowPlan(false, "last_value", "last_value(" + col + ")", "grp", "ts", "rows between 2 preceding and current row"))
                         .assertsPlan("Window\n  functions: [last_value(" + col + ") over (partition by [grp] rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             }
         });
@@ -11984,7 +11985,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                 for (String fn : new String[]{"sum", "avg", "max", "min"}) {
                     assertQuery("SELECT " + fn + "(" + col + ") OVER (ORDER BY ts ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t")
                             .noLeakCheck()
-                            .withBatchPlan(batchWindowPlan(false, fn, fn + "(" + col + ")", null, null, "rows between current row and current row"))
+                            .withBatchPlan(batchWindowPlan(false, fn, fn + "(" + col + ")", null, "ts", "rows between current row and current row"))
                             .assertsPlan("Window\n  functions: [" + fn + "(" + col + ") over ()]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 }
             }
@@ -12000,15 +12001,15 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             for (String col : new String[]{"v8", "v16", "v32", "v64", "v128", "v256"}) {
                 assertQuery("SELECT first_value(" + col + ") OVER (ORDER BY ts ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t")
                         .noLeakCheck()
-                        .withBatchPlan(batchWindowPlan(false, "first_value", "first_value(" + col + ")", null, null, "rows between current row and current row"))
+                        .withBatchPlan(batchWindowPlan(false, "first_value", "first_value(" + col + ")", null, "ts", "rows between current row and current row"))
                         .assertsPlan("Window\n  functions: [first_value(" + col + ") over ()]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT last_value(" + col + ") OVER (ORDER BY ts ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t")
                         .noLeakCheck()
-                        .withBatchPlan(batchWindowPlan(false, "last_value", "last_value(" + col + ")", null, null, "rows between current row and current row"))
+                        .withBatchPlan(batchWindowPlan(false, "last_value", "last_value(" + col + ")", null, "ts", "rows between current row and current row"))
                         .assertsPlan("Window\n  functions: [last_value(" + col + ") over (rows between 0 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT nth_value(" + col + ", 1) OVER (ORDER BY ts ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t")
                         .noLeakCheck()
-                        .withBatchPlan(batchWindowPlan(false, "nth_value", "nth_value(" + col + ", 1)", null, null, "rows between current row and current row"))
+                        .withBatchPlan(batchWindowPlan(false, "nth_value", "nth_value(" + col + ", 1)", null, "ts", "rows between current row and current row"))
                         .assertsPlan("Window\n  functions: [nth_value(" + col + ",1) over (rows between current row and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
             }
         });
@@ -12100,6 +12101,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             
                               0 - columns: [avg]
                               1 - functions: [avg(v8, 5)]
+                                  order by: [ts]
                                   frame: rows between current row and current row
                             """)
                     .assertsPlan("Window\n  functions: [avg(v8) over ()]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
@@ -12108,8 +12110,8 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
 
     @Test
     public void testFirstValueRangeNonDesignatedTimestampRejected() throws Exception {
-        // Triggers "RANGE is supported only for queries ordered by designated timestamp" for each subtype.
-        assertMemoryLeak(() -> {
+        // Triggers LEGACY "RANGE is supported only for queries ordered by designated timestamp" for each subtype.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE t2 (ts TIMESTAMP, ts2 TIMESTAMP, " +
                     "v8 decimal(2, 1), v16 decimal(4, 1), v32 decimal(9, 3), " +
                     "v64 decimal(18, 2), v128 decimal(38, 6), v256 decimal(60, 0)" +
@@ -12134,12 +12136,12 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .fails(pos3, "RANGE is supported only for queries ordered by designated timestamp");
             }
-        });
+        }));
     }
 
     @Test
     public void testLastValueRangeNonDesignatedTimestampRejected() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE t2 (ts TIMESTAMP, ts2 TIMESTAMP, " +
                     "v8 decimal(2, 1), v16 decimal(4, 1), v32 decimal(9, 3), " +
                     "v64 decimal(18, 2), v128 decimal(38, 6), v256 decimal(60, 0)" +
@@ -12156,12 +12158,12 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .fails(pos2, "RANGE is supported only for queries ordered by designated timestamp");
             }
-        });
+        }));
     }
 
     @Test
     public void testNthValueRangeNonDesignatedTimestampRejected() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE t2 (ts TIMESTAMP, ts2 TIMESTAMP, " +
                     "v8 decimal(2, 1), v16 decimal(4, 1), v32 decimal(9, 3), " +
                     "v64 decimal(18, 2), v128 decimal(38, 6), v256 decimal(60, 0)" +
@@ -12173,12 +12175,12 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .fails(pos, "RANGE is supported only for queries ordered by designated timestamp");
             }
-        });
+        }));
     }
 
     @Test
     public void testSumAvgMaxMinRangeNonDesignatedTimestampRejected() throws Exception {
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE t2 (ts TIMESTAMP, ts2 TIMESTAMP, " +
                     "v8 decimal(2, 1), v16 decimal(4, 1), v32 decimal(9, 3), " +
                     "v64 decimal(18, 2), v128 decimal(38, 6), v256 decimal(60, 0)" +
@@ -12192,7 +12194,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             .fails(pos, "RANGE is supported only for queries ordered by designated timestamp");
                 }
             }
-        });
+        }));
     }
 
     @Test
@@ -12227,15 +12229,15 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
             for (String col : new String[]{"v8", "v16", "v32", "v64", "v128", "v256"}) {
                 assertQuery("SELECT last_value(" + col + ") OVER (ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
-                        .withBatchPlan(batchWindowPlan(false, "last_value", "last_value(" + col + ")", null, null, "rows between current row and current row"))
+                        .withBatchPlan(batchWindowPlan(false, "last_value", "last_value(" + col + ")", null, "ts", "rows between 2 preceding and current row"))
                         .assertsPlan("Window\n  functions: [last_value(" + col + ") over (rows between 2 preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT last_value(" + col + ") OVER (PARTITION BY grp ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
-                        .withBatchPlan(batchWindowPlan(false, "last_value", "last_value(" + col + ")", null, null, "rows between current row and current row"))
+                        .withBatchPlan(batchWindowPlan(false, "last_value", "last_value(" + col + ")", "grp", "ts", "rows between unbounded preceding and current row"))
                         .assertsPlan("Window\n  functions: [last_value(" + col + ") over (partition by [grp] rows between unbounded preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 assertQuery("SELECT last_value(" + col + ") OVER (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t")
                         .noLeakCheck()
-                        .withBatchPlan(batchWindowPlan(false, "last_value", "last_value(" + col + ")", null, null, "rows between current row and current row"))
+                        .withBatchPlan(batchWindowPlan(false, "last_value", "last_value(" + col + ")", null, "ts", "rows between unbounded preceding and current row"))
                         .assertsPlan("Window\n  functions: [last_value(" + col + ") over (rows between unbounded preceding and current row)]\n    PageFrame\n        Row forward scan\n        Frame forward scan on: t\n");
                 // IGNORE NULLS variants
                 assertQuery("SELECT last_value(" + col + ") IGNORE NULLS OVER (PARTITION BY grp ORDER BY ts RANGE BETWEEN 60 second PRECEDING AND CURRENT ROW) FROM t")

@@ -733,8 +733,13 @@ public class OrderByLimitTest extends AbstractCairoTest {
     @Test
     public void testSerialTopKFitsInItsEntries() throws Exception {
         // One buffer fits, and half as much again for merge scratch does not.
+        // Batch native Top K stores 24-byte entries (including the input-order tie-breaker) up to 2 * limit
+        // plus growth headroom (~584 KB for limit=10_000), while a full 60_000-row sort exceeds 960 KB.
         sqlExecutionContext.setParallelTopKEnabled(false);
-        assertTopKFitsInItsEntries(400_000, "Encode sort light lo: 10000");
+        assertTopKFitsInItsEntries(
+                sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? 650_000 : 400_000,
+                "Encode sort light lo: 10000"
+        );
     }
 
     @Test

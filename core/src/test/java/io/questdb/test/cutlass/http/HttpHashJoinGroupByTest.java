@@ -209,7 +209,9 @@ public class HttpHashJoinGroupByTest extends AbstractTest {
     }
 
     private static void assertRecompile(String url, String expectedBefore, String expectedAfter) throws Exception {
-        getSimpleTester().run((engine, _) -> {
+        // Exercises the legacy fused Async Hash Join Group By factory's TableReferenceOutOfDateException
+        // recompile when the build table outgrows twice the probe table's row count.
+        getSimpleTester().withQueryEngine(QueryEngine.LEGACY).run((engine, _) -> {
             createTables(engine);
             try (TestHttpClient client = new TestHttpClient()) {
                 // The connection serves one request at a time, and the server returns the factory

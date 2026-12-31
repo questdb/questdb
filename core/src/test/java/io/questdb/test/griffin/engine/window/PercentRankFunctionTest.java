@@ -143,7 +143,7 @@ public class PercentRankFunctionTest extends AbstractCairoTest {
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
                             
-                              0 - columns: [ts, 0.0 AS percent_rank]
+                              0 - columns: [ts, percent_rank]
                             
                             Note
                               - output ordered by ts
@@ -167,7 +167,7 @@ public class PercentRankFunctionTest extends AbstractCairoTest {
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
                             
-                              0 - columns: [ts, 0.0 AS percent_rank]
+                              0 - columns: [ts, percent_rank]
                             
                             Note
                               - output ordered by ts

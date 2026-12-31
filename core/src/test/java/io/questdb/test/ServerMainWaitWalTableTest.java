@@ -41,6 +41,7 @@ import io.questdb.client.cutlass.qwp.client.QwpColumnBatchHandler;
 import io.questdb.client.cutlass.qwp.client.QwpQueryClient;
 import io.questdb.cutlass.SqlConnectionFiberTask;
 import io.questdb.cutlass.qwp.protocol.QwpConstants;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.batch.BatchTestHooks;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -1255,6 +1256,7 @@ public class ServerMainWaitWalTableTest extends AbstractBootstrapTest {
             assertMemoryLeak(() -> {
                 resetDbDirectory();
                 try (final ServerMain serverMain = ServerMain.create(root, new HashMap<>() {{
+                    put(PropertyKey.CAIRO_SQL_QUERY_ENGINE.getEnvVarName(), QueryEngine.LEGACY.getName());
                     put(PropertyKey.CAIRO_WAL_APPLY_ENABLED.getEnvVarName(), "false");
                     put(PropertyKey.QUERY_TIMEOUT.getEnvVarName(), "120s");
                 }})) {
@@ -1850,6 +1852,7 @@ public class ServerMainWaitWalTableTest extends AbstractBootstrapTest {
             assertMemoryLeak(() -> {
                 resetDbDirectory();
                 final Map<String, String> env = new HashMap<>();
+                env.put(PropertyKey.CAIRO_SQL_QUERY_ENGINE.getEnvVarName(), QueryEngine.LEGACY.getName());
                 env.put(PropertyKey.CAIRO_WAL_APPLY_ENABLED.getEnvVarName(), "false");
                 env.put(PropertyKey.QUERY_TIMEOUT.getEnvVarName(), "120s");
                 if (!parallelFilterEnabled) {

@@ -161,6 +161,7 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
      * ({@code resumeSend}, a {@code CREDIT} resume) still see it.
      */
     private boolean hasQueryTimeout;
+    private boolean isPartialEmitCarryover;
     // Whether the current query's filter is JIT-compiled, for QUERY_FLAG_STATS.
     // Kept and cleared with the per-query details below.
     private boolean isQueryJitCompiled;
@@ -831,6 +832,7 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
         streamingColumnCount = 0;
         streamingBatchSeq = 0;
         streamingBatchSeqCommitted = false;
+        isPartialEmitCarryover = false;
         streamingCreditInitial = 0;
         streamingCreditRemaining.set(0);
         streamingCreditSuspended = false;
@@ -1134,6 +1136,10 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
         return streamingCreditSuspended;
     }
 
+    public boolean isPartialEmitCarryover() {
+        return isPartialEmitCarryover;
+    }
+
     public boolean isStreamingFactoryCacheable() {
         return streamingFactoryCacheable;
     }
@@ -1310,6 +1316,10 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
         this.hasQueryTimeout = hasQueryTimeout;
     }
 
+    public void setPartialEmitCarryover(boolean isPartialEmitCarryover) {
+        this.isPartialEmitCarryover = isPartialEmitCarryover;
+    }
+
     public void setPendingCacheResetMask(byte mask) {
         this.pendingCacheResetMask = mask;
     }
@@ -1473,6 +1483,7 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
         streamingColumnCount = columnCount;
         streamingBatchSeq = 0;
         streamingBatchSeqCommitted = false;
+        isPartialEmitCarryover = false;
         streamingCreditInitial = initialCredit;
         streamingCreditRemaining.set(initialCredit);
         streamingCreditSuspended = false;
