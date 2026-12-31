@@ -41,7 +41,6 @@ import io.questdb.cairo.lv.LiveViewCheckpointWindowRoot;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.LiveViewCompileMode;
 import io.questdb.griffin.SqlCompiler;
-import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.std.LongList;
 import io.questdb.std.ObjList;

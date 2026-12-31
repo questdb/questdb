@@ -5915,7 +5915,7 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                     }
                     final String sql = "SELECT x, ts FROM t WHERE " + filter + " LIMIT ";
                     try (RecordCursorFactory factory = select(sql + ":lo, :n")) {
-                        for (long[] bounds : new long[][]{{0, 5}, {0, 1_000_000}, {0, 2_048}, {0, 2_049}, {10_000, 10_005}, {5, 10}, {-5, 0}, {-5_000, 0}}) {
+                        for (long[] bounds : new long[][]{{0, 5}, {0, 1_000_000}, {0, 2_048}, {0, 2_049}, {10_000, 10_005}, {5, 10}, {-5, 0}, {-5, -2}, {-5_000, 0}}) {
                             bindVariableService.setLong("lo", bounds[0]);
                             bindVariableService.setLong("n", bounds[1]);
                             final String constant = sql + bounds[0] + ", " + bounds[1];
@@ -5931,7 +5931,7 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                                 expected.put('\n');
                             }
                             final boolean isIndexed = (bounds[0] >= 0 && bounds[1] <= 2_048)
-                                    || (bounds[0] < 0 && bounds[1] == 0 && -bounds[0] <= 2_048);
+                                    || (bounds[0] < 0 && bounds[1] <= 0 && -bounds[0] <= 2_048);
                             assertIndexUsage(isIndexed, constant, expected, factory);
                             try (RecordCursorFactory other = select(constant)) {
                                 assertIndexUsage(isIndexed, constant, expected, other);
