@@ -803,6 +803,8 @@ final class AccessPathPlanning implements Mutable {
                 isJoinInput = false;
                 pendingStep = null;
                 try {
+                    nonFusedVisited.clear();
+                    collectSharedProducerContext(subquery.getRoot(), false, false);
                     operatorPlanning.countSharedConsumers(subquery.getRoot());
                     walk(subquery.getRoot(), false);
                 } finally {
@@ -1038,8 +1040,7 @@ final class AccessPathPlanning implements Mutable {
         switch (plan) {
             case ScanPlan scan -> planScan(scan, null, null, isTimestampRequired);
             // A client-side WAL UPDATE does not fuse its predicate, yet raises the bound errors WAL application raises.
-            case FilterPlan filter when PlanToFactoryRules.isFusedFilter(filter) -> {
-                final ScanPlan scan = (ScanPlan) filter.getChild();
+            case FilterPlan filter when filter.getChild() instanceof ScanPlan scan && !scan.isSharedProducer() -> {
                 planScan(scan, filter.getPredicate(), null, operatorPlanning.requiresInputTimestamp(filter, 0, isTimestampRequired));
                 if (prunedTimestampIds.size() > 0) {
                     removePrunedFromSchema(filter.getOutput());
@@ -1127,15 +1128,18 @@ final class AccessPathPlanning implements Mutable {
         final ScanPlan previousHorizonSlave = horizonSlaveScan;
         final boolean wasCapturing = isCapturing;
         final boolean wasJoinInput = isJoinInput;
+        final WindowJoinStep savedStep = pendingStep;
         horizonSlaveScan = null;
         isCapturing = false;
         isJoinInput = ctx >= 0 && (ctx & PRODUCER_JOIN_INPUT) != 0;
+        pendingStep = null;
         try {
             walk(target, ctx >= 0 && (ctx & PRODUCER_TIMESTAMP_REQUIRED) != 0);
         } finally {
             horizonSlaveScan = previousHorizonSlave;
             isCapturing = wasCapturing;
             isJoinInput = wasJoinInput;
+            pendingStep = savedStep;
         }
     }
 

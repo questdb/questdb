@@ -1671,6 +1671,72 @@ public class OptimiserOrderAndWindowFixesTest extends AbstractCairoTest {
                     30\t10\t3
                     """);
             TestUtils.assertContains(explain(QueryEngine.BATCH, qFilteredScan), "Shared Result");
+
+            // Round-2 Blocking #2a: shared MATERIALIZED CTE over a table with StorageOrder (ts ASC, k DESC):
+            // consumer 1 requests ORDER BY k ASC (which would reverse the scan if ASCENDING orderBy crossed the shared
+            // producer!), while sibling consumer 2 reads first(k) / LIMIT 1 in the original stored DESC order.
+            execute("CREATE TABLE t_desc_k (ts TIMESTAMP, k LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t_desc_k VALUES
+                        ('2024-01-01T00:00:00.000000Z', 30L),
+                        ('2024-01-01T00:00:00.000000Z', 20L),
+                        ('2024-01-01T00:00:00.000000Z', 10L)
+                    """);
+            engine.setStorageOrderOverride((token, table, order) -> {
+                if ("t_desc_k".equals(token.getTableName())) {
+                    order.clear();
+                    order.add(table.getColumnIndex("ts"), false);
+                    order.add(table.getColumnIndex("k"), true); // k DESC
+                    order.setGlobal(true);
+                }
+            });
+            try {
+                final String qDescStorageAscConsumer = """
+                        WITH cte AS MATERIALIZED (
+                            SELECT ts, k FROM t_desc_k WHERE ts = '2024-01-01T00:00:00.000000Z'
+                        )
+                        SELECT a.k AS asc_k, b.fk, c.lim_k
+                        FROM (SELECT k FROM cte ORDER BY k ASC) a
+                        CROSS JOIN (SELECT first(k) AS fk FROM cte) b
+                        CROSS JOIN (SELECT k AS lim_k FROM cte LIMIT 1) c
+                        """;
+                assertBothEngines(qDescStorageAscConsumer, """
+                        asc_k\tfk\tlim_k
+                        10\t30\t30
+                        20\t30\t30
+                        30\t30\t30
+                        """);
+                TestUtils.assertContains(explain(QueryEngine.BATCH, qDescStorageAscConsumer), "Shared Result");
+            } finally {
+                engine.setStorageOrderOverride(null);
+            }
+
+            // Round-2 Blocking #2b: shared MATERIALIZED UNION ALL CTE where branch 1 has larger timestamps than branch 2:
+            // consumer 1 requests ORDER BY ts ASC (must NOT convert shared UNION ALL into MergeUnionAll!), so sibling
+            // consumer 2's first(v) / LIMIT 1 keeps branch 1's first row (100), matching LEGACY!
+            execute("CREATE TABLE u_hi (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO u_hi VALUES ('2024-01-02T00:00:00.000000Z', 100), ('2024-01-02T00:00:10.000000Z', 200)");
+            execute("CREATE TABLE u_lo (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO u_lo VALUES ('2024-01-01T00:00:00.000000Z', 1), ('2024-01-01T00:00:10.000000Z', 2)");
+            final String qSharedUnionAll = """
+                    WITH u AS MATERIALIZED (
+                        SELECT ts, v FROM u_hi
+                        UNION ALL
+                        SELECT ts, v FROM u_lo
+                    )
+                    SELECT a.ts, a.v, b.fv, c.lim_v
+                    FROM (SELECT ts, v FROM u ORDER BY ts ASC) a
+                    CROSS JOIN (SELECT first(v) AS fv FROM u) b
+                    CROSS JOIN (SELECT v AS lim_v FROM u LIMIT 1) c
+                    """;
+            assertBothEngines(qSharedUnionAll, """
+                    ts\tv\tfv\tlim_v
+                    2024-01-01T00:00:00.000000Z\t1\t100\t100
+                    2024-01-01T00:00:10.000000Z\t2\t100\t100
+                    2024-01-02T00:00:00.000000Z\t100\t100\t100
+                    2024-01-02T00:00:10.000000Z\t200\t100\t100
+                    """);
+            TestUtils.assertContains(explain(QueryEngine.BATCH, qSharedUnionAll), "Shared Result");
         }));
     }
 
@@ -1760,6 +1826,30 @@ public class OptimiserOrderAndWindowFixesTest extends AbstractCairoTest {
                     2024-01-01T00:00:20.000000Z\t30\t1\t160
                     """);
             TestUtils.assertContains(explain(QueryEngine.BATCH, qSharedJoin), "Shared Result");
+
+            // Round-2 High #3: HORIZON JOIN + shared MATERIALIZED CTE wrapped inside an unabsorbed scalar subquery
+            // (CASE WHEN prevents SubplanSharing scalar absorption so AccessPathPlanning.planSubqueries directly runs
+            // collectSharedProducerContext(subquery.getRoot(), false, false) + walk(subquery.getRoot(), false)!).
+            final String qHorizonInScalarSubquery = """
+                    SELECT x
+                    FROM long_sequence(2)
+                    WHERE CASE WHEN x * 100 <= (
+                        SELECT sum(bv) FROM (
+                            WITH cte AS MATERIALIZED (
+                                SELECT ts, sym, v FROM ht WHERE sym = 'A'
+                            )
+                            SELECT b.v AS bv
+                            FROM cte a
+                            HORIZON JOIN (
+                                SELECT ts, sym, v FROM ht
+                                WHERE v >= (SELECT min(v) FROM (SELECT ts, v FROM cte ORDER BY ts))
+                            ) b ON (a.sym = b.sym)
+                            LIST (0s, 10s) AS h
+                        )
+                    ) THEN true ELSE false END
+                    """;
+            // Sum of bv across the 6 horizon rows (10, 20, 20, 30, 30, 30) = 140; x=1 (100 <= 140) passes, x=2 (200) does not.
+            assertBothEngines(qHorizonInScalarSubquery, "x\n1\n");
         }));
     }
 
@@ -1805,34 +1895,51 @@ public class OptimiserOrderAndWindowFixesTest extends AbstractCairoTest {
                         ('2024-01-01T00:00:10.000000Z', 1, 20),
                         ('2024-01-01T00:00:20.000000Z', 3, 30)
                     """);
-            execute("CREATE TABLE right_arr (k INT, a DOUBLE[])");
-            execute("""
-                    INSERT INTO right_arr VALUES
-                        (3, ARRAY[3.0]),
-                        (1, ARRAY[1.0]),
-                        (2, ARRAY[2.0])
-                    """);
+            execute("CREATE TABLE right_t (k INT)");
+            execute("INSERT INTO right_t VALUES (3), (1), (2)");
 
-            // High #4: INNER JOIN with copy-rejected DOUBLE[] slave (non-random-access subquery) forces master build
-            // on LEGACY, emitting rows in slave order (k=3,1,2 -> ts=20,10,0). ORDER BY ts MUST NOT be dropped!
+            // High #4 (Round-2 Medium #4): INNER JOIN with genuine copy-rejected RECORD column retained through
+            // the query forces BuildSide.MASTER on LEGACY (emitting rows in slave order k=3,1,2 -> ts=20,10,0).
+            // TimeOrder.isInTimestampOrder must NOT drop ORDER BY l.ts under the outer ORDER BY v:
+            // - LEGACY preserves ORDER BY l.ts and rejects sorting the RECORD column instead of silently returning
+            //   corrupted RANGE window sums;
+            // - BATCH sorts the RECORD column via ColumnBuffer and returns exact RANGE window sums!
             final String qForcedMaster = """
-                    SELECT ts, v, sum(v) OVER (ORDER BY ts RANGE BETWEEN 15 SECOND PRECEDING AND CURRENT ROW) AS s
+                    SELECT ts, v, rec, sum(v) OVER (ORDER BY ts RANGE BETWEEN 15 SECOND PRECEDING AND CURRENT ROW) AS s
                     FROM (
-                        SELECT l.ts, l.v
+                        SELECT l.ts, l.v, s.rec
                         FROM left_t l
-                        INNER JOIN (SELECT k, a FROM right_arr WHERE k > 0) r ON l.k = r.k
+                        INNER JOIN (SELECT k, pg_catalog.pg_class() rec FROM right_t) s ON l.k = s.k
                         ORDER BY l.ts
                     )
-                    ORDER BY v
+                    ORDER BY v, s
                     """;
-            assertBothEngines(qForcedMaster, """
-                    ts\tv\ts
-                    2024-01-01T00:00:00.000000Z\t10\t10.0
-                    2024-01-01T00:00:10.000000Z\t20\t30.0
-                    2024-01-01T00:00:20.000000Z\t30\t50.0
-                    """);
+            try {
+                runSql(sqlExecutionContext, QueryEngine.LEGACY, qForcedMaster);
+                Assert.fail("expected ORDER BY l.ts to be preserved and reject sorting RECORD column on LEGACY");
+            } catch (SqlException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "cannot sort rows with a RECORD column [column=rec]");
+            }
+            // Independent exact expectation from pg_catalog.pg_class() row count N:
+            // ts=00:00:00 (v=10): 10*i; ts=00:00:10 (v=20, 10s<=15s): 10*N + 20*i; ts=00:00:20 (v=30, 20s>15s): 20*N + 30*i.
+            final String classCountOut = runSql(sqlExecutionContext, QueryEngine.BATCH, "SELECT count() AS c FROM pg_catalog.pg_class()");
+            final int classCount = Integer.parseInt(classCountOut.split("\n")[1].trim());
+            Assert.assertTrue(classCount > 0);
+            final StringSink expectedBatch = new StringSink();
+            expectedBatch.put("ts\tv\trec\ts\n");
+            for (int i = 1; i <= classCount; i++) {
+                expectedBatch.put("2024-01-01T00:00:00.000000Z\t10\t\t").put(10.0 * i).put('\n');
+            }
+            for (int i = 1; i <= classCount; i++) {
+                expectedBatch.put("2024-01-01T00:00:10.000000Z\t20\t\t").put(10.0 * classCount + 20.0 * i).put('\n');
+            }
+            for (int i = 1; i <= classCount; i++) {
+                expectedBatch.put("2024-01-01T00:00:20.000000Z\t30\t\t").put(20.0 * classCount + 30.0 * i).put('\n');
+            }
+            assertBatch(qForcedMaster, expectedBatch.toString());
 
-            // NIT #3: Unordered aggregate (sum/count) over a markout_horizon join must NOT drop ORDER BY off on the offset slave.
+            // NIT #3 (Round-2 Medium #4): Unordered aggregate (sum/count) over a markout_horizon join must NOT drop
+            // ORDER BY off on the offset slave, keeping Markout Horizon Join active!
             execute("CREATE TABLE off_t (off LONG)");
             execute("INSERT INTO off_t VALUES (10_000_000L), (0L)");
             final String qAggMarkout = """
@@ -1848,6 +1955,32 @@ public class OptimiserOrderAndWindowFixesTest extends AbstractCairoTest {
                     cnt\tsv
                     6\t120
                     """);
+            TestUtils.assertContains(explain(QueryEngine.BATCH, qAggMarkout), "Markout Horizon Join");
+        }));
+    }
+
+    @Test
+    public void testWalUpdateInvalidTimestampIntervalStillRaisesSqlException() throws Exception {
+        withParanoia(() -> assertMemoryLeak(() -> {
+            execute("CREATE TABLE wt_wal (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO wt_wal VALUES ('2024-01-01T00:00:00.000000Z', 1)");
+            drainWalQueue();
+
+            // Round-2 Blocking #1: client-side WAL UPDATE (scan.isSequencedUpdate() == true) must still run
+            // AccessPathPlanning.planScan with filter.getPredicate() so invalid interval bounds throw SqlException!
+            final String invalidUpdate = "UPDATE wt_wal SET v = 99 WHERE ts IN 'not-a-date'";
+            for (QueryEngine queryEngine : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                final QueryEngine prev = sqlExecutionContext.getQueryEngine();
+                sqlExecutionContext.setQueryEngine(queryEngine);
+                try {
+                    engine.execute(invalidUpdate, sqlExecutionContext);
+                    Assert.fail("expected SqlException for invalid interval on " + queryEngine);
+                } catch (SqlException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "Invalid date");
+                } finally {
+                    sqlExecutionContext.setQueryEngine(prev);
+                }
+            }
         }));
     }
 

@@ -558,7 +558,7 @@ final class OrderPlanning implements OptimiserPass {
      */
     private void require(LogicalPlan plan, OrderRequirement requirement) {
         if (plan.isSharedProducer()) {
-            requirement = sharedProducerRequirement(requirement);
+            requirement = sharedProducerRequirement();
         }
         final boolean isRandomAccessRequired = requirement.isRandomAccessRequired();
         requirement.passTo(plan);
@@ -569,12 +569,13 @@ final class OrderPlanning implements OptimiserPass {
             case ProjectPlan project when PlanToFactoryRules.generatedWindow(project) instanceof WindowPlan window -> {
                 // the projection designates the requested column when the window passes its input on in that order
                 project.setRequestedOrderColumnId(requirement.getOrderColumnId());
-                final OrderRequirement windowReq = requirements.next().inputOf(requirement)
+                final OrderRequirement windowReq = window.isSharedProducer()
+                        ? sharedProducerRequirement()
+                        : requirements.next().inputOf(requirement)
                         .orderBy(LogicalPlans.projectedSourceColumnId(project, requirement.getOrderColumnId()), requirement.getDirection())
                         .order(project, requirement)
                         .rowOrderRequired(requirement.isRowOrderRequired());
-                requireWindow(window, window.isSharedProducer() ? sharedProducerRequirement(windowReq) : windowReq,
-                        !window.isSharedProducer() && window.isSelectOrdered() && requirement.isOrderOf(plan));
+                requireWindow(window, windowReq, !window.isSharedProducer() && window.isSelectOrdered() && requirement.isOrderOf(plan));
             }
             case ProjectPlan project when PlanToFactoryRules.generatedWindowJoin(project) instanceof WindowJoinPlan windowJoin ->
                     requireWindowJoin(windowJoin, requirement);
@@ -679,11 +680,13 @@ final class OrderPlanning implements OptimiserPass {
                 inputOrderColumnId = LogicalPlans.projectedSourceColumnId((ProjectPlan) plan, inputOrderColumnId);
             }
         }
-        final OrderRequirement baseRequirement = requirements.next().inputOf(requirement)
+        final OrderRequirement baseRequirement = isSharedProducerCrossed
+                ? sharedProducerRequirement()
+                : requirements.next().inputOf(requirement)
                 .singleGroupInput(aggregate.getGroupingExpressions().size() == 0)
                 .orderBy(inputOrderColumnId, inputOrderColumnId < 0 ? null : requirement.getDirection())
                 .rowOrderRequired(LogicalPlans.hasTableOrderAggregate(aggregate.getAggregates()));
-        require(base, isSharedProducerCrossed ? sharedProducerRequirement(baseRequirement) : baseRequirement);
+        require(base, baseRequirement);
     }
 
     private void requireDistinct(DistinctPlan distinct, OrderRequirement requirement) {
@@ -820,7 +823,7 @@ final class OrderPlanning implements OptimiserPass {
 
     private void requireSortedLimit(LogicalPlan plan, LimitPlan limit, OrderRequirement requirement) {
         if (plan.isSharedProducer()) {
-            require(plan, sharedProducerRequirement(requirement));
+            require(plan, sharedProducerRequirement());
             return;
         }
         if (plan instanceof ProjectPlan project) {
@@ -835,15 +838,11 @@ final class OrderPlanning implements OptimiserPass {
     }
 
     /**
-     * Strips consumer-specific DESCENDING order, LIMIT, Top-K, and unordered RowOrder relaxations when crossing a
-     * shared producer boundary so sibling SharedReadPlan consumers see its natural forward, untruncated rows.
+     * Strips consumer-specific ordering, LIMIT, Top-K, and unordered RowOrder relaxations when crossing a shared
+     * producer boundary so sibling SharedReadPlan consumers see its natural forward, untruncated rows.
      */
-    private OrderRequirement sharedProducerRequirement(OrderRequirement requirement) {
-        final OrderRequirement sanitized = requirements.next();
-        if (requirement.getOrderColumnId() >= 0 && requirement.getDirection() == SortDirection.ASCENDING) {
-            sanitized.orderBy(requirement.getOrderColumnId(), SortDirection.ASCENDING);
-        }
-        return sanitized;
+    private OrderRequirement sharedProducerRequirement() {
+        return requirements.next();
     }
 
     private void requireUnary(LogicalPlan plan, OrderRequirement requirement) {
