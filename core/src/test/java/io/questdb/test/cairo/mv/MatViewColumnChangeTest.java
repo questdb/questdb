@@ -2202,15 +2202,15 @@ public class MatViewColumnChangeTest extends AbstractCairoTest {
             assertViewState("mv2", "invalid", COUNT_REASON, 1);
             assertViewRows("mv2", COUNT_COLUMN_ROWS);
 
-            // the DROP is the base's txn 2, which the resume skips
+            // the DROP is the base's txn 2, which the resume skips with a record at txn 3
             execute("ALTER TABLE base RESUME WAL FROM TXN 3");
             drainWalAndMatViewQueues();
             Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(baseToken));
-            Assert.assertEquals(2, appliedTxn(baseToken));
+            Assert.assertEquals(3, appliedTxn(baseToken));
             execute("REFRESH MATERIALIZED VIEW mv FULL");
             drainWalAndMatViewQueues();
             drainWalAndMatViewQueues();
-            assertViewState("mv", "valid", "", 2);
+            assertViewState("mv", "valid", "", 3);
             Assert.assertFalse(getViewState("mv").hasPendingInvalidationReason());
             assertViewRows("mv", COUNT_COLUMN_ROWS);
             assertSqlCursors(COUNT_VIEW_SQL + " ORDER BY ts, sym", "mv ORDER BY ts, sym");
@@ -2882,15 +2882,15 @@ public class MatViewColumnChangeTest extends AbstractCairoTest {
             assertViewState("mv", "valid", "", 1);
             assertViewRows("mv", COUNT_COLUMN_ROWS);
 
-            // the DROP is the base's txn 2, which the resume skips, and the refresh moves past it with nothing to
-            // recompute
+            // the DROP is the base's txn 2, which the resume skips with a record at txn 3, and the refresh moves
+            // past both with nothing to recompute
             execute("ALTER TABLE base RESUME WAL FROM TXN 3");
             drainWalAndMatViewQueues();
             Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(baseToken));
-            Assert.assertEquals(2, appliedTxn(baseToken));
+            Assert.assertEquals(3, appliedTxn(baseToken));
             execute("REFRESH MATERIALIZED VIEW mv INCREMENTAL");
             drainWalAndMatViewQueues();
-            assertViewState("mv", "valid", "", 2);
+            assertViewState("mv", "valid", "", 3);
             assertViewRows("mv", COUNT_COLUMN_ROWS);
             assertSqlCursors(COUNT_VIEW_SQL + " ORDER BY ts, sym", "mv ORDER BY ts, sym");
         });

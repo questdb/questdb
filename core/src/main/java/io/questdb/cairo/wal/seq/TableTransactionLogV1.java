@@ -371,7 +371,7 @@ public class TableTransactionLogV1 implements TableTransactionLogFile {
         if (walId == STRUCTURAL_CHANGE_WAL_ID) {
             return structureVersion != prevStructureVersion + 1;
         }
-        return walId > 0 && structureVersion != prevStructureVersion;
+        return (walId > 0 || walId == WalUtils.SKIP_WAL_ID) && structureVersion != prevStructureVersion;
     }
 
     // The first txn an open checks for a tear: the records below it were covered by a completed flush, or are

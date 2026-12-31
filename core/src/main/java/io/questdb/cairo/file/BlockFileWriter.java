@@ -55,6 +55,7 @@ public class BlockFileWriter implements Closeable {
     private MemoryCMARW file;
     private boolean isCommitted;
     private MemoryCARW memory;
+    private long syncedFileSize;
 
     public BlockFileWriter(FilesFacade ff, int commitMode) {
         assert commitMode == CommitMode.ASYNC
@@ -77,6 +78,7 @@ public class BlockFileWriter implements Closeable {
         }
         reset();
         isCommitted = false;
+        syncedFileSize = 0;
     }
 
     public void commit() {
@@ -87,6 +89,8 @@ public class BlockFileWriter implements Closeable {
             throw CairoException.critical(0).put("duplicate writer commit call");
         }
 
+        // Windows msync only hands the pages to the system cache, and FlushFileBuffers, its fsync, makes them durable.
+        final boolean isFsyncRequired = ff.isRestrictedFileSystem();
         final long memoryBaseAddress = memory.getPageAddress(0);
         final long checksumAddress = memoryBaseAddress + REGION_HEADER_SIZE + REGION_BLOCK_COUNT_OFFSET;
         final long checksumSize = blockOffset - REGION_HEADER_SIZE - REGION_BLOCK_COUNT_OFFSET;
@@ -120,12 +124,19 @@ public class BlockFileWriter implements Closeable {
         // this barrier makes a durable version word imply durable region bytes.
         if (commitMode != CommitMode.NOSYNC) {
             file.sync(commitMode == CommitMode.ASYNC);
+            if (commitMode != CommitMode.ASYNC && (isFsyncRequired || file.size() > syncedFileSize)) {
+                ff.fsync(file.getFd());
+                syncedFileSize = file.size();
+            }
         }
 
         setVersionVolatile(currentVersion);
 
         if (commitMode != CommitMode.NOSYNC) {
             file.sync(commitMode == CommitMode.ASYNC);
+            if (commitMode != CommitMode.ASYNC && isFsyncRequired) {
+                ff.fsync(file.getFd());
+            }
         }
 
         reset();
@@ -153,7 +164,20 @@ public class BlockFileWriter implements Closeable {
         if (file == null) {
             file = Vm.getCMARWInstance();
         }
-        file.of(ff, path, pageSize, ff.length(path), MemoryTag.MMAP_DEFAULT, CairoConfiguration.O_NONE);
+        final long fileLength = ff.length(path);
+        file.of(ff, path, pageSize, fileLength, MemoryTag.MMAP_DEFAULT, CairoConfiguration.O_NONE);
+        if (fileLength >= HEADER_SIZE) {
+            final long committedVersion = getVersionVolatile();
+            if (committedVersion > 0) {
+                final long committedEnd = HEADER_SIZE + getRegionOffset(committedVersion) + getRegionLength(committedVersion);
+                final long alignedEnd = ((committedEnd + pageSize - 1) / pageSize) * pageSize;
+                syncedFileSize = Math.min(fileLength, alignedEnd);
+            } else {
+                syncedFileSize = 0L;
+            }
+        } else {
+            syncedFileSize = 0L;
+        }
 
         if (memory == null) {
             memory = Vm.getCARWInstance(pageSize, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT);

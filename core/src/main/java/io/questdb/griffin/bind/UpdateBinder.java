@@ -254,7 +254,12 @@ final class UpdateBinder implements Mutable {
             targetScan = scan;
             return scan;
         } catch (CairoException e) {
-            if (e.isOutOfMemory() || e.isTableDoesNotExist()) {
+            if (e.isOutOfMemory()
+                    || e.isTableDoesNotExist()
+                    || e.isTableDropped()
+                    || e.isInterruption()
+                    || e.isCancellation()
+                    || e.isAuthorizationError()) {
                 throw e;
             }
             throw SqlException.position(tableName.position).put(e);

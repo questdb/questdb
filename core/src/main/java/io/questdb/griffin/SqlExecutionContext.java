@@ -572,6 +572,16 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     }
 
     /**
+     * Returns {@code true} when validating replicated remote SQL statements where
+     * {@link #isWalApplication()} is {@code true} for target-table remapping, yet authoritative
+     * WAL UPDATE restrictions (cross-table references, joins, cursor functions) must still be
+     * enforced.
+     */
+    default boolean isRemoteSqlValidation() {
+        return false;
+    }
+
+    /**
      * Returns whether this context serves one client session across statements, so a statement
      * can change state that later statements of the session see.
      */

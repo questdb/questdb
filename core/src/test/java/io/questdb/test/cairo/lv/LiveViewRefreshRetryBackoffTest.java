@@ -758,7 +758,7 @@ public class LiveViewRefreshRetryBackoffTest extends AbstractLiveViewTest {
         }
         return new LiveViewRefreshJob(workerId, workerCount, engine, 1) {
             @Override
-            protected boolean prefersAppliedBaseRefresh() {
+            protected boolean prefersAppliedBaseRefresh(TableToken baseTableToken) {
                 return true;
             }
         };

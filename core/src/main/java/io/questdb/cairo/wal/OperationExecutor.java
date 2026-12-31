@@ -42,7 +42,7 @@ import io.questdb.std.Rnd;
 
 import java.io.Closeable;
 
-class OperationExecutor implements Closeable {
+public class OperationExecutor implements Closeable {
     private final BindVariableService bindVariableService;
     private final CairoEngine engine;
     private final WalApplySqlExecutionContext executionContext;
@@ -127,7 +127,9 @@ class OperationExecutor implements Closeable {
                 tableWriter.apply(alterOp, seqTxn);
             }
         } catch (SqlException ex) {
-            tableWriter.markSeqTxnCommitted(seqTxn);
+            if (ex.isWalRecoverable()) {
+                tableWriter.markSeqTxnCommitted(seqTxn);
+            }
             throw ex;
         }
     }

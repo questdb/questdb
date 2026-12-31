@@ -3804,7 +3804,8 @@ public class RecoveryCoordinatorTest extends AbstractCairoTest {
             new RecoveryCoordinator(engine).recover();
             TestUtils.drainWalQueue(engine);
             assertQuery("SELECT id FROM resume_cover ORDER BY id").expectSize().returns("id\n1\n3\n");
-            Assert.assertEquals(skippedThrough + 1, readTxnSeqTxn(token));
+            // The repeated RESUME WAL FROM TXN recorded the skip once: one row, then the SKIP record.
+            Assert.assertEquals(skippedThrough + 2, readTxnSeqTxn(token));
             Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(token));
         });
     }

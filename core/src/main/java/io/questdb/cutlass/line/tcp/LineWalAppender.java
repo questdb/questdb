@@ -175,6 +175,7 @@ public class LineWalAppender implements QuietCloseable {
                                 throw matViewColumnNotFound(columnNameUtf16, tud.getTableNameUtf16());
                             }
                             securityContext.authorizeAlterTableAddColumn(writer.getTableToken());
+                            tud.checkTableWritable();
                             try {
                                 int newColumnType = ld.getColumnType(ld.getColNameUtf8(), ent);
                                 if (newColumnType == ColumnType.DECIMAL) {

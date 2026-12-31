@@ -320,7 +320,7 @@ public class LineTcpMeasurementScheduler implements Closeable {
                 if (tud == null) {
                     tud = getTableUpdateDetailsFromSharedArea(securityContext, netIoJob, ctx, parser);
                 }
-            } else if (tud.isWriterInError() || tud.getWriter() == null) {
+            } else if (tud.isWriterInError() || tud.getWriter() == null || engine.isTableFrozenReadOnly(tud.getTableToken())) {
                 TableUpdateDetails removed = ctx.removeTableUpdateDetails(measurementName);
                 assert tud == removed;
                 removed.close();

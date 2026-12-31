@@ -28,13 +28,15 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.TableRecordMetadata;
-import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.ops.UpdateOperation;
 import io.questdb.mp.SCSequence;
 import io.questdb.std.Chars;
@@ -558,6 +560,141 @@ public class WalUpdateFilterValidationTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .returns("ts\tv\n" + LAST_ROW_UPDATED);
+        });
+    }
+
+    @Test
+    public void testUpdatePropagatesTableDroppedCairoException() throws Exception {
+        assertMemoryLeak(() -> {
+            createTargetTable();
+            final TableToken target = engine.verifyTableName("t");
+
+            // 1. UpdateBinder.bindTarget: tableDropped from getMetadataForWrite must propagate as CairoException.
+            try (
+                    SqlCompiler compiler = engine.getSqlCompiler();
+                    SqlExecutionContext metadataDropCtx = new SqlExecutionContextImpl(engine, 1) {
+                        @Override
+                        public TableRecordMetadata getMetadataForWrite(TableToken tableToken, long desiredVersion) {
+                            throw CairoException.tableDropped(tableToken);
+                        }
+                    }.with(AllowAllSecurityContext.INSTANCE)
+            ) {
+                CompiledQuery cq = null;
+                try {
+                    cq = compiler.compile("UPDATE t SET v = 999 WHERE v = 1", metadataDropCtx);
+                    Assert.fail("expected tableDropped CairoException from UpdateBinder.bindTarget");
+                } catch (CairoException e) {
+                    Assert.assertTrue("expected isTableDropped()", e.isTableDropped());
+                } finally {
+                    if (cq != null) {
+                        cq.closeAllButSelect();
+                        Misc.free(cq.getOperation());
+                        Misc.free(cq.getRecordCursorFactory());
+                    }
+                }
+            }
+
+            // 2. PlanTables.getReader: tableDropped from getReader must propagate as CairoException.
+            try (
+                    SqlCompiler compiler = engine.getSqlCompiler();
+                    SqlExecutionContext readerDropCtx = new SqlExecutionContextImpl(engine, 1) {
+                        @Override
+                        public TableReader getReader(TableToken tableToken, long version) {
+                            throw CairoException.tableDropped(tableToken);
+                        }
+
+                        @Override
+                        public boolean isWalApplication() {
+                            return true;
+                        }
+                    }.with(AllowAllSecurityContext.INSTANCE)
+            ) {
+                CompiledQuery cq = null;
+                try {
+                    cq = compiler.compile("UPDATE t SET v = 999 WHERE v = 1", readerDropCtx);
+                    Assert.fail("expected tableDropped CairoException from PlanTables.getReader");
+                } catch (CairoException e) {
+                    Assert.assertTrue("expected isTableDropped()", e.isTableDropped());
+                    Assert.assertTrue(Chars.contains(e.getFlyweightMessage(), target.getDirName()));
+                } finally {
+                    if (cq != null) {
+                        cq.closeAllButSelect();
+                        Misc.free(cq.getOperation());
+                        Misc.free(cq.getRecordCursorFactory());
+                    }
+                }
+            }
+
+            // 3. PlanTables.getReader (1-arg SELECT path): tableDropped must propagate as CairoException.
+            try (
+                    SqlCompiler compiler = engine.getSqlCompiler();
+                    SqlExecutionContext selectDropCtx = new SqlExecutionContextImpl(engine, 1) {
+                        @Override
+                        public TableReader getReader(TableToken tableToken) {
+                            throw CairoException.tableDropped(tableToken);
+                        }
+                    }.with(AllowAllSecurityContext.INSTANCE)
+            ) {
+                CompiledQuery cq = null;
+                try {
+                    cq = compiler.compile("SELECT ts, v FROM t", selectDropCtx);
+                    Assert.fail("expected tableDropped CairoException from SELECT PlanTables.getReader");
+                } catch (CairoException e) {
+                    Assert.assertTrue("expected isTableDropped()", e.isTableDropped());
+                    Assert.assertTrue(Chars.contains(e.getFlyweightMessage(), target.getDirName()));
+                } finally {
+                    if (cq != null) {
+                        cq.closeAllButSelect();
+                        Misc.free(cq.getOperation());
+                        Misc.free(cq.getRecordCursorFactory());
+                    }
+                }
+            }
+
+            // 4. UpdateBinder.bindTarget: authorization and interruption CairoExceptions must propagate unwrapped.
+            try (
+                    SqlCompiler compiler = engine.getSqlCompiler();
+                    SqlExecutionContext authCtx = new SqlExecutionContextImpl(engine, 1) {
+                        @Override
+                        public TableRecordMetadata getMetadataForWrite(TableToken tableToken, long desiredVersion) {
+                            throw CairoException.authorization().put("denied");
+                        }
+                    }.with(AllowAllSecurityContext.INSTANCE);
+                    SqlExecutionContext interruptedCtx = new SqlExecutionContextImpl(engine, 1) {
+                        @Override
+                        public TableRecordMetadata getMetadataForWrite(TableToken tableToken, long desiredVersion) {
+                            throw CairoException.queryTimedOut();
+                        }
+                    }.with(AllowAllSecurityContext.INSTANCE)
+            ) {
+                CompiledQuery cq = null;
+                try {
+                    cq = compiler.compile("UPDATE t SET v = 999 WHERE v = 1", authCtx);
+                    Assert.fail("expected authorization CairoException from UpdateBinder.bindTarget");
+                } catch (CairoException e) {
+                    Assert.assertTrue("expected isAuthorizationError()", e.isAuthorizationError());
+                } finally {
+                    if (cq != null) {
+                        cq.closeAllButSelect();
+                        Misc.free(cq.getOperation());
+                        Misc.free(cq.getRecordCursorFactory());
+                    }
+                }
+
+                cq = null;
+                try {
+                    cq = compiler.compile("UPDATE t SET v = 999 WHERE v = 1", interruptedCtx);
+                    Assert.fail("expected interruption CairoException from UpdateBinder.bindTarget");
+                } catch (CairoException e) {
+                    Assert.assertTrue("expected isInterruption()", e.isInterruption());
+                } finally {
+                    if (cq != null) {
+                        cq.closeAllButSelect();
+                        Misc.free(cq.getOperation());
+                        Misc.free(cq.getRecordCursorFactory());
+                    }
+                }
+            }
         });
     }
 

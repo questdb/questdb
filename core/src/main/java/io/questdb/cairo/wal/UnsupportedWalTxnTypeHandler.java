@@ -26,6 +26,7 @@ package io.questdb.cairo.wal;
 
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TableWriter;
+import org.jetbrains.annotations.Nullable;
 
 public final class UnsupportedWalTxnTypeHandler implements WalTxnTypeHandler {
     public static final UnsupportedWalTxnTypeHandler INSTANCE = new UnsupportedWalTxnTypeHandler();
@@ -34,7 +35,13 @@ public final class UnsupportedWalTxnTypeHandler implements WalTxnTypeHandler {
     }
 
     @Override
-    public int applyUnknownWalTxn(byte walTxnType, TableWriter writer, WalEventCursor cursor, long seqTxn) {
+    public int applyUnknownWalTxn(
+            byte walTxnType,
+            TableWriter writer,
+            WalEventCursor cursor,
+            long seqTxn,
+            @Nullable OperationExecutor operationExecutor
+    ) {
         throw CairoException.critical(CairoException.METADATA_VALIDATION).put("Unsupported WAL event type: ").put(walTxnType);
     }
 }

@@ -172,6 +172,10 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
                         // server fault, so no stack trace either. A refusal whose rollback failed left the writer
                         // distressed, a server fault that stays critical.
                         LOG.error().$("commit failed [table=").$(tud.getTableToken()).$(",ex=").$safe(ex.getMessage()).I$();
+                        if (tud.isTableFrozenReadOnly()) {
+                            tud.setWriterInError();
+                            tud.releaseWriter(false);
+                        }
                     } else {
                         LOG.critical().$("commit failed [table=").$(tud.getTableToken()).$(",ex=").$(ex).I$();
                     }

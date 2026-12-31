@@ -65,6 +65,8 @@ import java.util.function.LongSupplier;
 
 public class CopyExportContext {
     public static final long INACTIVE_COPY_ID = -1;
+    // the name of the export status log, after the system table prefix
+    public static final String TABLE_NAME = "copy_export_log";
     private static final Log LOG = LogFactory.getLog(CopyExportContext.class);
     private final LongObjHashMap<ExportTaskEntry> activeExports = new LongObjHashMap<>();
     private final LongSupplier copyIDSupplier;
@@ -239,7 +241,7 @@ public class CopyExportContext {
     public void init() {
         CairoConfiguration configuration = engine.getConfiguration();
         int logRetentionDays = configuration.getSqlCopyLogRetentionDays();
-        final String statusTableName = configuration.getSystemTableNamePrefix() + "copy_export_log";
+        final String statusTableName = configuration.getSystemTableNamePrefix() + TABLE_NAME;
         try (SqlCompiler compiler = engine.getSqlCompiler(); var sqlExecutionContext = new SqlExecutionContextImpl(engine, 1)) {
             sqlExecutionContext.with(configuration.getFactoryProvider().getSecurityContextFactory().getRootContext(), null, null);
             statusTableToken = compiler.query()

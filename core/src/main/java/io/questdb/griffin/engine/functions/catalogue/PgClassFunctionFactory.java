@@ -254,9 +254,11 @@ public class PgClassFunctionFactory implements FunctionFactory {
                 tableIndex = 0;
             }
 
+            final CharSequence tempRenamePendingTablePrefix = engine.getConfiguration().getTempRenamePendingTablePrefix();
             while (tableIndex < tableBucket.size()) {
                 final TableToken token = tableBucket.get(tableIndex++);
-                if (securityContext.isTableVisible(token)) {
+                if (TableUtils.isFinalTableName(token.getTableName(), tempRenamePendingTablePrefix)
+                        && securityContext.isTableVisible(token)) {
                     tableToken = token;
                     tableName = token.getTableName();
                     intValues[INDEX_OID] = token.getTableId();

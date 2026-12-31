@@ -99,6 +99,8 @@ public class MatViewPendingDefinitionRefreshTest extends AbstractCairoTest {
     private static final String MIN_SQL = "SELECT ts, min(x) AS s FROM base SAMPLE BY 1h";
     // the error of a user REFRESH ... RANGE that meets a pending definition in the refresh job
     private static final String RANGE_ERROR = "an earlier ALTER MATERIALIZED VIEW ... AS is not applied yet, run the REFRESH ... RANGE again";
+    // The SKIP record that RESUME WAL FROM TXN adds to the view's log.
+    private static final int SKIP_RECORD_TXNS = 1;
     private static final String SUM_SQL = "SELECT ts, sum(x) AS s FROM base SAMPLE BY 1h";
 
     @Override
@@ -1268,7 +1270,7 @@ public class MatViewPendingDefinitionRefreshTest extends AbstractCairoTest {
             }
             Assert.assertTrue(isRequestSeamRun.get());
             // R1 committed with the SQL the skip left, and R2's request stands
-            Assert.assertEquals(definitionSeqTxn.get() + INCREMENTAL_REFRESH_TXNS, viewSeqTxn());
+            Assert.assertEquals(definitionSeqTxn.get() + SKIP_RECORD_TXNS + INCREMENTAL_REFRESH_TXNS, viewSeqTxn());
             Assert.assertTrue(viewState().hasDeferredDefinitionRefreshForTesting());
             Assert.assertEquals("", queuedTasks());
             engine.getMatViewStateStore().reenqueuePendingOnResume(viewToken());
@@ -1454,7 +1456,7 @@ public class MatViewPendingDefinitionRefreshTest extends AbstractCairoTest {
             Assert.assertTrue(viewState().hasDeferredDefinitionRefreshForTesting());
             engine.getMatViewStateStore().enqueueIncrementalRefresh(viewToken());
             drainMatViewQueue(engine);
-            Assert.assertEquals(definitionSeqTxn, viewSeqTxn());
+            Assert.assertEquals(definitionSeqTxn + SKIP_RECORD_TXNS, viewSeqTxn());
             drainWalAndMatViewQueues();
             Assert.assertEquals(MAX_SQL, viewDefinition().getMatViewSql());
             assertViewRows("""
@@ -1539,7 +1541,7 @@ public class MatViewPendingDefinitionRefreshTest extends AbstractCairoTest {
             engine.notifyWalTxnRepublisher(viewToken());
             Assert.assertEquals(-1, writerTxn());
             drainMatViewQueue(engine);
-            Assert.assertEquals(definitionSeqTxn + INCREMENTAL_REFRESH_TXNS, viewSeqTxn());
+            Assert.assertEquals(definitionSeqTxn + SKIP_RECORD_TXNS + INCREMENTAL_REFRESH_TXNS, viewSeqTxn());
             drainWalQueue();
             Assert.assertEquals(SUM_SQL, viewDefinition().getMatViewSql());
             assertViewRows("""
@@ -2292,7 +2294,7 @@ public class MatViewPendingDefinitionRefreshTest extends AbstractCairoTest {
                 Assert.assertEquals(definitionSeqTxn - 1, writerTxn());
                 Assert.assertEquals("incremental_refresh v\n", queuedTasks());
                 drainMatViewQueue(engine);
-                Assert.assertEquals(definitionSeqTxn + INCREMENTAL_REFRESH_TXNS, viewSeqTxn());
+                Assert.assertEquals(definitionSeqTxn + SKIP_RECORD_TXNS + INCREMENTAL_REFRESH_TXNS, viewSeqTxn());
                 drainWalQueue();
                 Assert.assertEquals(SUM_SQL, viewDefinition().getMatViewSql());
                 assertViewRows("""

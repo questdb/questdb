@@ -286,6 +286,39 @@ public class TxnLogV1TornTailSweepTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testTornSkipRecordIsCut() throws Exception {
+        assertMemoryLeak(() -> {
+            final SweepConfiguration configuration = new SweepConfiguration(root, null);
+            configuration.commitMode = CommitMode.NOSYNC;
+            final String seqDir = root + "/skip/" + WalUtils.SEQ_DIR;
+            Files.createDirectories(Paths.get(seqDir));
+            final String logPath = seqDir + "/" + WalUtils.TXNLOG_FILE_NAME;
+            final int skipTxn = 6;
+            try (Path path = new Path().of(seqDir)) {
+                try (TableTransactionLogV1 log = new TableTransactionLogV1(configuration, LocalDurabilityPolicy.ALWAYS_ON, () -> new long[]{0, -1})) {
+                    log.create(path, TS_BASE);
+                    for (int t = 1; t < skipTxn; t++) {
+                        log.addEntry(3, 100 + t, 0, t - 1, TS_BASE + t * 1_000L, 0, 0, 0);
+                    }
+                    // skips transactions 2 to 4
+                    log.addEntry(3, WalUtils.SKIP_WAL_ID, 4, 2, TS_BASE + skipTxn * 1_000L, 0, 0, 0);
+                }
+                final byte[] image = readFile(logPath);
+                final int recordStart = (int) HEADER_SIZE + (skipTxn - 1) * RECORD_SIZE;
+                for (int landed = 0; landed <= RECORD_SIZE; landed += Integer.BYTES) {
+                    final byte[] torn = image.clone();
+                    Arrays.fill(torn, recordStart + landed, recordStart + RECORD_SIZE, (byte) 0);
+                    writeFile(logPath, torn);
+                    try (TableTransactionLogV1 log = new TableTransactionLogV1(configuration, LocalDurabilityPolicy.ALWAYS_ON, () -> new long[]{0, -1})) {
+                        log.open(path);
+                        Assert.assertEquals("landed=" + landed, landed == RECORD_SIZE ? skipTxn : skipTxn - 1, log.lastTxn());
+                    }
+                }
+            }
+        });
+    }
+
     // The txn of the record the window is built around: one inside a sector, then for every split point
     // inside a record (a multiple of 4, since the header is 76 bytes) one record split by a sector boundary
     // and one split by a page boundary.

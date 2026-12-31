@@ -96,9 +96,12 @@ public class WalResumeFailureTest extends AbstractCairoTest {
             } finally {
                 isFailing.set(false);
             }
-            assertSuspensionKept(token);
+            // The SKIP record is in the log, the table has not skipped yet.
+            assertSuspensionKept(token, 4);
 
             execute("alter table t resume wal from txn 3");
+            // The retry finds the record and adds no other.
+            Assert.assertEquals(4, engine.getTableSequencerAPI().lastTxn(token));
             drainWalQueue();
             assertResumed(token);
         });
@@ -124,7 +127,7 @@ public class WalResumeFailureTest extends AbstractCairoTest {
                 fault.disarm();
             }
             Assert.assertNotNull("the fault must fire", fault.failedFile.get());
-            assertSuspensionKept(token);
+            assertSuspensionKept(token, 3);
 
             execute("alter table t resume wal from txn 3");
             drainWalQueue();
@@ -207,7 +210,7 @@ public class WalResumeFailureTest extends AbstractCairoTest {
                 fault.disarm();
             }
             Assert.assertNotNull("the fault must fire", fault.failedFile.get());
-            assertSuspensionKept(token);
+            assertSuspensionKept(token, 3);
 
             execute("alter table t resume wal from txn 3");
             drainWalQueue();
@@ -223,11 +226,11 @@ public class WalResumeFailureTest extends AbstractCairoTest {
                 .returns("x\n1\n3\n");
     }
 
-    private void assertSuspensionKept(TableToken token) throws Exception {
+    private void assertSuspensionKept(TableToken token, long sequencerTxn) throws Exception {
         Assert.assertTrue(engine.getTableSequencerAPI().isSuspended(token));
         assertQuery("select suspended, writerTxn, sequencerTxn, errorTag, errorMessage from wal_tables() where name = 't'")
                 .noLeakCheck().inferRandomAccess().inferTimestamp().sizeMayVary()
-                .returns("suspended\twriterTxn\tsequencerTxn\terrorTag\terrorMessage\ntrue\t1\t3\tDISK FULL\toriginal operator reason\n");
+                .returns("suspended\twriterTxn\tsequencerTxn\terrorTag\terrorMessage\ntrue\t1\t" + sequencerTxn + "\tDISK FULL\toriginal operator reason\n");
         assertSuspendedTables(1);
         Assert.assertTrue("SUSPEND WAL must stay in force", engine.isWalApplySuspended(token));
     }

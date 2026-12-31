@@ -3269,7 +3269,7 @@ public class TableWriterTest extends AbstractCairoTest {
                 }
                 mem.sync(false);
             }
-            assertException("alter table " + PRODUCT + " add column abc INT;", 12, "expected to read table structure changes but there is none saved in the sequencer");
+            assertException("alter table " + PRODUCT + " add column abc INT;", 12, "corrupt transaction metadata offset");
         });
     }
 

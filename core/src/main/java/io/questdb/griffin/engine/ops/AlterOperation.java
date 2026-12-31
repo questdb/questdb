@@ -43,6 +43,7 @@ import io.questdb.cairo.vm.MemoryFCRImpl;
 import io.questdb.cairo.vm.api.MemoryA;
 import io.questdb.cairo.vm.api.MemoryCR;
 import io.questdb.cairo.wal.MetadataService;
+import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.QueryRegistry;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -91,6 +92,9 @@ public class AlterOperation extends AbstractOperation implements Mutable {
     // SET_DEDUP_ENABLE, which carries only the dedup key writer indexes, implies the UPSERT mode. The builder
     // keeps emitting SET_DEDUP_ENABLE for UPSERT so that versions predating the dedup mode can still apply it.
     public final static short SET_DEDUP_ENABLE_WITH_MODE = FORCE_REINDEX + 1; // 30
+    // A non-structural change that an extension of the engine defines, see appendExtensionEvent(). It travels the WAL
+    // as an event of the extension's own, so the code is never stored.
+    public final static short EXTENSION = SET_DEDUP_ENABLE_WITH_MODE + 1; // 31
     private static final int ADD_COLUMN_FLAGS_OFFSET = 3;
     private static final int ADD_COLUMN_PARAM_COUNT = 6;
     // V2 layout (this branch onwards): index type fits in low 3 bits, dedup
@@ -130,6 +134,8 @@ public class AlterOperation extends AbstractOperation implements Mutable {
     private boolean isExpiryPolicyChecked;
     // a materialized view ADD or DROP COLUMN, see withMatViewColumnChange()
     private boolean isMatViewColumnChange;
+    private long remoteSourceEpoch = 0;
+    private long remoteSourceTxn = -1;
 
     public AlterOperation() {
         this(new LongList(), new ObjList<>());
@@ -173,6 +179,20 @@ public class AlterOperation extends AbstractOperation implements Mutable {
             flags |= BIT_DEDUP_KEY;
         }
         return flags;
+    }
+
+    /**
+     * Commits an {@link #EXTENSION} command to the table's WAL, which only a subclass that an extension of
+     * the engine builds can carry: the subclass appends an event of the extension's own with
+     * {@link WalWriter#appendCustomEvent}, and every node that applies the table's WAL applies it at its
+     * transaction, see {@link io.questdb.cairo.wal.WalTxnTypeHandler}. Runs once per execution of the
+     * command, on the node that runs it.
+     *
+     * @return the transaction of the event
+     */
+    public long appendExtensionEvent(WalWriter writer) {
+        throw CairoException.critical(0).put("invalid alter table command [code=").put(command)
+                .put(", table=").put(writer.getTableToken().getTableName()).put(']');
     }
 
     // todo: supply bitset to indicate which ops are supported and which arent
@@ -248,10 +268,22 @@ public class AlterOperation extends AbstractOperation implements Mutable {
             case SET_MAT_VIEW_REFRESH_TIMER, SET_MAT_VIEW_REFRESH ->
                     securityContext.authorizeAlterMatViewSetRefreshType(tableToken);
             case FORCE_REINDEX -> securityContext.authorizeTableReindex(tableToken, getAuthColumnNames());
+            case EXTENSION -> authorizeExtension(securityContext);
             default -> {
-                // DO_NOTHING, RENAME_TABLE (handled by engine directly)
+                // DO_NOTHING, RENAME_TABLE (handled by engine directly); unknown commands fail in apply/deserialization.
             }
         }
+    }
+
+    /**
+     * Authorizes an {@link #EXTENSION} alter command against the current security context.
+     * Subclasses that produce extension commands must override this method; the base
+     * implementation fails closed.
+     */
+    protected void authorizeExtension(SecurityContext securityContext) {
+        throw CairoException.critical(0)
+                .put("invalid alter table command [code=").put(command)
+                .put(", table=").put(getTableToken().getTableName()).put(']');
     }
 
     @Override
@@ -264,6 +296,8 @@ public class AlterOperation extends AbstractOperation implements Mutable {
         directExtraStrInfo.clear();
         activeExtraStrInfo = extraStrInfo;
         extraInfo.clear();
+        remoteSourceEpoch = 0;
+        remoteSourceTxn = -1;
         clearCheckedState();
         clearCommandCorrelationId();
     }
@@ -278,6 +312,8 @@ public class AlterOperation extends AbstractOperation implements Mutable {
         final AlterOperation alterOperation = newInstance(extraInfo, charSequenceObjList);
         alterOperation.command = this.command;
         alterOperation.activeExtraStrInfo = alterOperation.extraStrInfo;
+        alterOperation.remoteSourceEpoch = this.remoteSourceEpoch;
+        alterOperation.remoteSourceTxn = this.remoteSourceTxn;
         alterOperation.init(this.getCmdType(), this.getCommandName(), this.tableToken, this.getTableId(), this.getTableVersion(), this.tableNamePosition);
         alterOperation.isExpiryPolicyChecked = this.isExpiryPolicyChecked;
         alterOperation.checkedExpiryPredicate = this.checkedExpiryPredicate;
@@ -336,8 +372,12 @@ public class AlterOperation extends AbstractOperation implements Mutable {
             extraInfo.add(buffer.getLong(readPtr));
             readPtr += 8;
         }
-        directExtraStrInfo.of(buffer, readPtr, offsetHi);
+        readPtr = directExtraStrInfo.of(buffer, readPtr, offsetHi);
         activeExtraStrInfo = directExtraStrInfo;
+        if (readPtr + 2L * Long.BYTES <= offsetHi) {
+            remoteSourceEpoch = buffer.getLong(readPtr);
+            remoteSourceTxn = buffer.getLong(readPtr + Long.BYTES);
+        }
     }
 
     @Override
@@ -372,6 +412,19 @@ public class AlterOperation extends AbstractOperation implements Mutable {
         return getCairoEngine().getMatViewStateStore().getViewState(getTableToken());
     }
 
+    public long getRemoteSourceEpoch() {
+        return remoteSourceEpoch;
+    }
+
+    public long getRemoteSourceTxn() {
+        return remoteSourceTxn;
+    }
+
+    public void setRemoteSource(long sourceEpoch, long sourceTxn) {
+        this.remoteSourceEpoch = sourceEpoch;
+        this.remoteSourceTxn = sourceTxn;
+    }
+
     @Override
     public boolean isForceWalBypass() {
         return command == FORCE_DROP_PARTITION || command == FORCE_REINDEX;
@@ -379,9 +432,10 @@ public class AlterOperation extends AbstractOperation implements Mutable {
 
     @Override
     public boolean isForceableWhenSuspended() {
-        // Any non-structural change may be force-applied directly to a hard-suspended table,
-        // mirroring FORCE DROP PARTITION. Structural changes must stay versioned through the WAL.
-        return !isStructural();
+        // TableWriter can force-apply non-structural changes directly to a hard-suspended table,
+        // mirroring FORCE DROP PARTITION. Structural changes must travel through the WAL for
+        // metadata versioning, and EXTENSION commands exist only as WAL events.
+        return command != EXTENSION && !isStructural();
     }
 
     public boolean isIndexedColumnAdded() {
@@ -513,9 +567,14 @@ public class AlterOperation extends AbstractOperation implements Mutable {
             event.putLong(extraInfo.getQuick(i));
         }
 
-        event.putInt(extraStrInfo.size());
-        for (int i = 0, n = extraStrInfo.size(); i < n; i++) {
-            event.putStr(extraStrInfo.getStrA(i));
+        final CharSequenceList strInfo = activeExtraStrInfo != null ? activeExtraStrInfo : extraStrInfo;
+        event.putInt(strInfo.size());
+        for (int i = 0, n = strInfo.size(); i < n; i++) {
+            event.putStr(strInfo.getStrA(i));
+        }
+        if (remoteSourceTxn >= 0) {
+            event.putLong(remoteSourceEpoch);
+            event.putLong(remoteSourceTxn);
         }
     }
 
@@ -527,9 +586,14 @@ public class AlterOperation extends AbstractOperation implements Mutable {
             sink.putLong(extraInfo.getQuick(i));
         }
 
-        sink.putInt(extraStrInfo.size());
-        for (int i = 0, n = extraStrInfo.size(); i < n; i++) {
-            sink.putStr(extraStrInfo.getStrA(i));
+        final CharSequenceList strInfo = activeExtraStrInfo != null ? activeExtraStrInfo : extraStrInfo;
+        sink.putInt(strInfo.size());
+        for (int i = 0, n = strInfo.size(); i < n; i++) {
+            sink.putStr(strInfo.getStrA(i));
+        }
+        if (remoteSourceTxn >= 0) {
+            sink.putLong(remoteSourceEpoch);
+            sink.putLong(remoteSourceTxn);
         }
     }
 
@@ -1211,7 +1275,7 @@ public class AlterOperation extends AbstractOperation implements Mutable {
             return strB;
         }
 
-        public void of(MemoryCR buffer, long lo, long hi) {
+        public long of(MemoryCR buffer, long lo, long hi) {
             if (lo + Integer.BYTES > hi) {
                 throw CairoException.critical(0).put("invalid alter statement serialized to writer queue [11]");
             }
@@ -1230,6 +1294,7 @@ public class AlterOperation extends AbstractOperation implements Mutable {
                 offsets.add(address, address + stringSize);
                 lo += stringSize;
             }
+            return lo;
         }
 
         @Override

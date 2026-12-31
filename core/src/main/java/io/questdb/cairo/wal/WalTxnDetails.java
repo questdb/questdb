@@ -27,6 +27,8 @@ package io.questdb.cairo.wal;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.MapWriter;
+import io.questdb.cairo.TableDefinitionExtension;
+import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriterSegmentCopyInfo;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryARW;
@@ -46,6 +48,7 @@ import io.questdb.std.Vect;
 import io.questdb.std.datetime.MicrosecondClock;
 import io.questdb.std.str.DirectString;
 import io.questdb.std.str.Path;
+import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.cairo.wal.WalTxnType.NONE;
@@ -81,6 +84,7 @@ public class WalTxnDetails implements QuietCloseable {
     private final SymbolMapDiffCursorImpl symbolMapDiffCursor = new SymbolMapDiffCursorImpl();
     private final LongList transactionMeta = new LongList();
     private final WalEventReader walEventReader;
+    private final @Nullable WalSkips walSkips;
     WalTxnDetailsSlice txnSlice = new WalTxnDetailsSlice();
     // Row count of one WAL apply block when cairo.wal.apply.block.size is positive, 0 otherwise.
     // The look-ahead loads at least this many rows - past the deadline only from the txns visible
@@ -117,6 +121,15 @@ public class WalTxnDetails implements QuietCloseable {
     private DirectLongList txnOrder = new DirectLongList(10 * 4L, MemoryTag.NATIVE_TABLE_WRITER);
 
     public WalTxnDetails(CairoConfiguration configuration, long maxLookaheadRows) {
+        this(configuration, maxLookaheadRows, null);
+    }
+
+    /**
+     * @param walSkips the skipped transactions of the table: they load as {@link WalUtils#SKIP_WAL_ID} records, so
+     *                 a block ends before them and their WAL files, which may be the reason for the skip, stay closed
+     */
+    public WalTxnDetails(CairoConfiguration configuration, long maxLookaheadRows, @Nullable WalSkips walSkips) {
+        this.walSkips = walSkips;
         walEventReader = new WalEventReader(configuration);
         this.config = configuration;
         this.clock = configuration.getMicrosecondClock();
@@ -308,13 +321,24 @@ public class WalTxnDetails implements QuietCloseable {
             long inOrderMinTimestamp,
             boolean isCommitDedupMode
     ) {
-        return calculateInsertTransactionBlock(seqTxn, pressureControl, maxBlockRecordCount, inOrderMinTimestamp, isCommitDedupMode, null, Long.MAX_VALUE);
+        return calculateInsertTransactionBlock(
+                seqTxn,
+                pressureControl,
+                maxBlockRecordCount,
+                inOrderMinTimestamp,
+                isCommitDedupMode,
+                null,
+                Long.MAX_VALUE,
+                TableDefinitionExtension.NONE,
+                null,
+                -1L
+        );
     }
 
     /**
      * Same as {@link #calculateInsertTransactionBlock(long, TableWriterPressureControl, long, long, boolean)}, and also
-     * ends the block before the first transaction that {@code budget} rejects, or before a transaction exceeding
-     * {@code maxSortedTxnRows} would enter the sort path.
+     * ends the block before the first transaction that {@code budget} rejects, or at remote data epoch/order/duplicate
+     * boundaries reported by {@code definitionExtension}.
      */
     public int calculateInsertTransactionBlock(
             long seqTxn,
@@ -323,7 +347,41 @@ public class WalTxnDetails implements QuietCloseable {
             long inOrderMinTimestamp,
             boolean isCommitDedupMode,
             @Nullable WalBlockBudget budget,
-            long maxSortedTxnRows
+            @NotNull TableDefinitionExtension definitionExtension,
+            @Nullable TableToken tableToken,
+            long committedSeqTxn
+    ) {
+        return calculateInsertTransactionBlock(
+                seqTxn,
+                pressureControl,
+                maxBlockRecordCount,
+                inOrderMinTimestamp,
+                isCommitDedupMode,
+                budget,
+                Long.MAX_VALUE,
+                definitionExtension,
+                tableToken,
+                committedSeqTxn
+        );
+    }
+
+    /**
+     * Same as {@link #calculateInsertTransactionBlock(long, TableWriterPressureControl, long, long, boolean)}, and also
+     * ends the block before the first transaction that {@code budget} rejects, before a transaction exceeding
+     * {@code maxSortedTxnRows} would enter the sort path, or at remote data epoch/order/duplicate boundaries reported
+     * by {@code definitionExtension}.
+     */
+    public int calculateInsertTransactionBlock(
+            long seqTxn,
+            TableWriterPressureControl pressureControl,
+            long maxBlockRecordCount,
+            long inOrderMinTimestamp,
+            boolean isCommitDedupMode,
+            @Nullable WalBlockBudget budget,
+            long maxSortedTxnRows,
+            @NotNull TableDefinitionExtension definitionExtension,
+            @Nullable TableToken tableToken,
+            long committedSeqTxn
     ) {
         int blockSize = 1;
         isLastBlockCutByRowLimit = false;
@@ -350,9 +408,35 @@ public class WalTxnDetails implements QuietCloseable {
         boolean isSortFree = !isCommitDedupMode && getTxnInOrder(seqTxn);
         boolean hasLargeTxn = totalRowCount > maxSortedTxnRows;
         final long firstWalSegment = getWalSegment(seqTxn);
+        boolean hasRemoteEpoch = getWalTxnType(seqTxn) == WalTxnType.REMOTE_DATA;
+        long blockRemoteEpoch = hasRemoteEpoch ? getMatViewRefreshTimestamp(seqTxn) : 0;
+        long blockMaxSourceTxn = hasRemoteEpoch ? getMatViewRefreshTxn(seqTxn) : -1;
 
         if ((!hasLargeTxn || isSortFree) && getCommitToTimestamp(seqTxn) != FORCE_FULL_COMMIT && getDedupMode(seqTxn) != WAL_DEDUP_MODE_REPLACE_RANGE) {
             for (long nextTxn = seqTxn + 1; nextTxn <= lastSeqTxn; nextTxn++) {
+                final boolean isNextRemoteData = getWalTxnType(nextTxn) == WalTxnType.REMOTE_DATA;
+                long nextRemoteEpoch = 0;
+                long nextRemoteSourceTxn = -1;
+                if (isNextRemoteData) {
+                    nextRemoteEpoch = getMatViewRefreshTimestamp(nextTxn);
+                    nextRemoteSourceTxn = getMatViewRefreshTxn(nextTxn);
+                    if (hasRemoteEpoch && nextRemoteEpoch != blockRemoteEpoch) {
+                        break;
+                    }
+                    if (nextRemoteSourceTxn >= 0) {
+                        if (blockMaxSourceTxn >= 0 && nextRemoteSourceTxn <= blockMaxSourceTxn) {
+                            break;
+                        }
+                        if (blockMaxSourceTxn <= 0
+                                && tableToken != null
+                                && definitionExtension.isRemoteSourceTxnAlreadyApplied(tableToken, committedSeqTxn, nextRemoteEpoch, nextRemoteSourceTxn)) {
+                            break;
+                        }
+                    } else if (blockMaxSourceTxn >= 0) {
+                        break;
+                    }
+                }
+
                 long nextBlockMinTs = Math.min(blockMinTs, getMinTimestamp(nextTxn));
                 long nextBlockMaxTs = Math.max(blockMaxTs, getMaxTimestamp(nextTxn));
                 isSortFree = isSortFree
@@ -413,6 +497,13 @@ public class WalTxnDetails implements QuietCloseable {
                     // If there is a deduplication mode, we need to commit the transaction one by one
                     break;
                 }
+                if (isNextRemoteData) {
+                    hasRemoteEpoch = true;
+                    blockRemoteEpoch = nextRemoteEpoch;
+                    if (nextRemoteSourceTxn >= 0) {
+                        blockMaxSourceTxn = nextRemoteSourceTxn;
+                    }
+                }
                 blockSize++;
             }
         }
@@ -456,6 +547,14 @@ public class WalTxnDetails implements QuietCloseable {
         symbolIndexes = Misc.free(symbolIndexes);
         symbolStringsMem = Misc.free(symbolStringsMem);
         txnOrder = Misc.free(txnOrder);
+    }
+
+    /**
+     * Drops the loaded transactions, so that the next read loads them again.
+     */
+    public void forget() {
+        transactionMeta.clear();
+        startSeqTxn = 0;
     }
 
     /**
@@ -764,6 +863,14 @@ public class WalTxnDetails implements QuietCloseable {
                     runningMinTimestamp = FORCE_FULL_COMMIT;
                 }
             }
+            // A REMOTE_DATA transaction may be skipped on idempotency check (which requires empty
+            // WAL lag), so any preceding non-REMOTE_DATA transaction must flush its lag first.
+            if (i >= initialSize
+                    && i >= TXN_METADATA_LONGS_SIZE
+                    && walTxnTypeOf(transactionMeta.getQuick(i + WAL_TXN_ROW_IN_ORDER_DATA_TYPE)) == WalTxnType.REMOTE_DATA
+                    && walTxnTypeOf(transactionMeta.getQuick(i - TXN_METADATA_LONGS_SIZE + WAL_TXN_ROW_IN_ORDER_DATA_TYPE)) != WalTxnType.REMOTE_DATA) {
+                runningMinTimestamp = FORCE_FULL_COMMIT;
+            }
         }
 
         // Avoid O3 commits with existing data. Start from beginning and set commit to timestamp to be min infinity until
@@ -865,6 +972,12 @@ public class WalTxnDetails implements QuietCloseable {
 
                     long seqTxn = Numbers.decodeHighInt(long2) + loadFromSeqTxn;
                     int walId = Numbers.decodeHighInt(long1) + MIN_WAL_ID;
+                    if (walId > 0 && walSkips != null && walSkips.isSkipRecorded(seqTxn)) {
+                        walId = WalUtils.SKIP_WAL_ID;
+                        // The next transaction of the segment opens the event file at its own offset, without
+                        // reading through the skipped event.
+                        lastWalId = -1;
+                    }
                     int segmentId = Numbers.decodeLowInt(long1);
                     int segmentTxn = Numbers.decodeLowInt(long2);
                     int txnMetaOffset = (int) ((seqTxn - startSeqTxn) * TXN_METADATA_LONGS_SIZE);
@@ -915,6 +1028,11 @@ public class WalTxnDetails implements QuietCloseable {
                                 transactionMeta.set(txnMetaOffset + WAL_TXN_MAT_VIEW_REFRESH_TXN, matViewDataInfo.getLastRefreshBaseTableTxn());
                                 transactionMeta.set(txnMetaOffset + WAL_TXN_MAT_VIEW_REFRESH_TS, matViewDataInfo.getLastRefreshTimestampUs());
                                 transactionMeta.set(txnMetaOffset + WAL_TXN_MAT_VIEW_PERIOD_HI, matViewDataInfo.getLastPeriodHi());
+                            } else if (walTxnType == WalTxnType.REMOTE_DATA) {
+                                WalEventCursor.RemoteDataInfo remoteDataInfo = walEventCursor.getRemoteDataInfo();
+                                transactionMeta.set(txnMetaOffset + WAL_TXN_MAT_VIEW_REFRESH_TXN, remoteDataInfo.getSourceTxn());
+                                transactionMeta.set(txnMetaOffset + WAL_TXN_MAT_VIEW_REFRESH_TS, remoteDataInfo.getSourceEpoch());
+                                transactionMeta.set(txnMetaOffset + WAL_TXN_MAT_VIEW_PERIOD_HI, remoteDataInfo.getSourceCommitTs());
                             } else {
                                 transactionMeta.set(txnMetaOffset + WAL_TXN_MAT_VIEW_REFRESH_TXN, -1);
                                 transactionMeta.set(txnMetaOffset + WAL_TXN_MAT_VIEW_REFRESH_TS, -1);
@@ -929,8 +1047,9 @@ public class WalTxnDetails implements QuietCloseable {
                             continue;
                         }
                     } else {
-                        // loadTxns() sorts walId <= 0 strictly ahead of walId > 0 via (walId - MIN_WAL_ID).
-                        assert lastDataTxnMetaOffset == -1;
+                        // loadTxns() sorts walId <= 0 strictly ahead of walId > 0 via (walId - MIN_WAL_ID). Only a
+                        // transaction that a SKIP record names comes here from among those of a segment.
+                        assert lastDataTxnMetaOffset == -1 || walId == WalUtils.SKIP_WAL_ID;
                         walTxnType = NONE;
                     }
                     // If there is ALTER or UPDATE, we have to flush everything without keeping anything in the lag.
