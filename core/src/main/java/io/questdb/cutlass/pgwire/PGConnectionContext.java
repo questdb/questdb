@@ -1430,7 +1430,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
             circuitBreaker.resetTimer();
         }
         CharSequence activeSqlText = sqlTextCharacterStore.toImmutable();
-        boolean shouldSync = true;
+        boolean isSyncRequired = true;
         try {
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 compiler.compileBatch(activeSqlText, sqlExecutionContext, batchCallback);
@@ -1452,7 +1452,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
                             false,
                             false
                     )) {
-                        shouldSync = false;
+                        isSyncRequired = false;
                         resumeCallback = settleSimpleOpenRef;
                         throw QueryPendingException.INSTANCE;
                     }
@@ -1475,7 +1475,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
             }
             throw msgKaput().put(ex);
         } finally {
-            if (shouldSync) {
+            if (isSyncRequired) {
                 if (pipelineCurrentEntry != null) {
                     pipelineCurrentEntry.unmountSqlExecutionOwner();
                 }

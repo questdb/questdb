@@ -264,6 +264,12 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
                     sqlExecutionContext.storeTelemetry(CompiledQuery.SELECT, TelemetryOrigin.HTTP);
                     executeCachedSelect(state, factory);
                 } catch (TableReferenceOutOfDateException e) {
+                    if (context.getLastRequestBytesSent() > 0 || !state.isBeforeResponseHeader()) {
+                        state.setQueryCacheable(false);
+                        internalError(HTTP_INTERNAL_ERROR, e, state, context.getMetrics());
+                        readyForNextRequest(context);
+                        return;
+                    }
                     LOG.info().$safe(e.getFlyweightMessage()).$();
                     if (queryEngine == QueryEngine.BATCH && !context.isOnQueryHost(engine) && context.deferQuery(engine)) {
                         state.setRnd(sqlExecutionContext.getRandom());
@@ -735,6 +741,13 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
                     );
                     break;
                 } catch (TableReferenceOutOfDateException e) {
+                    final HttpConnectionContext context = state.getHttpConnectionContext();
+                    if (context.getLastRequestBytesSent() > 0 || !state.isBeforeResponseHeader()) {
+                        state.setQueryCacheable(false);
+                        internalError(HTTP_INTERNAL_ERROR, e, state, context.getMetrics());
+                        readyForNextRequest(context);
+                        break;
+                    }
                     if (state.getRecompileAttempts() >= maxSqlRecompileAttempts) {
                         throw SqlException.$(0, e.getFlyweightMessage());
                     }

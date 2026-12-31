@@ -25,9 +25,11 @@
 package io.questdb.test.cutlass.http;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cutlass.http.client.HttpClient;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
 import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
 import io.questdb.std.Files;
@@ -281,6 +283,37 @@ public class QueryExportTest extends AbstractCairoTest {
                             Assert.assertEquals("400", httpClient.reqToSink(req, httpClient.sink, null, null, null, null));
                             TestUtils.assertContains(httpClient.sink.toString(), "Invalid column: id_x");
 
+                            // 2b. HTTP /exp CSV with limit=0: must still settle pending open BEFORE HTTP 200
+                            // so schema changes recompile to the new CSV header and deleted files return HTTP 400.
+                            engine.getConfiguration().getFilesFacade().remove(path.$());
+                            PartitionEncoder.populateFromTableReader(readerX, descriptor, 0);
+                            PartitionEncoder.encode(descriptor, path);
+
+                            req = httpClient.getHttpClient().newRequest("127.0.0.1", 9001);
+                            req.GET().url("/exp").query("fmt", "csv").query("limit", "0").query("query", starSql);
+                            Assert.assertEquals("200", httpClient.reqToSink(req, httpClient.sink, null, null, null, null));
+                            TestUtils.assertEquals("\"id_x\",\"ts\"\r\n", httpClient.sink);
+
+                            engine.getConfiguration().getFilesFacade().remove(path.$());
+                            PartitionEncoder.populateFromTableReader(readerY, descriptor, 0);
+                            PartitionEncoder.encode(descriptor, path);
+
+                            req = httpClient.getHttpClient().newRequest("127.0.0.1", 9001);
+                            req.GET().url("/exp").query("fmt", "csv").query("limit", "0").query("query", starSql);
+                            Assert.assertEquals("200", httpClient.reqToSink(req, httpClient.sink, null, null, null, null));
+                            TestUtils.assertEquals("\"id_y\",\"str\",\"ts\"\r\n", httpClient.sink);
+
+                            // Delete the file completely: limit=0 must fail with HTTP 400 before sending headers.
+                            engine.getConfiguration().getFilesFacade().remove(path.$());
+                            req = httpClient.getHttpClient().newRequest("127.0.0.1", 9001);
+                            req.GET().url("/exp").query("fmt", "csv").query("limit", "0").query("query", starSql);
+                            Assert.assertEquals("400", httpClient.reqToSink(req, httpClient.sink, null, null, null, null));
+                            TestUtils.assertContains(httpClient.sink.toString(), "could not open, file does not exist");
+
+                            // Recreate file so Parquet export loop below can remove/replace it cleanly.
+                            PartitionEncoder.populateFromTableReader(readerY, descriptor, 0);
+                            PartitionEncoder.encode(descriptor, path);
+
                             // 3. HTTP /exp Parquet (both default and rmode=nodelay): restore X, warm cache, swap to Y, assert valid Parquet with Y.
                             for (boolean noDelay : new boolean[]{false, true}) {
                                 engine.getConfiguration().getFilesFacade().remove(path.$());
@@ -333,8 +366,8 @@ public class QueryExportTest extends AbstractCairoTest {
     }
 
     private void assertExportedParquet(
-            io.questdb.cairo.CairoEngine engine,
-            io.questdb.griffin.SqlExecutionContext sqlExecutionContext,
+            CairoEngine engine,
+            SqlExecutionContext sqlExecutionContext,
             DirectUtf8Sink parquetBytes,
             String fileName,
             String expected

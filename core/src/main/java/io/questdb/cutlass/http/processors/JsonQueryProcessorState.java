@@ -134,7 +134,7 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
     // indicates to the state machine that the column value was fully sent to
     // the client, as opposed to being partially sent
     private boolean columnValueFullySent;
-    private boolean compiled = false;
+    private boolean isCompiled = false;
     private long compilerNanos;
     private boolean containsSecret;
     private long count;
@@ -250,7 +250,7 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
             updateRecords = 0;
             clientWaitAccumNanos = 0;
             clientWaitStartNanos = -1;
-            compiled = false;
+            isCompiled = false;
             recompileAttempts = 0;
             CairoException.rethrowCleanupFailure(ownerEndFailure);
         } finally {
@@ -320,7 +320,7 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
         this.stop = stop;
         count = 0L;
         counter.clear();
-        compiled = false;
+        isCompiled = false;
         recompileAttempts = 0;
         noMeta = HttpKeywords.isTrue(request.getUrlParam(URL_PARAM_NM));
         countRows = HttpKeywords.isTrue(request.getUrlParam(URL_PARAM_COUNT));
@@ -438,11 +438,11 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
     }
 
     public boolean isCompiled() {
-        return compiled;
+        return isCompiled;
     }
 
     public void markCompiled() {
-        compiled = true;
+        isCompiled = true;
     }
 
     public boolean isPausedQuery() {

@@ -864,27 +864,36 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             boolean isInPlace,
             boolean isDeferRecompile
     ) {
+        boolean isDeferredStartMarked = !isDeferRecompile;
         while (isOpenPending()) {
             sqlExecutionContext.setCancelledFlag(queryCancellation);
             sqlExecutionContext.setMemoryTracker(queryMemoryTracker);
             sqlExecutionContext.setExecutionResources(queryExecutionResources);
             final ResultBatch.Status status = isInPlace ? resultBatch.settleOpenInPlace() : resultBatch.settleOpen();
             if (status == ResultBatch.Status.PENDING) {
+                if (!isDeferredStartMarked) {
+                    engine.getMetrics().pgWireMetrics().markStart();
+                }
                 return false;
             }
             if (status != ResultBatch.Status.FAILED) {
+                if (!isDeferredStartMarked) {
+                    engine.getMetrics().pgWireMetrics().markStart();
+                }
                 return true;
             }
             final RuntimeException failure = resultBatch.getFailure();
             if (!(failure instanceof TableReferenceOutOfDateException)
                     || !hasResultSet()
                     || (!isDeferRecompile && openRecompileAttempt >= maxRecompileAttempts)) {
+                if (!isDeferredStartMarked) {
+                    engine.getMetrics().pgWireMetrics().markStart();
+                }
                 setExecuteError(failure);
                 return true;
             }
             closePendingCursor();
             if (isDeferRecompile) {
-                engine.getMetrics().pgWireMetrics().markComplete();
                 throw (TableReferenceOutOfDateException) failure;
             }
             if (!reopenAfterStaleOpen(
@@ -927,34 +936,35 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         try {
             sqlExecutionContext.containsSecret(sqlTextHasSecret);
             populateBindingServiceForExec(sqlExecutionContext, bindVariableCharacterStore, directUtf8String, binarySequenceParamsPool);
-            // A one-shot simple query has not sent RowDescription yet, so recompilation may adopt a new schema.
-            if (!isPreparedStatement() && !isPortal() && !stateParse && !stateBind && stateSync == SYNC_PARSE) {
-                pgResultSetColumnTypes.clear();
-                pgResultSetColumnNames.clear();
-            }
+            final boolean isOneShotSimple = !isPreparedStatement() && !isPortal() && !stateParse && !stateBind && stateSync == SYNC_PARSE;
             while (true) {
-                final boolean shared = factory != null && QueryProgress.isSharedPlan(factory) && selectCache.capacity() > 0;
-                if (shared) {
+                final boolean isShared = factory != null && QueryProgress.isSharedPlan(factory) && selectCache.capacity() > 0;
+                if (isShared) {
                     selectCache.invalidate(selectCacheKey(sqlText), cached -> QueryProgress.sharesPlan(cached.getFactory(), factory));
                 }
                 factory = Misc.free(factory);
                 tas = null;
+                if (isOneShotSimple) {
+                    // A one-shot simple query has not sent RowDescription yet, so each recompile attempt may adopt a new schema.
+                    pgResultSetColumnTypes.clear();
+                    pgResultSetColumnNames.clear();
+                }
                 openRecompileAttempt++;
-                boolean usedReplacement = false;
-                if (shared) {
+                boolean isReplacementUsed = false;
+                if (isShared) {
                     final TypesAndSelect replacement = selectCache.poll(selectCacheKey(sqlText), TypesAndSelect::acquireShared);
                     if (replacement != null) {
                         if (msgParseReconcileParameterTypes(replacement)) {
                             ofCachedSelect(sqlText, replacement);
                             validatePgResultSetColumnTypesAndNames();
                             sqlExecutionContext.setCacheHit(true);
-                            usedReplacement = true;
+                            isReplacementUsed = true;
                         } else {
                             replacement.close();
                         }
                     }
                 }
-                if (!usedReplacement) {
+                if (!isReplacementUsed) {
                     compileNewSQL(sqlText, engine, sqlExecutionContext, taiPool, true);
                 }
                 try {
@@ -2006,7 +2016,9 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                     tas = null;
                     throw e;
                 }
-                engine.getMetrics().pgWireMetrics().markStart();
+                if (!isOpenPending()) {
+                    engine.getMetrics().pgWireMetrics().markStart();
+                }
                 if (isPreparedStatement() && selectIsCacheable) {
                     cacheHit = true;
                 }

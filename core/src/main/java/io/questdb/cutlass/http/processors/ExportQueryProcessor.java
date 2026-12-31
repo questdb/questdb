@@ -348,7 +348,11 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                     openAndSend(context, state, sqlExecutionContext);
                     return;
                 }
-                throw e;
+                if (state != null) {
+                    state.setQueryCacheable(false);
+                }
+                internalError(context.getChunkedResponse(), context.getLastRequestBytesSent(), e, state);
+                readyForNextRequest(context);
             }
         } catch (QueryHostUnavailableException e) {
             internalError(context.getChunkedResponse(), context.getLastRequestBytesSent(), e, LV.get(context));
@@ -845,6 +849,7 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                         }
                         exporter.setupCursorBasedExport(cur, mat, matData);
                         state.cursor = null;
+                        state.resultBatch = null;
                     }
                     case TEMP_TABLE -> {
                         // Stream partition parquet exporter set up in process() after temp table is created
@@ -874,7 +879,7 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
             HttpConnectionContext context,
             ExportQueryProcessorState state,
             SqlExecutionContextImpl sqlExecutionContext
-    ) throws PeerDisconnectedException, PeerIsSlowToReadException, SqlException {
+    ) throws PeerDisconnectedException, PeerIsSlowToReadException, ServerDisconnectException, SqlException {
         while (true) {
             try {
                 openCursorAndSetupMaterializer(context, state, sqlExecutionContext);
@@ -890,7 +895,10 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                 return;
             } catch (TableReferenceOutOfDateException e) {
                 if (context.getLastRequestBytesSent() > 0 || state.queryState != QUERY_SETUP_FIRST_RECORD) {
-                    throw e;
+                    state.setQueryCacheable(false);
+                    internalError(context.getChunkedResponse(), context.getLastRequestBytesSent(), e, state);
+                    readyForNextRequest(context);
+                    return;
                 }
                 recompileOutOfDate(state, sqlExecutionContext, e);
             }
@@ -952,11 +960,13 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
             } else if (state.parquetExportMode == ParquetExportMode.BATCH_COLUMNS) {
                 state.descending = BatchRecordCursorFactory.getScanDirection(state.recordCursorFactory, state.cursor) == SCAN_DIRECTION_BACKWARD;
                 final BatchRecordCursorFactory factory = (BatchRecordCursorFactory) ParquetExportMode.unwrapFactory(state.recordCursorFactory);
-                state.materializer.setUpBatch(factory, state.cursor, ResultBatch.ofNetworkCursor(state.cursor), sqlExecutionContext.getMemoryTracker());
+                state.resultBatch = ResultBatch.ofNetworkCursor(state.cursor);
+                state.materializer.setUpBatch(factory, state.cursor, state.resultBatch, sqlExecutionContext.getMemoryTracker());
             } else if (state.parquetExportMode == ParquetExportMode.CURSOR_BASED) {
                 // The cursor writer marks the designated timestamp in the order of the plan it streams, which
                 // can be a recompiled one.
                 state.descending = BatchRecordCursorFactory.getScanDirection(state.recordCursorFactory, state.cursor) == SCAN_DIRECTION_BACKWARD;
+                state.resultBatch = ResultBatch.ofNetworkCursor(state.cursor);
                 RecordCursorFactory unwrapped = ParquetExportMode.unwrapFactory(state.recordCursorFactory);
                 if (unwrapped instanceof VirtualRecordCursorFactory vf) {
                     state.materializer.setUpCursorBacked(vf, state.cursor);
@@ -1019,29 +1029,26 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
             try {
                 switch (state.queryState) {
                     case QUERY_SETUP_FIRST_RECORD:
-                        if (state.cursor != null) {
-                            final ResultBatch batch = ResultBatch.ofNetworkCursor(state.cursor);
-                            if (batch != null && batch.isOpenPending()) {
-                                final ResultBatch.Status status = batch.settleOpen();
-                                if (status == ResultBatch.Status.PENDING) {
-                                    throw PeerIsSlowToReadException.INSTANCE;
+                        if (state.resultBatch != null && state.resultBatch.isOpenPending()) {
+                            final ResultBatch.Status status = state.resultBatch.settleOpen();
+                            if (status == ResultBatch.Status.PENDING) {
+                                throw PeerIsSlowToReadException.INSTANCE;
+                            }
+                            if (status == ResultBatch.Status.FAILED) {
+                                final RuntimeException failure = state.resultBatch.getFailure();
+                                if (failure instanceof TableReferenceOutOfDateException) {
+                                    throw failure;
                                 }
-                                if (status == ResultBatch.Status.FAILED) {
-                                    final RuntimeException failure = batch.getFailure();
-                                    if (failure instanceof TableReferenceOutOfDateException) {
-                                        throw failure;
+                                if (failure instanceof CairoException ce) {
+                                    if (state.isQueryCacheable()) {
+                                        state.setQueryCacheable(ce.isCacheable());
                                     }
-                                    if (failure instanceof CairoException ce) {
-                                        if (state.isQueryCacheable()) {
-                                            state.setQueryCacheable(ce.isCacheable());
-                                        }
-                                        sendException(response, ce.getPosition(), ce.getFlyweightMessage(), state);
-                                    } else {
-                                        state.setQueryCacheable(false);
-                                        sendException(response, 0, Misc.getMessageOrClassName(failure), state);
-                                    }
-                                    break OUT;
+                                    sendException(response, ce.getPosition(), ce.getFlyweightMessage(), state);
+                                } else {
+                                    state.setQueryCacheable(false);
+                                    sendException(response, 0, Misc.getMessageOrClassName(failure), state);
                                 }
+                                break OUT;
                             }
                         }
                         state.queryState = QUERY_PARQUET_EXPORT_INIT;
@@ -1157,6 +1164,15 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
 
                     case QUERY_SETUP_FIRST_RECORD:
                         if (state.resultBatch != null) {
+                            if (state.resultBatch.isOpenPending()) {
+                                final ResultBatch.Status status = state.resultBatch.settleOpen();
+                                if (status == ResultBatch.Status.PENDING) {
+                                    throw QueryPendingException.INSTANCE;
+                                }
+                                if (status == ResultBatch.Status.FAILED) {
+                                    throw state.resultBatch.getFailure();
+                                }
+                            }
                             while (state.count < state.skip && state.resultBatch.ensureRows()) {
                                 final int rows = (int) Math.min(state.skip - state.count, state.resultBatch.remaining());
                                 state.resultBatch.skip(rows);
