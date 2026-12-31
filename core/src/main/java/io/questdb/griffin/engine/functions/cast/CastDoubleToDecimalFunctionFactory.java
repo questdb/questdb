@@ -31,6 +31,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.ResultTypes;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.UnaryFunction;
@@ -39,6 +40,7 @@ import io.questdb.griffin.engine.functions.decimal.Decimal256Function;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
@@ -56,6 +58,11 @@ public class CastDoubleToDecimalFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public int getResultType(IntList argTypes) {
+        return ResultTypes.castTarget(argTypes);
+    }
+
+    @Override
     public String getSignature() {
         return "cast(Dξ)";
     }
@@ -68,7 +75,9 @@ public class CastDoubleToDecimalFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
-        return newInstance(args.getQuick(0), args.getQuick(1).getType(), argPositions.getQuick(0));
+        final Function result = newInstance(args.getQuick(0), args.getQuick(1).getType(), argPositions.getQuick(0));
+        Misc.free(args.getQuick(1));
+        return result;
     }
 
     private static class Func128 extends Decimal128Function implements UnaryFunction {

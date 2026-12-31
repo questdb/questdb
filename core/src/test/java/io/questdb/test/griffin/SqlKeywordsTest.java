@@ -102,6 +102,20 @@ public class SqlKeywordsTest {
     }
 
     @Test
+    public void testIsHavingKeywordIsCaseInsensitive() {
+        Assert.assertTrue(isHavingKeyword("having"));
+        Assert.assertTrue(isHavingKeyword("HAVING"));
+        Assert.assertTrue(isHavingKeyword("HaViNg"));
+        Assert.assertFalse(isHavingKeyword("havin"));
+        Assert.assertFalse(isHavingKeyword("havings"));
+        for (int i = 0; i < "having".length(); i++) {
+            final StringBuilder misspelt = new StringBuilder("having");
+            misspelt.setCharAt(i, 'x');
+            Assert.assertFalse(misspelt.toString(), isHavingKeyword(misspelt));
+        }
+    }
+
+    @Test
     public void testIsHourKeywordIsCaseInsensitive() {
         Assert.assertTrue(isHourKeyword("hour"));
         Assert.assertTrue(isHourKeyword("houR"));
@@ -268,6 +282,7 @@ public class SqlKeywordsTest {
         specialCases.put("isRespectWord", "respect");
         specialCases.put("isIgnoreWord", "ignore");
         specialCases.put("isNullsWord", "nulls");
+        specialCases.put("isGroupingIdKeyword", "grouping_id");
         specialCases.put("isTimestampNsKeyword", "timestamp_ns");
         specialCases.put("isDefaultTransactionReadOnly", "default_transaction_read_only");
         specialCases.put("isExcluding", "excluding");

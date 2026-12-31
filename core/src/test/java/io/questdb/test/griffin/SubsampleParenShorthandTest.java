@@ -677,7 +677,7 @@ public class SubsampleParenShorthandTest extends AbstractCairoTest {
             createTables();
             assertException(
                     "SELECT v FROM (t SUBSAMPLE)",
-                    27,
+                    26,
                     "subsample method name expected"
             );
         });

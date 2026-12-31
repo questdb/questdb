@@ -32,6 +32,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.groupby.TimestampSampler;
 import io.questdb.griffin.engine.groupby.YearTimestampMicrosSampler;
 import io.questdb.griffin.engine.groupby.YearTimestampNanosSampler;
+import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
@@ -63,6 +64,32 @@ public class YearTimestampSamplerTest {
         // back, and nextTimestamp() and previousTimestamp() step by whole calendar years on the shifted grid.
         testNegativeOffsetMatchesShiftedCalendarFloor(MicrosTimestampDriver.INSTANCE);
         testNegativeOffsetMatchesShiftedCalendarFloor(NanosTimestampDriver.INSTANCE);
+    }
+
+    @Test
+    public void testNegativeOffsetOneHourWalk() throws Exception {
+        // OFFSET '-01:00' starts each year at 23:00 on Dec 31 of the previous year.
+        for (TimestampDriver driver : new TimestampDriver[]{MicrosTimestampDriver.INSTANCE, NanosTimestampDriver.INSTANCE}) {
+            final TimestampSampler sampler = driver.getTimestampSampler(1, 'y', 0);
+            sampler.setOffset(-driver.fromHours(1));
+            final String[] buckets = {
+                    "2019-12-31T23:00:00.000000Z",
+                    "2020-12-31T23:00:00.000000Z",
+                    "2021-12-31T23:00:00.000000Z",
+            };
+            for (int i = 0; i < buckets.length; i++) {
+                final long bucket = driver.parseFloorLiteral(buckets[i]);
+                Assert.assertEquals(buckets[i], bucket, sampler.round(bucket));
+                Assert.assertEquals(buckets[i], bucket, sampler.round(bucket + driver.fromHours(2)));
+                if (i > 0) {
+                    Assert.assertEquals(buckets[i], driver.parseFloorLiteral(buckets[i - 1]), sampler.round(bucket - 1));
+                    Assert.assertEquals(buckets[i], driver.parseFloorLiteral(buckets[i - 1]), sampler.previousTimestamp(bucket));
+                }
+                if (i < buckets.length - 1) {
+                    Assert.assertEquals(buckets[i], driver.parseFloorLiteral(buckets[i + 1]), sampler.nextTimestamp(bucket));
+                }
+            }
+        }
     }
 
     @Test
@@ -368,7 +395,7 @@ public class YearTimestampSamplerTest {
     }
 
     private static void testOffsetMatchesFloorWithOffset(TimestampDriver driver) throws NumericException, SqlException {
-        final TimestampDriver.TimestampFloorWithOffsetMethod floorMethod = driver.getTimestampFloorWithOffsetMethod('y');
+        final TimestampDriver.TimestampFloorWithOriginMethod floorMethod = driver.getTimestampFloorWithOriginMethod('y');
         final long[] offsets = {
                 driver.fromMinutes(-(23 * 60 + 59)),
                 driver.fromMinutes(-60),
@@ -458,7 +485,7 @@ public class YearTimestampSamplerTest {
     }
 
     private static void testStartMatchesFloorWithOffset(TimestampDriver driver) throws NumericException, SqlException {
-        final TimestampDriver.TimestampFloorWithOffsetMethod floorMethod = driver.getTimestampFloorWithOffsetMethod('y');
+        final TimestampDriver.TimestampFloorWithOriginMethod floorMethod = driver.getTimestampFloorWithOriginMethod('y');
         final String[] anchors = {
                 "2018-03-15T08:00:00.000000Z",
                 "2019-01-01T00:00:00.000001Z",
@@ -537,13 +564,13 @@ public class YearTimestampSamplerTest {
 
         final TimestampDriver.TimestampFloorMethod floorMethod = timestampDriver.getTimestampFloorMethod("year");
         final TimestampDriver.TimestampFloorWithStrideMethod floorWithStrideMethod = timestampDriver.getTimestampFloorWithStrideMethod("year");
-        final TimestampDriver.TimestampFloorWithOffsetMethod floorWithOffsetMethod = timestampDriver.getTimestampFloorWithOffsetMethod('y');
+        final TimestampDriver.TimestampFloorWithOriginMethod floorWithOffsetMethod = timestampDriver.getTimestampFloorWithOriginMethod('y');
         for (int i = 0; i < src.length; i++) {
             final long ts = timestampDriver.parseFloorLiteral(src[i]);
             final long roundedTs = sampler.round(ts);
             Assert.assertEquals(floorMethod.floor(ts), roundedTs);
             Assert.assertEquals(floorWithStrideMethod.floor(ts, 1), roundedTs);
-            Assert.assertEquals(floorWithOffsetMethod.floor(ts, 1, 0), roundedTs);
+            Assert.assertEquals(floorWithOffsetMethod.floor(ts, 1, Numbers.LONG_NULL), roundedTs);
         }
     }
 

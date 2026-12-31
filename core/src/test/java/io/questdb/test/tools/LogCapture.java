@@ -9,6 +9,7 @@ import io.questdb.std.ObjHashSet;
 import io.questdb.std.Os;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf16Sink;
+import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.TestOnly;
 import org.junit.Assert;
@@ -20,28 +21,37 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public class LogCapture {
-    public static final long DRAIN_TIMEOUT_MS = 2_000;
-    // stop() must not lose a record a starved logging worker has not delivered
-    // yet; the price of this deadline is paid only when the worker is stuck.
-    public static final long STOP_DRAIN_TIMEOUT_MS = 30_000;
+    // A logging worker that writes to a slow stdout can hold records back for
+    // seconds; the price of this deadline is paid only when the worker is stuck.
+    public static final long DRAIN_TIMEOUT_MS = 30_000;
     private static final Log LOG = LogFactory.getLog(LogCapture.class);
     private static final AtomicLong SENTINEL_SEQ = new AtomicLong();
+    // The capture whose interceptor LogCapture last installed on the console writer, null once a
+    // stop() removed it. Volatile: a rule reads it on the thread that wraps a test, and the test may
+    // run on another one (a Timeout rule's).
+    private static volatile LogCapture installedCapture;
     private final LogConsoleWriter consoleWriter;
     private final StringSink sink = new SynchronizedSink();
     private final LogConsoleWriter.LogInterceptor interceptor = this::onLog;
     private boolean isCapturing;
-    // Real by default; a test pins the exact deadline boundary in waitFor(CharSequence, long) by
-    // swapping these for a fake clock/sleeper instead of racing real wall-clock granularity.
+    // Real by default; a test pins the exact deadline boundary in waitFor(CharSequence, long), or
+    // the moment drain(long) gives up, by swapping these for a fake clock/sleeper instead of racing
+    // real wall-clock granularity.
     private LongSupplier clockMillis = System::currentTimeMillis;
     private LongConsumer sleeper = Os::sleep;
+    // The sentinel start() logged, until the logging worker delivers it. The records the worker
+    // delivers ahead of it were logged before start(), and onLog() drops them. start() sets it and
+    // clears the sink, and onLog() reads it and appends, under the sink's monitor: a record the
+    // worker is appending when start() runs is cleared with the rest, nothing reaches the sink
+    // until the sentinel arrives, and an earlier start()'s sentinel cannot unset a later one.
+    private String startSentinel;
 
     public LogCapture() {
         consoleWriter = getFirstConsoleWriter();
-        consoleWriter.setInterceptor(logRecordSink -> logRecordSink.toSink(sink));
+        consoleWriter.setInterceptor(interceptor);
+        installedCapture = this;
     }
 
-    @SuppressWarnings("unused")
-    // used in the Ent, will be useful in OSS eventually
     public void assertLogged(String message) {
         final int idx = sink.indexOf(message);
         if (idx < 0) {
@@ -63,10 +73,69 @@ public class LogCapture {
         assertNotLogged(message, sink.toString());
     }
 
+    /**
+     * Fails as {@link #assertNotLogged(String)} does when {@code message} occurs after the end of
+     * the first occurrence of {@code marker}, read off one stable snapshot. A capture that does not
+     * hold {@code marker} has nothing after it to check, and passes: the console writer delivers
+     * records in the order they were logged, so nothing logged after the marker can have arrived
+     * ahead of it.
+     */
+    public void assertNotLoggedAfter(String marker, String message) {
+        final String snapshot = sink.toString();
+        final int markerIndex = snapshot.indexOf(marker);
+        if (markerIndex > -1) {
+            assertNotLogged(message, snapshot, markerIndex + marker.length());
+        }
+    }
+
+    /**
+     * Fails as {@link #assertNotLoggedAfter(String, String)} does, for the first match of
+     * {@code regex} that starts after the end of the first occurrence of {@code marker}, and quotes
+     * that match's whole line. A capture that does not hold {@code marker} passes.
+     */
+    public void assertNotLoggedREAfter(String marker, String regex) {
+        final String snapshot = sink.toString();
+        final int markerIndex = snapshot.indexOf(marker);
+        if (markerIndex > -1) {
+            final Matcher matcher = Pattern.compile(regex).matcher(snapshot);
+            if (matcher.find(markerIndex + marker.length())) {
+                final int lo = snapshot.lastIndexOf('\n', matcher.start() - 1) + 1;
+                final int hi = snapshot.indexOf('\n', matcher.start());
+                Assert.fail("Message '" + regex + "' was logged: " + snapshot.substring(lo, hi > -1 ? hi : snapshot.length()));
+            }
+        }
+    }
+
+    /**
+     * How many times {@code message} appears in the captured log, read off one stable snapshot.
+     */
+    public int countOccurrences(String message) {
+        final String snapshot = sink.toString();
+        int count = 0;
+        for (int i = snapshot.indexOf(message); i >= 0; i = snapshot.indexOf(message, i + message.length())) {
+            count++;
+        }
+        return count;
+    }
+
     public void assertOnlyOnce(String regex) {
         Matcher matcher = Pattern.compile(regex).matcher(sink.toString());
         Assert.assertTrue("Message '" + regex + "' was not logged", matcher.find());
         Assert.assertFalse("Message '" + regex + "' was logged more than once", matcher.find());
+    }
+
+    /**
+     * Returns how many times {@code regex} matches the captured log. A test that pins the absence of
+     * log flooding needs the count: {@link #assertLoggedRE(String)} and {@link #assertOnlyOnce(String)}
+     * cannot tell "logged twice" from "logged once per query".
+     */
+    public int countLoggedRE(String regex) {
+        final Matcher matcher = Pattern.compile(regex).matcher(sink.toString());
+        int count = 0;
+        while (matcher.find()) {
+            count++;
+        }
+        return count;
     }
 
     @TestOnly
@@ -82,31 +151,55 @@ public class LogCapture {
     /**
      * Blocks until the console writer has handed every record enqueued so far to
      * the interceptor. ADVISORY is the top level, so it is in every writer's mask,
-     * and all levels one writer subscribes to share a single ring queue.
+     * and all levels one writer subscribes to share a single ring queue. Returns at
+     * once when this capture is not installed, see {@link #isInstalled()}: its sink
+     * would never receive the sentinel.
      */
     public void drain() {
         drain(DRAIN_TIMEOUT_MS);
     }
 
+    /**
+     * {@link #drain()} with a deadline. Fails when the deadline passes before the sentinel arrives:
+     * a stuck logging worker would otherwise let an assertion that a record is absent pass without
+     * testing anything.
+     */
     public void drain(long timeoutMs) {
-        final String sentinel = "log-capture-drain-" + SENTINEL_SEQ.incrementAndGet();
-        // advisory() waits for a ring slot, so a full ring cannot drop the sentinel;
-        // the deadline only bounds delivery once the record is queued
-        LOG.advisory().$(sentinel).$();
-        final long deadline = System.currentTimeMillis() + timeoutMs;
-        while (sink.indexOf(sentinel) == -1 && System.currentTimeMillis() < deadline) {
-            Os.sleep(1);
+        if (isInstalled() && !awaitSentinel(timeoutMs)) {
+            throw new AssertionError("the logging worker did not deliver the records logged before drain() within " + timeoutMs + " ms");
         }
     }
 
+    /**
+     * Whether this capture's interceptor is the one LogCapture last installed on the console
+     * writer: the constructor and {@link #start()} install it, and the {@link #stop()} of any
+     * capture removes whatever interceptor is there. A direct
+     * {@link LogConsoleWriter#setInterceptor} call bypasses this record. The tests that make one
+     * park the logging worker with it, and the capture they create or start next installs over it.
+     */
+    public boolean isInstalled() {
+        return installedCapture == this;
+    }
+
     public void start() {
+        final String sentinel = "log-capture-start-" + SENTINEL_SEQ.incrementAndGet();
+        synchronized (sink) {
+            startSentinel = sentinel;
+            sink.clear();
+        }
         consoleWriter.setInterceptor(interceptor);
+        installedCapture = this;
         isCapturing = true;
-        drain();
-        sink.clear();
+        // Outside the sink's monitor: advisory() waits for a ring slot, and a worker blocked on
+        // that monitor would never free one.
+        LOG.advisory().$(sentinel).$();
     }
 
     public void stop() {
+        stop(DRAIN_TIMEOUT_MS);
+    }
+
+    public void stop(long drainTimeoutMs) {
         // A second stop() (a test's own finally plus assertMemoryLeak's) has nothing
         // to drain: the sentinel could no longer reach the sink and would only wait
         // out the deadline.
@@ -114,11 +207,15 @@ public class LogCapture {
             return;
         }
         // Records are delivered by the logging worker after the caller's log call
-        // returns. Without this drain a record logged just before stop() can still
+        // returns. Without this wait a record logged just before stop() can still
         // be in the ring when the interceptor is removed, and it then reaches the
-        // console instead of the capture.
-        drain(STOP_DRAIN_TIMEOUT_MS);
+        // console instead of the capture. stop() runs in finally blocks, so it gives
+        // up quietly rather than mask the test's own failure.
+        if (isInstalled()) {
+            awaitSentinel(drainTimeoutMs);
+        }
         consoleWriter.setInterceptor(null);
+        installedCapture = null;
         isCapturing = false;
     }
 
@@ -163,12 +260,30 @@ public class LogCapture {
     }
 
     static void assertNotLogged(String message, String capturedLog) {
-        final int idx = capturedLog.indexOf(message);
+        assertNotLogged(message, capturedLog, 0);
+    }
+
+    // Scans from fromIndex on, without copying the tail of a capture that can hold millions of
+    // chars, and quotes the whole line of the first match.
+    static void assertNotLogged(String message, String capturedLog, int fromIndex) {
+        final int idx = capturedLog.indexOf(message, fromIndex);
         if (idx > -1) {
             final int lo = capturedLog.lastIndexOf('\n', idx - 1) + 1;
             final int hi = capturedLog.indexOf('\n', idx);
             Assert.fail("Message '" + message + "' was logged: "
                     + capturedLog.substring(lo, hi > -1 ? hi : capturedLog.length()));
+        }
+    }
+
+    void onLog(LogRecordUtf8Sink record) {
+        // Hold the sink monitor for the whole record so readers calling SynchronizedSink methods
+        // never observe a partially decoded line, and so startSentinel stays in sync with start().
+        synchronized (sink) {
+            if (startSentinel == null) {
+                record.toSink(sink);
+            } else if (Utf8s.containsAscii(record, startSentinel)) {
+                startSentinel = null;
+            }
         }
     }
 
@@ -184,8 +299,20 @@ public class LogCapture {
         return null;
     }
 
-    private void onLog(LogRecordUtf8Sink sink) {
-        sink.toSink(this.sink);
+    // Logs a sentinel and waits until the console writer hands it to this capture: false when the
+    // deadline passes first. advisory() waits for a ring slot, so a full ring cannot drop the
+    // sentinel; the deadline only bounds delivery once the record is queued.
+    private boolean awaitSentinel(long timeoutMs) {
+        final String sentinel = "log-capture-drain-" + SENTINEL_SEQ.incrementAndGet();
+        LOG.advisory().$(sentinel).$();
+        final long deadline = clockMillis.getAsLong() + timeoutMs;
+        while (sink.indexOf(sentinel) == -1) {
+            if (clockMillis.getAsLong() >= deadline) {
+                return false;
+            }
+            sleeper.accept(1);
+        }
+        return true;
     }
 
     static class SynchronizedSink extends StringSink {

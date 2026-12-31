@@ -24,8 +24,14 @@
 
 package io.questdb.test.griffin.engine.functions.json;
 
+import io.questdb.PropertyKey;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.std.MemoryTag;
+import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cutlass.http.TestHttpClient;
+import org.junit.Assert;
 import org.junit.Test;
 
 public class JsonExtractVarcharFunctionFactoryTest extends AbstractCairoTest {
@@ -316,6 +322,101 @@ public class JsonExtractVarcharFunctionFactoryTest extends AbstractCairoTest {
                         json_extract
                         123
                         """);
+    }
+
+    @Test
+    public void testLazyAndBoundedSinkAllocation() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    create table json_lazy as (
+                        select x::int id,
+                            '{"a":"hello","outer":{"inner":"ok"},"ts":"2024-01-01T00:00:00.000000Z","d":"2024-01-01","ip":"1.2.3.4"}'::varchar text
+                        from long_sequence(5)
+                    )
+                    """);
+
+            // VARCHAR, TIMESTAMP, DATE, IPv4, nested json_extract, and A/B self-comparison
+            // must all allocate 0 output sink bytes at compile/init time, grow lazily bounded
+            // to the input size, and deflate cleanly on cursor close.
+            final String sql = "select "
+                    + "json_extract(text, '$.a') v, "
+                    + "json_extract(text, '$.ts')::timestamp ts, "
+                    + "json_extract(text, '$.d')::date d, "
+                    + "json_extract(text, '$.ip')::ipv4 ip, "
+                    + "json_extract(json_extract(text, '$.outer'), '$.inner') nested, "
+                    + "(json_extract(text, '$.a') = json_extract(text, '$.a')) eq "
+                    + "from json_lazy";
+            final long defBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+            final long sinkBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+            try (RecordCursorFactory factory = select(sql)) {
+                Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
+                Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore);
+
+                for (int run = 0; run < 2; run++) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        // init() allocates only the tiny JSON pointer sinks, never 1 MiB / 2 MiB output buffers.
+                        final long sinkAtOpen = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore;
+                        Assert.assertTrue("expected small sink delta at open, got=" + sinkAtOpen, sinkAtOpen > 0 && sinkAtOpen < 4 * 1024);
+
+                        assertCursorTwoPass("""
+                                v\tts\td\tip\tnested\teq
+                                hello\t2024-01-01T00:00:00.000000Z\t2024-01-01T00:00:00.000Z\t1.2.3.4\tok\ttrue
+                                hello\t2024-01-01T00:00:00.000000Z\t2024-01-01T00:00:00.000Z\t1.2.3.4\tok\ttrue
+                                hello\t2024-01-01T00:00:00.000000Z\t2024-01-01T00:00:00.000Z\t1.2.3.4\tok\ttrue
+                                hello\t2024-01-01T00:00:00.000000Z\t2024-01-01T00:00:00.000Z\t1.2.3.4\tok\ttrue
+                                hello\t2024-01-01T00:00:00.000000Z\t2024-01-01T00:00:00.000Z\t1.2.3.4\tok\ttrue
+                                """, cursor, factory.getMetadata());
+
+                        // Even after evaluating all 7 json_extract calls, live sinks stay tiny.
+                        final long sinkAfterScan = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore;
+                        Assert.assertTrue("expected bounded sink bytes after scan, got=" + sinkAfterScan, sinkAfterScan < 16 * 1024);
+
+                        // Directly exercise getVarcharB() (lazily opens stateB) alongside getVarcharA(),
+                        // then verify cursor.close() deflates both stateA and stateB back to 0.
+                        cursor.toTop();
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals("hello", cursor.getRecord().getVarcharA(0).toString());
+                        Assert.assertEquals("hello", cursor.getRecord().getVarcharB(0).toString());
+                    }
+                    Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
+                    Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore);
+                }
+            }
+
+            // Boundary near maxSize (within SIMDJSON_PADDING of maxSize) and exceeding maxSize:
+            // must truncate at maxSize and never double capacity past maxSize.
+            setProperty(PropertyKey.CAIRO_SQL_STR_FUNCTION_BUFFER_MAX_SIZE, 4096);
+            final String nearMax = "x".repeat(4070);
+            final String overMax = "y".repeat(5000);
+            execute("create table json_bounds (id int, text varchar)");
+            execute("insert into json_bounds values (1, ''), (2, '{\"v\":\"" + nearMax + "\"}'), (3, '{\"v\":\"" + overMax + "\"}')");
+            try (RecordCursorFactory factory = select("select id, length(json_extract(text, '$.v')) len from json_bounds order by id")) {
+                final long sinkBaseline = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursorTwoPass("""
+                            id\tlen
+                            1\t-1
+                            2\t4070
+                            3\t4096
+                            """, cursor, factory.getMetadata());
+                    final long sinkLive = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBaseline;
+                    // stateA output sink (4096 B) + pointer (32 B) + optional padding sink; never 2 * 4096 B output sinks.
+                    Assert.assertTrue("expected capacity capped at maxSize, got=" + sinkLive, sinkLive <= 4096 + 8192 + 64);
+                }
+                Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBaseline);
+            }
+
+            // maxSize smaller than SIMDJSON_PADDING (64 B): PropServerConfiguration rounds 30 up to
+            // ceilPow2(30) = 32 B; must truncate cleanly at 32 B without overflowing or tripping asserts.
+            setProperty(PropertyKey.CAIRO_SQL_STR_FUNCTION_BUFFER_MAX_SIZE, 30);
+            assertQuery("select json_extract('{\"v\":\"abcdefghijklmnopqrstuvwxyz0123456789\"}'::varchar, '$.v') v")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            v
+                            abcdefghijklmnopqrstuvwxyz012345
+                            """);
+        });
     }
 
     @Test

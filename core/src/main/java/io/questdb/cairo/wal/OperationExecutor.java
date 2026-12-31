@@ -92,10 +92,7 @@ class OperationExecutor implements Closeable {
         Misc.free(executionContext);
     }
 
-    /**
-     * Returns result of underlying {@link AlterOperation#matViewInvalidationReason()}.
-     */
-    public String executeAlter(TableWriter tableWriter, CharSequence alterSql, long seqTxn) throws SqlException {
+    public void executeAlter(TableWriter tableWriter, CharSequence alterSql, long seqTxn) throws SqlException {
         final TableToken tableToken = tableWriter.getTableToken();
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
             executionContext.remapTableNameResolutionTo(tableToken);
@@ -128,7 +125,6 @@ class OperationExecutor implements Closeable {
                 alterOp.withContext(executionContext);
                 assert !alterOp.isStructural() : "alter operation must not be structural when applied as SQL";
                 tableWriter.apply(alterOp, seqTxn);
-                return alterOp.matViewInvalidationReason();
             }
         } catch (SqlException ex) {
             tableWriter.markSeqTxnCommitted(seqTxn);

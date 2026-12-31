@@ -27,17 +27,18 @@ package io.questdb.griffin.engine.functions.eq;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
+import io.questdb.griffin.engine.functions.EqualityFunctionFactory;
 import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
-public final class EqUuidFunctionFactory implements FunctionFactory {
+public final class EqUuidFunctionFactory implements EqualityFunctionFactory {
     @Override
     public String getSignature() {
         return "=(ZZ)";
@@ -72,11 +73,16 @@ public final class EqUuidFunctionFactory implements FunctionFactory {
         long aLo = a.getLong128Lo(null);
         long bHi = b.getLong128Hi(null);
         long bLo = b.getLong128Lo(null);
+        Misc.free(a);
+        Misc.free(b);
         return BooleanConstant.of(aHi == bHi && aLo == bLo);
     }
 
     private Function createHalfConstantFunc(Function constFunc, Function varFunc) {
-        return new ConstCheckFunc(varFunc, constFunc.getLong128Hi(null), constFunc.getLong128Lo(null));
+        final long hi = constFunc.getLong128Hi(null);
+        final long lo = constFunc.getLong128Lo(null);
+        Misc.free(constFunc);
+        return new ConstCheckFunc(varFunc, hi, lo);
     }
 
     private static class ConstCheckFunc extends NegatableBooleanFunction implements UnaryFunction {

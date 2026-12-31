@@ -65,6 +65,11 @@ public class RecordAsAFieldRecordCursorFactory extends AbstractRecordCursorFacto
     }
 
     @Override
+    public boolean isRewindRecomputing() {
+        return base.isRewindRecomputing();
+    }
+
+    @Override
     public boolean recordCursorSupportsRandomAccess() {
         return base.recordCursorSupportsRandomAccess();
     }
@@ -164,8 +169,23 @@ public class RecordAsAFieldRecordCursorFactory extends AbstractRecordCursorFacto
         }
 
         @Override
+        public boolean isSizeCheap() {
+            return baseCursor.isSizeCheap();
+        }
+
+        @Override
         public long size() {
             return baseCursor.size();
+        }
+
+        @Override
+        public long sizeEstimate() {
+            return baseCursor.sizeEstimate();
+        }
+
+        @Override
+        public long sizeUpperBound() {
+            return baseCursor.sizeUpperBound();
         }
 
         @Override

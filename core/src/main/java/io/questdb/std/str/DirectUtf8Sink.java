@@ -25,6 +25,7 @@
 package io.questdb.std.str;
 
 import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.bytes.DirectByteSink;
 import io.questdb.std.bytes.NativeByteSink;
 import org.jetbrains.annotations.NotNull;
@@ -80,6 +81,10 @@ public class DirectUtf8Sink implements MutableUtf8Sink, BorrowableUtf8Sink, Dire
     @Override
     public void close() {
         sink.close();
+    }
+
+    public boolean closeIfOversized(long maxBytes) {
+        return sink.closeIfOversized(maxBytes);
     }
 
     @Override
@@ -158,12 +163,20 @@ public class DirectUtf8Sink implements MutableUtf8Sink, BorrowableUtf8Sink, Dire
         sink.reopen();
     }
 
+    public void reopen(long minCapacity) {
+        sink.reopen(minCapacity);
+    }
+
     public void reserve(long minCapacity) {
         sink.reserve(minCapacity);
     }
 
     public void resetCapacity() {
         sink.resetCapacity();
+    }
+
+    public void setMemoryTracker(@Nullable MemoryTracker tracker) {
+        sink.setMemoryTracker(tracker);
     }
 
     @Override

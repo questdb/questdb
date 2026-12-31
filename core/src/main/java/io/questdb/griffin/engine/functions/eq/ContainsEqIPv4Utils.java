@@ -24,9 +24,11 @@
 
 package io.questdb.griffin.engine.functions.eq;
 
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -34,8 +36,16 @@ import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.NullValue;
+import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.NumericException;
+import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
 import io.questdb.std.str.Utf8Sequence;
+import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.std.Numbers.IPv4_NULL;
 import static io.questdb.std.Numbers.getIPv4Subnet;
@@ -45,10 +55,32 @@ public class ContainsEqIPv4Utils {
     private ContainsEqIPv4Utils() {
     }
 
+    public static @Nullable BoundExpression bindContainsIPv4(
+            int position,
+            BoundExpression textExpr,
+            int textPos,
+            BindCallContext bindContext
+    ) throws SqlException {
+        if (textExpr instanceof ConstantExpression constant) {
+            final CharSequence constValue = getText(constant);
+            if (constValue == null) {
+                return bindContext.nextConstant().ofBoolean(false, position);
+            }
+            try {
+                getIPv4Subnet(constValue);
+            } catch (NumericException ne) {
+                throw SqlException.$(textPos, "invalid argument: ").put(constValue);
+            }
+        }
+        return null;
+    }
+
     public static Function containsIPv4Str(Function ipv4Func, Function strFunc, int strFuncPosition) throws SqlException {
         if (strFunc.isConstant()) {
             final CharSequence constValue = strFunc.getStrA(null);
             if (constValue == null) {
+                Misc.free(ipv4Func);
+                Misc.free(strFunc);
                 return BooleanConstant.FALSE;
             }
 
@@ -56,6 +88,7 @@ public class ContainsEqIPv4Utils {
                 long subnetAndNetmask = getIPv4Subnet(constValue);
                 int subnet = (int) (subnetAndNetmask >> 32);
                 int netmask = (int) subnetAndNetmask;
+                Misc.free(strFunc);
                 return new ConstStrFunc(ipv4Func, subnet & netmask, netmask);
             } catch (NumericException ne) {
                 throw SqlException.$(strFuncPosition, "invalid argument: ").put(constValue);
@@ -70,6 +103,8 @@ public class ContainsEqIPv4Utils {
         if (varcharFunc.isConstant()) {
             final CharSequence constValue = varcharFunc.getStrA(null);
             if (constValue == null) {
+                Misc.free(ipv4Func);
+                Misc.free(varcharFunc);
                 return BooleanConstant.FALSE;
             }
 
@@ -77,6 +112,7 @@ public class ContainsEqIPv4Utils {
                 long subnetAndNetmask = getIPv4Subnet(constValue);
                 int subnet = (int) (subnetAndNetmask >> 32);
                 int netmask = (int) subnetAndNetmask;
+                Misc.free(varcharFunc);
                 return new ConstStrFunc(ipv4Func, subnet & netmask, netmask);
             } catch (NumericException ne) {
                 throw SqlException.$(varcharFuncPosition, "invalid argument: ").put(constValue);
@@ -85,6 +121,51 @@ public class ContainsEqIPv4Utils {
             return new RuntimeConstStrFunc(ipv4Func, varcharFunc, varcharFuncPosition);
         }
         return new VarcharFunc(ipv4Func, varcharFunc);
+    }
+
+    /**
+     * The value of a containment of the address at {@code addressIndex} in the subnet that the text of the other
+     * argument spells, over arguments of the {@link NullValue} values, see
+     * {@link io.questdb.griffin.FunctionFactory#getNullArgumentValue}. NULL text holds no address, so the call is
+     * false. The function reads the NULL address as 0.0.0.0, so over constant text the call takes the value it has
+     * for that address: true when the network bits of the subnet are zero, unless {@code isStrict} and the subnet is
+     * a single host, which strictly holds no address, and false otherwise. Over other text the value depends on the
+     * text.
+     */
+    public static int getNullArgumentValue(
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argValues,
+            int addressIndex,
+            boolean isStrict
+    ) {
+        final int textIndex = 1 - addressIndex;
+        if (argValues.getQuick(textIndex) == NullValue.NULL) {
+            return NullValue.FALSE;
+        }
+        if (argValues.getQuick(addressIndex) != NullValue.NULL
+                || !(args.getQuick(textIndex) instanceof ConstantExpression constant)) {
+            return NullValue.UNKNOWN;
+        }
+        final CharSequence text = getText(constant);
+        if (text == null) {
+            return NullValue.FALSE;
+        }
+        try {
+            final long subnetAndNetmask = getIPv4Subnet(text);
+            final int netmask = (int) subnetAndNetmask;
+            if (isStrict && netmask == -1) {
+                return NullValue.FALSE;
+            }
+            return ((int) (subnetAndNetmask >> 32) & netmask) == IPv4_NULL ? NullValue.TRUE : NullValue.FALSE;
+        } catch (NumericException e) {
+            return NullValue.UNKNOWN;
+        }
+    }
+
+    private static @Nullable CharSequence getText(ConstantExpression constant) {
+        return ColumnType.tagOf(constant.getDataType()) == ColumnType.CHAR
+                ? (constant.getCharValue() != 0 ? constant.getChars() : null)
+                : constant.getStr();
     }
 
     private static class ConstStrFunc extends BooleanFunction implements UnaryFunction {
@@ -119,6 +200,7 @@ public class ContainsEqIPv4Utils {
         private final Function ipv4Func;
         private final Function strFunc;
         private final int strFuncPosition;
+        private boolean isNullText;
         private int netmask;
         private int subnet;
 
@@ -130,7 +212,7 @@ public class ContainsEqIPv4Utils {
 
         @Override
         public boolean getBool(Record rec) {
-            return subnet != IPv4_NULL && (ipv4Func.getIPv4(rec) & netmask) == subnet;
+            return !isNullText && (ipv4Func.getIPv4(rec) & netmask) == subnet;
         }
 
         @Override
@@ -148,11 +230,8 @@ public class ContainsEqIPv4Utils {
             BinaryFunction.super.init(symbolTableSource, executionContext);
 
             final CharSequence value = strFunc.getStrA(null);
-            if (value == null) {
-                // act as a null check
-                subnet = IPv4_NULL;
-                netmask = -1;
-            } else {
+            isNullText = value == null;
+            if (!isNullText) {
                 try {
                     long subnetAndNetmask = getIPv4Subnet(value);
                     subnet = (int) (subnetAndNetmask >> 32);

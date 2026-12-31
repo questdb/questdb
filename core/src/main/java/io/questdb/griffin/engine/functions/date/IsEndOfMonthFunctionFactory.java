@@ -29,19 +29,31 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.TimestampPrecisionUse;
 import io.questdb.griffin.engine.functions.BooleanFunction;
+import io.questdb.griffin.engine.functions.NullRejectingFunctionFactory;
 import io.questdb.griffin.engine.functions.UnaryFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 
-public class IsEndOfMonthFunctionFactory implements FunctionFactory {
+public class IsEndOfMonthFunctionFactory implements NullRejectingFunctionFactory {
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.BOOLEAN;
+    }
 
     @Override
     public String getSignature() {
         return "is_end_of_month(N)";
+    }
+
+    @Override
+    public TimestampPrecisionUse getTimestampPrecisionUse(BoundExpression firstArgument) {
+        return TimestampPrecisionUse.INVARIANT;
     }
 
     @Override

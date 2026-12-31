@@ -59,7 +59,7 @@ public final class QwpSchema {
      * @throws QwpParseException if parsing fails
      */
     public static ParseResult parse(byte[] buf, int bufOffset, int length, int columnCount) throws QwpParseException {
-        return parseColumnsFromArray(buf, bufOffset, length, columnCount, 0);
+        return parseColumnsFromArray(buf, bufOffset, length, columnCount, MAX_COLUMN_NAME_LENGTH, 0);
     }
 
     /**
@@ -75,7 +75,23 @@ public final class QwpSchema {
      * @throws QwpParseException if parsing fails
      */
     public static void parse(long address, int length, int columnCount, ParseResult result) throws QwpParseException {
-        parseColumns(address, length, columnCount, 0, result);
+        parse(address, length, columnCount, MAX_COLUMN_NAME_LENGTH, result);
+    }
+
+    /**
+     * Parses a schema section (inline columns) from direct memory (zero-allocation version)
+     * with an explicit column name length limit.
+     *
+     * @param address       memory address
+     * @param length        available bytes
+     * @param columnCount   expected number of columns (from table header)
+     * @param maxNameLength maximum column name length in bytes, normally the
+     *                      server's {@code cairo.max.file.name.length}
+     * @param result        reusable parse result to populate
+     * @throws QwpParseException if parsing fails
+     */
+    public static void parse(long address, int length, int columnCount, int maxNameLength, ParseResult result) throws QwpParseException {
+        parseColumns(address, length, columnCount, maxNameLength, 0, result);
     }
 
     /**
@@ -125,7 +141,7 @@ public final class QwpSchema {
         return columns;
     }
 
-    private static void parseColumns(long address, int length, int columnCount, int offset, ParseResult result) throws QwpParseException {
+    private static void parseColumns(long address, int length, int columnCount, int maxNameLength, int offset, ParseResult result) throws QwpParseException {
         ObjList<QwpColumnDef> columns = new ObjList<>(columnCount);
         QwpVarint.DecodeResult decodeResult = result.decodeResult;
         long limit = address + length; // Absolute end address
@@ -140,14 +156,14 @@ public final class QwpSchema {
             offset += decodeResult.bytesRead;
 
             // Empty column names (length 0) are allowed for designated timestamp columns.
-            if (decodeResult.value < 0 || decodeResult.value > MAX_COLUMN_NAME_LENGTH) {
+            if (decodeResult.value < 0 || decodeResult.value > maxNameLength) {
                 throw QwpParseException.create(
                         QwpParseException.ErrorCode.INVALID_COLUMN_NAME,
                         "invalid column name length at column " + i + ": " + decodeResult.value
                 );
             }
             int nameLenInt = (int) decodeResult.value;
-            if (offset + nameLenInt + 1 > length) {
+            if ((long) offset + nameLenInt + 1 > length) {
                 throw QwpParseException.headerTooShort();
             }
 
@@ -171,7 +187,7 @@ public final class QwpSchema {
         result.setSchema(new QwpSchema(columns), offset);
     }
 
-    private static ParseResult parseColumnsFromArray(byte[] buf, int bufOffset, int length, int columnCount, int offset) throws QwpParseException {
+    private static ParseResult parseColumnsFromArray(byte[] buf, int bufOffset, int length, int columnCount, int maxNameLength, int offset) throws QwpParseException {
         ObjList<QwpColumnDef> columns = new ObjList<>(columnCount);
         QwpVarint.DecodeResult decodeResult = new QwpVarint.DecodeResult();
         int limit = bufOffset + length; // Absolute end position
@@ -185,14 +201,14 @@ public final class QwpSchema {
             QwpVarint.decode(buf, bufOffset + offset, limit, decodeResult);
             offset += decodeResult.bytesRead;
 
-            if (decodeResult.value < 0 || decodeResult.value > MAX_COLUMN_NAME_LENGTH) {
+            if (decodeResult.value < 0 || decodeResult.value > maxNameLength) {
                 throw QwpParseException.create(
                         QwpParseException.ErrorCode.INVALID_COLUMN_NAME,
                         "invalid column name length at column " + i + ": " + decodeResult.value
                 );
             }
             int nameLenInt = (int) decodeResult.value;
-            if (offset + nameLenInt + 1 > length) {
+            if ((long) offset + nameLenInt + 1 > length) {
                 throw QwpParseException.headerTooShort();
             }
 

@@ -26,6 +26,12 @@ package io.questdb;
 
 // Constants that enable various diagnostics to catch leaks, double closes, etc.
 public class ParanoiaState {
+    // Overwrites the buffers a covering index scan frees when a streaming caller releases its
+    // frames (see CoveringIndexRecordCursorFactory), so a frame read after its release sees
+    // garbage and fails the test instead of passing on the stale bytes freed memory keeps. It
+    // writes every released byte, so it runs only inside JUnit/Surefire. An assert cannot gate
+    // it: the server runs with -ea.
+    public static final boolean FRAME_RELEASE_PARANOIA_MODE;
     /**
      * <pre>
      * BASIC -> validates UTF-8 in log records (throws a LogError if invalid),
@@ -68,6 +74,9 @@ public class ParanoiaState {
     public static final boolean VM_PARANOIA_MODE = false;
     // Set to true to enable stricter File Descriptor double close checks, trace closed usages.
     public static boolean FD_PARANOIA_MODE = false;
+    // Set to true to verify a logical plan's invariants after binding and after every optimiser pass; an optimiser
+    // reads it when it is created. The tests enable it.
+    public static boolean PLAN_PARANOIA_MODE = false;
 
     public static boolean isInsideJUnitTest() {
         StackTraceElement[] stackTrace = Thread.currentThread().getStackTrace();
@@ -81,6 +90,8 @@ public class ParanoiaState {
     }
 
     static {
-        LOG_PARANOIA_MODE = isInsideJUnitTest() ? LOG_PARANOIA_MODE_BASIC : LOG_PARANOIA_MODE_NONE;
+        final boolean isInsideJUnitTest = isInsideJUnitTest();
+        FRAME_RELEASE_PARANOIA_MODE = isInsideJUnitTest;
+        LOG_PARANOIA_MODE = isInsideJUnitTest ? LOG_PARANOIA_MODE_BASIC : LOG_PARANOIA_MODE_NONE;
     }
 }

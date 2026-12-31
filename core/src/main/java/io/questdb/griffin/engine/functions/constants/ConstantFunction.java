@@ -28,7 +28,7 @@ import io.questdb.cairo.sql.Function;
 
 public interface ConstantFunction extends Function {
     @Override
-    default int getComplexity() {
+    default int getOwnComplexity() {
         return Function.COMPLEXITY_NONE;
     }
 

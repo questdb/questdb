@@ -63,10 +63,10 @@ import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
  * holds it serves disk rows with {@code ts < seamTs} and the pinned in-mem slot
  * for {@code ts >= seamTs}, skipping the hot tail partition(s) of the LV table.
  * The fence ({@code slot.lvSeqTxn == diskReader.seqTxn}) plus a
- * tier-addressable-projection and unfiltered-scan requirement keep this
- * safe; anything else falls back to disk-only. See {@link LiveViewRecordCursor} for the routing details.
- * {@link #toPlan} surfaces the static, query-shape part of this decision as the
- * {@code inMemory} EXPLAIN attribute (see {@link #isInMemRoutable}).
+ * tier-addressable-projection and unfiltered-scan requirement keep this safe;
+ * anything else falls back to disk-only. See {@link LiveViewRecordCursor} for the
+ * routing details. {@link #toPlan} surfaces the static, query-shape part of this
+ * decision as the {@code inMemory} EXPLAIN attribute (see {@link #isInMemRoutable}).
  * <p>
  * The read gets the tier and the engine's page-frame machinery, not one or the
  * other. {@link #supportsPageFrameCursor} follows the base, so a filtered live-view
@@ -126,6 +126,15 @@ public class LiveViewRecordCursorFactory extends AbstractRecordCursorFactory {
     // LiveViewRecordCursor.
     private final boolean inMemRoutable;
     private final TableToken liveViewToken;
+    // Scratch the frame path builds its output-to-tier mapping into before a cursor
+    // exists to hold it. LiveViewPageFrameCursor.of() copies it into the cursor's own
+    // list (the parameter is @Transient), so it lives only for the bindFrameCursor call
+    // and two cursors with overlapping lifetimes never share it - unlike the cursor
+    // itself, which is why that one is still allocated per query. A factory serves one
+    // getCursor at a time, the same assumption every factory that reuses a cursor field
+    // makes. The record path needs no equivalent: LiveViewRecordCursor owns its list and
+    // fills it in place.
+    private final IntList tierColumnsScratch = new IntList();
     private final int timestampColumnIndex;
 
     public LiveViewRecordCursorFactory(CairoEngine engine, TableToken liveViewToken, RecordCursorFactory base) {
@@ -134,7 +143,12 @@ public class LiveViewRecordCursorFactory extends AbstractRecordCursorFactory {
         this.liveViewToken = liveViewToken;
         this.base = base;
         this.timestampColumnIndex = base.getMetadata().getTimestampIndex();
-        this.inMemRoutable = isInMemRoutable(base);
+        try {
+            this.inMemRoutable = isInMemRoutable(base);
+        } catch (Throwable th) {
+            Misc.free(base, th);
+            throw th;
+        }
     }
 
     @Override
@@ -148,8 +162,8 @@ public class LiveViewRecordCursorFactory extends AbstractRecordCursorFactory {
         // order straight through, and every routing mode serves its two bands in that
         // same order (see LiveViewRecordCursor) - so whatever advice the base scan
         // followed, this wrapper still honours. The default (false) claims the wrapper ignored
-        // the advice, which costs a redundant sort on a parent model that reads
-        // the flag: generateOrderBy's own scan-direction check only rescues the
+        // the advice, which costs a redundant sort on a parent that reads the
+        // flag: SortFactoryGenerator's own scan-direction check only rescues the
         // single-column designated-timestamp case, so an LV read ordered by
         // anything else the base already satisfied sorted for nothing.
         return base.followedOrderByAdvice();
@@ -271,7 +285,8 @@ public class LiveViewRecordCursorFactory extends AbstractRecordCursorFactory {
             runSlotPinnedHook();
             final LiveViewInMemoryBuffer slot = tier.getSlot(pin);
             final long diskSeqTxn = LiveViewRouting.diskReaderSeqTxn(tableDiskCursor);
-            final IntList tierColumns = new IntList();
+            final IntList tierColumns = tierColumnsScratch;
+            tierColumns.clear();
             if (diskSeqTxn != Numbers.LONG_NULL
                     && LiveViewRouting.buildTierColumnMapping(tableDiskCursor, base.getMetadata(), slot, tierColumns)) {
                 if (!isLastAttempt && LiveViewRouting.isSlotNewerThanDisk(slot, diskSeqTxn)) {
@@ -505,6 +520,11 @@ public class LiveViewRecordCursorFactory extends AbstractRecordCursorFactory {
         }
     }
 
+    @Override
+    public boolean isStableAcrossRewinds() {
+        return base.isStableAcrossRewinds();
+    }
+
     /**
      * Serves disk only - but only in the sense that this factory adds nothing here. The
      * caller ({@code AsyncWindowJoinAtom} and the HORIZON JOIN atoms) feeds the returned
@@ -514,7 +534,7 @@ public class LiveViewRecordCursorFactory extends AbstractRecordCursorFactory {
      * anything this method does. See {@link #getTimeFrameCursor}, which is the single-
      * threaded half of the same bridge.
      * <p>
-     * Delegating is not optional. {@link #supportsTimeFrameCursor()} governs whether a
+     * Delegating is not optional. {@link #supportsConcurrentTimeFrameCursor()} governs whether a
      * caller may call this at all, and this factory answers that with the base's verdict,
      * which holds for a plain ascending scan - very nearly the same shape
      * {@link #isInMemRoutable} accepts. The inherited default returns null, so a parallel
@@ -540,6 +560,11 @@ public class LiveViewRecordCursorFactory extends AbstractRecordCursorFactory {
         return base.recordCursorSupportsRandomAccess();
     }
 
+    @Override
+    public boolean supportsConcurrentTimeFrameCursor() {
+        return base.supportsConcurrentTimeFrameCursor();
+    }
+
     /**
      * Follows the base scan, so a live-view read gets the engine's page-frame machinery
      * whenever a plain read of the same table would: the parallel filter, the JIT-compiled
@@ -558,6 +583,16 @@ public class LiveViewRecordCursorFactory extends AbstractRecordCursorFactory {
     @Override
     public boolean supportsPageFrameCursor() {
         return base.supportsPageFrameCursor();
+    }
+
+    @Override
+    public boolean supportsReversePageFrameCursor() {
+        return base.supportsReversePageFrameCursor();
+    }
+
+    @Override
+    public boolean supportsReversePageFrameScan() {
+        return base.supportsReversePageFrameScan();
     }
 
     @Override

@@ -31,6 +31,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.ResultTypes;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.UnaryFunction;
@@ -39,6 +40,7 @@ import io.questdb.griffin.engine.functions.decimal.Decimal256Function;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
@@ -46,6 +48,11 @@ import io.questdb.std.Transient;
 import io.questdb.std.str.StringSink;
 
 public class CastFloatToDecimalFunctionFactory implements FunctionFactory {
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ResultTypes.castTarget(argTypes);
+    }
 
     @Override
     public String getSignature() {
@@ -61,6 +68,7 @@ public class CastFloatToDecimalFunctionFactory implements FunctionFactory {
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
         final int targetType = args.getQuick(1).getType();
+        Misc.free(args.getQuick(1));
         return switch (ColumnType.tagOf(targetType)) {
             case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64 ->
                     new Func64(args.getQuick(0), targetType, argPositions.getQuick(0));

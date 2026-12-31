@@ -37,6 +37,7 @@ import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Long256;
 import io.questdb.std.Long256Impl;
+import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Numbers;
 import io.questdb.std.Rnd;
@@ -444,6 +445,50 @@ public class MemoryCARWImplTest {
     }
 
     @Test
+    public void testExtendDoublesUpToMaxPages() {
+        final int pageSize = 1024;
+        try (MemoryARW mem = new MemoryCARWImpl(pageSize, 1024, MemoryTag.NATIVE_DEFAULT)) {
+            final LongList sizes = new LongList();
+            final long longCount = 1000L * pageSize / Long.BYTES;
+            for (long i = 0; i < longCount; i++) {
+                mem.putLong(i);
+                if (sizes.size() == 0 || sizes.getLast() != mem.size()) {
+                    sizes.add(mem.size());
+                }
+            }
+            Assert.assertEquals("[1024,2048,4096,8192,16384,32768,65536,131072,262144,524288,1048576]", sizes.toString());
+            for (long i = 0; i < longCount; i++) {
+                Assert.assertEquals(i, mem.getLong(i * Long.BYTES));
+            }
+        }
+    }
+
+    @Test
+    public void testExtendFallsBackToExactPagesWhenDoublingRunsOutOfMemory() {
+        final int pageSize = 64 * 1024;
+        try (MemoryARW mem = new MemoryCARWImpl(pageSize, 64, MemoryTag.NATIVE_DEFAULT)) {
+            final long longsPerPage = pageSize / Long.BYTES;
+            long i = 0;
+            for (; i < 32 * longsPerPage; i++) {
+                mem.putLong(i);
+            }
+            Assert.assertEquals(32L * pageSize, mem.size());
+            Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + 3L * pageSize);
+            try {
+                for (; i < 34 * longsPerPage; i++) {
+                    mem.putLong(i);
+                }
+            } finally {
+                Unsafe.setRssMemLimit(0);
+            }
+            Assert.assertEquals(34L * pageSize, mem.size());
+            for (long j = 0; j < i; j++) {
+                Assert.assertEquals(j, mem.getLong(j * Long.BYTES));
+            }
+        }
+    }
+
+    @Test
     public void testFloat() {
         try (MemoryARW mem = new MemoryCARWImpl(11, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT)) {
             Rnd rnd = new Rnd();
@@ -510,6 +555,40 @@ public class MemoryCARWImplTest {
             mem.putFloat(99, 2048f);
             assertEquals(1024f, mem.getFloat(61), 0.00001f);
             assertEquals(2048f, mem.getFloat(99), 0.0001f);
+        }
+    }
+
+    @Test
+    public void testInitialSizeDoublesUpToPageThenGrowsByPages() {
+        final int pageSize = 1024;
+        final int maxPages = 3;
+        try (MemoryCARWImpl mem = new MemoryCARWImpl(pageSize, maxPages, MemoryTag.NATIVE_DEFAULT, null, 64)) {
+            Assert.assertEquals(0, mem.size());
+            Assert.assertEquals(pageSize, mem.getPageSize());
+            final StringSink sizes = new StringSink();
+            long size = 0;
+            int n = 0;
+            try {
+                while (true) {
+                    mem.putByte((byte) n);
+                    n++;
+                    if (mem.size() != size) {
+                        size = mem.size();
+                        sizes.put(size).put(' ');
+                    }
+                }
+            } catch (CairoException ex) {
+                TestUtils.assertContains(ex.getFlyweightMessage(), "Maximum number of pages (3) breached in VirtualMemory");
+            }
+            TestUtils.assertEquals("64 128 256 512 1024 2048 3072 ", sizes);
+            Assert.assertEquals(pageSize * maxPages, n);
+            for (int i = 0; i < n; i++) {
+                Assert.assertEquals((byte) i, mem.getByte(i));
+            }
+
+            mem.truncate();
+            Assert.assertEquals(64, mem.size());
+            Assert.assertEquals(0, mem.getAppendOffset());
         }
     }
 
@@ -1221,6 +1300,20 @@ public class MemoryCARWImplTest {
         try (MemoryARW mem = new MemoryCARWImpl(11, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT)) {
             mem.truncate();
             Assert.assertEquals(0, mem.getPageAddress(0));
+        }
+    }
+
+    @Test
+    public void testTruncateZeroInitialSize() {
+        try (MemoryCARWImpl mem = new MemoryCARWImpl(1024, 3, MemoryTag.NATIVE_DEFAULT, null, 0)) {
+            mem.putLong(42);
+            Assert.assertEquals(8, mem.size());
+            mem.truncate();
+            Assert.assertEquals(1, mem.size());
+            Assert.assertEquals(0, mem.getAppendOffset());
+            mem.putLong(7);
+            Assert.assertEquals(7, mem.getLong(0));
+            Assert.assertEquals(8, mem.size());
         }
     }
 

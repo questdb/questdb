@@ -255,6 +255,11 @@ public class Unordered8Map implements Map, Reopenable {
         return cursor.init(memStart, memLimit, 0, size);
     }
 
+    // The slots, with one more for the zero key, see MapMemory.
+    long allocatedBytes() {
+        return memStart != 0 ? memLimit - memStart + entrySize : 0;
+    }
+
     @Override
     public int getKeyCapacity() {
         return keyCapacity;
@@ -307,37 +312,43 @@ public class Unordered8Map implements Map, Reopenable {
         }
 
         // Then we handle all non-zero keys.
-        OUTER:
-        for (long srcAddr = src8Map.memStart; srcAddr < src8Map.memLimit; srcAddr += entrySize) {
-            long key = Unsafe.getLong(srcAddr);
-            if (key == 0) {
-                continue;
-            }
-
-            long destAddr = getStartAddress(Hash.hashLong64(key) & mask);
-            for (; ; ) {
-                long k = Unsafe.getLong(destAddr);
-                if (k == 0) {
-                    break;
-                } else if (k == key) {
-                    // Match found, merge values.
-                    mergeFunc.merge(
-                            valueAt(destAddr),
-                            src8Map.valueAt(srcAddr)
-                    );
-                    continue OUTER;
+        final long blockSlots = Map.mergeBlockSlots(src8Map.keyCapacity, srcSize, keyCapacity, loadFactor);
+        final long blockCount = src8Map.keyCapacity / blockSlots;
+        final long blockSize = blockSlots * entrySize;
+        for (long block = 0; block < blockCount; block++) {
+            final long blockStart = src8Map.memStart + Map.mergeBlock(block, blockCount) * blockSize;
+            OUTER:
+            for (long srcAddr = blockStart, blockLimit = blockStart + blockSize; srcAddr < blockLimit; srcAddr += entrySize) {
+                long key = Unsafe.getLong(srcAddr);
+                if (key == 0) {
+                    continue;
                 }
-                destAddr = getNextAddress(destAddr);
-            }
 
-            Unsafe.copyMemory(srcAddr, destAddr, entrySize);
-            size++;
-            if (--free == 0) {
-                try {
-                    rehash();
-                } catch (CairoException e) {
-                    free = 1;
-                    throw e;
+                long destAddr = getStartAddress(Hash.hashLong64(key) & mask);
+                for (; ; ) {
+                    long k = Unsafe.getLong(destAddr);
+                    if (k == 0) {
+                        break;
+                    } else if (k == key) {
+                        // Match found, merge values.
+                        mergeFunc.merge(
+                                valueAt(destAddr),
+                                src8Map.valueAt(srcAddr)
+                        );
+                        continue OUTER;
+                    }
+                    destAddr = getNextAddress(destAddr);
+                }
+
+                Unsafe.copyMemory(srcAddr, destAddr, entrySize);
+                size++;
+                if (--free == 0) {
+                    try {
+                        rehash();
+                    } catch (CairoException e) {
+                        free = 1;
+                        throw e;
+                    }
                 }
             }
         }
@@ -583,6 +594,13 @@ public class Unordered8Map implements Map, Reopenable {
 
     @Override
     public void setMemoryTracker(@Nullable MemoryTracker tracker) {
+        if (tracker != memoryTracker) {
+            long heldBytes = memStart != 0 ? memLimit - memStart + entrySize : 0;
+            if (batchEmptyValueStart != 0) {
+                heldBytes += valueSize;
+            }
+            Unsafe.chargeHeldMemory(heldBytes, memoryTag, tracker);
+        }
         this.memoryTracker = tracker;
     }
 

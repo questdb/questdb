@@ -194,9 +194,10 @@ public class SubsampleOuterWhereTest extends AbstractCairoTest {
                     """;
             assertFusedQuery("SELECT s.ts, s.x, s.v, r.x AS rx FROM (" + SAMPLE + ") s ASOF JOIN t r WHERE s.x > 0")
                     .timestamp("ts").noRandomAccess().returns(expected);
-            // A predicate on the nullable side must remain a post-join filter, not just a right scan filter.
+            // A predicate on the nullable side drops the NULL-extended rows, so the join runs as an inner join, which
+            // may hash the smaller input and then declares no timestamp.
             assertFusedQuery("SELECT s.ts, s.x, s.v, r.x AS rx FROM (" + SAMPLE + ") s LEFT JOIN t r ON s.x = r.x WHERE r.x > 0")
-                    .timestamp("ts").noRandomAccess().returns(expected);
+                    .withPlanContaining("Hash Join Light").noRandomAccess().returns(expected);
         });
     }
 
@@ -284,6 +285,7 @@ public class SubsampleOuterWhereTest extends AbstractCairoTest {
     @Test
     public void testOuterWhereOverSampleBy() throws Exception {
         assertMemoryLeak(() -> {
+            sqlExecutionContext.setStreamGroupByEnabled(false);
             createTable();
             assertFusedQuery("SELECT * FROM (SELECT ts, avg(v) AS value FROM t SAMPLE BY 1h SUBSAMPLE lttb(value, 2)) WHERE value > 10")
                     .timestamp("ts").withPlanContaining("CachedWindowLightSelect", "Group By")
@@ -292,6 +294,24 @@ public class SubsampleOuterWhereTest extends AbstractCairoTest {
                             2024-01-01T04:00:00.000000Z\t50.0
                             """);
             assertFusedQuery("SELECT * FROM (SELECT DISTINCT ts, x, v FROM t SUBSAMPLE uniform(2)) WHERE x > 0")
+                    .returns(HEADER + LAST_ROW);
+        });
+    }
+
+    @Test
+    public void testOuterWhereOverStreamGroupBy() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable();
+            assertQuery("SELECT * FROM (SELECT ts, avg(v) AS value FROM t SAMPLE BY 1h SUBSAMPLE lttb(value, 2)) WHERE value > 10")
+                    .noLeakCheck().timestamp("ts")
+                    .withPlanContaining("CachedWindow", "Stream Group By").withPlanNotContaining("CachedWindowLightSelect")
+                    .returns("""
+                            ts\tvalue
+                            2024-01-01T04:00:00.000000Z\t50.0
+                            """);
+            assertQuery("SELECT * FROM (SELECT DISTINCT ts, x, v FROM t SUBSAMPLE uniform(2)) WHERE x > 0")
+                    .noLeakCheck()
+                    .withPlanContaining("CachedWindow", "Async Stream Group By").withPlanNotContaining("CachedWindowLightSelect")
                     .returns(HEADER + LAST_ROW);
         });
     }

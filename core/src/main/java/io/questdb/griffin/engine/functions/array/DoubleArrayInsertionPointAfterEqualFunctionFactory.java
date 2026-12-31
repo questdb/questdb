@@ -25,22 +25,47 @@
 package io.questdb.griffin.engine.functions.array;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.IntFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 public class DoubleArrayInsertionPointAfterEqualFunctionFactory implements FunctionFactory {
     private static final String FUNCTION_NAME = "insertion_point";
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final int dims = ColumnType.decodeWeakArrayDimensionality(args.getQuick(0).getDataType());
+        if (dims > 0 && dims != 1) {
+            throw SqlException.position(argPositions.getQuick(0)).put("array is not one-dimensional");
+        }
+        return null;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.INT;
+    }
 
     @Override
     public String getSignature() {
@@ -75,10 +100,18 @@ public class DoubleArrayInsertionPointAfterEqualFunctionFactory implements Funct
         }
 
         @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_STRING_OP;
+        }
+
+        @Override
         public int getInt(Record rec) {
             ArrayView arr = arrayArg.getArray(rec);
             if (arr.isNull()) {
                 return Numbers.INT_NULL;
+            }
+            if (arr.getDimCount() != 1) {
+                throw CairoException.nonCritical().position(arrayArgPos).put("array is not one-dimensional");
             }
             int index = arr.binarySearchDoubleValue1DArray(valueArg.getDouble(rec), false);
             return index < 0 ? -index : index + 2;
@@ -102,7 +135,7 @@ public class DoubleArrayInsertionPointAfterEqualFunctionFactory implements Funct
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             BinaryFunction.super.init(symbolTableSource, executionContext);
-            if (ColumnType.decodeArrayDimensionality(arrayArg.getType()) != 1) {
+            if (ColumnType.decodeKnownArrayDimensionality(arrayArg.getType()) > 1) {
                 throw SqlException.position(arrayArgPos).put("array is not one-dimensional");
             }
         }

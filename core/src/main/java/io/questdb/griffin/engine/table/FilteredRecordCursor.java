@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.table;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.Record;
@@ -45,7 +46,18 @@ class FilteredRecordCursor implements RecordCursor {
 
     @Override
     public void close() {
-        Misc.free(base);
+        final RecordCursor cursor = base;
+        if (cursor != null) {
+            base = null;
+            record = null;
+            final Throwable cleanupFailure = Misc.freeBestEffort(null, cursor);
+            CairoException.rethrowCleanupFailure(Function.cursorClosedBestEffort(cleanupFailure, filter));
+        }
+    }
+
+    @Override
+    public void expectLimitedIteration() {
+        base.expectLimitedIteration();
     }
 
     @Override
@@ -73,6 +85,14 @@ class FilteredRecordCursor implements RecordCursor {
         return false;
     }
 
+    /**
+     * The filter drops rows of the base, so it keeps no row of an empty one.
+     */
+    @Override
+    public boolean isKnownEmpty() {
+        return base.isKnownEmpty();
+    }
+
     @Override
     public SymbolTable newSymbolTable(int columnIndex) {
         return base.newSymbolTable(columnIndex);
@@ -86,6 +106,12 @@ class FilteredRecordCursor implements RecordCursor {
     @Override
     public void recordAt(Record record, long atRowId) {
         base.recordAt(record, atRowId);
+    }
+
+    @Override
+    public long remainingMasterRowCount() {
+        // the filter may drop some of the rows the base has left for its master row
+        return base.remainingMasterRowCount() == 0 ? 0 : -1;
     }
 
     @Override

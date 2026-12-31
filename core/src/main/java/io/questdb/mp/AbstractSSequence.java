@@ -24,6 +24,8 @@
 
 package io.questdb.mp;
 
+import io.questdb.std.Os;
+
 //single consumer or producer sequence
 abstract class AbstractSSequence extends AbstractSequence implements Sequence {
 
@@ -45,6 +47,8 @@ abstract class AbstractSSequence extends AbstractSequence implements Sequence {
         long cursor;
         while ((cursor = next()) < 0) {
             bully();
+            // the consumer that frees the slot may need this CPU
+            Os.pause();
         }
         return cursor;
     }

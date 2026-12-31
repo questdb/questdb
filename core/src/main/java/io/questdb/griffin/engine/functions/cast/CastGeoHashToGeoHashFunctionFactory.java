@@ -29,16 +29,23 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.ResultTypes;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.*;
+import io.questdb.griffin.engine.functions.constants.ConstantFunction;
 import io.questdb.griffin.engine.functions.constants.Constants;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.*;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 public class CastGeoHashToGeoHashFunctionFactory implements FunctionFactory {
 
@@ -162,6 +169,61 @@ public class CastGeoHashToGeoHashFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final BoundExpression value = args.getQuick(0);
+        final int fromType = value.getDataType();
+        final int toType = args.getQuick(1).getDataType();
+        final int fromBits = ColumnType.getGeoHashBits(fromType);
+        final int toBits = ColumnType.getGeoHashBits(toType);
+        final int shift = fromBits - toBits;
+        if (shift > 0) {
+            if (value instanceof ConstantExpression c) {
+                return c.isNull()
+                        ? bindContext.nullConstant(toType, position)
+                        : bindContext.nextConstant().ofGeoHash(c.getLongValue() >> shift, toType, position);
+            }
+            return null;
+        }
+        if (shift == 0) {
+            return value;
+        }
+        if (value instanceof ConstantExpression c && c.isNull()) {
+            return bindContext.nullConstant(toType, position);
+        }
+        switch (ColumnType.tagOf(toType)) {
+            case ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT, ColumnType.GEOLONG ->
+                    throw SqlException.position(position)
+                            .put("CAST cannot narrow values from GEOHASH(")
+                            .put(fromBits)
+                            .put("b) to GEOHASH(")
+                            .put(toBits)
+                            .put("b)");
+            case ColumnType.STRING -> {
+                final short fromTag = ColumnType.tagOf(fromType);
+                if (fromTag == ColumnType.GEOBYTE || fromTag == ColumnType.GEOSHORT) {
+                    return null;
+                }
+            }
+        }
+        throw SqlException.position(position)
+                .put("cannot cast GEOHASH(")
+                .put(fromBits)
+                .put("b) to ")
+                .put(ColumnType.nameOf(toType));
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ResultTypes.castTarget(argTypes);
+    }
+
+    @Override
     public String getSignature() {
         // GeoHashes are of different lengths
         // and can be cast to lower precision
@@ -179,7 +241,13 @@ public class CastGeoHashToGeoHashFunctionFactory implements FunctionFactory {
         final Function value = args.getQuick(0);
         int srcType = value.getType();
         int targetType = args.getQuick(1).getType();
-        return newInstance(position, value, targetType, srcType);
+        final Function result = newInstance(position, value, targetType, srcType);
+        if (result != value && result instanceof ConstantFunction) {
+            // the cast of a constant is a new constant that keeps nothing of the value
+            Misc.free(value);
+        }
+        Misc.free(args.getQuick(1));
+        return result;
     }
 
     private static Function getCastGeoHashToGeoHashFunction(Function value, int toType, int fromType, int shift) {

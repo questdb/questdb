@@ -34,12 +34,15 @@ import io.questdb.cairo.pool.ex.PoolClosedException;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.ConcurrentHashMap;
+import io.questdb.std.LongList;
+import io.questdb.std.Misc;
 import io.questdb.std.Os;
 import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
+import java.lang.invoke.VarHandle;
 import java.util.Arrays;
 import java.util.Map;
 
@@ -105,6 +108,31 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
     }
 
     /**
+     * Adds the id of the thread that holds each slot of the table, in every segment, to the sink,
+     * one id per slot, and takes no slot. Leaves out the slots that the calling thread holds with
+     * no tenant, those of a {@link #lock} that the thread holds, which lock() on the thread passes
+     * over. A failed lock() keeps no slot. A slot of the calling thread that holds a tenant counts:
+     * lock() fails on it.
+     */
+    public void getOwnerThreads(TableToken tableToken, LongList sink) {
+        Entry<T> e = entries.get(tableToken.getDirName());
+        if (e == null) {
+            return;
+        }
+        final long thread = Thread.currentThread().threadId();
+        do {
+            for (int i = 0; i < segmentSize; i++) {
+                final long owner = Unsafe.arrayGetVolatile(e.allocations, i);
+                // same thread, don't need to order reads
+                if (owner != UNALLOCATED && (owner != thread || e.getTenant(i) != null)) {
+                    sink.add(owner);
+                }
+            }
+            e = e.next;
+        } while (e != null);
+    }
+
+    /**
      * Force-reclaims every slot the calling thread still has checked out, closing its tenant and resetting
      * ownership: the WAL-writer counterpart of {@link WriterPool#releaseCrashOrphanedWriters()}. Only the
      * caller's own slots are reclaimed; a healthy engine sees no effect.
@@ -146,19 +174,32 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
         return false;
     }
 
+    /**
+     * Locks the entry of the table: closes its idle tenants and keeps every slot, so that no tenant can be taken until
+     * {@link #unlock(TableToken)}. The thread that holds the lock may take it again. Fails when another thread holds
+     * the lock or a tenant is busy. A lock that fails, or throws, keeps nothing: it frees the slots it took and lets go
+     * of the lock of the entry if it took it; only the idle tenants it met stay closed.
+     */
     public boolean lock(TableToken tableToken) {
-        Entry<T> e = getEntry(tableToken);
+        final Entry<T> rootEntry = getEntry(tableToken);
         final long thread = Thread.currentThread().threadId();
-        if (Unsafe.cas(e, LOCK_OWNER, UNLOCKED, thread) || e.lockOwner == thread) {
+        final boolean isHeld = rootEntry.lockOwner == thread;
+        if (isHeld || Unsafe.cas(rootEntry, LOCK_OWNER, UNLOCKED, thread)) {
+            Entry<T> e = rootEntry;
             do {
                 for (int i = 0; i < segmentSize; i++) {
                     if (Unsafe.cas(e.allocations, i, UNALLOCATED, thread)) {
-                        closeTenant(thread, e, i, PoolListener.EV_LOCK_CLOSE, PoolConstants.CR_NAME_LOCK);
+                        try {
+                            closeTenant(thread, e, i, PoolListener.EV_LOCK_CLOSE, PoolConstants.CR_NAME_LOCK);
+                        } catch (Throwable th) {
+                            releaseFailedLock(rootEntry, thread, isHeld);
+                            throw th;
+                        }
                     } else if (Unsafe.arrayGetVolatile(e.allocations, i) == thread) {
                         // same thread, don't need to order reads
                         if (e.getTenant(i) != null) {
                             // this thread has busy reader, it should close first
-                            e.lockOwner = UNLOCKED;
+                            releaseFailedLock(rootEntry, thread, isHeld);
                             return false;
                         }
                     } else {
@@ -167,7 +208,7 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
                                 .$(", owner=").$(e.allocations[i])
                                 .$(", thread=").$(thread)
                                 .I$();
-                        e.lockOwner = UNLOCKED;
+                        releaseFailedLock(rootEntry, thread, isHeld);
                         return false;
                     }
                 }
@@ -189,7 +230,7 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
             } while (e != null);
         } else {
             LOG.error().$("already locked [table=").$(tableToken)
-                    .$(", owner=").$(e.lockOwner)
+                    .$(", owner=").$(rootEntry.lockOwner)
                     .I$();
             notifyListener(thread, tableToken, PoolListener.EV_LOCK_BUSY, -1, -1);
             return false;
@@ -250,6 +291,53 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
         }
     }
 
+    /**
+     * Closes every pooled tenant that no thread holds, however recently a thread returned it, and leaves the
+     * tenants in use with their holders. Unlike {@link #releaseAll()}, which shuts the pool down and detaches
+     * the tenants in use, this method suits a live pool.
+     */
+    public void releaseIdle() {
+        // releaseAll() takes its idle path, which skips the tenants in use, for any deadline below Long.MAX_VALUE
+        releaseAll(Long.MAX_VALUE - 1);
+    }
+
+    /**
+     * Closes currently idle (unallocated) tenants for which {@link #shouldReturnToPool} returns
+     * {@code false}, without disturbing checked-out tenants or still-poolable idle tenants.
+     */
+    public boolean releaseIdleUnpoolable() {
+        final long thread = Thread.currentThread().threadId();
+        boolean isRemoved = false;
+        Throwable closeFailure = null;
+        for (Entry<T> e : entries.values()) {
+            do {
+                for (int i = 0; i < segmentSize; i++) {
+                    final T r = e.getTenant(i);
+                    if (r != null && !shouldReturnToPool(r)) {
+                        if (Unsafe.cas(e.allocations, i, UNALLOCATED, thread)) {
+                            final T current = e.getTenant(i);
+                            if (current != null && !shouldReturnToPool(current)) {
+                                isRemoved = true;
+                                try {
+                                    closeTenant(thread, e, i, PoolListener.EV_EXPIRE, PoolConstants.CR_IDLE);
+                                } catch (Throwable th) {
+                                    final TableToken token = current.getTableToken();
+                                    LOG.critical().$("error on closing idle unpoolable pool item [table=").$(token)
+                                            .$(", error=").$(th).I$();
+                                    closeFailure = Misc.foldCleanupFailurePreferringError(closeFailure, th);
+                                }
+                            }
+                            Unsafe.arrayPutOrdered(e.allocations, i, UNALLOCATED);
+                        }
+                    }
+                }
+                e = e.next;
+            } while (e != null);
+        }
+        CairoException.rethrowCleanupFailure(closeFailure);
+        return isRemoved;
+    }
+
     public void unlock(TableToken tableToken) {
         unlock(tableToken, false);
     }
@@ -290,8 +378,14 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
     private void closeTenant(long thread, Entry<T> entry, int index, short ev, int reason) {
         T tenant = entry.getTenant(index);
         if (tenant != null) {
-            tenant.goodbye();
-            tenant.close();
+            try {
+                tenant.goodbye();
+                tenant.close();
+            } catch (Throwable th) {
+                // The tenant has left the pool: a slot that kept it would hand it out again, detached
+                entry.assignTenant(index, null);
+                throw th;
+            }
             LOG.debug().$("closed [table=").$(tenant.getTableToken())
                     .$(", at=").$(entry.index).$(':').$(index)
                     .$(", reason=").$(PoolConstants.closeReasonText(reason))
@@ -299,6 +393,16 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
             notifyListener(thread, tenant.getTableToken(), ev, entry.index, index);
             entry.assignTenant(index, null);
         }
+    }
+
+    private void disposeOnReturn(Entry<T> e, int index, T tenant, TableToken tableToken) {
+        LOG.info().$("close on return [table=").$(tableToken)
+                .$(", dropped=").$(tenant.getRootEntry().dropped)
+                .$(", at=").$(e.index).$(':').$(index)
+                .I$();
+        tenant.goodbye();
+        e.assignTenant(index, null);
+        Unsafe.arrayPutOrdered(e.allocations, index, UNALLOCATED);
     }
 
     private T get0(TableToken tableToken, @Nullable T copyOfTenant, @Nullable ResourcePoolSupervisor<T> poolSupervisor) {
@@ -461,6 +565,28 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
         }
     }
 
+    /**
+     * Undoes a {@link #lock(TableToken)} that met a busy tenant, or a tenant that did not close: hands back the slots
+     * it took, whose tenants it closed, and the lock of the entry, which sits in the root entry whichever segment the
+     * lock stopped in. Without that, no other thread could take those slots or lock the entry, and a stop past the
+     * first segment would leave the entry locked for good.
+     */
+    private void releaseFailedLock(Entry<T> rootEntry, long thread, boolean isHeld) {
+        // A thread that holds the lock holds every slot, without a tenant, and the last segment refuses a next one:
+        // taking the lock again neither fails nor closes a tenant
+        assert !isHeld : "lock() failed for the thread that holds it";
+        for (Entry<T> e = rootEntry; e != null; e = e.next) {
+            for (int i = 0; i < segmentSize; i++) {
+                // A slot this thread holds without a tenant is one this lock() took: outside lock(), a thread holds a
+                // slot only together with the tenant it took from it, and the walks of the pool hand theirs back
+                if (Unsafe.arrayGetVolatile(e.allocations, i) == thread && e.getTenant(i) == null) {
+                    Unsafe.arrayPutOrdered(e.allocations, i, UNALLOCATED);
+                }
+            }
+        }
+        rootEntry.lockOwner = UNLOCKED;
+    }
+
     @Override
     protected void closePool() {
         super.closePool();
@@ -532,8 +658,18 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
                         if (Unsafe.cas(e.allocations, i, UNALLOCATED, thread)) {
                             // check if deadline violation still holds
                             if (deadline > e.releaseOrAcquireTimes[i]) {
-                                removed = true;
-                                closeTenant(thread, e, i, PoolListener.EV_EXPIRE, closeReason);
+                                try {
+                                    if (closeReason == PoolConstants.CR_IDLE) {
+                                        removed |= releaseIdleTenant(thread, e, i);
+                                    } else {
+                                        removed = true;
+                                        closeTenant(thread, e, i, PoolListener.EV_EXPIRE, closeReason);
+                                    }
+                                } catch (Throwable th) {
+                                    // the close left the slot empty, see closeTenant(): free it as well
+                                    Unsafe.arrayPutOrdered(e.allocations, i, UNALLOCATED);
+                                    throw th;
+                                }
                             }
                             Unsafe.arrayPutOrdered(e.allocations, i, UNALLOCATED);
                         } else {
@@ -592,6 +728,15 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
         }
     }
 
+    /**
+     * Releases what a tenant left in the pool past the inactive TTL holds, while the pool keeps the tenant's slot so
+     * that nobody takes the tenant meanwhile. Returns whether the tenant left the pool; by default the pool closes it.
+     */
+    protected boolean releaseIdleTenant(long thread, Entry<T> entry, int index) {
+        closeTenant(thread, entry, index, PoolListener.EV_EXPIRE, PoolConstants.CR_IDLE);
+        return true;
+    }
+
     protected boolean returnToPool(T tenant) {
         final Entry<T> e = tenant.getEntry();
         if (e == null) {
@@ -611,29 +756,30 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
                     .I$();
             notifyListener(thread, tableToken, PoolListener.EV_RETURN, e.index, index);
 
+            // Fast path: if already dropped or declined by pool policy, dispose while we still hold
+            // exclusive ownership of the slot so no concurrent get0() can borrow it first.
+            if (tenant.getRootEntry().dropped || !shouldReturnToPool(tenant)) {
+                disposeOnReturn(e, index, tenant, tableToken);
+                return false;
+            }
+
             // release the entry for anyone to pick up
             e.releaseOrAcquireTimes[index] = clock.getTicks();
             Unsafe.arrayPutOrdered(e.allocations, index, UNALLOCATED);
-            if (tenant.getRootEntry().dropped) {
-                // Table is dropped (entry removed or replaced) - dispose instead of returning
-                // Make sure no one else has taken it in the meantime
+            VarHandle.fullFence();
+            if (tenant.getRootEntry().dropped || !shouldReturnToPool(tenant)) {
+                // Table was dropped or pool policy flipped concurrently (e.g. node demoted to replica)
+                // - dispose instead of returning. Make sure no one else has taken it in the meantime.
                 if (Unsafe.cas(e.allocations, index, UNALLOCATED, owner)) {
                     // Check if our tenant is still in the entry slot.
-                    // If notifyDropped() already closed it, the slot will be null.
-                    // This prevents double-close when notifyDropped() races with returnToPool().
+                    // If notifyDropped() or releaseIdleUnpoolable() already closed it, the slot will be null.
+                    // This prevents double-close when notifyDropped()/releaseIdleUnpoolable() races with returnToPool().
                     if (e.getTenant(index) != tenant) {
-                        // Tenant was already closed by notifyDropped(), just release the slot
+                        // Tenant was already closed concurrently, just release the slot
                         Unsafe.arrayPutOrdered(e.allocations, index, UNALLOCATED);
                         return true; // Tell caller not to close (already closed)
                     }
-                    LOG.info().$("close on return, table is dropped [table=").$(tableToken)
-                            .$(", at=").$(e.index).$(':').$(index)
-                            .I$();
-
-                    tenant.goodbye();
-                    e.assignTenant(index, null);
-                    Unsafe.arrayPutOrdered(e.allocations, index, UNALLOCATED);
-
+                    disposeOnReturn(e, index, tenant, tableToken);
                     return false;
                 }
             }
@@ -654,6 +800,10 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
         }
         throw CairoException.critical(0).put("double close [table=").put(tableToken)
                 .put(", index=").put(index).put(']');
+    }
+
+    protected boolean shouldReturnToPool(T tenant) {
+        return true;
     }
 
     public static final class Entry<T> {

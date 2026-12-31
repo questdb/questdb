@@ -25,7 +25,6 @@
 package io.questdb.griffin.engine.table;
 
 import io.questdb.cairo.CairoConfiguration;
-import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrameCursor;
@@ -46,8 +45,8 @@ import org.jetbrains.annotations.NotNull;
 public class DeferredSingleSymbolFilterPageFrameRecordCursorFactory extends PageFrameRecordCursorFactory {
     private final int symbolColumnIndex;
     private final SingleSymbolFilter symbolFilter;
+    private final Function symbolFunc;
     private boolean convertedToFrame;
-    private Function symbolFunc;
     private int symbolKey;
 
     public DeferredSingleSymbolFilterPageFrameRecordCursorFactory(
@@ -73,6 +72,7 @@ public class DeferredSingleSymbolFilterPageFrameRecordCursorFactory extends Page
                 columnIndexes,
                 columnSizes,
                 supportsRandomAccess,
+                false,
                 false
         );
         this.symbolFunc = symbolFunc;
@@ -98,20 +98,6 @@ public class DeferredSingleSymbolFilterPageFrameRecordCursorFactory extends Page
     }
 
     @Override
-    protected void _close() {
-        final Function symbolFunc = this.symbolFunc;
-        this.symbolFunc = null;
-        Throwable failure = null;
-        try {
-            super._close();
-        } catch (Throwable th) {
-            failure = th;
-        }
-        failure = Misc.freeBestEffort(failure, symbolFunc);
-        CairoException.rethrowCleanupFailure(failure);
-    }
-
-    @Override
     public String getBaseColumnName(int columnIndex) {
         return getMetadata().getColumnName(columnIndex);
     }
@@ -131,6 +117,11 @@ public class DeferredSingleSymbolFilterPageFrameRecordCursorFactory extends Page
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        return (symbolFunc == null || symbolFunc.isStableWithinExecution()) && super.isStableAcrossRewinds();
+    }
+
+    @Override
     public void revertFromSampleByIndexPageFrameCursorFactory() {
         convertedToFrame = false;
     }
@@ -138,6 +129,11 @@ public class DeferredSingleSymbolFilterPageFrameRecordCursorFactory extends Page
     @Override
     public boolean supportsPageFrameCursor() {
         return convertedToFrame;
+    }
+
+    @Override
+    public boolean supportsReversePageFrameCursor() {
+        return false;
     }
 
     @Override

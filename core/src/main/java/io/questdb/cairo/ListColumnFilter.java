@@ -26,6 +26,7 @@ package io.questdb.cairo;
 
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.Plannable;
+import io.questdb.griffin.engine.orderby.SortColumn;
 import io.questdb.std.IntList;
 
 public final class ListColumnFilter extends IntList implements ColumnFilter, Plannable {
@@ -57,13 +58,16 @@ public final class ListColumnFilter extends IntList implements ColumnFilter, Pla
     public void toPlan(PlanSink sink) {
         for (int i = 0, n = size(); i < n; i++) {
             int colIdx = get(i);
-            int col = (colIdx > 0 ? colIdx : -colIdx) - 1;
+            int col = SortColumn.columnIndex(colIdx);
             if (i > 0) {
                 sink.val(", ");
             }
             sink.putBaseColumnName(col);
-            if (colIdx < 0) {
+            if (SortColumn.isDesc(colIdx)) {
                 sink.val(" ").val("desc");
+            }
+            if (SortColumn.hasNullOrder(colIdx)) {
+                sink.val(SortColumn.isNullsFirst(colIdx) ? " nulls first" : " nulls last");
             }
         }
     }

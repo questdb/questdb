@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.functions.test;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
@@ -35,11 +36,22 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.datetime.millitime.MillisecondClock;
 
 public class TestSleepFunctionFactory implements FunctionFactory {
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.BOOLEAN;
+    }
+
+    @Override
+    public Constness getConstness() {
+        return Constness.ROW;
+    }
 
     @Override
     public String getSignature() {
@@ -56,6 +68,7 @@ public class TestSleepFunctionFactory implements FunctionFactory {
     ) {
         Function arg = args.getQuick(0);
         long sleepMillis = arg.getLong(null);
+        Misc.freeObjList(args);
         return new Func(configuration, sleepMillis);
     }
 

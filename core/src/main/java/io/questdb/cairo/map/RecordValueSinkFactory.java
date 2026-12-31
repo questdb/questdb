@@ -218,12 +218,7 @@ public class RecordValueSinkFactory {
                     // stack: []
                     break;
                 default:
-                    // Unreachable: both callers reject unsupported types up front - the
-                    // full-fat join guard via isSupportedColumnType, and RankFunctionFactory
-                    // by rejecting streaming ORDER BY columns that are neither fixed-size nor
-                    // static symbols. The assert is the tripwire for the "keep in sync" contract
-                    // isSupportedColumnType() documents: it fires the moment that method starts
-                    // claiming a type this switch cannot actually emit.
+                    // Keep the supported-type guard in sync with the generated copier.
                     assert !isSupportedColumnType(columnType)
                             : "isSupportedColumnType()/getInstance() disagree on " + ColumnType.nameOf(columnType);
                     throw new UnsupportedOperationException();
@@ -253,8 +248,8 @@ public class RecordValueSinkFactory {
     /**
      * Reports whether {@link #getInstance} can materialize a column of this type into
      * a {@link MapValue}. Mirrors the switch in getInstance() - keep in sync. The
-     * caller must reject unsupported types up front (see SqlCodeGenerator's full-fat
-     * join guard) rather than hit getInstance()'s throwing default.
+     * caller must reject unsupported types up front (see operator planning's full-fat
+     * temporal join guard) rather than hit getInstance()'s throwing default.
      */
     public static boolean isSupportedColumnType(int columnType) {
         switch (ColumnType.tagOf(columnType)) {

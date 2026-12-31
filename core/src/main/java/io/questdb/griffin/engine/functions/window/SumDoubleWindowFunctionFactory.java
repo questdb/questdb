@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.functions.window;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
@@ -33,17 +34,16 @@ import io.questdb.cairo.lv.LiveViewSnapshotKeyCodec;
 import io.questdb.cairo.map.Map;
 import io.questdb.cairo.map.MapFactory;
 import io.questdb.cairo.map.MapKey;
-import io.questdb.cairo.map.MapRecord;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
-import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.cairo.sql.WindowSPI;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.lv.LiveViewStatePageWriter;
 import io.questdb.cairo.vm.api.MemoryARW;
 import io.questdb.cairo.lv.LiveViewStatePageReader;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -52,6 +52,7 @@ import io.questdb.griffin.engine.window.WindowAccumulatorProjection;
 import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.griffin.model.WindowExpression;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
@@ -67,8 +68,30 @@ public class SumDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
     private static final ArrayColumnTypes SUM_COLUMN_TYPES_LV;
 
     @Override
+    public int bindWindow(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            WindowContext windowContext,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        return bindStandardFrameWindow(position, windowContext, supportNullsDesc());
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.DOUBLE;
+    }
+
+    @Override
     public String getSignature() {
         return SIGNATURE;
+    }
+
+    @Override
+    public boolean isFrameAggregate() {
+        return true;
     }
 
     @Override
@@ -95,11 +118,12 @@ public class SumDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                     framingMode == WindowExpression.FRAMING_RANGE,
                     partitionByRecord);
         }
+        validateRowsBounds(windowContext);
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
                 // moving sum over whole partition (no order by, default frame) or (order by, unbounded preceding to unbounded following)
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || windowContext.getRowsHi() == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(
                             configuration,
                             partitionByKeyTypes,
@@ -198,9 +222,10 @@ public class SumDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                     );
                 } // between current row and current row
                 else if (rowsLo == 0 && rowsHi == 0) {
+                    CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new SumOverCurrentRowFunction(args.get(0));
                 } // whole partition
-                else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(
                             configuration,
                             partitionByKeyTypes,
@@ -254,8 +279,7 @@ public class SumDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
             }
         } else { // no partition key
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                // if there's no order by then all elements are equal in range mode, thus calculation is done on whole result set
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new SumOverWholeResultSetFunction(args.get(0));
                 } // between unbounded preceding and current row
                 else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
@@ -286,7 +310,7 @@ public class SumDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                 else if (rowsLo == 0 && rowsHi == 0) {
                     return new SumOverCurrentRowFunction(args.get(0));
                 } // whole result set
-                else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                else if (windowContext.isWholePartitionFrame()) {
                     return new SumOverWholeResultSetFunction(args.get(0));
                 } // between [unbounded | x] preceding and [x preceding | current row]
                 else {
@@ -335,27 +359,12 @@ public class SumDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
         }
 
         /**
-         * Writes the partition's sum back over itself, which is what this family's
-         * finalization amounts to. It stays an override rather than being dropped because
-         * inheriting {@code avg}'s would replace the sum with the average; and it stays
-         * skipped when bound for the same reason every bound function's does - the group
-         * keeps the raw pair and there is no map of this function's own to walk.
+         * Finalizes nothing: pass 1 already left the slot holding the sum, which
+         * {@code getDouble} reads back. It stays an override because inheriting {@code avg}'s
+         * would divide the sum by the count.
          */
         @Override
         public void preparePass2() {
-            if (isWindowStateOwned()) {
-                return;
-            }
-            RecordCursor cursor = map.getCursor();
-            MapRecord record = map.getRecord();
-            while (cursor.hasNext()) {
-                MapValue value = record.getValue();
-                long count = value.getLong(1);
-                if (count > 0) {
-                    double sum = value.getDouble(0);
-                    value.putDouble(0, sum);
-                }
-            }
         }
 
         @Override
@@ -762,6 +771,14 @@ public class SumDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
         @Override
         public int windowAccumulatorProjection() {
             return WindowAccumulatorProjection.PROJECTION_SUM;
+        }
+
+        /**
+         * The image is {@code (sum, nonNullCount)}; an unbounded frame start retains no rows.
+         */
+        @Override
+        public int checkpointStateFixedLength() {
+            return Double.BYTES + Long.BYTES;
         }
 
         @Override

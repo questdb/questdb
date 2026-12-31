@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.std.IntStack;
 import io.questdb.std.Mutable;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayDeque;
 
@@ -55,6 +56,10 @@ public final class PostOrderTreeTraversalAlgo implements Mutable {
         indexStackBackup.clear();
         stack.clear();
         stackBackup.clear();
+    }
+
+    public @Nullable ExpressionNode peek() {
+        return stack.peek();
     }
 
     public void restore() {
@@ -90,6 +95,11 @@ public final class PostOrderTreeTraversalAlgo implements Mutable {
                         node = null;
                         continue;
                     }
+                    if (node.paramCount == 0 && node.lhs == null && node.rhs == null) {
+                        visitor.visit(node);
+                        node = null;
+                        continue;
+                    }
                     stack.push(node);
                     indexStack.push(0);
                     node = node.rhs;
@@ -101,22 +111,21 @@ public final class PostOrderTreeTraversalAlgo implements Mutable {
                         if (index == 0) {
                             indexStack.update(1);
                             node = peek.lhs;
-                        } else {
-                            visitor.visit(peek);
-                            stack.poll();
-                            indexStack.pop();
+                            if (node != null) {
+                                continue;
+                            }
                         }
                     } else {
                         int index = indexStack.peek();
                         if (index < peek.paramCount) {
                             node = peek.args.getQuick(index);
                             indexStack.update(index + 1);
-                        } else {
-                            visitor.visit(peek);
-                            stack.poll();
-                            indexStack.pop();
+                            continue;
                         }
                     }
+                    visitor.visit(peek);
+                    stack.poll();
+                    indexStack.pop();
                 }
             }
         } finally {

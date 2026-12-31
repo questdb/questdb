@@ -24,14 +24,13 @@
 
 package io.questdb.griffin.engine.functions.conditional;
 
-import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.engine.functions.MultiArgFunction;
 
 public interface CaseFunction extends MultiArgFunction {
     @Override
-    default int getComplexity() {
-        return Function.addComplexity(5, MultiArgFunction.super.getComplexity());
+    default int getOwnComplexity() {
+        return 5;
     }
 
     @Override

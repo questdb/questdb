@@ -24,7 +24,7 @@
 
 package io.questdb.std;
 
-public class LowerCaseCharSequenceHashSet extends AbstractLowerCaseCharSequenceHashSet {
+public class LowerCaseCharSequenceHashSet extends AbstractLowerCaseCharSequenceHashSet implements Trimmable {
     private static final int MIN_INITIAL_CAPACITY = 16;
 
     public LowerCaseCharSequenceHashSet() {
@@ -75,6 +75,11 @@ public class LowerCaseCharSequenceHashSet extends AbstractLowerCaseCharSequenceH
 
     public CharSequence keyAt(int index) {
         return keys[-index - 1];
+    }
+
+    @Override
+    public void restoreInitialCapacity() {
+        restoreInitialKeys();
     }
 
     private void rehash() {

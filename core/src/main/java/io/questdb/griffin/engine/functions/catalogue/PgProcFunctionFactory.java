@@ -46,6 +46,11 @@ public class PgProcFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.CURSOR;
+    }
+
+    @Override
     public boolean isRuntimeConstant() {
         return true;
     }
@@ -57,7 +62,8 @@ public class PgProcFunctionFactory implements FunctionFactory {
                         METADATA,
                         new PgProcCatalogueCursor(),
                         false
-                )
+                ),
+                true
         );
     }
 

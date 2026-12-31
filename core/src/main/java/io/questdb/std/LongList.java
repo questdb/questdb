@@ -32,12 +32,13 @@ import org.jetbrains.annotations.TestOnly;
 
 import java.util.Arrays;
 
-public class LongList implements Mutable, LongVec, Sinkable {
+public class LongList implements LongVec, Sinkable, Trimmable {
     private static final int DEFAULT_ARRAY_SIZE = 16;
     private static final long DEFAULT_NO_ENTRY_VALUE = -1L;
     private final int initialCapacity;
     private final long noEntryValue;
     private long[] data;
+    private int peakSize;
     private int pos = 0;
 
     public LongList() {
@@ -205,6 +206,7 @@ public class LongList implements Mutable, LongVec, Sinkable {
                 : scanDownBlock(shl, value, low, high + 1);
     }
 
+    @Override
     public int capacity() {
         return data.length;
     }
@@ -232,6 +234,9 @@ public class LongList implements Mutable, LongVec, Sinkable {
      * Use <code>clear(0)</code> to overwrite it.
      */
     public void clear() {
+        if (pos > peakSize) {
+            peakSize = pos;
+        }
         pos = 0;
     }
 
@@ -244,6 +249,9 @@ public class LongList implements Mutable, LongVec, Sinkable {
     }
 
     public void erase() {
+        if (pos > peakSize) {
+            peakSize = pos;
+        }
         pos = 0;
         Arrays.fill(data, noEntryValue);
     }
@@ -370,6 +378,9 @@ public class LongList implements Mutable, LongVec, Sinkable {
         if (move > 0) {
             System.arraycopy(data, index + 1, data, index, move);
         }
+        if (pos > peakSize) {
+            peakSize = pos;
+        }
         data[--pos] = noEntryValue;
     }
 
@@ -381,12 +392,19 @@ public class LongList implements Mutable, LongVec, Sinkable {
         if (move > 0) {
             System.arraycopy(data, index + slotSize, data, index, move);
         }
+        if (pos > peakSize) {
+            peakSize = pos;
+        }
         pos -= slotSize;
         Arrays.fill(data, pos, pos + slotSize, noEntryValue);
     }
 
+    @Override
     public void restoreInitialCapacity() {
         data = new long[initialCapacity];
+        if (pos > peakSize) {
+            peakSize = pos;
+        }
         pos = 0;
     }
 
@@ -401,6 +419,9 @@ public class LongList implements Mutable, LongVec, Sinkable {
 
     public void seed(int capacity, long value) {
         checkCapacity(capacity);
+        if (pos > peakSize) {
+            peakSize = pos;
+        }
         pos = capacity;
         fill(0, capacity, value);
     }
@@ -421,6 +442,9 @@ public class LongList implements Mutable, LongVec, Sinkable {
 
     public void setAll(int capacity, long value) {
         checkCapacity(capacity);
+        if (pos > peakSize) {
+            peakSize = pos;
+        }
         pos = capacity;
         Arrays.fill(data, value);
     }
@@ -433,6 +457,9 @@ public class LongList implements Mutable, LongVec, Sinkable {
 
     public final void setPos(int pos) {
         checkCapacity(pos);
+        if (this.pos > peakSize) {
+            peakSize = this.pos;
+        }
         this.pos = pos;
     }
 
@@ -480,6 +507,13 @@ public class LongList implements Mutable, LongVec, Sinkable {
             setQuick(ji, getQuick(ii));
             setQuick(ii, jv);
         }
+    }
+
+    @Override
+    public int takePeakSize() {
+        final int peak = Math.max(peakSize, pos);
+        peakSize = 0;
+        return peak;
     }
 
     @Override
@@ -616,8 +650,12 @@ public class LongList implements Mutable, LongVec, Sinkable {
         return (low - 1) << shl;
     }
 
+    // the sort uses the room past the values as its stack, which the list needs as if it held that many values
     long[] resetCapacityInternal(int longCapacity) {
         checkCapacity(longCapacity);
+        if (longCapacity > peakSize) {
+            peakSize = longCapacity;
+        }
         return data;
     }
 

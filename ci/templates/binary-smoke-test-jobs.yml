@@ -22,7 +22,7 @@ jobs:
       clean: all
     strategy:
       # Do NOT set JAVA_HOME here. Matrix variables are read-only at runtime, and
-      # the Maven@3 task below (jdkVersionOption: 1.25) resolves the JDK from
+      # the Maven@4 task below (jdkVersionOption: 1.25) resolves the JDK from
       # JAVA_HOME_25_X64 and then sets JAVA_HOME itself -- overwriting a read-only
       # JAVA_HOME is rejected ("Overwriting readonly variable 'JAVA_HOME' is not
       # permitted"), which fails the build. The smoke-test step sets JAVA_HOME on
@@ -67,7 +67,7 @@ jobs:
       # *execution*, not the test-compile classpath resolution, so a SNAPSHOT
       # client that is not on Central (built locally only) fails to resolve.
       - template: detect-local-client.yml
-      - task: Maven@3
+      - task: Maven@4
         displayName: "Build distribution (native libs from source)"
         inputs:
           mavenVersionOption: "$(MAVEN_VERSION_OPTION)"

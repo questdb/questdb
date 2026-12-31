@@ -38,6 +38,7 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Misc;
+import org.jetbrains.annotations.Nullable;
 
 public class LatestByValueDeferredIndexedRowCursorFactory implements RowCursorFactory {
     private final int columnIndex;
@@ -57,11 +58,22 @@ public class LatestByValueDeferredIndexedRowCursorFactory implements RowCursorFa
     }
 
     @Override
+    public @Nullable Throwable cursorClosed(@Nullable Throwable failure) {
+        return Function.cursorClosedBestEffort(failure, symbolFunc);
+    }
+
+    @Override
     public RowCursor getCursor(PageFrame pageFrame, PageFrameMemory pageFrameMemory) {
         if (symbolKey != SymbolTable.VALUE_NOT_FOUND) {
             try (RowCursor indexReaderCursor = pageFrame
                     .getIndexReader(columnIndex, IndexReader.DIR_BACKWARD)
-                    .getCursor(TableUtils.toIndexKey(symbolKey), pageFrame.getIndexRowLo(), pageFrame.getIndexRowHi() - 1)) {
+                    .getCursor(
+                            TableUtils.toIndexKey(symbolKey),
+                            pageFrame.getIndexRowLo(),
+                            pageFrame.getIndexRowHi() - 1,
+                            null,
+                            pageFrameMemory.getSourceRowResolver()
+                    )) {
                 if (indexReaderCursor.hasNext()) {
                     cursor.of(indexReaderCursor.next());
                     return cursor;

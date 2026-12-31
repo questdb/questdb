@@ -24,36 +24,45 @@
 
 package io.questdb.griffin.engine.functions;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.std.Misc;
 
 public interface TernaryFunction extends Function {
 
+    default int childrenComplexity() {
+        return Function.addComplexity(
+                getLeft().getComplexity(),
+                Function.addComplexity(getCenter().getComplexity(), getRight().getComplexity())
+        );
+    }
+
     @Override
     default void close() {
-        getLeft().close();
-        getCenter().close();
-        getRight().close();
+        final Throwable failure = Misc.freeBestEffort(Misc.freeBestEffort(null, getLeft()), getCenter());
+        CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, getRight()));
     }
 
     @Override
     default void cursorClosed() {
-        getLeft().cursorClosed();
-        getCenter().cursorClosed();
-        getRight().cursorClosed();
+        final Throwable failure = Function.cursorClosed(Function.cursorClosed(null, getLeft()), getCenter());
+        CairoException.rethrowCleanupFailure(Function.cursorClosed(failure, getRight()));
     }
 
     Function getCenter();
 
     @Override
     default int getComplexity() {
-        return Function.addComplexity(
-                getLeft().getComplexity(),
-                Function.addComplexity(getCenter().getComplexity(), getRight().getComplexity())
-        );
+        return Function.addComplexity(getOwnComplexity(), childrenComplexity());
+    }
+
+    @Override
+    default int getOwnComplexity() {
+        return UnaryFunction.defaultCompositeOwnComplexity(this);
     }
 
     Function getLeft();
@@ -70,19 +79,6 @@ public interface TernaryFunction extends Function {
     @Override
     default boolean isConstant() {
         return getLeft().isConstant() && getCenter().isConstant() && getRight().isConstant();
-    }
-
-    @Override
-    default boolean isEquivalentTo(Function other) {
-        if (other == this) {
-            return true;
-        }
-        if (other instanceof TernaryFunction that) {
-            return getLeft().isEquivalentTo(that.getLeft())
-                    && getCenter().isEquivalentTo(that.getCenter())
-                    && getRight().isEquivalentTo(that.getRight());
-        }
-        return false;
     }
 
     @Override
@@ -107,15 +103,22 @@ public interface TernaryFunction extends Function {
 
     @Override
     default boolean isRuntimeConstant() {
-        boolean arc = getLeft().isRuntimeConstant();
-        boolean brc = getCenter().isRuntimeConstant();
-        boolean crc = getRight().isRuntimeConstant();
-
-        boolean ac = getLeft().isConstant();
-        boolean bc = getCenter().isConstant();
-        boolean cc = getRight().isConstant();
-
-        return (ac || arc) && (bc || brc) && (cc || crc) && (arc || brc || crc);
+        final Function r = getRight();
+        final boolean rrc = r.isRuntimeConstant();
+        if (!rrc && !r.isConstant()) {
+            return false;
+        }
+        final Function c = getCenter();
+        final boolean crc = c.isRuntimeConstant();
+        if (!crc && !c.isConstant()) {
+            return false;
+        }
+        final Function l = getLeft();
+        final boolean lrc = l.isRuntimeConstant();
+        if (lrc) {
+            return true;
+        }
+        return (rrc || crc) && l.isConstant();
     }
 
     @Override
@@ -130,6 +133,13 @@ public interface TernaryFunction extends Function {
             getCenter().offerStateTo(other.getCenter());
             getRight().offerStateTo(other.getRight());
         }
+    }
+
+    @Override
+    default void releaseOversizedBuffers(long maxBytes) {
+        getLeft().releaseOversizedBuffers(maxBytes);
+        getCenter().releaseOversizedBuffers(maxBytes);
+        getRight().releaseOversizedBuffers(maxBytes);
     }
 
     @Override

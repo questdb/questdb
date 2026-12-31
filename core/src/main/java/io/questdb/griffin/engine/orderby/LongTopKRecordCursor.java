@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.orderby;
 
+import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -35,6 +36,7 @@ import io.questdb.std.DirectLongLongDescList;
 import io.questdb.std.DirectLongLongSortedList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 
 class LongTopKRecordCursor implements RecordCursor {
     private final int columnIndex;
@@ -62,6 +64,13 @@ class LongTopKRecordCursor implements RecordCursor {
             Misc.free(sortedList);
             baseCursor = Misc.free(baseCursor);
             baseRecord = null;
+        }
+    }
+
+    @Override
+    public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
+        if (baseCursor != null) {
+            baseCursor.collectFrameMemoryPools(out);
         }
     }
 
@@ -119,6 +128,11 @@ class LongTopKRecordCursor implements RecordCursor {
     @Override
     public void recordAt(Record record, long atRowId) {
         baseCursor.recordAt(record, atRowId);
+    }
+
+    @Override
+    public long resolveBaseRowId(long rowId) {
+        return baseCursor != null ? baseCursor.resolveBaseRowId(rowId) : rowId;
     }
 
     @Override

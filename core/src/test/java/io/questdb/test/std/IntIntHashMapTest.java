@@ -106,4 +106,81 @@ public class IntIntHashMapTest {
             }
         }
     }
+
+    @Test
+    public void testClearAndTrim() {
+        final IntIntHashMap map = new IntIntHashMap(16);
+        for (int i = 0; i < 1_000; i++) {
+            map.put(i, 2 * i);
+        }
+        final int capacity = map.capacity();
+        Assert.assertTrue(capacity >= 1_000);
+        map.clearAndTrim(capacity);
+        Assert.assertEquals(0, map.size());
+        Assert.assertEquals(capacity, map.capacity());
+        Assert.assertEquals(-1, map.get(5));
+        for (int i = 0; i < 1_000; i++) {
+            map.put(i, 2 * i);
+        }
+        map.clearAndTrim(capacity - 1);
+        Assert.assertEquals(0, map.size());
+        Assert.assertEquals(16, map.capacity());
+        Assert.assertEquals(-1, map.get(5));
+        for (int i = 0; i < 100; i++) {
+            map.put(i, i + 7);
+        }
+        Assert.assertEquals(100, map.size());
+        Assert.assertEquals(106, map.get(99));
+    }
+
+    @Test
+    public void testRestoreInitialCapacity() {
+        for (int initial : new int[]{0, 8, 16, 64}) {
+            final IntIntHashMap map = new IntIntHashMap(initial);
+            final int initialCapacity = Math.max(initial, 16);
+            Assert.assertEquals(initialCapacity, map.capacity());
+            for (int i = 0; i < 1_000; i++) {
+                map.put(i, 2 * i);
+            }
+            Assert.assertTrue(map.capacity() >= 1_000);
+            map.restoreInitialCapacity();
+            Assert.assertEquals(0, map.size());
+            Assert.assertEquals(initialCapacity, map.capacity());
+            for (int i = 0; i < 1_000; i++) {
+                Assert.assertTrue(map.keyIndex(i) > -1);
+                Assert.assertEquals(-1, map.get(i));
+            }
+            for (int i = 0; i < 100; i++) {
+                map.put(i, i + 7);
+            }
+            Assert.assertEquals(100, map.size());
+            for (int i = 0; i < 100; i++) {
+                Assert.assertEquals(i + 7, map.get(i));
+            }
+            Assert.assertEquals(-1, map.get(100));
+        }
+    }
+
+    @Test
+    public void testTakePeakSize() {
+        final IntIntHashMap map = new IntIntHashMap();
+        Assert.assertEquals(0, map.takePeakSize());
+        for (int i = 0; i < 10; i++) {
+            map.put(i, -i);
+        }
+        Assert.assertEquals(10, map.takePeakSize());
+        map.clear();
+        Assert.assertEquals(10, map.takePeakSize());
+        Assert.assertEquals(0, map.takePeakSize());
+
+        for (int i = 0; i < 9; i++) {
+            map.put(i, -i);
+        }
+        map.remove(3);
+        Assert.assertEquals(9, map.takePeakSize());
+        Assert.assertEquals(8, map.takePeakSize());
+        map.restoreInitialCapacity();
+        Assert.assertEquals(8, map.takePeakSize());
+        Assert.assertEquals(0, map.takePeakSize());
+    }
 }

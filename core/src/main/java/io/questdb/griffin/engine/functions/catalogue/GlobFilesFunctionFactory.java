@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.functions.catalogue;
 
 import io.questdb.cairo.AbstractRecordCursorFactory;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.sql.Function;
@@ -282,6 +283,11 @@ public class GlobFilesFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.CURSOR;
+    }
+
+    @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) throws SqlException {
         final Function arg = args.getQuick(0);
         assert arg.isConstant();
@@ -309,12 +315,14 @@ public class GlobFilesFunctionFactory implements FunctionFactory {
         if (crawlCount > 1) {
             throw SqlException.$(argPositions.getQuick(0), "cannot use multiple '**' in one path");
         }
-        return new CursorFunction(new GlobFilesCursorFactory(
+        final Function result = new CursorFunction(new GlobFilesCursorFactory(
                 configuration,
                 glob,
                 globOffsets,
                 isOutsideCopyInputRoot(glob, configuration.getSqlCopyInputRoot())
         ));
+        Misc.free(arg);
+        return result;
     }
 
     private static void appendSeparatorIfNeeded(Utf8StringSink sink) {

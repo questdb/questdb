@@ -97,6 +97,18 @@ public class StrPosVarcharFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNullCharSubstr() throws Exception {
+        assertQuery("SELECT v, strpos(v, NULL::CHAR) pos FROM x")
+                .ddl("CREATE TABLE x AS (SELECT 'abc'::VARCHAR v FROM long_sequence(2))")
+                .expectSize()
+                .returns("""
+                        v\tpos
+                        abc\tnull
+                        abc\tnull
+                        """);
+    }
+
+    @Test
     public void testPositionAlias() throws Exception {
         assertQuery("select str,position(str,'XYZ') from x")
                 .ddl("create table x as (" +

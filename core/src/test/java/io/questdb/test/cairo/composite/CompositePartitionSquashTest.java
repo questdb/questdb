@@ -540,6 +540,16 @@ public class CompositePartitionSquashTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testPlainSourceIntoCompositeTargetWithRoomForTheFold() throws Exception {
+        assertFoldIntoACompositeTargetNearItsFileLimit(true);
+    }
+
+    @Test
+    public void testPlainSourceIntoCompositeTargetWithoutRoomForTheFold() throws Exception {
+        assertFoldIntoACompositeTargetNearItsFileLimit(false);
+    }
+
+    @Test
     public void testPlainSourceIntoCompositeTarget() throws Exception {
         assertMemoryLeak(() -> {
             createSplitDay();
@@ -641,6 +651,34 @@ public class CompositePartitionSquashTest extends AbstractCairoTest {
         );
     }
 
+    private static void assertFoldIntoACompositeTargetNearItsFileLimit(boolean isRoomForTheFold) throws Exception {
+        assertMemoryLeak(() -> {
+            createSplitDay();
+            makeComposite("T01:00:00");
+            Assert.assertTrue("fixture left the target plain", isComposite(DAY));
+            final long dayTs = MicrosTimestampDriver.floor(DAY + "T00:00:00.000000Z");
+            final int pieceCount;
+            try (TableReader reader = engine.getReader(engine.verifyTableName("x"))) {
+                pieceCount = reader.getGeometry().getPieceCount(reader.getTxFile().getPartitionIndex(dayTs));
+            }
+            NearFullGeometryFixture.plantCommittedRecord(
+                    engine,
+                    "x",
+                    dayTs,
+                    NearFullGeometryFixture.LAST_GENERATION,
+                    isRoomForTheFold ? pieceCount + 1 : pieceCount,
+                    false,
+                    0,
+                    0,
+                    0
+            );
+
+            assertFoldPreservesTheDay();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("x")));
+            Assert.assertEquals("whether the target stays composite after the fold", isRoomForTheFold, isComposite(DAY));
+        });
+    }
+
     /**
      * Lowers the split limit, drives one more commit so housekeeping folds, then asserts the day came
      * back with fewer directories and the same rows in the same order.
@@ -650,6 +688,10 @@ public class CompositePartitionSquashTest extends AbstractCairoTest {
         Assert.assertTrue("fixture produced nothing to fold", siblingsBefore > 1);
         final String before = fingerprintOfDay();
         final long rowsBefore = rowsOfDay();
+        long seqTxnBefore = -1;
+        for (int i = 0; i < siblingsBefore; i++) {
+            seqTxnBefore = Math.max(seqTxnBefore, seqTxnOfSibling(i));
+        }
 
         node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MAX_SPLITS, 1);
         // A row in a LATER day, so the commit touches nothing in the day under test and only its
@@ -666,6 +708,8 @@ public class CompositePartitionSquashTest extends AbstractCairoTest {
         );
         Assert.assertEquals("the fold changed the day's row count", rowsBefore, rowsOfDay());
         Assert.assertEquals("the fold changed the day's rows or their order", before, fingerprintOfDay());
+        // Not the later commit's: the fold changes none of the day's rows.
+        Assert.assertEquals("the fold changed the day's seqTxn", seqTxnBefore, seqTxnOfSibling(0));
         assertDayReadsBack();
     }
 

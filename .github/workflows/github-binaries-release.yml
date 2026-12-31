@@ -8,6 +8,10 @@ on:
   # solely on a tag push.
   workflow_dispatch:
 
+env:
+  GRAALVM_RELEASE_TAG: graal-25.6.5.1
+  GRAALVM_ARCHIVE_VERSION: 25i6-25.0.5.1
+
 jobs:
   validate-tag:
     runs-on: ubuntu-latest
@@ -30,18 +34,16 @@ jobs:
       - uses: actions/checkout@v5
         with:
           submodules: true
-      - name: Install GraalVM Community 25.0.2
+      - name: Install GraalVM Community 25
         run: |
           set -eux
-          GRAAL_VERSION=25.0.2
-          TAG="jdk-${GRAAL_VERSION}"
-          FILENAME="graalvm-community-jdk-${GRAAL_VERSION}_linux-x64_bin.tar.gz"
-          BASE_URL="https://github.com/graalvm/graalvm-ce-builds/releases/download/${TAG}"
-          curl -L -o "${FILENAME}" "${BASE_URL}/${FILENAME}"
-          curl -L -o "${FILENAME}.sha256" "${BASE_URL}/${FILENAME}.sha256"
-          HASH="$(cut -d ' ' -f1 "${FILENAME}.sha256")"
+          FILENAME="graalvm-community-jdk-${GRAALVM_ARCHIVE_VERSION}_linux-x64_bin.tar.gz"
+          BASE_URL="https://github.com/graalvm/graalvm-ce-builds/releases/download/${GRAALVM_RELEASE_TAG}"
+          curl -fsSL --connect-timeout 10 --max-time 900 -o "${FILENAME}" "${BASE_URL}/${FILENAME}"
+          curl -fsSL --connect-timeout 10 --max-time 30 -o "${FILENAME}.sha256" "${BASE_URL}/${FILENAME}.sha256"
+          HASH="$(awk '{sub(/\r$/, "")} NF {print $1; exit}' "${FILENAME}.sha256")"
           echo "${HASH}  ${FILENAME}" | sha256sum -c -
-          INSTALL_DIR="${HOME}/graalvm-community-jdk-${GRAAL_VERSION}"
+          INSTALL_DIR="${HOME}/graalvm-community-jdk-${GRAALVM_ARCHIVE_VERSION}"
           mkdir -p "${INSTALL_DIR}"
           tar -xzf "${FILENAME}" -C "${INSTALL_DIR}" --strip-components=1
           echo "JAVA_HOME=${INSTALL_DIR}" >> "$GITHUB_ENV"
@@ -266,18 +268,16 @@ jobs:
       - uses: actions/checkout@v5
         with:
           submodules: true
-      - name: Install GraalVM Community 25.0.2
+      - name: Install GraalVM Community 25
         run: |
           set -eux
-          GRAAL_VERSION=25.0.2
-          TAG="jdk-${GRAAL_VERSION}"
-          FILENAME="graalvm-community-jdk-${GRAAL_VERSION}_linux-x64_bin.tar.gz"
-          BASE_URL="https://github.com/graalvm/graalvm-ce-builds/releases/download/${TAG}"
-          curl -L -o "${FILENAME}" "${BASE_URL}/${FILENAME}"
-          curl -L -o "${FILENAME}.sha256" "${BASE_URL}/${FILENAME}.sha256"
-          HASH="$(cut -d ' ' -f1 "${FILENAME}.sha256")"
+          FILENAME="graalvm-community-jdk-${GRAALVM_ARCHIVE_VERSION}_linux-x64_bin.tar.gz"
+          BASE_URL="https://github.com/graalvm/graalvm-ce-builds/releases/download/${GRAALVM_RELEASE_TAG}"
+          curl -fsSL --connect-timeout 10 --max-time 900 -o "${FILENAME}" "${BASE_URL}/${FILENAME}"
+          curl -fsSL --connect-timeout 10 --max-time 30 -o "${FILENAME}.sha256" "${BASE_URL}/${FILENAME}.sha256"
+          HASH="$(awk '{sub(/\r$/, "")} NF {print $1; exit}' "${FILENAME}.sha256")"
           echo "${HASH}  ${FILENAME}" | sha256sum -c -
-          INSTALL_DIR="${HOME}/graalvm-community-jdk-${GRAAL_VERSION}"
+          INSTALL_DIR="${HOME}/graalvm-community-jdk-${GRAALVM_ARCHIVE_VERSION}"
           mkdir -p "${INSTALL_DIR}"
           tar -xzf "${FILENAME}" -C "${INSTALL_DIR}" --strip-components=1
           echo "JAVA_HOME=${INSTALL_DIR}" >> "$GITHUB_ENV"
@@ -450,19 +450,19 @@ jobs:
       - uses: actions/checkout@v5
         with:
           submodules: true
-      - name: Install GraalVM Community 25.0.2
+      - name: Install GraalVM Community 25
         shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
-          $GRAAL_VERSION = "25.0.2"
-          $tag = "jdk-$GRAAL_VERSION"
-          $fileName = "graalvm-community-jdk-$GRAAL_VERSION`_windows-x64_bin.zip"
+          $tag = $env:GRAALVM_RELEASE_TAG
+          $archiveVersion = $env:GRAALVM_ARCHIVE_VERSION
+          $fileName = "graalvm-community-jdk-${archiveVersion}_windows-x64_bin.zip"
           $baseUrl = "https://github.com/graalvm/graalvm-ce-builds/releases/download/$tag"
           $zipPath = Join-Path $env:USERPROFILE $fileName
           $shaPath = "$zipPath.sha256"
           Invoke-WebRequest "$baseUrl/$fileName" -OutFile $zipPath
           Invoke-WebRequest "$baseUrl/$fileName.sha256" -OutFile $shaPath
-          $expected = (Get-Content $shaPath).Split(" ")[0].ToLower()
+          $expected = (Get-Content -Raw $shaPath).Trim().Split()[0].ToLower()
           $actual = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
           if ($expected -ne $actual) {
             throw "SHA256 mismatch for $fileName. Expected $expected but got $actual"
@@ -717,18 +717,16 @@ jobs:
           ref: ${{ github.sha }}
           submodules: true
 
-      - name: Install GraalVM Community 25.0.2
+      - name: Install GraalVM Community 25
         run: |
           set -eux
-          GRAAL_VERSION=25.0.2
-          TAG="jdk-${GRAAL_VERSION}"
-          FILENAME="graalvm-community-jdk-${GRAAL_VERSION}_linux-x64_bin.tar.gz"
-          BASE_URL="https://github.com/graalvm/graalvm-ce-builds/releases/download/${TAG}"
-          curl -L --connect-timeout 10 --max-time 900 -o "${FILENAME}" "${BASE_URL}/${FILENAME}"
-          curl -L --connect-timeout 10 --max-time 30 -o "${FILENAME}.sha256" "${BASE_URL}/${FILENAME}.sha256"
-          HASH="$(cut -d ' ' -f1 "${FILENAME}.sha256")"
+          FILENAME="graalvm-community-jdk-${GRAALVM_ARCHIVE_VERSION}_linux-x64_bin.tar.gz"
+          BASE_URL="https://github.com/graalvm/graalvm-ce-builds/releases/download/${GRAALVM_RELEASE_TAG}"
+          curl -fsSL --connect-timeout 10 --max-time 900 -o "${FILENAME}" "${BASE_URL}/${FILENAME}"
+          curl -fsSL --connect-timeout 10 --max-time 30 -o "${FILENAME}.sha256" "${BASE_URL}/${FILENAME}.sha256"
+          HASH="$(awk '{sub(/\r$/, "")} NF {print $1; exit}' "${FILENAME}.sha256")"
           echo "${HASH}  ${FILENAME}" | sha256sum -c -
-          INSTALL_DIR="${HOME}/graalvm-community-jdk-${GRAAL_VERSION}"
+          INSTALL_DIR="${HOME}/graalvm-community-jdk-${GRAALVM_ARCHIVE_VERSION}"
           mkdir -p "${INSTALL_DIR}"
           tar -xzf "${FILENAME}" -C "${INSTALL_DIR}" --strip-components=1
           echo "JAVA_HOME=${INSTALL_DIR}" >> "$GITHUB_ENV"
@@ -1171,3 +1169,58 @@ jobs:
           echo "AMI_REGIONS=${AMI_REGIONS}" >> "${GITHUB_ENV}"
       - name: Deploy AMI without destructive replacement
         run: .github/scripts/publish-ami-release.sh publish "${GITHUB_REF_NAME}" "${AMI_REGIONS}"
+
+  # Submit the newly copied us-east-1 AMI to the AWS Marketplace OSS listing
+  # using the latest Public version as a template. Fire-and-forget: AWS
+  # Marketplace scans and publishes asynchronously (~60-70 min) and emits
+  # completion/security events via EventBridge to Slack.
+  publish-marketplace:
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') }}
+    needs:
+      - publish-ami
+    concurrency:
+      group: aws-marketplace-release
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_DEFAULT_REGION: us-east-1
+      MARKETPLACE_PRODUCT_ID: 4f5319bd-6c55-47f6-86d8-c1786f470cc6
+    steps:
+      - name: Verify AWS Marketplace release secret
+        env:
+          MARKETPLACE_RELEASE_AWS_ROLE_ARN: ${{ secrets.MARKETPLACE_RELEASE_AWS_ROLE_ARN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${MARKETPLACE_RELEASE_AWS_ROLE_ARN}" ]]; then
+            echo "::error::Repository secret MARKETPLACE_RELEASE_AWS_ROLE_ARN is not configured"
+            exit 1
+          fi
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          submodules: false
+          persist-credentials: false
+      - name: Configure AWS credentials for Marketplace publication
+        uses: aws-actions/configure-aws-credentials@d979d5b3a71173a29b74b5b88418bfda9437d885 # v6.1.1
+        with:
+          aws-region: us-east-1
+          role-to-assume: ${{ secrets.MARKETPLACE_RELEASE_AWS_ROLE_ARN }}
+          role-session-name: questdb-marketplace-release
+      - name: Preflight AWS Marketplace submission
+        id: preflight
+        run: |
+          set -euo pipefail
+          ami_id="$(.github/scripts/publish-marketplace-release.sh preflight "${GITHUB_REF_NAME}")"
+          if [[ ! "${ami_id}" =~ ^ami-([0-9a-f]{8}|[0-9a-f]{17})$ ]]; then
+            echo "::error::Preflight returned invalid AMI ID: ${ami_id}"
+            exit 1
+          fi
+          echo "ami_id=${ami_id}" >> "${GITHUB_OUTPUT}"
+      - name: Submit release AMI to AWS Marketplace
+        run: |
+          set -euo pipefail
+          .github/scripts/publish-marketplace-release.sh publish "${GITHUB_REF_NAME}" "${{ steps.preflight.outputs.ami_id }}"

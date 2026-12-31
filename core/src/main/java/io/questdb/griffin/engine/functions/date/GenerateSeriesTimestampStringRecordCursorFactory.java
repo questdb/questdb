@@ -68,15 +68,17 @@ public class GenerateSeriesTimestampStringRecordCursorFactory extends AbstractGe
             return cursor.stride > 0 ? SCAN_DIRECTION_FORWARD : SCAN_DIRECTION_BACKWARD;
         }
         // The cursor has not been opened yet (getScanDirection() is plan-time metadata).
-        // Determine the order from a constant step: a leading '-' means the series counts
-        // down, so the output descends. A bind-variable step is only known at runtime, so
-        // the order cannot be guaranteed at plan time.
+        // Determine the order from the stride of a constant step, which the cursor parses
+        // the same way. A bind-variable step is only known at runtime, and a step the cursor
+        // rejects fails the query, so neither guarantees an order at plan time.
         if (stepFunc.isConstant()) {
-            final CharSequence step = stepFunc.getStrA(null);
-            if (step != null && !step.isEmpty()) {
-                return step.charAt(0) == '-' ? SCAN_DIRECTION_BACKWARD : SCAN_DIRECTION_FORWARD;
+            final GenerateSeriesTimestampStringRecordCursor.GenerateSeriesPeriod period = tlSampleByUnit.get();
+            try {
+                period.parse(stepFunc.getStrA(null), stepPosition);
+            } catch (SqlException e) {
+                return SCAN_DIRECTION_OTHER;
             }
-            return SCAN_DIRECTION_FORWARD;
+            return period.stride > 0 ? SCAN_DIRECTION_FORWARD : period.stride < 0 ? SCAN_DIRECTION_BACKWARD : SCAN_DIRECTION_OTHER;
         }
         return SCAN_DIRECTION_OTHER;
     }

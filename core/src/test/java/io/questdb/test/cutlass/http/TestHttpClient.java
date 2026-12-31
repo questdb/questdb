@@ -544,7 +544,8 @@ public class TestHttpClient implements QuietCloseable {
         return statusCode;
     }
 
-    protected void reqToSinkUtf8Params(
+    // returns the status code, as reqToSink() does
+    protected String reqToSinkUtf8Params(
             HttpClient.Request req,
             MutableUtf8Sink sink,
             @Nullable CharSequence username,
@@ -559,7 +560,7 @@ public class TestHttpClient implements QuietCloseable {
             }
         }
 
-        reqToSink0(req, sink, username, password, token);
+        return reqToSink0(req, sink, username, password, token);
     }
 
     protected void toSink0(

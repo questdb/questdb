@@ -129,8 +129,23 @@ public abstract class AbstractVirtualFunctionRecordCursor implements RecordCurso
     }
 
     @Override
+    public boolean isSizeCheap() {
+        return baseCursor == null || baseCursor.isSizeCheap();
+    }
+
+    @Override
     public long size() {
         return baseCursor != null ? baseCursor.size() : -1;
+    }
+
+    @Override
+    public long sizeEstimate() {
+        return isSizeCheap() ? size() : (baseCursor != null ? baseCursor.sizeEstimate() : -1);
+    }
+
+    @Override
+    public long sizeUpperBound() {
+        return isSizeCheap() ? sizeEstimate() : (baseCursor != null ? baseCursor.sizeUpperBound() : -1);
     }
 
     @Override

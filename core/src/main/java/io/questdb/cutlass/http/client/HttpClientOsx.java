@@ -60,7 +60,7 @@ public class HttpClientOsx extends HttpClient {
     }
 
     @Override
-    protected void ioWait(int timeout, int op) {
+    protected int ioWaitOnce(int timeout, int op) {
         kqueue.setWriteOffset(0);
         if (op == IOOperation.READ) {
             kqueue.readFD(socket.getFd(), 0);
@@ -70,11 +70,11 @@ public class HttpClientOsx extends HttpClient {
 
         // 1 = always one FD, we are a single threaded network client
         if (kqueue.register(1) != 0) {
-            throw new HttpClientException("could not register with kqueue [op=").put(op)
-                    .put(", errno=").errno(nf.errno())
+            throw HttpClientException.instance("could not register with kqueue [op=").put(op)
+                    .put(", errno=").put(nf.errno())
                     .put(']');
         }
-        dieWaiting(kqueue.poll(timeout));
+        return kqueue.poll(timeout);
     }
 
     @Override

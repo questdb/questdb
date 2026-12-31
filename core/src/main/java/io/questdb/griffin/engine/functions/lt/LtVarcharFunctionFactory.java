@@ -27,18 +27,19 @@ package io.questdb.griffin.engine.functions.lt;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
-import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
+import io.questdb.griffin.engine.functions.ComparisonFunction;
+import io.questdb.griffin.engine.functions.OrderingFunctionFactory;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8s;
 
-public class LtVarcharFunctionFactory implements FunctionFactory {
+public class LtVarcharFunctionFactory implements OrderingFunctionFactory {
 
     @Override
     public String getSignature() {
@@ -63,15 +64,19 @@ public class LtVarcharFunctionFactory implements FunctionFactory {
         if (a.isConstant() && !b.isConstant()) {
             Utf8Sequence constValue = a.getVarcharA(null);
             if (constValue == null) {
+                Misc.free(a);
                 return new VarcharNullSideFunc(b, true);
             }
+            Misc.free(a);
             return new LtStrVarcharFunctionFactory.ConstOnLeftFunc(constValue, b);
         }
         if (!a.isConstant() && b.isConstant()) {
             Utf8Sequence constValue = b.getVarcharA(null);
             if (constValue == null) {
+                Misc.free(b);
                 return new VarcharNullSideFunc(a, false);
             }
+            Misc.free(b);
             return new LtVarcharStrFunctionFactory.ConstOnRightFunc(a, constValue);
         }
         return new Func(a, b);
@@ -84,7 +89,7 @@ public class LtVarcharFunctionFactory implements FunctionFactory {
      * {@link Function#getVarcharA(Record)} for null instead of
      * {@link Function#getStrA(Record)}.
      */
-    static final class VarcharNullSideFunc extends NegatableBooleanFunction implements UnaryFunction {
+    static final class VarcharNullSideFunc extends ComparisonFunction implements UnaryFunction {
         private final Function arg;
         private final boolean nullOnLeft;
 
@@ -100,7 +105,7 @@ public class LtVarcharFunctionFactory implements FunctionFactory {
 
         @Override
         public boolean getBool(Record rec) {
-            return negated && arg.getVarcharA(rec) == null;
+            return isComplemented ? !isMatch(rec) : isMatch(rec);
         }
 
         @Override
@@ -111,16 +116,20 @@ public class LtVarcharFunctionFactory implements FunctionFactory {
         // See StrNullSideFunc.toPlan for the swap-form caveat -- EXPLAIN can
         // read `null >= s` for a user-written `s <= null`.
         @Override
-        public void toPlan(PlanSink sink) {
+        protected void toComparisonPlan(PlanSink sink) {
             if (nullOnLeft) {
                 sink.val("null").val(getName()).val(arg);
             } else {
                 sink.val(arg).val(getName()).val("null");
             }
         }
+
+        private boolean isMatch(Record rec) {
+            return negated && arg.getVarcharA(rec) == null;
+        }
     }
 
-    static class Func extends NegatableBooleanFunction implements BinaryFunction {
+    static class Func extends ComparisonFunction implements BinaryFunction {
         private final Function left;
         private final Function right;
 
@@ -131,11 +140,7 @@ public class LtVarcharFunctionFactory implements FunctionFactory {
 
         @Override
         public boolean getBool(Record rec) {
-            return Utf8s.lessThan(
-                    left.getVarcharA(rec),
-                    right.getVarcharB(rec),
-                    negated
-            );
+            return isComplemented ? !isMatch(rec) : isMatch(rec);
         }
 
         @Override
@@ -158,10 +163,18 @@ public class LtVarcharFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
+        protected void toComparisonPlan(PlanSink sink) {
             sink.val(left);
             sink.val(getName());
             sink.val(right);
+        }
+
+        private boolean isMatch(Record rec) {
+            return Utf8s.lessThan(
+                    left.getVarcharA(rec),
+                    right.getVarcharB(rec),
+                    negated
+            );
         }
     }
 }

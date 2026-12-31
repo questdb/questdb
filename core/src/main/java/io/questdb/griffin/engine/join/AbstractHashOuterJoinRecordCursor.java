@@ -126,6 +126,41 @@ public abstract class AbstractHashOuterJoinRecordCursor extends AbstractJoinCurs
         }
     }
 
+    /**
+     * Copies the rows of the cursor into the chain by key, as {@link #populateRecordHashMap} does, and marks each
+     * key's rows untested by the match filter, see {@link HashJoinBucketStates#UNFILTERED}, in the LONG at value
+     * index 3.
+     */
+    protected static void populateRecordHashMapWithBucketState(
+            SqlExecutionCircuitBreaker circuitBreaker,
+            RecordCursor cursor,
+            Map map,
+            RecordSink recordSink,
+            RecordChain chain,
+            Record keyRecord
+    ) {
+        final Record record = cursor.getRecord();
+        // Consult the breaker before the build loop, so an empty build side still observes cancellation.
+        circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+        while (cursor.hasNext()) {
+            circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+
+            MapKey key = map.withKey();
+            key.put(keyRecord, recordSink);
+            MapValue value = key.createValue();
+            if (value.isNew()) {
+                long offset = chain.put(record, -1);
+                value.putLong(0, offset); // chain head offset
+                value.putLong(1, offset); // chain tail offset
+                value.putLong(2, 1); // record count for the key
+                value.putLong(3, HashJoinBucketStates.UNFILTERED);
+            } else {
+                value.putLong(1, chain.put(record, value.getLong(1)));
+                value.addLong(2, 1);
+            }
+        }
+    }
+
     protected static void populateRecordHashMapWithMatchFlag(
             SqlExecutionCircuitBreaker circuitBreaker,
             RecordCursor cursor,

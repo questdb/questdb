@@ -36,11 +36,13 @@ import io.questdb.cairo.map.MapFactory;
 import io.questdb.cairo.map.MapKey;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.NullIncludingSymbolTable;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -53,6 +55,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.TestOnly;
 
 /**
  * Executes GROUP BY with GROUPING SETS using a single-pass, N-map approach.
@@ -87,7 +90,7 @@ public class GroupingSetsRecordCursorFactory extends AbstractRecordCursorFactory
             ObjList<Function> recordFunctions,
             ObjList<IntList> groupingSets,
             IntList keyColumnIndices
-    ) throws SqlException {
+    ) {
         super(groupByMetadata);
         try {
             this.base = base;
@@ -131,7 +134,7 @@ public class GroupingSetsRecordCursorFactory extends AbstractRecordCursorFactory
             }
 
             for (int i = 0, n = groupingFunctions.size(); i < n; i++) {
-                groupingFunctions.getQuick(i).init(groupingSets, keyColumnIndices);
+                groupingFunctions.getQuick(i).init(groupingSets);
             }
 
             GroupByFunctionsUpdater updater = GroupByFunctionsUpdaterFactory.getInstance(asm, groupByFunctions);
@@ -166,7 +169,8 @@ public class GroupingSetsRecordCursorFactory extends AbstractRecordCursorFactory
         try {
             Function.init(recordFunctions, baseCursor, executionContext, null);
         } catch (Throwable th) {
-            baseCursor.close();
+            Function.cursorClosedBestEffort(th, recordFunctions);
+            Misc.free(baseCursor, th);
             throw th;
         }
 
@@ -177,6 +181,21 @@ public class GroupingSetsRecordCursorFactory extends AbstractRecordCursorFactory
             cursor.close();
             throw th;
         }
+    }
+
+    /**
+     * Returns how many grouping sets roll every key up, as the {@code ()} of ROLLUP does. Each of
+     * them yields a row even when the input holds none.
+     */
+    @TestOnly
+    public int getGrandTotalSetCount() {
+        int count = 0;
+        for (int s = 0; s < cursor.setCount; s++) {
+            if (cursor.isGrandTotalSet(s)) {
+                count++;
+            }
+        }
+        return count;
     }
 
     @Override
@@ -192,21 +211,6 @@ public class GroupingSetsRecordCursorFactory extends AbstractRecordCursorFactory
             }
         }
         return base.isNonDeterministic();
-    }
-
-    @Override
-    public boolean isStableWithinExecution() {
-        for (int i = 0, n = keyFunctions.size(); i < n; i++) {
-            if (!keyFunctions.getQuick(i).isStableWithinExecution()) {
-                return false;
-            }
-        }
-        for (int i = 0, n = groupByFunctions.size(); i < n; i++) {
-            if (!groupByFunctions.getQuick(i).isStableWithinExecution()) {
-                return false;
-            }
-        }
-        return base.isStableWithinExecution();
     }
 
     @Override
@@ -276,6 +280,8 @@ public class GroupingSetsRecordCursorFactory extends AbstractRecordCursorFactory
         private final GroupByFunctionsUpdater groupByFunctionsUpdater;
         private final ObjList<GroupingFunction> groupingFunctions;
         private final RecordSink mapSink;
+        // A grouping set that leaves a key out reads NULL in it, so a SYMBOL column's table contains NULL.
+        private final ObjList<NullIncludingSymbolTable> nullSymbolTables = new ObjList<>(0);
         private final ObjList<IntList> nulledColumnsPerSet;
         private final ObjList<NullingRecord> nullingRecords;
         private final int keyColumnCount;
@@ -354,8 +360,21 @@ public class GroupingSetsRecordCursorFactory extends AbstractRecordCursorFactory
                 }
                 Misc.free(allocator);
                 Misc.clearObjList(groupByFunctions);
-                super.close();
+                nullSymbolTables.clear();
+                Throwable failure = null;
+                try {
+                    super.close();
+                } catch (Throwable th) {
+                    failure = th;
+                }
+                failure = Function.cursorClosedBestEffort(failure, keyFunctions);
+                CairoException.rethrowCleanupFailure(failure);
             }
+        }
+
+        @Override
+        public SymbolTable getSymbolTable(int columnIndex) {
+            return NullIncludingSymbolTable.wrapBorrowed(super.getSymbolTable(columnIndex), columnIndex, nullSymbolTables);
         }
 
         @Override
@@ -372,6 +391,11 @@ public class GroupingSetsRecordCursorFactory extends AbstractRecordCursorFactory
                 }
             }
             return false;
+        }
+
+        @Override
+        public SymbolTable newSymbolTable(int columnIndex) {
+            return NullIncludingSymbolTable.wrapOwned(super.newSymbolTable(columnIndex));
         }
 
         public void of(RecordCursor managedCursor, SqlExecutionContext executionContext) throws SqlException {
@@ -406,6 +430,18 @@ public class GroupingSetsRecordCursorFactory extends AbstractRecordCursorFactory
         @Override
         public long size() {
             buildMapConditionally();
+            long total = 0;
+            for (int i = 0; i < setCount; i++) {
+                total += dataMaps.getQuick(i).size();
+            }
+            return total;
+        }
+
+        @Override
+        public long sizeEstimate() {
+            if (!isDataMapBuilt) {
+                return -1;
+            }
             long total = 0;
             for (int i = 0; i < setCount; i++) {
                 total += dataMaps.getQuick(i).size();
@@ -468,7 +504,7 @@ public class GroupingSetsRecordCursorFactory extends AbstractRecordCursorFactory
             }
             for (int s = 0; s < setCount; s++) {
                 final Map dataMap = dataMaps.getQuick(s);
-                if (dataMap.size() == 0 && nulledColumnsPerSet.getQuick(s).size() == keyColumnCount) {
+                if (dataMap.size() == 0 && isGrandTotalSet(s)) {
                     final MapKey key = dataMap.withKey();
                     mapSink.copy(nullingRecords.getQuick(s), key);
                     final MapValue value = key.createValue();
@@ -491,6 +527,10 @@ public class GroupingSetsRecordCursorFactory extends AbstractRecordCursorFactory
             if (!isDataMapBuilt) {
                 buildDataMaps();
             }
+        }
+
+        private boolean isGrandTotalSet(int setIndex) {
+            return nulledColumnsPerSet.getQuick(setIndex).size() == keyColumnCount;
         }
 
         private void updateGroupingFunctions(int setIndex) {

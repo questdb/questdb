@@ -28,18 +28,47 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
-import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.EqualityFunctionFactory;
 import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.ConstantFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
-public class EqStrCharFunctionFactory implements FunctionFactory {
+public class EqStrCharFunctionFactory implements EqualityFunctionFactory {
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        final BoundExpression strExpr = args.getQuick(0);
+        final BoundExpression charExpr = args.getQuick(1);
+        if (ColumnType.isNull(strExpr.getDataType()) || ColumnType.isNull(charExpr.getDataType())) {
+            return null;
+        }
+        if (strExpr instanceof ConstantExpression strConst && !(charExpr instanceof ConstantExpression)) {
+            final CharSequence str = ColumnType.tagOf(strConst.getDataType()) == ColumnType.CHAR
+                    ? (strConst.getCharValue() != 0 ? strConst.getChars() : null)
+                    : strConst.getStr();
+            if (str != null && str.length() != 1) {
+                return bindContext.nextConstant().ofBoolean(false, position);
+            }
+        }
+        return null;
+    }
 
     @Override
     public String getSignature() {
@@ -77,20 +106,28 @@ public class EqStrCharFunctionFactory implements FunctionFactory {
                 // CHAR(0) routed here through the supportImplicitCastCharToStr
                 // exact-match overload arrives as a null string. Keep parity with
                 // Chars.equalsNc, which treats a null string as equal to CHAR(0).
+                Misc.free(strFunc);
                 return new ConstStrFunc(charFunc, (char) 0);
             }
             if (str.length() != 1) {
+                Misc.freeObjList(args);
                 return new NegatedAwareBooleanConstantFunc();
             }
-            return new ConstStrFunc(charFunc, str.charAt(0));
+            final char chrConst = str.charAt(0);
+            Misc.free(strFunc);
+            return new ConstStrFunc(charFunc, chrConst);
         }
 
         if (!strFunc.isConstant() && charFunc.isConstant()) {
-            return new ConstChrFunc(strFunc, charFunc.getChar(null));
+            final char chrConst = charFunc.getChar(null);
+            Misc.free(charFunc);
+            return new ConstChrFunc(strFunc, chrConst);
         }
 
         if (strFunc.isConstant() && charFunc.isConstant()) {
-            return new ConstStrConstChrFunc(Chars.equalsNc(strFunc.getStrA(null), charFunc.getChar(null)));
+            final boolean equals = Chars.equalsNc(strFunc.getStrA(null), charFunc.getChar(null));
+            Misc.freeObjList(args);
+            return new ConstStrConstChrFunc(equals);
         }
 
         return new Func(strFunc, charFunc);

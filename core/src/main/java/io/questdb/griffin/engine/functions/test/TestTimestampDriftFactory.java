@@ -28,14 +28,17 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.TimestampFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -72,6 +75,22 @@ public class TestTimestampDriftFactory implements FunctionFactory {
      */
     public static final AtomicLong STEP = new AtomicLong();
     private static final String NAME = "test_timestamp_drift";
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        return configuration.isDevModeEnabled() ? null : args.getQuick(0);
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.getTimestampType(argTypes.getQuick(0));
+    }
 
     @Override
     public String getSignature() {

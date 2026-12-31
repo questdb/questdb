@@ -565,6 +565,9 @@ public class CrashIngestWriter {
                             //noinspection StatementWithEmptyBody
                             while (mvJob.run()) ;
                             applyJob.drain(0);
+                            // Stands in for the server's background flush during the refresh. Left pending, this commit
+                            // is overdue at the next one, which flushes both inline: only every other sample had Wm < C.
+                            engine.getWalGroupCommitFlushQueue().sweep(0);
                         }
 
                         if (REBASE_AT_ROWS > 0 && (id + 1) >= REBASE_AT_ROWS) {

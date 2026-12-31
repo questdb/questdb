@@ -27,8 +27,12 @@ package io.questdb.griffin.engine.functions.math;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.DecimalUtil;
 import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.ResultTypes;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimals;
 import io.questdb.std.IntList;
@@ -40,8 +44,34 @@ import java.math.RoundingMode;
 public class DivDecimalFunctionFactory implements FunctionFactory {
 
     @Override
+    public int getResultType(IntList argTypes) {
+        return ResultTypes.decimalProduct(argTypes.getQuick(0), argTypes.getQuick(1));
+    }
+
+    @Override
     public String getSignature() {
         return "/(ΞΞ)";
+    }
+
+    /**
+     * The quotient fails when the divisor is zero, and when the scale or the digits of the dividend, which
+     * {@link Decimal256#divide} scales up by twice the scale of the divisor, exceed the maximum of a decimal.
+     */
+    @Override
+    public boolean isFallible(@Transient ObjList<BoundExpression> args) {
+        final int leftType = DecimalUtil.getImplicitCastType(args.getQuick(0).getDataType());
+        final int rightType = DecimalUtil.getImplicitCastType(args.getQuick(1).getDataType());
+        if (!(args.getQuick(1) instanceof ConstantExpression divisor) || divisor.isZero()) {
+            return true;
+        }
+        final int rightScale = ColumnType.getDecimalScale(rightType);
+        return rightScale > 0 && (ColumnType.getDecimalScale(leftType) + 2 * rightScale >= Decimals.MAX_SCALE
+                || ColumnType.getDecimalPrecision(leftType) + 2 * rightScale > Decimals.MAX_PRECISION);
+    }
+
+    @Override
+    public boolean isNullPropagating() {
+        return true;
     }
 
     @Override
@@ -54,11 +84,7 @@ public class DivDecimalFunctionFactory implements FunctionFactory {
     ) {
         final Function left = args.getQuick(0);
         final Function right = args.getQuick(1);
-        final int leftType = left.getType();
-        final int rightType = right.getType();
-        final int precision = Decimals.MAX_PRECISION;
-        final int scale = Math.min(ColumnType.getDecimalScale(leftType) + ColumnType.getDecimalScale(rightType), Decimals.MAX_SCALE);
-        return new Func(left, right, ColumnType.getDecimalType(precision, scale), position);
+        return new Func(left, right, ResultTypes.decimalProduct(left.getType(), right.getType()), position);
     }
 
     private static class Func extends ArithmeticDecimal256Function {

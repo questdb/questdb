@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin.engine.groupby.vect;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -64,6 +65,8 @@ public class GroupByVectorizedOomTest extends AbstractOomSweepTest {
 
     @Test
     public void testVectorizedGroupByCleansUpWhenCursorRunsOutOfMemory() throws Exception {
+        // Cursor open allocates the hash tables; keep them small enough for the sweep to cross the open.
+        setProperty(PropertyKey.CAIRO_SQL_GROUPBY_MAP_CAPACITY, 16);
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tab (k INT, v LONG)");
             execute("INSERT INTO tab SELECT (x % 16)::int, x FROM long_sequence(2000)");
@@ -73,6 +76,21 @@ public class GroupByVectorizedOomTest extends AbstractOomSweepTest {
             assertQuery(query).noLeakCheck().assertsPlanContaining("GroupBy vectorized: true");
 
             assertCursorOpenOomSweep(query);
+        });
+    }
+
+    @Test
+    public void testVectorizedGroupByCompilationFreesFunctionsWhenOutOfMemory() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab (k INT, a DOUBLE, b DOUBLE)");
+            execute("INSERT INTO tab SELECT (x % 16)::int, x, x FROM long_sequence(100)");
+            final String keyed = "SELECT k, nsum(a), nsum(b) FROM tab GROUP BY k";
+            assertQuery(keyed).noLeakCheck().assertsPlanContaining("GroupBy vectorized: true");
+            assertQuery("SELECT k FROM tab GROUP BY k").noLeakCheck().assertsPlanContaining("GroupBy vectorized: true");
+            // nsum() allocates as it is built, so a later function failing to build must free it.
+            for (String query : new String[]{keyed, "SELECT nsum(a), avg(a) FROM tab"}) {
+                assertOomSweep(CURSOR_OPEN_SLACK_MAX, CURSOR_OPEN_SLACK_STEP, null, () -> select(query).close());
+            }
         });
     }
 

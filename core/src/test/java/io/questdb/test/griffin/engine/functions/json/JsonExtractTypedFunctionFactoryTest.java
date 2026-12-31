@@ -26,6 +26,7 @@ package io.questdb.test.griffin.engine.functions.json;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.SqlException;
+import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -76,6 +77,28 @@ public class JsonExtractTypedFunctionFactoryTest extends AbstractCairoTest {
             execute("create table json_test as (select " + json + "::varchar text, '.path' path)");
             assertQuery("select json_extract(text, path, 6) from json_test")
                     .fails(26, "constant or bind variable expected");
+        });
+    }
+
+    @Test
+    public void testDocumentKnownAtInitIsRuntimeConstant() throws Exception {
+        // a constant or bind-variable document is runtime constant, read once the function initializes, as the factory
+        // declares; a column document is read on every row
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (j VARCHAR, v INT)");
+            execute("INSERT INTO t VALUES ('{\"a\":1}', 1), ('{\"a\":2}', 2)");
+            bindVariableService.clear();
+            bindVariableService.setVarchar(0, new Utf8String("{\"a\":2}"));
+            final String[][] filters = {
+                    {"v = json_extract('{\"a\":1}', '.a')::SHORT", "v\n1\n"},
+                    {"v = json_extract('{\"a\":1}', '.a')::INT", "v\n1\n"},
+                    {"v = json_extract($1, '.a')::INT", "v\n2\n"},
+                    {"v = json_extract(j, '.a')::INT", "v\n1\n2\n"},
+                    {"v::VARCHAR = json_extract('{\"a\":2}', '.a')", "v\n2\n"}
+            };
+            for (String[] filter : filters) {
+                assertQuery("SELECT v FROM t WHERE " + filter[0] + " ORDER BY v").noLeakCheck().returns(filter[1]);
+            }
         });
     }
 

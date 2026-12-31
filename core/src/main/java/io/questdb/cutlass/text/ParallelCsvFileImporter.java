@@ -71,12 +71,14 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
+import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
 import io.questdb.std.Os;
 import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.DateFormat;
 import io.questdb.std.str.DirectUtf16Sink;
+import io.questdb.std.str.DirectUtf8Sequence;
 import io.questdb.std.str.DirectUtf8Sink;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
@@ -154,6 +156,7 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
     private CharSequence importRoot;
     // name of file to process in inputRoot dir
     private CharSequence inputFileName;
+    private boolean isTableNameLocked;
     // incremented in phase 2
     private long linesIndexed;
     private RecordMetadata metadata;
@@ -369,6 +372,7 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
         errorMessage = null;
         targetTableStatus = -1;
         targetTableCreated = false;
+        isTableNameLocked = false;
         atomicity = Atomicity.SKIP_COL;
         taskCount = -1;
         createdWorkDir = false;
@@ -403,7 +407,10 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
         this.tableName = tableName;
         // Always non-WAL, matching TableStructureAdapter.isWalEnabled(): see the comment there.
         this.tableToken = cairoEngine.lockTableName(tableName);
-        if (tableToken == null) {
+        if (tableToken != null) {
+            this.isTableNameLocked = true;
+        } else {
+            this.isTableNameLocked = false;
             tableToken = cairoEngine.verifyTableName(tableName);
         }
         this.importRoot = tmpPath.of(inputWorkRoot).concat(tableToken).toString();
@@ -648,17 +655,17 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
                 updateImportStatus(CopyImportTask.STATUS_STARTED, Numbers.LONG_NULL, Numbers.LONG_NULL, 0);
 
                 try {
-                    fd = TableUtils.openRO(ff, inputFilePath.$(), LOG);
-                } catch (CairoException e) {
-                    throw TextImportException.instance(CopyImportTask.PHASE_SETUP, e.getFlyweightMessage(), e.getErrno());
-                }
+                    try {
+                        fd = TableUtils.openRO(ff, inputFilePath.$(), LOG);
+                    } catch (CairoException e) {
+                        throw TextImportException.instance(CopyImportTask.PHASE_SETUP, e.getFlyweightMessage(), e.getErrno());
+                    }
 
-                long length = ff.length(fd);
-                if (length < 1) {
-                    throw TextImportException.instance(CopyImportTask.PHASE_SETUP, "ignored empty input file [file='").put(inputFilePath).put(']');
-                }
+                    long length = ff.length(fd);
+                    if (length < 1) {
+                        throw TextImportException.instance(CopyImportTask.PHASE_SETUP, "ignored empty input file [file='").put(inputFilePath).put(']');
+                    }
 
-                try {
                     parseStructure(fd, securityContext);
                     phaseBoundaryCheck(length);
                     phaseIndexing();
@@ -799,8 +806,9 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
         if (targetTableStatus == TableUtils.TABLE_DOES_NOT_EXIST && targetTableCreated) {
             cairoEngine.dropTableOrViewOrMatView(tmpPath, tableToken);
         }
-        if (tableToken != null) {
+        if (isTableNameLocked) {
             cairoEngine.unlockTableName(tableToken);
+            isTableNameLocked = false;
         }
     }
 
@@ -1023,7 +1031,30 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
 
                 if (unused) {
                     names.add(metadata.getColumnName(i));
-                    types.add(typeManager.getTypeAdapter(metadata.getColumnType(i)));
+                    final int columnType = metadata.getColumnType(i);
+                    if (ColumnType.isArray(columnType) || columnType == ColumnType.BINARY) {
+                        // Workers need the type for temporary table metadata, not a text parser.
+                        types.add(new TypeAdapter() {
+                            @Override
+                            public int getType() {
+                                return columnType;
+                            }
+
+                            @Override
+                            public boolean probe(DirectUtf8Sequence text) {
+                                return false;
+                            }
+
+                            @Override
+                            public void write(TableWriter.Row row, int column, DirectUtf8Sequence value) throws NumericException {
+                                // An extra field on a partition's first row can reach this adapter.
+                                // Use the conversion-error path so workers apply the ON ERROR policy.
+                                throw NumericException.INSTANCE;
+                            }
+                        });
+                    } else {
+                        types.add(typeManager.getTypeAdapter(columnType));
+                    }
                     remapIndex.add(i);
                 }
             }
@@ -1547,6 +1578,9 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
             targetTableStatus = cairoEngine.getTableStatus(path, tableToken);
             switch (targetTableStatus) {
                 case TableUtils.TABLE_DOES_NOT_EXIST:
+                    if (!isTableNameLocked) {
+                        throw CairoException.tableDoesNotExist(tableName);
+                    }
                     if (partitionBy == PartitionBy.NONE) {
                         throw TextException.$("partition by unit must be set when importing to new table");
                     }
@@ -1561,30 +1595,45 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
                     symbolCapacities.setAll(types.size(), -1);
                     targetTableStructure.of(tableName, names, types, symbolCapacities, timestampIndex, partitionBy);
 
-                    createTable(
-                            ff,
-                            cairoEngine.getTelemetry(),
-                            configuration.getMkDirMode(),
-                            configuration.getDbRoot(),
-                            tableToken.getDirName(),
-                            targetTableStructure.getTableName(),
-                            targetTableStructure,
-                            tableToken.getTableId(),
-                            securityContext,
-                            configuration.getCommitMode()
-                    );
-                    cairoEngine.registerTableToken(tableToken);
-                    targetTableCreated = true;
-                    writer = cairoEngine.getWriter(tableToken, LOCK_REASON);
+                    while (!cairoEngine.lockTableCreate(tableToken)) {
+                        Os.pause();
+                    }
+                    try {
+                        createTable(
+                                ff,
+                                cairoEngine.getTelemetry(),
+                                configuration.getMkDirMode(),
+                                configuration.getDbRoot(),
+                                tableToken.getDirName(),
+                                targetTableStructure.getTableName(),
+                                targetTableStructure,
+                                tableToken.getTableId(),
+                                securityContext,
+                                configuration.getCommitMode()
+                        );
+                        cairoEngine.registerTableToken(tableToken);
+                        isTableNameLocked = false;
+                        targetTableCreated = true;
+                        writer = cairoEngine.getWriter(tableToken, LOCK_REASON);
 
-                    try (MetadataCacheWriter metadataRW = cairoEngine.getMetadataCache().writeLock()) {
-                        metadataRW.hydrateTable(tableToken);
+                        try (MetadataCacheWriter metadataRW = cairoEngine.getMetadataCache().writeLock()) {
+                            metadataRW.hydrateTable(tableToken);
+                        }
+                    } finally {
+                        cairoEngine.unlockTableCreate(tableToken);
                     }
 
                     metadata = GenericRecordMetadata.copyDense(writer.getMetadata());
                     partitionBy = writer.getPartitionBy();
                     break;
                 case TableUtils.TABLE_EXISTS:
+                    // The import attaches partitions through the target's TableWriter, outside the target's WAL,
+                    // so it never writes into a view. COPY into a view fails to compile; this refuses a view that
+                    // took the target's name after the COPY compiled, before the import asks for its writer.
+                    if (tableToken.getType() != TableToken.Type.TABLE) {
+                        throw TextException.$("cannot modify ").put(tableToken.getType().keyword())
+                                .put(" [view=").put(tableToken.getTableName()).put(']');
+                    }
                     initWriterAndOverrideImportMetadata(names, types, typeManager, securityContext);
 
                     if (writer.getRowCount() > 0) {

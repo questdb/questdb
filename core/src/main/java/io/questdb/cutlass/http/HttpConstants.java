@@ -56,9 +56,12 @@ public final class HttpConstants {
     public static final Utf8String HEADER_CONTENT_LENGTH = new Utf8String("Content-Length");
     public static final Utf8String HEADER_CONTENT_TYPE = new Utf8String("Content-Type");
     public static final Utf8String HEADER_COOKIE = new Utf8String("Cookie");
+    public static final Utf8String HEADER_HOST = new Utf8String("Host");
     public static final Utf8String HEADER_IF_NONE_MATCH = new Utf8String("If-None-Match");
     public static final Utf8String HEADER_IF_RANGE = new Utf8String("If-Range");
+    public static final Utf8String HEADER_ORIGIN = new Utf8String("Origin");
     public static final Utf8String HEADER_RANGE = new Utf8String("Range");
+    public static final Utf8String HEADER_SEC_FETCH_SITE = new Utf8String("Sec-Fetch-Site");
     public static final Utf8String HEADER_SET_COOKIE = new Utf8String("Set-Cookie");
     public static final Utf8String HEADER_STATEMENT_TIMEOUT = new Utf8String("Statement-Timeout");
     public static final Utf8String HEADER_TRANSFER_ENCODING = new Utf8String("Transfer-Encoding");
@@ -94,14 +97,17 @@ public final class HttpConstants {
     public static final Utf8String URL_PARAM_PARTITION_BY = new Utf8String("partitionBy");
     public static final Utf8String URL_PARAM_QUERY = new Utf8String("query");
     public static final Utf8String URL_PARAM_QUOTE_LARGE_NUM = new Utf8String("quoteLargeNum");
+    public static final Utf8String URL_PARAM_RESOURCE_GROUP = new Utf8String("resource_group");
     public static final Utf8String URL_PARAM_SESSION = new Utf8String("session");
     public static final Utf8String URL_PARAM_SKIP_LEV = new Utf8String("skipLev");
     public static final Utf8String URL_PARAM_SRC = new Utf8String("src");
     public static final Utf8String URL_PARAM_STATUS_FORMAT = new Utf8String("f");
     public static final Utf8String URL_PARAM_STATUS_TABLE_NAME = new Utf8String("j");
+    public static final Utf8String URL_PARAM_TELEMETRY = new Utf8String("telemetry");
     public static final Utf8String URL_PARAM_TIMEOUT = new Utf8String("timeout");
     public static final Utf8String URL_PARAM_TIMESTAMP = new Utf8String("timestamp");
     public static final Utf8String URL_PARAM_TIMINGS = new Utf8String("timings");
+    public static final Utf8String URL_PARAM_VARIABLES = new Utf8String("variables");
     public static final Utf8String URL_PARAM_VERSION = new Utf8String("version");
 
     private HttpConstants() {

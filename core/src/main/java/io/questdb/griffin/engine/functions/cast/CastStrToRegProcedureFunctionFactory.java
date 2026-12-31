@@ -25,19 +25,36 @@
 package io.questdb.griffin.engine.functions.cast;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.IntConstant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class CastStrToRegProcedureFunctionFactory implements FunctionFactory {
     private final Function REG_PROC_CONST = new IntConstant(289208840);
 
     @Override
+    public Constness getConstness() {
+        return Constness.CONSTANT;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.INT;
+    }
+
+    @Override
     public String getSignature() {
         return "cast(Sq)";
+    }
+
+    @Override
+    public boolean isArgumentIgnoring() {
+        return true;
     }
 
     @Override
@@ -48,6 +65,7 @@ public class CastStrToRegProcedureFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) {
+        Misc.freeObjList(args);
         return REG_PROC_CONST;
     }
 }

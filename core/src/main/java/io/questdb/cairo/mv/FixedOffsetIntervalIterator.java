@@ -37,6 +37,11 @@ public class FixedOffsetIntervalIterator extends SampleByIntervalIterator {
     private long timestampLo;
 
     @Override
+    public long bucketFloor(long timestamp) {
+        return sampler.round(timestamp);
+    }
+
+    @Override
     public long getMaxTimestamp() {
         return maxTimestamp;
     }
@@ -61,15 +66,20 @@ public class FixedOffsetIntervalIterator extends SampleByIntervalIterator {
         return timestampLo;
     }
 
+    /**
+     * Iterates the buckets of the grid that {@code sampler} aligns at {@code offset} in the local time of a time zone
+     * that runs the constant {@code zoneOffset} ahead of UTC, see {@link TimestampSampler#setOffset(long, long)}.
+     */
     public FixedOffsetIntervalIterator of(
             @NotNull TimestampSampler sampler,
             long offset,
+            long zoneOffset,
             @Nullable LongList intervals,
             long minTs,
             long maxTs,
             long step
     ) {
-        ofCommon(sampler, offset, intervals, minTs, maxTs);
+        ofCommon(sampler, offset, zoneOffset, intervals, minTs, maxTs);
         toTop(step);
         return this;
     }
@@ -77,14 +87,32 @@ public class FixedOffsetIntervalIterator extends SampleByIntervalIterator {
     public FixedOffsetIntervalIterator of(
             @NotNull TimestampSampler sampler,
             long offset,
+            long zoneOffset,
             @NotNull LongList intervals,
             long minTs,
             long maxTs,
             @NotNull LongList stepPerInterval
     ) {
-        ofCommon(sampler, offset, intervals, minTs, maxTs);
+        ofCommon(sampler, offset, zoneOffset, intervals, minTs, maxTs);
         toTop(stepPerInterval);
         return this;
+    }
+
+    @Override
+    protected boolean clampToInterval(long intervalLo, long intervalHi) {
+        if (timestampLo < bucketFloor(intervalLo)) {
+            // The step-group starts before the interval's first bucket (in the gap
+            // before it). Snap forward to the interval's bucket floor.
+            snapToCluster(intervalLo);
+            return false;
+        }
+        // The step-group starts inside the interval's buckets. Cap its high boundary to
+        // the ceiling of the interval's last bucket so it does not run past the interval.
+        final long ceil = sampler.nextTimestamp(sampler.round(intervalHi));
+        if (timestampHi > ceil) {
+            timestampHi = ceil;
+        }
+        return true;
     }
 
     @Override
@@ -117,12 +145,13 @@ public class FixedOffsetIntervalIterator extends SampleByIntervalIterator {
     private void ofCommon(
             @NotNull TimestampSampler sampler,
             long offset,
+            long zoneOffset,
             @Nullable LongList intervals,
             long minTs,
             long maxTs
     ) {
         super.of(sampler, intervals);
-        sampler.setOffset(offset);
+        sampler.setOffset(offset, zoneOffset);
         minTimestamp = sampler.round(minTs);
         maxTimestamp = sampler.nextTimestamp(sampler.round(maxTs));
     }

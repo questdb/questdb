@@ -29,21 +29,79 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
-import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
+import io.questdb.griffin.engine.functions.EqualityFunctionFactory;
 import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.engine.functions.constants.Constants;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.cairo.GeoHashes.getGeoLong;
 
-public class EqGeoHashGeoHashFunctionFactory implements FunctionFactory {
+public class EqGeoHashGeoHashFunctionFactory implements EqualityFunctionFactory {
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final BoundExpression arg0 = args.getQuick(0);
+        final BoundExpression arg1 = args.getQuick(1);
+        int type1p = arg0.getDataType();
+        int type2p = arg1.getDataType();
+
+        if (ColumnType.isNull(type1p) && ColumnType.isNull(type2p)) {
+            return bindContext.nextConstant().ofBoolean(true, position);
+        }
+        if (ColumnType.isNull(type1p)) {
+            type1p = type2p;
+        }
+        if (ColumnType.isNull(type2p)) {
+            type2p = type1p;
+        }
+
+        if (arg0 instanceof ConstantExpression c0 && arg1 instanceof ConstantExpression c1) {
+            final boolean isNull0 = c0.isNull();
+            final boolean isNull1 = c1.isNull();
+            if (isNull0 && isNull1) {
+                return bindContext.nextConstant().ofBoolean(true, position);
+            }
+            if (isNull0 || isNull1 || type1p != type2p) {
+                return bindContext.nextConstant().ofBoolean(false, position);
+            }
+            return bindContext.nextConstant().ofBoolean(c0.getLongValue() == c1.getLongValue(), position);
+        }
+        if (arg0 instanceof ConstantExpression c0) {
+            if (!c0.isNull() && type1p != type2p) {
+                return bindContext.nextConstant().ofBoolean(false, position);
+            }
+            return null;
+        }
+        if (arg1 instanceof ConstantExpression c1) {
+            if (!c1.isNull() && type1p != type2p) {
+                return bindContext.nextConstant().ofBoolean(false, position);
+            }
+            return null;
+        }
+        if (type1p != type2p) {
+            return bindContext.nextConstant().ofBoolean(false, position);
+        }
+        return null;
+    }
+
     @Override
     public String getSignature() {
         return "=(GG)";
@@ -68,6 +126,7 @@ public class EqGeoHashGeoHashFunctionFactory implements FunctionFactory {
         int type2p = geohash2.getType();
 
         if (ColumnType.isNull(type1p) && ColumnType.isNull(type2p)) {
+            Misc.freeObjList(args);
             return BooleanConstant.of(true);
         }
         if (ColumnType.isNull(type1p)) {
@@ -79,28 +138,35 @@ public class EqGeoHashGeoHashFunctionFactory implements FunctionFactory {
             geohash2 = Constants.getNullConstant(type1p);
         }
 
+        // geohash1 and geohash2 can be shared NULL constants at this point, so the closing
+        // below goes through args, which holds the original arguments
         if (geohash1.isConstant()) {
             final long hash1 = getGeoLong(type1p, geohash1, null);
             if (geohash2.isConstant()) {
                 // both constants, we do not need to do null check
                 // null values across types are equal as it is
                 long hash2 = getGeoLong(type2p, geohash2, null);
+                Misc.freeObjList(args);
                 return BooleanConstant.of((type1p == type2p && hash1 == hash2) || (hash1 == GeoHashes.NULL && hash2 == GeoHashes.NULL));
             }
 
             if (hash1 == GeoHashes.NULL || type1p == type2p) {
-                // continue only if types match or we have constant NULL
-                return createConstCheckFunc(geohash2, hash1, type1p);
+                // continue only if types match or we have constant NULL; the check reads geohash2 at its own width
+                Misc.free(args.getQuick(0));
+                return createConstCheckFunc(geohash2, hash1, type2p);
             }
 
+            Misc.freeObjList(args);
             return BooleanConstant.of(false);
         }
 
         if (geohash2.isConstant()) {
             final long hash2 = getGeoLong(type2p, geohash2, null);
             if (hash2 == GeoHashes.NULL || type1p == type2p) {
+                Misc.free(args.getQuick(1));
                 return createConstCheckFunc(geohash1, hash2, type1p);
             }
+            Misc.freeObjList(args);
             return BooleanConstant.of(false);
         }
 
@@ -108,6 +174,7 @@ public class EqGeoHashGeoHashFunctionFactory implements FunctionFactory {
             return createBinaryFunc(geohash1, geohash2, type1p);
         }
 
+        Misc.freeObjList(args);
         return BooleanConstant.of(false);
     }
 

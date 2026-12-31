@@ -28,6 +28,7 @@ import io.questdb.cutlass.qwp.protocol.QwpColumnCursor;
 import io.questdb.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.cutlass.qwp.protocol.QwpMessageCursor;
 import io.questdb.cutlass.qwp.protocol.QwpParseException;
+import io.questdb.cutlass.qwp.protocol.QwpSchemaCache;
 import io.questdb.cutlass.qwp.protocol.QwpTableBlockCursor;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
@@ -85,7 +86,16 @@ public class QwpStreamingDecoder implements QuietCloseable {
     }
 
     public QwpStreamingDecoder(int maxRowsPerTable) {
-        this.messageCursor = new QwpMessageCursor(maxRowsPerTable);
+        this(maxRowsPerTable, QwpConstants.MAX_COLUMN_NAME_LENGTH);
+    }
+
+    /**
+     * @param maxRowsPerTable maximum row count accepted in a table block
+     * @param maxNameLength   maximum table and column name length in bytes,
+     *                        normally the server's {@code cairo.max.file.name.length}
+     */
+    public QwpStreamingDecoder(int maxRowsPerTable, int maxNameLength) {
+        this.messageCursor = new QwpMessageCursor(maxRowsPerTable, maxNameLength);
     }
 
     @Override
@@ -138,6 +148,13 @@ public class QwpStreamingDecoder implements QuietCloseable {
      */
     public void reset() {
         messageCursor.clear();
+    }
+
+    /**
+     * Sets where table blocks keep each table's schema parse; null parses every block.
+     */
+    public void setSchemaCache(QwpSchemaCache schemaCache) {
+        messageCursor.setSchemaCache(schemaCache);
     }
 
     void releaseCachedResources() {

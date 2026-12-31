@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.functions.eq;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
@@ -32,10 +33,29 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
 
 public class EqBooleanCharFunctionFactory implements FunctionFactory {
+    /**
+     * The BOOLEAN equals the constant character read as true when it is t or T and as false otherwise, the character
+     * zero and the NULL literal included.
+     */
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        final BoundExpression right = args.getQuick(1);
+        final short tag = ColumnType.tagOf(right.getDataType());
+        if (!(right instanceof ConstantExpression constant) || (tag != ColumnType.CHAR && tag != ColumnType.NULL)) {
+            return NullValue.UNKNOWN;
+        }
+        return NullValue.equality(argValues.getQuick(0), (constant.getChar() | 32) == 't' ? NullValue.TRUE : NullValue.FALSE);
+    }
+
     @Override
     public String getSignature() {
         return "=(Ta)";
@@ -55,10 +75,12 @@ public class EqBooleanCharFunctionFactory implements FunctionFactory {
             SqlExecutionContext sqlExecutionContext
     ) {
 
-        return new EqBooleanCharFunctionFactory.Func(
+        final Function result = new EqBooleanCharFunctionFactory.Func(
                 args.getQuick(0),
                 (args.getQuick(1).getChar(null) | 32) == 't'
         );
+        Misc.free(args.getQuick(1));
+        return result;
     }
 
     private static class Func extends NegatableBooleanFunction implements UnaryFunction {

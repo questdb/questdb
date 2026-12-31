@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.table;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.map.MapRecordCursor;
 import io.questdb.cairo.map.ShardedMapCursor;
 import io.questdb.cairo.sql.Function;
@@ -34,7 +35,6 @@ import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
-import io.questdb.std.DirectLongLongSortedList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
@@ -43,6 +43,7 @@ public class AsyncGroupBySharedCursor implements RecordCursor {
     private final VirtualRecord recordB;
     private final ObjList<Function> recordFunctions;
     private final ShardedMapCursor shardedMapCursor = new ShardedMapCursor();
+    private boolean isOpen;
     private MapRecordCursor mapCursor;
     private MapRecordCursor nonShardedMapCursor;
     private AsyncGroupByRecordCursor primaryCursor;
@@ -61,7 +62,18 @@ public class AsyncGroupBySharedCursor implements RecordCursor {
 
     @Override
     public void close() {
-        mapCursor = Misc.free(mapCursor);
+        if (!isOpen) {
+            return;
+        }
+        isOpen = false;
+        final MapRecordCursor mapCursor = this.mapCursor;
+        this.mapCursor = null;
+        Throwable failure = Misc.freeBestEffort(null, mapCursor);
+        failure = GroupByUtils.closeSharedFunctions(failure, recordFunctions);
+        if (primaryCursor.getHandover().releaseShared()) {
+            failure = primaryCursor.closeUnderlyingBestEffort(failure);
+        }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override
@@ -83,12 +95,6 @@ public class AsyncGroupBySharedCursor implements RecordCursor {
     public boolean hasNext() {
         buildMapConditionally();
         return mapCursor.hasNext();
-    }
-
-    @Override
-    public void longTopK(DirectLongLongSortedList list, int columnIndex) {
-        buildMapConditionally();
-        primaryCursor.longTopK(list, recordFunctions.getQuick(columnIndex), mapCursor);
     }
 
     @Override
@@ -117,7 +123,7 @@ public class AsyncGroupBySharedCursor implements RecordCursor {
     public void toTop() {
         if (mapCursor != null) {
             mapCursor.toTop();
-            GroupByUtils.toTop(recordFunctions);
+            GroupByUtils.toTopSharedFunctions(recordFunctions);
         }
     }
 
@@ -133,7 +139,12 @@ public class AsyncGroupBySharedCursor implements RecordCursor {
         }
     }
 
+    boolean isOpen() {
+        return isOpen;
+    }
+
     void of(AsyncGroupByRecordCursor primaryCursor) {
         this.primaryCursor = primaryCursor;
+        this.isOpen = true;
     }
 }

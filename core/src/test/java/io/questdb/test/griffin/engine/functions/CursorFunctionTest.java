@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin.engine.functions;
 
+import io.questdb.cairo.AbstractRecordCursorFactory;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
@@ -225,7 +226,14 @@ public class CursorFunctionTest {
      */
     @Test
     public void testDoesNotInheritFactoryFailSafeNonDeterminism() {
-        try (CursorFunction cursorFunction = new CursorFunction(new EmptyTableRecordCursorFactory(new GenericRecordMetadata()))) {
+        // a factory that keeps the fail-safe default, as most factories do
+        final RecordCursorFactory factory = new AbstractRecordCursorFactory(new GenericRecordMetadata()) {
+            @Override
+            public boolean recordCursorSupportsRandomAccess() {
+                return false;
+            }
+        };
+        try (CursorFunction cursorFunction = new CursorFunction(factory)) {
             // the factory reports the fail-safe optimizer default...
             Assert.assertTrue(cursorFunction.getRecordCursorFactory().isNonDeterministic());
             // ...which must not leak into the legality flag consulted by the mat-view guard

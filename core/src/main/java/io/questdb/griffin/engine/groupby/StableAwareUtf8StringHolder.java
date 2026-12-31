@@ -123,9 +123,17 @@ public class StableAwareUtf8StringHolder implements Utf8Sequence {
         return this;
     }
 
+    /**
+     * Returns the address of the first byte of the held sequence, or -1 if the holder has no
+     * buffer. In direct mode, that is the address of the stable sequence the holder references.
+     * To store the holder's state and restore it with {@link #of(long)}, use {@link #colouredPtr()}.
+     */
     @Override
     public long ptr() {
-        return ptr;
+        if (ptr == 0) {
+            return -1;
+        }
+        return direct ? Unsafe.getLong(ptr + HEADER_SIZE) : ptr + HEADER_SIZE;
     }
 
     public void setAllocator(GroupByAllocator allocator) {

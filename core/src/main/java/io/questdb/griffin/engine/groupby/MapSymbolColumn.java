@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.groupby;
 
+import io.questdb.cairo.SymbolMapReader;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
@@ -48,6 +49,10 @@ public class MapSymbolColumn extends SymbolFunction {
         this.symbolTableStatic = symbolTableStatic;
     }
 
+    public MapSymbolColumn(MapSymbolColumn source, int cursorColumnIndex) {
+        this(source.mapColumnIndex, cursorColumnIndex, source.symbolTableStatic);
+    }
+
     @Override
     public void close() {
         if (ownSymbolTable) {
@@ -56,19 +61,26 @@ public class MapSymbolColumn extends SymbolFunction {
     }
 
     @Override
+    public @Nullable SymbolMapReader getBackingSymbolMapReader() {
+        return symbolTableStatic && symbolTable != null ? symbolTable.getBackingSymbolMapReader() : null;
+    }
+
+    @Override
     public int getInt(Record rec) {
         return rec.getInt(mapColumnIndex);
     }
 
+    /**
+     * The symbol table that {@link #init} took from its source for the key column, which resolves the keys
+     * {@link #getInt} returns, or null before init().
+     */
+    public @Nullable SymbolTable getSourceSymbolTable() {
+        return symbolTable;
+    }
+
     @Override
     public @Nullable StaticSymbolTable getStaticSymbolTable() {
-        if (symbolTable instanceof StaticSymbolTable) {
-            return (StaticSymbolTable) symbolTable;
-        }
-        if (symbolTable instanceof SymbolFunction) {
-            return ((SymbolFunction) symbolTable).getStaticSymbolTable();
-        }
-        return null;
+        return symbolTable != null ? symbolTable.getStaticSymbolTable() : null;
     }
 
     // Unlike SymbolColumn, this does NOT short-circuit to rec.getSymA() for a dynamic table.

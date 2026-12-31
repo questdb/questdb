@@ -27,6 +27,8 @@ package io.questdb.test.cairo.wal;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.DurableEpochManifest;
+import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.frm.file.CompositeFrameCache;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.std.SyncAttributingFilesFacade;
 import org.junit.Assert;
@@ -37,9 +39,29 @@ import org.junit.Test;
  * ({@code ColumnVersionWriter.doCommit}) and the index files ({@code BitmapIndexWriter.commit} /
  * {@code PostingIndexWriter.commit}) decide per-commit durability from {@link CommitMode#appliesColumnSync},
  * like the column data they describe. Under ADAPTIVE apply does not flush them; the durable epoch does.
- * {@link SyncAttributingFilesFacade} scopes every count to one table's directory.
+ * {@link SyncAttributingFilesFacade} counts per-file barriers separately from filesystem-wide syncs.
  */
 public class CommitPointerSyncGateTest extends AbstractCairoTest {
+
+    @Test
+    public void testAdaptiveCachedIndexIsLazyPerApplyButForcedByEpoch() throws Exception {
+        assertAdaptiveIndexSync(true, new SyncAttributingFilesFacade());
+    }
+
+    @Test
+    public void testAdaptiveCachedIndexRequiresMsyncWhenSyncfsFlushesOneFile() throws Exception {
+        assertAdaptiveIndexSync(true, new SyncAttributingFilesFacade() {
+            @Override
+            public boolean isSyncfsFileSystemWide() {
+                return false;
+            }
+        });
+    }
+
+    @Test
+    public void testAdaptiveIndexIsLazyPerApplyButForcedByEpoch() throws Exception {
+        assertAdaptiveIndexSync(false, new SyncAttributingFilesFacade());
+    }
 
     /**
      * ADAPTIVE does not flush {@code _txn}/{@code _cv} on every apply, but the durable epoch forces both,
@@ -81,7 +103,7 @@ public class CommitPointerSyncGateTest extends AbstractCairoTest {
 
             // The durable epoch forces both, regardless of mode.
             facade.clearCounters();
-            try (io.questdb.cairo.TableWriter w = getWriter(engine.verifyTableName("t"))) {
+            try (TableWriter w = getWriter(engine.verifyTableName("t"))) {
                 w.advanceDurableEpoch(System.currentTimeMillis());
             }
             Assert.assertTrue(
@@ -93,49 +115,6 @@ public class CommitPointerSyncGateTest extends AbstractCairoTest {
             Assert.assertTrue(
                     "the durable epoch MUST fsync the save point file that holds the _txn copy",
                     facade.fsyncCount(dir + "/" + DurableEpochManifest.FILE_NAME) > 0);
-        });
-    }
-
-    /**
-     * The index files follow the same gate as the column they index: lazy under ADAPTIVE on the apply
-     * path, force-flushed by the epoch. The epoch half matters most: skipping {@code commit()}'s flush
-     * under ADAPTIVE is safe only because {@code fsyncMaterializedState()} calls {@code sync(false)} on
-     * every indexer.
-     */
-    @Test
-    public void testAdaptiveIndexIsLazyPerApplyButForcedByEpoch() throws Exception {
-        final SyncAttributingFilesFacade facade = new SyncAttributingFilesFacade();
-        node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "adaptive");
-        node1.setProperty(PropertyKey.CAIRO_ADAPTIVE_EPOCH_INTERVAL, "1h");
-        node1.setProperty(PropertyKey.CAIRO_ADAPTIVE_EPOCH_MAX_ROWS, 100_000_000);
-        assertMemoryLeak(facade, () -> {
-            execute("create table ti (ts timestamp, s symbol index, v long) " +
-                    "timestamp(ts) partition by day wal");
-            final String dir = engine.verifyTableName("ti").getDirName();
-
-            execute("insert into ti values ('2024-01-01T00:00:00.000000Z', 'a', 1)");
-            drainWalQueue();
-
-            facade.clearCounters();
-            execute("insert into ti values ('2024-01-01T00:00:01.000000Z', 'b', 2)");
-            drainWalQueue();
-            Assert.assertEquals(
-                    "ADAPTIVE must not flush the index .k file on the apply path",
-                    0, facade.barrierCount(dir + "/2024-01-01/s.k"));
-            Assert.assertEquals(
-                    "ADAPTIVE must not flush the index .v file on the apply path",
-                    0, facade.barrierCount(dir + "/2024-01-01/s.v"));
-
-            facade.clearCounters();
-            try (io.questdb.cairo.TableWriter w = getWriter(engine.verifyTableName("ti"))) {
-                w.advanceDurableEpoch(System.currentTimeMillis());
-            }
-            Assert.assertTrue(
-                    "the durable epoch MUST force the index .k file durable",
-                    facade.barrierCount(dir + "/2024-01-01/s.k") > 0);
-            Assert.assertTrue(
-                    "the durable epoch MUST force the index .v file durable",
-                    facade.barrierCount(dir + "/2024-01-01/s.v") > 0);
         });
     }
 
@@ -230,5 +209,51 @@ public class CommitPointerSyncGateTest extends AbstractCairoTest {
         // ADAPTIVE mapped as structural flushes; NOSYNC does not.
         Assert.assertTrue(CommitMode.appliesColumnSync(CommitMode.structuralCommitMode(CommitMode.ADAPTIVE)));
         Assert.assertFalse(CommitMode.appliesColumnSync(CommitMode.structuralCommitMode(CommitMode.NOSYNC)));
+    }
+
+    private static void assertAdaptiveIndexSync(boolean isMergeAppendEnabled, SyncAttributingFilesFacade facade) throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, isMergeAppendEnabled);
+        node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "adaptive");
+        node1.setProperty(PropertyKey.CAIRO_ADAPTIVE_EPOCH_INTERVAL, "1h");
+        node1.setProperty(PropertyKey.CAIRO_ADAPTIVE_EPOCH_MAX_ROWS, 100_000_000);
+        assertMemoryLeak(facade, () -> {
+            execute("CREATE TABLE ti (ts TIMESTAMP, s SYMBOL INDEX, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final String dir = engine.verifyTableName("ti").getDirName();
+            final String keyPath = dir + "/2024-01-01/s.k";
+            final String valuePath = dir + "/2024-01-01/s.v";
+
+            // The first apply advances the epoch. Measure the next apply with a new symbol.
+            execute("INSERT INTO ti VALUES ('2024-01-01T00:00:00.000000Z', 'a', 1)");
+            drainWalQueue();
+
+            facade.clearCounters();
+            execute("INSERT INTO ti VALUES ('2024-01-01T00:00:01.000000Z', 'b', 2)");
+            drainWalQueue();
+            Assert.assertEquals("ADAPTIVE apply must not flush the index keys", 0, facade.barrierCount(keyPath));
+            Assert.assertEquals("ADAPTIVE apply must not flush the index values", 0, facade.barrierCount(valuePath));
+            Assert.assertEquals("ADAPTIVE apply must not call syncfs", 0, facade.syncfsCount());
+
+            try (TableWriter writer = getWriter("ti")) {
+                final CompositeFrameCache cache = writer.getCompositeFrameCache();
+                if (isMergeAppendEnabled) {
+                    Assert.assertNotNull(cache);
+                    Assert.assertEquals(1, cache.getReusableCount(writer.getTxn()));
+                } else {
+                    Assert.assertNull(cache);
+                }
+                facade.clearCounters();
+                writer.advanceDurableEpoch(System.currentTimeMillis());
+
+                if (isMergeAppendEnabled && facade.isSyncfsFileSystemWide()) {
+                    Assert.assertEquals("the epoch must call syncfs once", 1, facade.syncfsCount());
+                    Assert.assertEquals("syncfs already covers the cached index keys", 0, facade.barrierCount(keyPath));
+                    Assert.assertEquals("syncfs already covers the cached index values", 0, facade.barrierCount(valuePath));
+                } else {
+                    // Count synchronous msync calls so the partition sweep's fsync cannot mask a missing flush.
+                    Assert.assertTrue("the epoch must msync the index keys", facade.msyncCount(keyPath, false) > 0);
+                    Assert.assertTrue("the epoch must msync the index values", facade.msyncCount(valuePath, false) > 0);
+                }
+            }
+        });
     }
 }

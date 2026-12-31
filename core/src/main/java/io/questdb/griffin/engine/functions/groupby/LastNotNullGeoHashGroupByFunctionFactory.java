@@ -30,16 +30,36 @@ import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
-import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.GroupByFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
 import io.questdb.std.Unsafe;
 
-public class LastNotNullGeoHashGroupByFunctionFactory implements FunctionFactory {
+public class LastNotNullGeoHashGroupByFunctionFactory implements LastNotNullAggregate {
 
     public static final String NAME = "last_not_null";
+
+    @Override
+    public int getGroupByFlags(@Transient ObjList<BoundExpression> args, BindCallContext bindContext) {
+        return BoundExpression.SCALAR_STATE
+                | BoundExpression.SELF_CONTAINED_STATE
+                | BoundExpression.BATCH_COMPUTATION;
+    }
+
+    @Override
+    public int getSampleByFlags() {
+        return GroupByFunction.SAMPLE_BY_FILL_ALL;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return argTypes.getQuick(0);
+    }
 
     @Override
     public String getSignature() {
@@ -92,9 +112,11 @@ public class LastNotNullGeoHashGroupByFunctionFactory implements FunctionFactory
 
         @Override
         public void computeNext(MapValue mapValue, Record record, long rowId) {
-            if (arg.getGeoByte(record) != GeoHashes.BYTE_NULL) {
+            byte val = arg.getGeoByte(record);
+            if (val != GeoHashes.BYTE_NULL) {
                 if (mapValue.getGeoByte(valueIndex + 1) == GeoHashes.BYTE_NULL || rowId > mapValue.getLong(valueIndex)) {
-                    computeFirst(mapValue, record, rowId);
+                    mapValue.putLong(valueIndex, rowId);
+                    mapValue.putByte(valueIndex + 1, val);
                 }
             }
         }
@@ -148,9 +170,11 @@ public class LastNotNullGeoHashGroupByFunctionFactory implements FunctionFactory
 
         @Override
         public void computeNext(MapValue mapValue, Record record, long rowId) {
-            if (arg.getGeoInt(record) != GeoHashes.INT_NULL) {
+            int val = arg.getGeoInt(record);
+            if (val != GeoHashes.INT_NULL) {
                 if (mapValue.getGeoInt(valueIndex + 1) == GeoHashes.INT_NULL || rowId > mapValue.getLong(valueIndex)) {
-                    computeFirst(mapValue, record, rowId);
+                    mapValue.putLong(valueIndex, rowId);
+                    mapValue.putInt(valueIndex + 1, val);
                 }
             }
         }
@@ -204,9 +228,11 @@ public class LastNotNullGeoHashGroupByFunctionFactory implements FunctionFactory
 
         @Override
         public void computeNext(MapValue mapValue, Record record, long rowId) {
-            if (arg.getGeoLong(record) != GeoHashes.NULL) {
+            long val = arg.getGeoLong(record);
+            if (val != GeoHashes.NULL) {
                 if (mapValue.getGeoLong(valueIndex + 1) == GeoHashes.NULL || rowId > mapValue.getLong(valueIndex)) {
-                    computeFirst(mapValue, record, rowId);
+                    mapValue.putLong(valueIndex, rowId);
+                    mapValue.putLong(valueIndex + 1, val);
                 }
             }
         }
@@ -260,9 +286,11 @@ public class LastNotNullGeoHashGroupByFunctionFactory implements FunctionFactory
 
         @Override
         public void computeNext(MapValue mapValue, Record record, long rowId) {
-            if (arg.getGeoShort(record) != GeoHashes.SHORT_NULL) {
+            short val = arg.getGeoShort(record);
+            if (val != GeoHashes.SHORT_NULL) {
                 if (mapValue.getGeoShort(valueIndex + 1) == GeoHashes.SHORT_NULL || rowId > mapValue.getLong(valueIndex)) {
-                    computeFirst(mapValue, record, rowId);
+                    mapValue.putLong(valueIndex, rowId);
+                    mapValue.putShort(valueIndex + 1, val);
                 }
             }
         }

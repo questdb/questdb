@@ -25,15 +25,9 @@
 package io.questdb.test.cairo.mv;
 
 import io.questdb.PropertyKey;
-import io.questdb.cairo.TableReader;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
-import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
-import io.questdb.std.Files;
-import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
-import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
@@ -65,7 +59,7 @@ public class MatViewExternalSourceRejectionGapTest extends AbstractCairoTest {
 
     @Test
     public void testRejectsExternalSourceAsCursorColumn() throws Exception {
-        // read_parquet() in the select list is rewritten (emitCursors) into a cross join over a
+        // read_parquet() in the select list is rewritten (SqlBinder) into a cross join over a
         // select-cursor model compiled to RecordAsAFieldRecordCursorFactory, which hides the leaf.
         assertRejected(
                 null,
@@ -130,18 +124,32 @@ public class MatViewExternalSourceRejectionGapTest extends AbstractCairoTest {
         );
     }
 
-    private static void encodeTable(CharSequence tableName, CharSequence fileName) {
-        try (
-                Path path = new Path();
-                PartitionDescriptor descriptor = new PartitionDescriptor();
-                TableReader reader = engine.getReader(tableName)
-        ) {
-            path.of(root).concat(fileName);
-            engine.getConfiguration().getFilesFacade().remove(path.$());
-            PartitionEncoder.populateFromTableReader(reader, descriptor, 0);
-            PartitionEncoder.encode(descriptor, path);
-            Assert.assertTrue(Files.exists(path.$()));
-        }
+    @Test
+    public void testRejectsExternalSourceInTopLevelJoinCteLateralAndView() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x AS (SELECT x::int v, (x * 1_000_000)::timestamp ts FROM long_sequence(10))");
+            encodeTable("x", "x.parquet");
+            execute("CREATE TABLE base (ts TIMESTAMP, k SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE VIEW v_ext AS (SELECT v FROM read_parquet('x.parquet'))");
+
+            final String[] queries = {
+                    "SELECT base.ts, sum(base.v) AS s FROM base CROSS JOIN read_parquet('x.parquet') p SAMPLE BY 1h",
+                    "WITH ext AS (SELECT v FROM read_parquet('x.parquet')) SELECT base.ts, sum(base.v) AS s FROM base CROSS JOIN ext SAMPLE BY 1h",
+                    "SELECT base.ts, sum(base.v) AS s FROM base CROSS JOIN LATERAL (SELECT v FROM read_parquet('x.parquet')) p SAMPLE BY 1h",
+                    "SELECT base.ts, sum(base.v) AS s FROM base CROSS JOIN v_ext SAMPLE BY 1h"
+            };
+            for (String query : queries) {
+                final String view = "mv_top_ext_" + VIEW_SEQ.incrementAndGet();
+                final String ddl = "CREATE MATERIALIZED VIEW " + view + " AS (" + query + ") PARTITION BY DAY";
+                try {
+                    execute(ddl);
+                    execute("DROP MATERIALIZED VIEW " + view);
+                    throw new AssertionError("expected rejection for: " + ddl);
+                } catch (Throwable e) {
+                    TestUtils.assertContains(String.valueOf(e.getMessage()), EXPECTED);
+                }
+            }
+        });
     }
 
     private void assertRejected(SqlExecutionContext ctx, String... predicates) throws Exception {

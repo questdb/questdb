@@ -41,6 +41,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.BindVarTuple;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -78,6 +79,27 @@ public class RoundDecimalFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRoundAtMaximumPrecision() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (v DECIMAL(76,0), f DECIMAL(76,2), k INT)");
+            execute("INSERT INTO t VALUES (" + "9".repeat(76) + "m, " + "9".repeat(74) + ".99m, -1)");
+            assertQuery("SELECT floor(v, -1) a, floor(v, k) b, floor(f, k + 1) c FROM t")
+                    .noLeakCheck()
+                    .columnType(0, ColumnType.getDecimalType(76, 0))
+                    .columnType(1, ColumnType.getDecimalType(76, 0))
+                    .columnType(2, ColumnType.getDecimalType(76, 2))
+                    .expectSize()
+                    .returns("a\tb\tc\n" + "9".repeat(75) + "0\t" + "9".repeat(75) + "0\t" + "9".repeat(74) + ".00\n");
+            assertQuery("SELECT ceil(v, -1) FROM t").noLeakCheck()
+                    .fails(7, "'round' operation failed: Overflow in rounding: result exceeds DECIMAL(76,0)");
+            assertQuery("SELECT ceil(v, k) FROM t").noLeakCheck()
+                    .fails(7, "'round' operation failed: Overflow in rounding: result exceeds DECIMAL(76,0)");
+            assertQuery("SELECT ceil(f, k + 1) FROM t").noLeakCheck()
+                    .fails(7, "'round' operation failed: Overflow in rounding: result exceeds DECIMAL(76,2)");
+        });
+    }
+
+    @Test
     public void testRoundAtPrecisionBoundaries() {
         // Test rounding at the exact precision boundaries of each type
 
@@ -107,6 +129,24 @@ public class RoundDecimalFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRoundBindVariableScale() throws Exception {
+        // one factory reads the bound scale on every execution
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (d DECIMAL(10,3))");
+            execute("INSERT INTO t VALUES (123.456m), (-123.456m), (NULL)");
+            assertQuery("SELECT round(d, $1) r FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .assertBinds(new ObjList<>(
+                            scaleCase(1, "r\n123.500\n-123.500\n\n"),
+                            scaleCase(-1, "r\n120.000\n-120.000\n\n"),
+                            scaleCase(5, "r\n123.456\n-123.456\n\n"),
+                            scaleCase(Numbers.INT_NULL, "r\n\n\n\n")
+                    ));
+        });
+    }
+
+    @Test
     public void testRoundComplexDecimalValues() {
         // Test complex decimal values with various scale combinations
 
@@ -133,6 +173,45 @@ public class RoundDecimalFunctionFactoryTest extends AbstractCairoTest {
                 9876543211L,
                 ColumnType.getDecimalType(11, 3)
         );
+    }
+
+    @Test
+    public void testRoundConstantScaleSql() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (d DECIMAL(10,3))");
+            execute("INSERT INTO t VALUES (123.456m), (-123.456m), (NULL)");
+            assertQuery("SELECT round(d, 1) r FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            r
+                            123.5
+                            -123.5
+                            
+                            """);
+            // the parser turns a constant value with a constant scale into a constant
+            assertQuery("SELECT round(123.456m, 2) r")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("functions: [123.46]")
+                    .returns("""
+                            r
+                            123.46
+                            """);
+        });
+    }
+
+    @Test
+    public void testRoundConstantValueBindVariableScale() throws Exception {
+        // a constant value with a bind-variable scale is not a constant, so each execution rounds
+        // with the scale bound at that time
+        assertQuery("SELECT round(123.456m, $1) r")
+                .expectSize()
+                .assertBinds(new ObjList<>(
+                        scaleCase(2, "r\n123.460\n"),
+                        scaleCase(-2, "r\n100.000\n"),
+                        scaleCase(Numbers.INT_NULL, "r\n\n")
+                ));
     }
 
     @Test
@@ -698,6 +777,26 @@ public class RoundDecimalFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRoundDownWithoutIntegerDigits() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (d DECIMAL(2,2))");
+            execute("INSERT INTO t VALUES (0.99m), (-0.99m), (NULL)");
+            assertQuery("SELECT round_down(d) a, round_down(d, 0) b, round_down(d, -1) c FROM t")
+                    .noLeakCheck()
+                    .columnType(0, ColumnType.getDecimalType(1, 0))
+                    .columnType(1, ColumnType.getDecimalType(1, 0))
+                    .columnType(2, ColumnType.getDecimalType(1, 0))
+                    .expectSize()
+                    .returns("""
+                            a\tb\tc
+                            0\t0\t0
+                            0\t0\t0
+                            \t\t
+                            """);
+        });
+    }
+
+    @Test
     public void testRoundDynamicNullScale() {
         createDynamicFunctionAndAssertNull(
                 new Decimal8Constant((byte) 1, ColumnType.getDecimalType(1, 1)),
@@ -848,6 +947,40 @@ public class RoundDecimalFunctionFactoryTest extends AbstractCairoTest {
                 0, 0, 0, 987654321100000L,
                 ColumnType.getDecimalType(26, 0)
         );
+    }
+
+    @Test
+    public void testRoundHugeNegativeScales() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (d DECIMAL(3,2), k INT)");
+            execute("INSERT INTO t VALUES (9.99m, -2_147_483_647)");
+            assertQuery("SELECT round(d, -100) a, round_down(d, -2_147_483_647) b, round(d, k) c, floor(d, k) e FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            a\tb\tc\te
+                            0\t0\t0.00\t0.00
+                            """);
+            assertQuery("SELECT ceil(d, -100) FROM t").noLeakCheck()
+                    .fails(7, "'round' operation failed: Overflow in rounding: result exceeds DECIMAL(2,0)");
+            assertQuery("SELECT ceil(d, k) FROM t").noLeakCheck()
+                    .fails(7, "'round' operation failed: Overflow in rounding: result exceeds DECIMAL(4,2)");
+        });
+    }
+
+    @Test
+    public void testRoundJsonExtractScale() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (d DECIMAL(10,3))");
+            execute("INSERT INTO t VALUES (123.456m), (-123.456m), (NULL)");
+            assertQuery("SELECT round(d, json_extract($1, '$.s')::int) r FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .assertBinds(new ObjList<>(
+                            BindVarTuple.ok("scale 2", "r\n123.460\n-123.460\n\n", binds -> binds.setStr(0, "{\"s\":2}")),
+                            BindVarTuple.ok("scale 0", "r\n123.000\n-123.000\n\n", binds -> binds.setStr(0, "{\"s\":0}"))
+                    ));
+        });
     }
 
     @Test
@@ -1004,6 +1137,101 @@ public class RoundDecimalFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRoundPastIntegerDigits() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (d DECIMAL(3,2), k INT)");
+            execute("INSERT INTO t VALUES (-9.99m, -3), (9.99m, -3), (NULL, -3), (9.99m, NULL), (9.99m, 1)");
+
+            assertQuery("SELECT floor(-9.99m::DECIMAL(3,2), -3)").noLeakCheck()
+                    .fails(7, "'round' operation failed: Overflow in rounding: result exceeds DECIMAL(2,0)");
+            assertQuery("SELECT round_up(9.99m::DECIMAL(3,2), -3)").noLeakCheck()
+                    .fails(7, "'round' operation failed: Overflow in rounding: result exceeds DECIMAL(2,0)");
+            assertQuery("SELECT floor(d, k) FROM t WHERE d < 0").noLeakCheck()
+                    .fails(7, "'round' operation failed: Overflow in rounding: result exceeds DECIMAL(4,2)");
+            assertQuery("SELECT round_up(d, k) FROM t WHERE d > 0 AND k < 0").noLeakCheck()
+                    .fails(7, "'round' operation failed: Overflow in rounding: result exceeds DECIMAL(4,2)");
+            assertQuery("SELECT round_up(9.99m::DECIMAL(3,2), k) FROM t WHERE k < 0").noLeakCheck()
+                    .fails(7, "'round' operation failed: Overflow in rounding: result exceeds DECIMAL(4,2)");
+
+            assertQuery("SELECT d, round(d, -3) r, round_half_even(d, -3) e, round_down(d, -3) z, ceil(d, -3) c, floor(-d, -3) f FROM t WHERE d < 0 OR d IS NULL")
+                    .noLeakCheck()
+                    .returns("""
+                            d\tr\te\tz\tc\tf
+                            -9.99\t0\t0\t0\t0\t0
+                            \t\t\t\t\t
+                            """);
+            assertQuery("SELECT d, k, round(d, k) r, round_half_even(d, k) e, round_down(d, k) z, ceil(d, k) c FROM t WHERE d < 0 OR d IS NULL OR k IS NULL OR k > 0")
+                    .noLeakCheck()
+                    .returns("""
+                            d\tk\tr\te\tz\tc
+                            -9.99\t-3\t0.00\t0.00\t0.00\t0.00
+                            \t-3\t\t\t\t
+                            9.99\tnull\t\t\t\t
+                            9.99\t1\t10.00\t10.00\t9.90\t10.00
+                            """);
+            assertQuery("SELECT k, round_up(9.99m::DECIMAL(3,2), k) u FROM t WHERE k IS NULL OR k > 0")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tu
+                            null\t
+                            1\t10.00
+                            """);
+        });
+    }
+
+    @Test
+    public void testRoundPastIntegerDigitsEveryStorage() throws Exception {
+        // The integer digits of each source type put the constant-scale result in every storage up to the source's
+        // own and, without a fraction, in the next one; the column-scale result sits in the source's or the next one.
+        final int[][] types = {
+                {2, 1}, {2, 0},
+                {4, 3}, {4, 1}, {4, 0},
+                {9, 8}, {9, 6}, {9, 1}, {9, 0},
+                {18, 17}, {18, 15}, {18, 10}, {18, 1}, {18, 0},
+                {38, 37}, {38, 35}, {38, 30}, {38, 21}, {38, 1}, {38, 0},
+                {76, 75}, {76, 73}, {76, 68}, {76, 59}, {76, 39}, {76, 1}, {76, 0}
+        };
+        assertMemoryLeak(() -> {
+            for (int[] type : types) {
+                final int precision = type[0];
+                final int scale = type[1];
+                final int roundingScale = scale - precision - 1;
+                final String max = "9".repeat(precision - scale) + (scale > 0 ? "." + "9".repeat(scale) : "") + "m";
+                final String zero = scale > 0 ? "0." + "0".repeat(scale) : "0";
+                final String constantOverflow = "'round' operation failed: Overflow in rounding: result exceeds DECIMAL("
+                        + Math.min(precision - scale + 1, Decimals.MAX_PRECISION) + ",0)";
+                final String columnOverflow = "'round' operation failed: Overflow in rounding: result exceeds DECIMAL("
+                        + Math.min(precision + 1, Decimals.MAX_PRECISION) + "," + scale + ")";
+
+                execute("CREATE TABLE t (v DECIMAL(" + precision + "," + scale + "), k INT)");
+                execute("INSERT INTO t VALUES (" + max + ", " + roundingScale + "), (-" + max + ", " + roundingScale + "), (NULL, " + roundingScale + ")");
+
+                assertQuery("SELECT ceil(v, " + roundingScale + ") FROM t WHERE v > 0").noLeakCheck().fails(7, constantOverflow);
+                assertQuery("SELECT floor(v, " + roundingScale + ") FROM t WHERE v < 0").noLeakCheck().fails(7, constantOverflow);
+                assertQuery("SELECT round_up(v, " + roundingScale + ") FROM t WHERE v < 0").noLeakCheck().fails(7, constantOverflow);
+                assertQuery("SELECT ceil(v, k) FROM t WHERE v > 0").noLeakCheck().fails(7, columnOverflow);
+                assertQuery("SELECT floor(v, k) FROM t WHERE v < 0").noLeakCheck().fails(7, columnOverflow);
+                assertQuery("SELECT round_up(v, k) FROM t WHERE v > 0").noLeakCheck().fails(7, columnOverflow);
+
+                assertQuery("SELECT round(v, " + roundingScale + ") a, round_half_even(v, " + roundingScale + ") b, round_down(v, " + roundingScale + ") c,"
+                        + " round(v, k) d, round_half_even(v, k) e, round_down(v, k) f FROM t")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("a\tb\tc\td\te\tf\n"
+                                + "0\t0\t0\t" + zero + "\t" + zero + "\t" + zero + "\n"
+                                + "0\t0\t0\t" + zero + "\t" + zero + "\t" + zero + "\n"
+                                + "\t\t\t\t\t\n");
+                assertQuery("SELECT ceil(v, " + roundingScale + ") a, floor(-v, " + roundingScale + ") b, ceil(v, k) c, floor(-v, k) d FROM t WHERE v < 0 OR v IS NULL")
+                        .noLeakCheck()
+                        .returns("a\tb\tc\td\n"
+                                + "0\t0\t" + zero + "\t" + zero + "\n"
+                                + "\t\t\t\n");
+                execute("DROP TABLE t");
+            }
+        });
+    }
+
+    @Test
     public void testRoundPrecisionBoundaries() {
         // Test values at different precision boundaries
 
@@ -1083,6 +1311,38 @@ public class RoundDecimalFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRoundUntypedNull() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (i INT)");
+            execute("INSERT INTO t VALUES (2), (-1), (null)");
+            assertQuery("""
+                    SELECT floor(null, i) f, ceil(null, i) c, ceiling(null, i) cg, round_down(null, i) rd,
+                        round_half_even(null, i) rhe, floor(null, -1) fn
+                    FROM t
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            f\tc\tcg\trd\trhe\tfn
+                            null\tnull\tnull\tnull\tnull\tnull
+                            null\tnull\tnull\tnull\tnull\tnull
+                            null\tnull\tnull\tnull\tnull\tnull
+                            """);
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 2);
+            assertQuery("SELECT floor(null, $1) f FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            f
+                            null
+                            null
+                            null
+                            """);
+        });
+    }
+
+    @Test
     public void testRoundZeroWithNegativeScales() {
         // Test rounding zero values with negative scales (should remain zero)
 
@@ -1099,6 +1359,11 @@ public class RoundDecimalFunctionFactoryTest extends AbstractCairoTest {
                 0L,
                 ColumnType.getDecimalType(11, 0)
         );
+    }
+
+    // binds the rounding scale to $1
+    private static BindVarTuple scaleCase(int scale, String expected) {
+        return BindVarTuple.ok("scale " + scale, expected, binds -> binds.setInt(0, scale));
     }
 
     private void createDynamicFunctionAndAssert(Function arg, int scale, long expectedValue, int expectedType) {

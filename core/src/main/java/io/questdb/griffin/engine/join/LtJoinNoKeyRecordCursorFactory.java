@@ -38,6 +38,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 
+import static io.questdb.griffin.engine.join.AbstractAsOfJoinFastRecordCursor.nullSlaveTimestamp;
 import static io.questdb.griffin.engine.join.AbstractAsOfJoinFastRecordCursor.scaleTimestamp;
 
 public class LtJoinNoKeyRecordCursorFactory extends AbstractJoinRecordCursorFactory {
@@ -51,15 +52,20 @@ public class LtJoinNoKeyRecordCursorFactory extends AbstractJoinRecordCursorFact
             long toleranceInterval
     ) {
         super(metadata, null, masterFactory, slaveFactory);
-        this.cursor = new LtJoinNoKeyJoinRecordCursor(
-                columnSplit,
-                NullRecordFactory.getInstance(slaveFactory.getMetadata()),
-                masterFactory.getMetadata().getTimestampIndex(),
-                slaveFactory.getMetadata().getTimestampIndex(),
-                masterFactory.getMetadata().getTimestampType(),
-                slaveFactory.getMetadata().getTimestampType(),
-                toleranceInterval
-        );
+        try {
+            this.cursor = new LtJoinNoKeyJoinRecordCursor(
+                    columnSplit,
+                    NullRecordFactory.getInstance(slaveFactory.getMetadata()),
+                    masterFactory.getMetadata().getTimestampIndex(),
+                    slaveFactory.getMetadata().getTimestampIndex(),
+                    masterFactory.getMetadata().getTimestampType(),
+                    slaveFactory.getMetadata().getTimestampType(),
+                    toleranceInterval
+            );
+        } catch (Throwable th) {
+            Misc.free(this, th);
+            throw th;
+        }
     }
 
     @Override
@@ -154,6 +160,11 @@ public class LtJoinNoKeyRecordCursorFactory extends AbstractJoinRecordCursorFact
         }
 
         @Override
+        protected boolean isSlaveNullExtended() {
+            return true;
+        }
+
+        @Override
         public boolean hasNext() {
             circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
             if (masterCursor.hasNext()) {
@@ -170,6 +181,11 @@ public class LtJoinNoKeyRecordCursorFactory extends AbstractJoinRecordCursorFact
         }
 
         @Override
+        public boolean isSizeCheap() {
+            return masterCursor == null || masterCursor.isSizeCheap();
+        }
+
+        @Override
         public long preComputedStateSize() {
             return 0;
         }
@@ -177,6 +193,16 @@ public class LtJoinNoKeyRecordCursorFactory extends AbstractJoinRecordCursorFact
         @Override
         public long size() {
             return masterCursor.size();
+        }
+
+        @Override
+        public long sizeEstimate() {
+            return masterCursor != null ? masterCursor.sizeEstimate() : -1;
+        }
+
+        @Override
+        public long sizeUpperBound() {
+            return masterCursor != null ? masterCursor.sizeUpperBound() : -1;
         }
 
         @Override
@@ -196,12 +222,26 @@ public class LtJoinNoKeyRecordCursorFactory extends AbstractJoinRecordCursorFact
             record.hasSlave(slaveBTimestamp >= masterTimestamp - toleranceInterval);
         }
 
+        private boolean isFirstSlaveRowLater(long masterTimestamp) {
+            slaveATimestamp = scaleTimestamp(slaveRecA.getTimestamp(slaveTimestampIndex), slaveTimestampScale);
+            if (slaveATimestamp == Numbers.LONG_NULL) {
+                throw nullSlaveTimestamp();
+            }
+            latestSlaveRowID = slaveRecA.getRowId();
+            return slaveATimestamp >= masterTimestamp;
+        }
+
         private void nextSlave(long masterTimestamp) {
             while (true) {
                 boolean slaveHasNext = slaveCursor.hasNext();
                 if (latestSlaveRowID != Long.MIN_VALUE) {
                     record.hasSlave(true);
                     slaveCursor.recordAt(slaveRecB, latestSlaveRowID);
+                } else if (slaveHasNext) {
+                    if (isFirstSlaveRowLater(masterTimestamp)) {
+                        break;
+                    }
+                    continue;
                 }
                 if (slaveHasNext) {
                     slaveATimestamp = scaleTimestamp(slaveRecA.getTimestamp(slaveTimestampIndex), slaveTimestampScale);

@@ -36,16 +36,22 @@ public class IODispatcherWindows<C extends IOContext<C>> extends AbstractIODispa
 
     public IODispatcherWindows(
             IODispatcherConfiguration configuration,
-            IOContextFactory<C> ioContextFactory
+            IOContextFactory<C> ioContextFactory,
+            boolean isPortShared
     ) {
-        super(configuration, ioContextFactory);
-        this.sf = configuration.getSelectFacade();
-        this.readFdSet = new FDSet(configuration.getEventCapacity());
-        this.writeFdSet = new FDSet(configuration.getEventCapacity());
-        readFdSet.add(serverFd);
-        readFdSet.setCount(1);
-        writeFdSet.setCount(0);
-        listenerRegistered = true;
+        super(configuration, ioContextFactory, isPortShared);
+        try {
+            this.sf = configuration.getSelectFacade();
+            this.readFdSet = new FDSet(configuration.getEventCapacity());
+            this.writeFdSet = new FDSet(configuration.getEventCapacity());
+            readFdSet.add(serverFd);
+            readFdSet.setCount(1);
+            writeFdSet.setCount(0);
+            listenerRegistered = true;
+        } catch (Throwable th) {
+            close();
+            throw th;
+        }
     }
 
     @Override

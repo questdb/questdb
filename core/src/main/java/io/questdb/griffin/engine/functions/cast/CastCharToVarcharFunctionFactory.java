@@ -25,17 +25,25 @@
 package io.questdb.griffin.engine.functions.cast;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.VarcharConstant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Utf8Sequence;
+import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8StringSink;
 
 public class CastCharToVarcharFunctionFactory implements FunctionFactory {
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.VARCHAR;
+    }
 
     @Override
     public String getSignature() {
@@ -54,10 +62,14 @@ public class CastCharToVarcharFunctionFactory implements FunctionFactory {
         if (func.isConstant()) {
             final char value = func.getChar(null);
             if (value == 0) {
+                Misc.freeObjList(args);
                 return VarcharConstant.NULL;
             }
-            return new VarcharConstant(String.valueOf(value));
+            final Function result = VarcharConstant.fromValue(new Utf8String(value));
+            Misc.freeObjList(args);
+            return result;
         }
+        Misc.free(args.getQuick(1));
         return new Func(func);
     }
 

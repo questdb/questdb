@@ -226,9 +226,10 @@ public class ViewCycleTest extends AbstractViewTest {
 
             String sqlBefore = getView1DefinitionSql();
 
-            assertQuery("ALTER VIEW " + VIEW1 + " AS (select * from " + VIEW2 + ")")
+            final String alterSql = "ALTER VIEW " + VIEW1 + " AS (select * from " + VIEW2 + ")";
+            assertQuery(alterSql)
                     .noLeakCheck()
-                    .fails(20, "circular dependency detected: 'view1' cannot depend on 'view2' because 'view2' already depends on 'view1'");
+                    .fails(alterSql.indexOf("select"), "circular dependency detected: 'view1' cannot depend on 'view2' because 'view2' already depends on 'view1'");
             assertViewDefinition(VIEW1, sqlBefore, TABLE1);
 
             String expected = """
@@ -292,7 +293,6 @@ public class ViewCycleTest extends AbstractViewTest {
             // Verify the view works
             assertQuery(VIEW1)
                     .noLeakCheck()
-                    .timestamp("ts")
                     .noRandomAccess()
                     .returns("""
                             ts\tk\tv

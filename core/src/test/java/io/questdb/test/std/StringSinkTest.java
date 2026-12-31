@@ -35,6 +35,24 @@ import java.nio.charset.StandardCharsets;
 public class StringSinkTest {
 
     @Test
+    public void testClearAndTrim() {
+        final StringSink sink = new StringSink(8);
+        Assert.assertEquals(8, sink.capacity());
+        sink.repeat("ab", 500);
+        final int capacity = sink.capacity();
+        Assert.assertTrue(capacity >= 1_000);
+        sink.clearAndTrim(capacity);
+        Assert.assertEquals(0, sink.length());
+        Assert.assertEquals(capacity, sink.capacity());
+        sink.repeat("ab", 500);
+        sink.clearAndTrim(capacity - 1);
+        Assert.assertEquals(0, sink.length());
+        Assert.assertEquals(8, sink.capacity());
+        sink.put("questdb").put('-').put(42);
+        TestUtils.assertEquals("questdb-42", sink);
+    }
+
+    @Test
     public void testIndexOf() {
         StringSink ss = new StringSink();
         StringBuilder sb = new StringBuilder();
@@ -143,6 +161,32 @@ public class StringSinkTest {
         utf16Sink.clear();
         utf16Sink.put(utf8Sink, 0, "добре дошли".getBytes(StandardCharsets.UTF_8).length);
         TestUtils.assertEquals("добре дошли", utf16Sink);
+    }
+
+    @Test
+    public void testTakePeakSize() {
+        final StringSink sink = new StringSink();
+        Assert.assertEquals(0, sink.takePeakSize());
+        sink.put("abcdefghij");
+        Assert.assertEquals(10, sink.takePeakSize());
+        sink.clear();
+        Assert.assertEquals(10, sink.takePeakSize());
+        Assert.assertEquals(0, sink.takePeakSize());
+
+        sink.put("abcdefghi");
+        sink.clear(4);
+        Assert.assertEquals(9, sink.takePeakSize());
+        Assert.assertEquals(4, sink.takePeakSize());
+
+        sink.put("efgh");
+        sink.trimTo(2);
+        Assert.assertEquals(8, sink.takePeakSize());
+        Assert.assertEquals(2, sink.takePeakSize());
+
+        sink.put("cde");
+        sink.restoreInitialCapacity();
+        Assert.assertEquals(5, sink.takePeakSize());
+        Assert.assertEquals(0, sink.takePeakSize());
     }
 
     @Test

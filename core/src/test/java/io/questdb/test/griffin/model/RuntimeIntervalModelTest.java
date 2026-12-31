@@ -70,18 +70,9 @@ public class RuntimeIntervalModelTest extends AbstractCairoTest {
         assertOnePartition(ColumnType.TIMESTAMP, new LongList(new long[]{-2_000, -1_000, 0, 1_000}), true);
         assertOnePartition(ColumnType.TIMESTAMP, new LongList(new long[]{Long.MIN_VALUE, Long.MAX_VALUE}), false);
         assertOnePartition(ColumnType.TIMESTAMP_NANO, new LongList(new long[]{DAY_NANOS - 1, DAY_NANOS}), false);
-        assertOnePartition(
-                ColumnType.TIMESTAMP,
-                new LongList(new long[]{Long.MAX_VALUE - 3 * DAY_MICROS, Long.MAX_VALUE - 3 * DAY_MICROS + 1}),
-                false,
-                PartitionBy.WEEK
-        );
-        assertOnePartition(
-                ColumnType.TIMESTAMP_NANO,
-                new LongList(new long[]{Long.MAX_VALUE - 3 * DAY_NANOS, Long.MAX_VALUE - 3 * DAY_NANOS + 1}),
-                false,
-                PartitionBy.WEEK
-        );
+        // Adding three days to align the epoch with Monday would overflow at the second tick.
+        assertLastWeek(ColumnType.TIMESTAMP, DAY_MICROS);
+        assertLastWeek(ColumnType.TIMESTAMP_NANO, DAY_NANOS);
     }
 
     @Test
@@ -168,11 +159,9 @@ public class RuntimeIntervalModelTest extends AbstractCairoTest {
                 Assert.assertEquals(2, model.getDynamicRangeList().size());
                 Assert.assertNull(model.getDynamicRangeList().getQuick(1));
                 Assert.assertFalse(model.isNonDeterministic());
-                Assert.assertTrue(model.isStableWithinExecution());
             }
 
-            assertRuntimeStabilityClassification(true);
-            assertRuntimeStabilityClassification(false);
+            assertNonDeterministicClassification();
         });
     }
 
@@ -419,8 +408,8 @@ public class RuntimeIntervalModelTest extends AbstractCairoTest {
     // NULL the run's value is the empty set and the accumulator sits at divider == 0 with
     // firstFuncApplied already true. A following negated NULL bound (`ts != $n`) must subtract
     // from that established empty set and stay empty - it must NOT be mistaken for the first
-    // applied expression and seed [MIN, MAX]. The residual predicate is already removed from the
-    // filter by WhereClauseParser (intrinsicValue = TRUE), so a full-domain seed here returns
+    // applied expression and seed [MIN, MAX]. IntervalExtractor has already removed the residual
+    // predicate from the filter, so a full-domain seed here returns
     // every row of the table for an identically-false predicate.
     @Test
     public void testUnionLeafRunAllNullLeavesFollowingNegatedNullYieldsEmptySet() throws Exception {
@@ -604,9 +593,9 @@ public class RuntimeIntervalModelTest extends AbstractCairoTest {
         }
     }
 
-    private static void assertRuntimeStabilityClassification(boolean isStableWithinExecution) {
+    private static void assertNonDeterministicClassification() {
         final ObjList<Function> dynamicFunctions = new ObjList<>();
-        dynamicFunctions.add(new StabilityFunction(isStableWithinExecution));
+        dynamicFunctions.add(new NonDeterministicFunction());
         dynamicFunctions.add(null);
         try (RuntimeIntervalModel model = new RuntimeIntervalModel(
                 ColumnType.getTimestampDriver(ColumnType.TIMESTAMP),
@@ -615,8 +604,17 @@ public class RuntimeIntervalModelTest extends AbstractCairoTest {
                 dynamicFunctions
         )) {
             Assert.assertTrue(model.isNonDeterministic());
-            Assert.assertEquals(isStableWithinExecution, model.isStableWithinExecution());
         }
+    }
+
+    private static void assertLastWeek(int type, long day) {
+        final long tick = Long.MAX_VALUE - 3 * day;
+        assertOnePartition(type, new LongList(new long[]{tick, tick + 1}), true, PartitionBy.WEEK);
+        // 1970-01-01 was a Thursday. Count whole days before shifting to avoid overflow.
+        final long lastDay = Long.MAX_VALUE / day;
+        final long monday = (lastDay - (lastDay + 3) % 7) * day;
+        assertOnePartition(type, new LongList(new long[]{monday - 1, monday}), false, PartitionBy.WEEK);
+        assertOnePartition(type, new LongList(new long[]{monday, Long.MAX_VALUE}), true, PartitionBy.WEEK);
     }
 
     private static void assertOnePartition(int timestampType, LongList intervals, boolean expected) {
@@ -786,12 +784,10 @@ public class RuntimeIntervalModelTest extends AbstractCairoTest {
         }
     }
 
-    private static class StabilityFunction extends TimestampFunction {
-        private final boolean isStableWithinExecution;
+    private static class NonDeterministicFunction extends TimestampFunction {
 
-        private StabilityFunction(boolean isStableWithinExecution) {
+        private NonDeterministicFunction() {
             super(ColumnType.TIMESTAMP);
-            this.isStableWithinExecution = isStableWithinExecution;
         }
 
         @Override
@@ -802,11 +798,6 @@ public class RuntimeIntervalModelTest extends AbstractCairoTest {
         @Override
         public boolean isNonDeterministic() {
             return true;
-        }
-
-        @Override
-        public boolean isStableWithinExecution() {
-            return isStableWithinExecution;
         }
     }
 }

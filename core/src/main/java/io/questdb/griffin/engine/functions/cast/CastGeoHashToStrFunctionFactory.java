@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.functions.cast;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
@@ -42,6 +43,11 @@ import java.util.Objects;
 
 public class CastGeoHashToStrFunctionFactory implements FunctionFactory {
     @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.STRING;
+    }
+
+    @Override
     public String getSignature() {
         return "cast(Gs)";
     }
@@ -54,8 +60,11 @@ public class CastGeoHashToStrFunctionFactory implements FunctionFactory {
             final StringSink sink = Misc.getThreadLocalSink();
             long hash = WithinGeohashFunctionFactory.getGeoHashAsLong(null, geoHashFunc, geoHashFuncType);
             GeoHashes.appendNoQuotes(hash, GeoHashes.getBitFlags(geoHashFuncType), sink);
-            return new StrConstant(Chars.toString(sink));
+            final Function result = new StrConstant(Chars.toString(sink));
+            Misc.freeObjList(args);
+            return result;
         }
+        Misc.free(args.getQuick(1));
         return new Func(args.getQuick(0));
     }
 

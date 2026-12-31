@@ -26,20 +26,38 @@ package io.questdb.griffin.engine.join;
 import io.questdb.cairo.AbstractRecordCursorFactory;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
-import io.questdb.griffin.model.JoinContext;
+import io.questdb.griffin.Plannable;
 import io.questdb.std.Misc;
+import org.jetbrains.annotations.TestOnly;
+
+import java.util.function.UnaryOperator;
 
 public abstract class AbstractJoinRecordCursorFactory extends AbstractRecordCursorFactory {
 
-    protected final JoinContext joinContext;
+    protected final Plannable joinCondition;
     protected RecordCursorFactory masterFactory;
     protected RecordCursorFactory slaveFactory;
 
-    public AbstractJoinRecordCursorFactory(RecordMetadata metadata, JoinContext joinContext, RecordCursorFactory masterFactory, RecordCursorFactory slaveFactory) {
+    public AbstractJoinRecordCursorFactory(RecordMetadata metadata, Plannable joinCondition, RecordCursorFactory masterFactory, RecordCursorFactory slaveFactory) {
         super(metadata);
-        this.joinContext = joinContext;
+        this.joinCondition = joinCondition;
         this.masterFactory = masterFactory;
         this.slaveFactory = slaveFactory;
+    }
+
+    @Override
+    public boolean isRewindRecomputing() {
+        return masterFactory.isRewindRecomputing() || (!isSlaveHashed() && slaveFactory.isRewindRecomputing());
+    }
+
+    @Override
+    public boolean isStableAcrossRewinds() {
+        final RecordCursorFactory masterFactory = this.masterFactory;
+        final RecordCursorFactory slaveFactory = this.slaveFactory;
+        return masterFactory != null
+                && slaveFactory != null
+                && masterFactory.isStableAcrossRewinds()
+                && slaveFactory.isStableAcrossRewinds();
     }
 
     // A join reads externally if either input does. getBaseFactory() cannot express this because it
@@ -55,6 +73,16 @@ public abstract class AbstractJoinRecordCursorFactory extends AbstractRecordCurs
         return slaveFactory != null && slaveFactory.usesExternalDataSource();
     }
 
+    @TestOnly
+    public RecordCursorFactory wrapMasterFactory(UnaryOperator<RecordCursorFactory> wrapper) {
+        return masterFactory = wrapper.apply(masterFactory);
+    }
+
+    @TestOnly
+    public RecordCursorFactory wrapSlaveFactory(UnaryOperator<RecordCursorFactory> wrapper) {
+        return slaveFactory = wrapper.apply(slaveFactory);
+    }
+
     protected final Throwable closeJoinOwnersBestEffort() {
         final RecordMetadata metadata = detachMetadata();
         final RecordCursorFactory masterFactory = this.masterFactory;
@@ -67,5 +95,10 @@ public abstract class AbstractJoinRecordCursorFactory extends AbstractRecordCurs
             failure = Misc.freeBestEffort(failure, slaveFactory);
         }
         return failure;
+    }
+
+    // A hash join builds its slave into a map once and keeps it across toTop().
+    protected boolean isSlaveHashed() {
+        return false;
     }
 }

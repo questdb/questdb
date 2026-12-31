@@ -24,10 +24,19 @@
 
 package io.questdb.test.griffin.engine.functions.geo;
 
+import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.functions.DoubleFunction;
+import io.questdb.griffin.engine.functions.constants.DoubleConstant;
 import io.questdb.mp.WorkerPool;
+import io.questdb.std.IntList;
+import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
+import org.junit.Assert;
 import org.junit.Test;
 
 public class GeoDistanceMetersFunctionFactoryTest extends AbstractCairoTest {
@@ -35,6 +44,41 @@ public class GeoDistanceMetersFunctionFactoryTest extends AbstractCairoTest {
     // Reference: 1 degree of latitude ≈ 111,320 meters
     // At equator, 1 degree of longitude ≈ 111,320 meters
     // At lat 40, 1 degree of longitude ≈ 85,280 meters (111320 * cos(40°))
+
+    @Test
+    public void testConstnessFollowsArguments() throws Exception {
+        // constant over constants, runtime constant over constants and bind variables one at least, neither over a
+        // value read on every row, whether the first point is constant or not
+        assertMemoryLeak(() -> {
+            final String[] kinds = {"constant", "bind variable", "row"};
+            final FunctionFactory factory = engine.getFunctionFactoryCache().getOverloadList("geo_distance_meters").getQuick(0).getFactory();
+            for (int lat1 = 0; lat1 < 3; lat1++) {
+                for (int lon1 = 0; lon1 < 3; lon1++) {
+                    for (int lat2 = 0; lat2 < 3; lat2++) {
+                        for (int lon2 = 0; lon2 < 3; lon2++) {
+                            bindVariableService.clear();
+                            final ObjList<Function> args = new ObjList<>();
+                            args.add(coordinate(lat1, 0, 40.0));
+                            args.add(coordinate(lon1, 1, -73.0));
+                            args.add(coordinate(lat2, 2, 41.0));
+                            args.add(coordinate(lon2, 3, -73.0));
+                            final IntList positions = new IntList();
+                            for (int i = 0; i < 4; i++) {
+                                positions.add(i);
+                            }
+                            final String shape = kinds[lat1] + " " + kinds[lon1] + " " + kinds[lat2] + " " + kinds[lon2];
+                            try (Function function = factory.newInstance(0, args, positions, configuration, sqlExecutionContext)) {
+                                final int highest = Math.max(Math.max(lat1, lon1), Math.max(lat2, lon2));
+                                Assert.assertEquals(shape, highest == 0, function.isConstant());
+                                Assert.assertEquals(shape, highest == 1, function.isRuntimeConstant());
+                            }
+                        }
+                    }
+                }
+            }
+            bindVariableService.clear();
+        });
+    }
 
     @Test
     public void testSamePoint() throws Exception {
@@ -445,5 +489,22 @@ public class GeoDistanceMetersFunctionFactoryTest extends AbstractCairoTest {
                             r1\tc3
                             """);
         });
+    }
+
+    // a coordinate of the kind: a constant, a bind variable at the index, or a value read on every row
+    private static Function coordinate(int kind, int index, double value) throws SqlException {
+        return switch (kind) {
+            case 0 -> DoubleConstant.newInstance(value);
+            case 1 -> {
+                bindVariableService.setDouble(index, value);
+                yield bindVariableService.getFunction(index);
+            }
+            default -> new DoubleFunction() {
+                @Override
+                public double getDouble(Record rec) {
+                    return value;
+                }
+            };
+        };
     }
 }

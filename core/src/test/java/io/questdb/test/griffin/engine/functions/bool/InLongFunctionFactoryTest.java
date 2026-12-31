@@ -97,6 +97,83 @@ public class InLongFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testConstCaseElementWithBindVariables() throws Exception {
+        // The function parser does not fold a constant CASE of type NULL into a literal. Next to
+        // bind variables the list must still resolve into a hash set once per cursor.
+        assertMemoryLeak(() -> {
+            createConstCaseTable();
+            final String query = "SELECT rn FROM x WHERE a IN (CASE WHEN false THEN null END, $1, $2)";
+            final ObjList<BindVarTuple> cases = new ObjList<>();
+            cases.add(BindVarTuple.ok(
+                    "0 and 7",
+                    """
+                            rn
+                            1
+                            2
+                            3
+                            6
+                            """,
+                    bvs -> {
+                        bvs.setLong(0, 0);
+                        bvs.setLong(1, 7);
+                    }
+            ));
+            cases.add(BindVarTuple.ok(
+                    "re-bound to 4 and 2",
+                    """
+                            rn
+                            3
+                            4
+                            5
+                            6
+                            """,
+                    bvs -> {
+                        bvs.setLong(0, 4);
+                        bvs.setLong(1, 2);
+                    }
+            ));
+            assertQuery(query).noLeakCheck().assertBinds(cases);
+
+            // the per-row form renders the elements as written, not their sorted values
+            bindVariableService.clear();
+            bindVariableService.setLong(0, 0);
+            bindVariableService.setLong(1, 7);
+            assertQuery(query).noLeakCheck().assertsPlanContaining("a in [null,0,7]");
+        });
+    }
+
+    @Test
+    public void testConstCaseElementWithColumnElement() throws Exception {
+        // The function parser does not fold a constant CASE of type NULL into a literal. Next to
+        // a column the list must take the per-row form: a IN (NULL, b, 0) is
+        // a IS NULL OR a = b OR a = 0.
+        assertMemoryLeak(() -> {
+            createConstCaseTable();
+            assertQuery("SELECT rn FROM x WHERE a IN (CASE WHEN false THEN null END, b, 0)")
+                    .noLeakCheck()
+                    .returns("""
+                            rn
+                            1
+                            2
+                            3
+                            6
+                            """);
+            assertQuery("SELECT rn, a IN (CASE WHEN false THEN null END, b, 0) matches FROM x")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            rn\tmatches
+                            1\ttrue
+                            2\ttrue
+                            3\ttrue
+                            4\tfalse
+                            5\tfalse
+                            6\ttrue
+                            """);
+        });
+    }
+
+    @Test
     public void testFewBindVariables() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE bench AS (SELECT rnd_long(1, 1000, 0) l FROM long_sequence(1_000_000));");
@@ -1066,6 +1143,20 @@ public class InLongFunctionFactoryTest extends AbstractCairoTest {
         cases.add(BindVarTuple.ok("int bind", intBindExpected, bvs -> bvs.setInt(0, 3)));
         cases.add(BindVarTuple.ok("re-bound to a long that wraps onto 3", NO_ROWS, bvs -> bvs.setLong(0, 4_294_967_299L)));
         return cases;
+    }
+
+    // a is 0, equal to b, NULL, or none of those.
+    private static void createConstCaseTable() throws SqlException {
+        execute("CREATE TABLE x (rn INT, a LONG, b LONG)");
+        execute("""
+                INSERT INTO x VALUES
+                    (1, 0, 5),
+                    (2, 7, 7),
+                    (3, null, 3),
+                    (4, 4, 9),
+                    (5, 2, null),
+                    (6, null, null)
+                """);
     }
 
     // The first case decides the type the query compiles the key at, so this is how a SHORT or BYTE

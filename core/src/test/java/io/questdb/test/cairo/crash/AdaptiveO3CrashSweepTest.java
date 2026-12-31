@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CommitMode;
+import io.questdb.cairo.ParquetMetaFileReader;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.RecoveryCoordinator;
 import io.questdb.cairo.TableReader;
@@ -81,6 +82,38 @@ import java.util.TreeMap;
  */
 public class AdaptiveO3CrashSweepTest extends AbstractAdaptiveCrashSweepTest {
 
+    // The phase of the DEDUP key-order sweep: two multi-column tied-timestamp O3 commits over Parquet + native days.
+    private static final int DEDUP_KEY_ORDER_COMMITS = 2;
+    private static final String[] DEDUP_KEY_ORDER_FOLLOW_UP = {
+            "2024-10-01T00:00:00.000000Z\t10\tc\t901\t91",
+            "2024-10-02T02:00:00.000000Z\t15\tb\t902\t92",
+            "2024-10-03T00:00:00.000000Z\t10\tc\t903\t93"
+    };
+    private static final String DEDUP_KEY_ORDER_TABLE = "sweep_dedup_key_order";
+    private static final String[][] DEDUP_KEY_ORDER_WRITES = {
+            {
+                    // Day 1 (Parquet rewrite: lacks column w + tied timestamp 00:00 split across RG 0 & RG 1).
+                    "2024-10-01T00:00:00.000000Z\t10\tb\t101\t1",
+                    "2024-10-01T00:00:00.000000Z\t15\ta\t102\t2",
+                    "2024-10-01T00:00:00.000000Z\t35\tc\t103\t3",
+                    // Day 2 (Parquet in-place update: RG 0 and RG 1 stay untouched; tied timestamp 02:00 in RG 2 updates in place).
+                    "2024-10-02T02:00:00.000000Z\t20\ta\t201\t4",
+                    "2024-10-02T02:00:00.000000Z\t35\tb\t202\t5",
+                    // Day 3 (native): replaces and interleaves before/between existing keys at tied timestamps.
+                    "2024-10-03T00:00:00.000000Z\t5\ta\t301\t6",
+                    "2024-10-03T00:00:00.000000Z\t20\tb\t302\t7",
+                    "2024-10-03T00:00:00.000000Z\t25\tc\t303\t8"
+            },
+            {
+                    // Second O3 wave tying (ts, k) on the 3rd key column s across all three days.
+                    "2024-10-01T00:00:00.000000Z\t10\ta\t401\t11",
+                    "2024-10-01T00:00:00.000000Z\t20\ta\t402\t12",
+                    "2024-10-02T02:00:00.000000Z\t10\tb\t403\t13",
+                    "2024-10-02T02:00:00.000000Z\t40\ta\t404\t14",
+                    "2024-10-03T00:00:00.000000Z\t10\tb\t405\t15",
+                    "2024-10-03T01:00:00.000000Z\t10\ta\t406\t16"
+            }
+    };
     // The phase of the DEDUP SKIP sweep: the switch to SKIP, then the writes of DEDUP_SKIP_WRITES.
     private static final int DEDUP_SKIP_COMMITS = 3;
     // The write after recovery: it resends the first stored row of the native day and adds a row on a new day.
@@ -158,6 +191,25 @@ public class AdaptiveO3CrashSweepTest extends AbstractAdaptiveCrashSweepTest {
     private static final int LAZY_GAP_APPLIED_ROWS = 1;
     // Set while the fold sweep runs: its check of the restored state goes between recovery and the WAL replay.
     private FoldUnderSavePointWorkload foldWorkload;
+
+    /**
+     * Multi-column {@code DEDUP UPSERT KEYS(ts, k, s)} with tied timestamps under the power-loss sweep:
+     * Day 1 is a Parquet partition rewritten by O3 (missing a later-added column), Day 2 is a multi-RG Parquet
+     * partition whose tied timestamp splits across row groups and updates in place (appending variable-length
+     * {@code _pm} key-order bytes), and Day 3 is native (composite pieces with merge-append on).
+     */
+    @Test
+    public void testDedupKeyOrderSweepRecoversCleanlyAtEveryCrashPoint() throws Exception {
+        assertDedupKeyOrderSweepRecoversCleanly(true);
+    }
+
+    /**
+     * {@link #testDedupKeyOrderSweepRecoversCleanlyAtEveryCrashPoint} with merge-append off (classic O3).
+     */
+    @Test
+    public void testDedupKeyOrderSweepWithoutMergeAppendRecoversCleanlyAtEveryCrashPoint() throws Exception {
+        assertDedupKeyOrderSweepRecoversCleanly(false);
+    }
 
     /**
      * DEDUP SKIP under the power-loss sweep. The phase switches a DEDUP UPSERT table to SKIP on the same key, then
@@ -377,6 +429,25 @@ public class AdaptiveO3CrashSweepTest extends AbstractAdaptiveCrashSweepTest {
         drainWalQueue();
     }
 
+    private void assertDedupKeyOrderSweepRecoversCleanly(boolean isMergeAppend) throws Exception {
+        withAdaptiveW0(() -> runWithCrashFacade(() -> {
+            crashFf.modelSharedJournal = false; // per-inode strictness (ext4 fast_commit)
+            final SweepResult r = forEachAdaptiveCrashPoint(new DedupKeyOrderWorkload(isMergeAppend));
+            LOG.info().$("[dedup key order sweep] mergeAppend=").$(isMergeAppend).$(", N=").$(r.n).$(", sweptPoints=").$(r.sweptPoints)
+                    .$(", recoveredByK=").$(Arrays.toString(r.recoveredByK())).$(", ops:\n").$(phaseDurabilityOps()).$();
+            Assert.assertFalse("the sweep must cover every crash point of the phase", r.truncated);
+            Assert.assertEquals(r.n, r.sweptPoints);
+            for (int k = 2; k <= r.sweptPoints; k++) {
+                Assert.assertTrue(
+                        "recovered commits must be non-decreasing at k=" + k + " ("
+                                + r.recoveredByK()[k - 1] + " -> " + r.recoveredByK()[k] + ")",
+                        r.recoveredByK()[k] >= r.recoveredByK()[k - 1]
+                );
+            }
+            Assert.assertEquals("k=N must recover every commit of the phase", DEDUP_KEY_ORDER_COMMITS, r.recoveredByK()[r.sweptPoints]);
+        }));
+    }
+
     private void assertDedupSkipSweepRecoversCleanly(boolean isMergeAppend) throws Exception {
         withAdaptiveW0(() -> runWithCrashFacade(() -> {
             crashFf.modelSharedJournal = false; // per-inode strictness (ext4 fast_commit)
@@ -575,6 +646,258 @@ public class AdaptiveO3CrashSweepTest extends AbstractAdaptiveCrashSweepTest {
             }
         }
         return true;
+    }
+
+    /**
+     * Multi-column dedup key-order + {@code _pm} key-bytes crash workload; see
+     * {@link #testDedupKeyOrderSweepRecoversCleanlyAtEveryCrashPoint}.
+     */
+    private final class DedupKeyOrderWorkload implements AdaptiveCrashWorkload {
+        private final boolean isMergeAppend;
+        private long baseSeqTxn;
+        private int iteration;
+        private TableToken tt;
+
+        private DedupKeyOrderWorkload(boolean isMergeAppend) {
+            this.isMergeAppend = isMergeAppend;
+        }
+
+        @Override
+        public void commit() throws Exception {
+            final long[][] versionsBefore = iteration == 0 ? partitionVersions(tt) : null;
+            execute(insertSql(DEDUP_KEY_ORDER_WRITES[0]));
+            if (isApplyCrashed()) {
+                return;
+            }
+            if (iteration == 0) {
+                final long[][] versions = partitionVersions(tt);
+                Assert.assertEquals("the write changed the partition count", versionsBefore.length, versions.length);
+                Assert.assertNotEquals("the merge did not rewrite the Parquet day that lacks a column",
+                        versionsBefore[0][0], versions[0][0]);
+                Assert.assertTrue("the rewrite left no Parquet file", versions[0][1] > -1);
+                Assert.assertEquals("the merge did not update the second Parquet day in place",
+                        versionsBefore[1][0], versions[1][0]);
+                Assert.assertTrue("the update in place did not grow the Parquet file", versions[1][1] > versionsBefore[1][1]);
+            }
+            execute(insertSql(DEDUP_KEY_ORDER_WRITES[1]));
+            isApplyCrashed();
+        }
+
+        @Override
+        public int oracle(int k, int n) throws Exception {
+            final String at = "k=" + k + " of " + n + " [op=" + phaseDurabilityOp(k) + "]";
+            Assert.assertNull(at + ": the table is suspended after recovery", firstSuspendReason(tt));
+            final long seqTxn;
+            try (TableReader reader = engine.getReader(tt)) {
+                seqTxn = reader.getSeqTxn();
+            }
+            Assert.assertEquals(at + ": recovery left a durable commit unapplied", engine.getTableSequencerAPI().lastTxn(tt), seqTxn);
+            final int committed = (int) (seqTxn - baseSeqTxn);
+            Assert.assertTrue(at + ": recovered " + committed + " commits of the phase",
+                    committed >= 0 && committed <= DEDUP_KEY_ORDER_COMMITS);
+            final TreeMap<String, String> rows = seedRows();
+            for (int i = 0; i < committed; i++) {
+                putRows(rows, DEDUP_KEY_ORDER_WRITES[i]);
+            }
+            assertRowsAndKeyOrderMeta(at + " after recovery", rows);
+
+            execute(insertSql(DEDUP_KEY_ORDER_FOLLOW_UP));
+            drainWalQueue();
+            Assert.assertNull(at + ": the write after recovery suspended the table", firstSuspendReason(tt));
+            putRows(rows, DEDUP_KEY_ORDER_FOLLOW_UP);
+            assertRowsAndKeyOrderMeta(at + " after follow-up write", rows);
+            engine.releaseAllReaders();
+            return committed;
+        }
+
+        @Override
+        public TableToken[] setup(int iteration) throws Exception {
+            this.iteration = iteration;
+            execute("drop table if exists " + DEDUP_KEY_ORDER_TABLE);
+            drainWalQueue();
+            node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 4);
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, Boolean.toString(isMergeAppend));
+            execute("create table " + DEDUP_KEY_ORDER_TABLE
+                    + " (ts timestamp, k long, s symbol, v int) timestamp(ts) partition by day wal"
+                    + " dedup upsert keys(ts, k, s)");
+            // Seed symbol ids in alphabetical order ('a'=0, 'b'=1, 'c'=2, 'd'=3) so physical key order
+            // (ts, k, symbol_id) matches lexicographic (ts, k, s).
+            execute("insert into " + DEDUP_KEY_ORDER_TABLE + " (ts, k, s, v) values "
+                    // Day 1: one hot tied timestamp 00:00 split across 2 Parquet row groups (8 rows, rewritten on O3).
+                    + "('2024-10-01T00:00:00.000000Z', 10, 'a', 1),"
+                    + "('2024-10-01T00:00:00.000000Z', 10, 'b', 2),"
+                    + "('2024-10-01T00:00:00.000000Z', 20, 'c', 3),"
+                    + "('2024-10-01T00:00:00.000000Z', 25, 'd', 4),"
+                    + "('2024-10-01T00:00:00.000000Z', 30, 'a', 5),"
+                    + "('2024-10-01T00:00:00.000000Z', 30, 'b', 6),"
+                    + "('2024-10-01T00:00:00.000000Z', 40, 'c', 7),"
+                    + "('2024-10-01T00:00:00.000000Z', 50, 'd', 8),"
+                    // Day 2: 3 Parquet RGs (RG 0 @ 00:00 and RG 1 @ 01:00 untouched; RG 2 @ 02:00 tied timestamp updates in place).
+                    + "('2024-10-02T00:00:00.000000Z', 1, 'a', 9), ('2024-10-02T00:00:00.000000Z', 2, 'b', 10),"
+                    + "('2024-10-02T00:00:00.000000Z', 3, 'c', 19), ('2024-10-02T00:00:00.000000Z', 4, 'd', 20),"
+                    + "('2024-10-02T01:00:00.000000Z', 1, 'a', 29), ('2024-10-02T01:00:00.000000Z', 2, 'b', 30),"
+                    + "('2024-10-02T01:00:00.000000Z', 3, 'c', 31), ('2024-10-02T01:00:00.000000Z', 4, 'd', 32),"
+                    + "('2024-10-02T02:00:00.000000Z', 10, 'a', 11),"
+                    + "('2024-10-02T02:00:00.000000Z', 20, 'a', 12),"
+                    + "('2024-10-02T02:00:00.000000Z', 30, 'b', 15),"
+                    + "('2024-10-02T02:00:00.000000Z', 40, 'c', 17),"
+                    // Day 3: native partition with tied timestamps and multi-column keys.
+                    + "('2024-10-03T00:00:00.000000Z', 10, 'a', 21),"
+                    + "('2024-10-03T00:00:00.000000Z', 20, 'b', 22),"
+                    + "('2024-10-03T00:00:00.000000Z', 30, 'c', 23),"
+                    + "('2024-10-03T01:00:00.000000Z', 10, 'b', 24),"
+                    + "('2024-10-03T01:00:00.000000Z', 20, 'c', 25),"
+                    + "('2024-10-03T01:00:00.000000Z', 30, 'd', 26)");
+            execute("alter table " + DEDUP_KEY_ORDER_TABLE + " convert partition to parquet list '2024-10-01'");
+            execute("alter table " + DEDUP_KEY_ORDER_TABLE + " add column w int");
+            execute("alter table " + DEDUP_KEY_ORDER_TABLE + " convert partition to parquet list '2024-10-02'");
+            drainWalQueue();
+            tt = engine.verifyTableName(DEDUP_KEY_ORDER_TABLE);
+            baseSeqTxn = engine.getTableSequencerAPI().lastTxn(tt);
+            if (iteration == 0) {
+                final long[][] versions = partitionVersions(tt);
+                Assert.assertTrue("the fixture must hold two Parquet days and a native one",
+                        versions.length == 3 && versions[0][1] > -1 && versions[1][1] > -1 && versions[2][1] == -1);
+            }
+            return new TableToken[]{tt};
+        }
+
+        @Override
+        public void teardown() throws Exception {
+            try {
+                execute("drop table if exists " + DEDUP_KEY_ORDER_TABLE);
+                drainWalQueue();
+            } catch (Exception e) {
+                LOG.info().$("[dedup key order sweep] teardown drop skipped: ").$(e.getMessage()).$();
+            }
+        }
+
+        private static String compositeKey(String row) {
+            final String[] cells = row.split("\t");
+            // Zero-pad k to 6 digits so lexicographic sort matches numeric (ts, k, s).
+            return cells[0] + '\t' + String.format("%06d", Long.parseLong(cells[1])) + '\t' + cells[2];
+        }
+
+        private static String insertSql(String[] rows) {
+            final StringBuilder sql = new StringBuilder("insert into ").append(DEDUP_KEY_ORDER_TABLE)
+                    .append(" (ts, k, s, v, w) values ");
+            for (int i = 0; i < rows.length; i++) {
+                final String[] cells = rows[i].split("\t");
+                sql.append(i > 0 ? ", ('" : "('").append(cells[0]).append("', ").append(cells[1]).append(", '")
+                        .append(cells[2]).append("', ").append(cells[3]).append(", ").append(cells[4]).append(')');
+            }
+            return sql.toString();
+        }
+
+        private static void putRows(TreeMap<String, String> rows, String[] written) {
+            for (String row : written) {
+                rows.put(compositeKey(row), row);
+            }
+        }
+
+        private static TreeMap<String, String> seedRows() {
+            final TreeMap<String, String> rows = new TreeMap<>();
+            putRows(rows, new String[]{
+                    "2024-10-01T00:00:00.000000Z\t10\ta\t1\tnull",
+                    "2024-10-01T00:00:00.000000Z\t10\tb\t2\tnull",
+                    "2024-10-01T00:00:00.000000Z\t20\tc\t3\tnull",
+                    "2024-10-01T00:00:00.000000Z\t25\td\t4\tnull",
+                    "2024-10-01T00:00:00.000000Z\t30\ta\t5\tnull",
+                    "2024-10-01T00:00:00.000000Z\t30\tb\t6\tnull",
+                    "2024-10-01T00:00:00.000000Z\t40\tc\t7\tnull",
+                    "2024-10-01T00:00:00.000000Z\t50\td\t8\tnull",
+                    "2024-10-02T00:00:00.000000Z\t1\ta\t9\tnull",
+                    "2024-10-02T00:00:00.000000Z\t2\tb\t10\tnull",
+                    "2024-10-02T00:00:00.000000Z\t3\tc\t19\tnull",
+                    "2024-10-02T00:00:00.000000Z\t4\td\t20\tnull",
+                    "2024-10-02T01:00:00.000000Z\t1\ta\t29\tnull",
+                    "2024-10-02T01:00:00.000000Z\t2\tb\t30\tnull",
+                    "2024-10-02T01:00:00.000000Z\t3\tc\t31\tnull",
+                    "2024-10-02T01:00:00.000000Z\t4\td\t32\tnull",
+                    "2024-10-02T02:00:00.000000Z\t10\ta\t11\tnull",
+                    "2024-10-02T02:00:00.000000Z\t20\ta\t12\tnull",
+                    "2024-10-02T02:00:00.000000Z\t30\tb\t15\tnull",
+                    "2024-10-02T02:00:00.000000Z\t40\tc\t17\tnull",
+                    "2024-10-03T00:00:00.000000Z\t10\ta\t21\tnull",
+                    "2024-10-03T00:00:00.000000Z\t20\tb\t22\tnull",
+                    "2024-10-03T00:00:00.000000Z\t30\tc\t23\tnull",
+                    "2024-10-03T01:00:00.000000Z\t10\tb\t24\tnull",
+                    "2024-10-03T01:00:00.000000Z\t20\tc\t25\tnull",
+                    "2024-10-03T01:00:00.000000Z\t30\td\t26\tnull"
+            });
+            return rows;
+        }
+
+        private void assertRowsAndKeyOrderMeta(String at, TreeMap<String, String> rows) throws Exception {
+            final StringSink expected = new StringSink();
+            expected.put("ts\tk\ts\tv\tw\n");
+            for (String row : rows.values()) {
+                expected.put(row).put('\n');
+            }
+            try {
+                // No ORDER BY: asserts physical storage matches exact (ts, k, s) key order.
+                assertQuery("select ts, k, s, v, w from " + DEDUP_KEY_ORDER_TABLE)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns(expected);
+            } catch (AssertionError e) {
+                throw new AssertionError(at + ": " + e.getMessage(), e);
+            }
+            try (TableReader reader = engine.getReader(tt)) {
+                final long dedupVersion = reader.getMetadata().getDedupVersion();
+                Assert.assertEquals(at + ": expected 3 partitions", 3, reader.getPartitionCount());
+                for (int p = 0; p < 2; p++) {
+                    Assert.assertTrue(at + ": partition " + p + " must be Parquet", reader.getTxFile().isPartitionParquet(p));
+                    final ParquetMetaFileReader pm = reader.getAndInitParquetPartitionDecoder(p).metadata();
+                    Assert.assertTrue(at + ": partition " + p + " must have row groups",
+                            pm.getRowGroupCount() >= (p == 1 ? 3 : 1));
+                    for (int rg = 0, rgCount = pm.getRowGroupCount(); rg < rgCount; rg++) {
+                        Assert.assertEquals(
+                                at + ": _pm dedup sort version mismatch [partition=" + p + ", rg=" + rg + ']',
+                                dedupVersion,
+                                pm.getRowGroupDedupSortVersion(rg)
+                        );
+                    }
+                }
+                if (reader.getTxFile().isPartitionComposite(2)) {
+                    for (int piece = 0, n = reader.getGeometry().getPieceCount(2); piece < n; piece++) {
+                        Assert.assertEquals(
+                                at + ": composite piece dedup sort version mismatch [piece=" + piece + ']',
+                                dedupVersion,
+                                reader.getGeometry().getPieceDedupSortVersion(2, piece)
+                        );
+                    }
+                } else {
+                    Assert.assertTrue(at + ": native partition must keep dedup sorted bit",
+                            reader.getTxFile().isPartitionDedupSorted(2));
+                }
+            }
+        }
+
+        private boolean isApplyCrashed() {
+            drainWalQueue();
+            if (iteration == 0) {
+                Assert.assertNull("the uncrashed phase suspended the table", firstSuspendReason(tt));
+            }
+            return anyTableSuspended(tt);
+        }
+
+        private long[][] partitionVersions(TableToken token) {
+            try (TxReader txReader = new TxReader(engine.getConfiguration().getFilesFacade()); Path path = new Path()) {
+                path.of(engine.getConfiguration().getDbRoot()).concat(token).concat(TableUtils.TXN_FILE_NAME);
+                txReader.ofRO(path.$(), ColumnType.TIMESTAMP, PartitionBy.DAY);
+                txReader.unsafeLoadAll();
+                final long[][] versions = new long[txReader.getPartitionCount()][];
+                for (int i = 0; i < versions.length; i++) {
+                    versions[i] = new long[]{
+                            txReader.getPartitionNameTxn(i),
+                            txReader.isPartitionParquet(i) ? txReader.getPartitionParquetFileSize(i) : -1
+                    };
+                }
+                return versions;
+            }
+        }
     }
 
     /**

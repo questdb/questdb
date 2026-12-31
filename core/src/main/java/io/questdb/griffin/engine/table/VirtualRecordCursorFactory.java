@@ -96,14 +96,26 @@ public class VirtualRecordCursorFactory extends AbstractRecordCursorFactory {
         }
     }
 
-    @Override
-    public boolean canPeelForTopK() {
+    public boolean areFunctionsStableWithinExecution() {
+        for (int i = 0, n = functions.size(); i < n; i++) {
+            if (!functions.getQuick(i).isStableWithinExecution()) {
+                return false;
+            }
+        }
         return true;
     }
 
     @Override
     public void changePageFrameSizes(int minRows, int maxRows) {
         base.changePageFrameSizes(minRows, maxRows);
+    }
+
+    /**
+     * Drops the values the projection's memoizers hold for the current row, for a caller that evaluates the
+     * functions row by row without this factory's cursor.
+     */
+    public void clearMemos() {
+        cursor.clearMemos();
     }
 
     @Override
@@ -153,6 +165,25 @@ public class VirtualRecordCursorFactory extends AbstractRecordCursorFactory {
     }
 
     @Override
+    public RecordCursorFactory getTailWindowBase() {
+        return base;
+    }
+
+    // The timestamp must be a column reference to the base's own timestamp, as translateOrderByColumnToBase() resolves
+    // it; a function of the timestamp computes another value.
+    @Override
+    public boolean hasTableScanTimestamp() {
+        final int timestampIndex = getMetadata().getTimestampIndex();
+        if (timestampIndex < 0) {
+            return false;
+        }
+        final ColumnFunction columnFunction = ColumnFunction.unwrap(functions.getQuick(timestampIndex));
+        return columnFunction != null
+                && priorityMetadata.getBaseColumnIndex(columnFunction.getColumnIndex()) == base.getMetadata().getTimestampIndex()
+                && base.hasTableScanTimestamp();
+    }
+
+    @Override
     public boolean implementsLimit() {
         return base.implementsLimit();
     }
@@ -167,17 +198,9 @@ public class VirtualRecordCursorFactory extends AbstractRecordCursorFactory {
         return base.isNonDeterministic();
     }
 
-    // Mirrors isNonDeterministic() on the weaker within-execution property: projections of
-    // now() or bind variables are non-deterministic across executions, yet re-initialize to
-    // the same execution-scoped snapshot on every open, so they keep this factory stable.
     @Override
-    public boolean isStableWithinExecution() {
-        for (int i = 0, n = functions.size(); i < n; i++) {
-            if (!functions.getQuick(i).isStableWithinExecution()) {
-                return false;
-            }
-        }
-        return base.isStableWithinExecution();
+    public boolean isStableAcrossRewinds() {
+        return RecordCursorFactory.areFunctionsStableWithinExecution(functions) && base.isStableAcrossRewinds();
     }
 
     @Override
@@ -195,21 +218,6 @@ public class VirtualRecordCursorFactory extends AbstractRecordCursorFactory {
     }
 
     @Override
-    public RecordCursorFactory rewrapOverTopK(RecordCursorFactory topK, RecordMetadata orderedMetadata) {
-        RecordCursorFactory rewrappedBase = base.rewrapOverTopK(topK, base.getMetadata());
-        // Shares functions and priorityMetadata with the orphaned wrapper. Per the
-        // RecordCursorFactory.rewrapOverTopK contract, the caller must not close the orphan;
-        // its state has transferred here. Same precedent as the AsOf and LatestBy peels.
-        return new VirtualRecordCursorFactory(
-                orderedMetadata,
-                priorityMetadata,
-                functions,
-                rewrappedBase,
-                priorityMetadata.getVirtualColumnReservedSlots()
-        );
-    }
-
-    @Override
     public boolean supportsUpdateRowId(TableToken tableToken) {
         return base.supportsUpdateRowId(tableToken);
     }
@@ -219,22 +227,6 @@ public class VirtualRecordCursorFactory extends AbstractRecordCursorFactory {
         sink.type("VirtualRecord");
         sink.optAttr("functions", functions, true);
         sink.child(base);
-    }
-
-    @Override
-    public int translateOrderByColumnToBase(int projectedIndex) {
-        if (projectedIndex < 0 || projectedIndex >= functions.size()) {
-            return -1;
-        }
-        ColumnFunction columnFn = ColumnFunction.unwrap(functions.getQuick(projectedIndex));
-        if (columnFn == null) {
-            return -1;
-        }
-        int baseIdx = priorityMetadata.getBaseColumnIndex(columnFn.getColumnIndex());
-        if (baseIdx < 0) {
-            return -1;
-        }
-        return base.translateOrderByColumnToBase(baseIdx);
     }
 
     @Override

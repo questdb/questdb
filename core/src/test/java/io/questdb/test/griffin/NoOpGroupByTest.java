@@ -86,8 +86,7 @@ public class NoOpGroupByTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .withPlan("""
-                            VirtualRecord
-                              functions: [sym1,avgBid]
+                            SelectedRecord
                                 Async JIT Group By workers: 1
                                   keys: [sym1,sym2]
                                   values: [avg(bid)]
@@ -576,7 +575,7 @@ public class NoOpGroupByTest extends AbstractCairoTest {
                                 rnd_symbol('D', 'E', 'F') sym2,\s
                                 rnd_double() cost\s
                             from long_sequence(20)) timestamp (ts)""")
-                .expectSize()
+                .noRandomAccess()
                 .returns("ts\tsym2\ttotalCost\n", """
                         ts\tsym2\ttotalCost
                         180000\tE\t1.7201583

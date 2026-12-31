@@ -26,9 +26,11 @@ package io.questdb.cairo;
 
 import io.questdb.cairo.idx.BitmapIndexUtils;
 import io.questdb.cairo.idx.PostingIndexUtils;
+import io.questdb.cairo.sql.PartitionFrameState;
 import io.questdb.griffin.PurgingOperator;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.std.Chars;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
@@ -40,6 +42,7 @@ import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.tasks.ColumnPurgeTask;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 import java.io.Closeable;
 import java.util.function.ObjIntConsumer;
@@ -76,18 +79,19 @@ public class ColumnPurgeOperator implements Closeable {
     private final MicrosecondClock microClock;
     private final Path path;
     private final int pathRootLen;
-    private final TableWriter purgeLogWriter;
     private final ScoreboardUseMode scoreboardUseMode;
     private final SealedPostingFileScanProbe sealedPostingFileScanProbe = new SealedPostingFileScanProbe();
     private final String updateCompleteColumnName;
-    private final int updateCompleteColumnWriterIndex;
     private boolean isLastPurgeHeldByEpoch;
     private long longBytes;
     private int pathTableLen;
     private long purgeLogPartitionFd = -1;
     private long purgeLogPartitionTimestamp = Long.MAX_VALUE;
+    // the writer of the purge log that completion marks go through, or null while the job is without it
+    private TableWriter purgeLogWriter;
     private TxReader txReader;
     private TxnScoreboard txnScoreboard;
+    private int updateCompleteColumnWriterIndex;
 
     public ColumnPurgeOperator(CairoEngine engine, TableWriter purgeLogWriter, String updateCompleteColumnName, ScoreboardUseMode scoreboardUseMode) {
         try {
@@ -155,7 +159,7 @@ public class ColumnPurgeOperator implements Closeable {
         assert task.getTableToken() != null;
         assert scoreboardUseMode != ScoreboardUseMode.VACUUM_TABLE;
         boolean done = purge0(task);
-        if (done && scoreboardUseMode == ScoreboardUseMode.BAU_QUEUE_PROCESSING) {
+        if (done && scoreboardUseMode == ScoreboardUseMode.BAU_QUEUE_PROCESSING && purgeLogWriter != null) {
             setCompletionTimestamp(completedRowIds, microClock.getTicks());
         }
         return done;
@@ -167,6 +171,52 @@ public class ColumnPurgeOperator implements Closeable {
         txReader = tableReader.getTxFile();
         txnScoreboard = tableReader.getTxnScoreboard();
         return purge0(task);
+    }
+
+    // Only a catalog-bound snapshot can rule out historical keys once the table has dedup history.
+    // Names alone are not identities: a dropped column can be re-added with the same name and a different file version.
+    static boolean isHistoricalKeyFile(TableReader reader, long partitionTimestamp, long partitionNameTxn, CharSequence columnName, long columnVersion) {
+        final int partitionIndex = reader.getPartitionIndexByTimestamp(partitionTimestamp);
+        if (partitionIndex < 0
+                || reader.getPartitionTimestampByIndex(partitionIndex) != partitionTimestamp
+                || reader.getTxFile().getPartitionNameTxn(partitionIndex) != partitionNameTxn) {
+            return true;
+        }
+        final TableReaderMetadata metadata = reader.getMetadata();
+        if (metadata.getDedupVersion() == 0 && !TableUtils.hasDedupKeys(metadata)) {
+            return false;
+        }
+        final long state = reader.getOrOpenPartitionFrameState(partitionIndex);
+        if (state == 0) {
+            return true;
+        }
+        for (int key = 0, n = PartitionFrameState.getDedupKeyCount(state); key < n; key++) {
+            final int writerIndex = metadata.getHistoricalWriterIndex(
+                    PartitionFrameState.getDedupKeyColumnId(state, key),
+                    PartitionFrameState.getDedupKeyType(state, key)
+            );
+            if (Chars.equals(metadata.getWriterColumnName(writerIndex), columnName)
+                    && reader.getColumnVersionReader().getColumnNameTxn(partitionTimestamp, writerIndex) == columnVersion) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Sets the writer of the purge log that {@link #purge(ColumnPurgeTask)} marks completed purges through, or none:
+     * without a writer a purge marks nothing. The row ids of the tasks that the operator purges from then on must be
+     * rows of that writer. Throws when the log lacks the completion column, before it changes anything.
+     */
+    public void setPurgeLogWriter(@Nullable TableWriter purgeLogWriter) {
+        assert scoreboardUseMode == ScoreboardUseMode.BAU_QUEUE_PROCESSING;
+        final int updateCompleteColumnWriterIndex = purgeLogWriter != null
+                ? purgeLogWriter.getMetadata().getColumnIndex(updateCompleteColumnName)
+                : -1;
+        closePurgeLogCompleteFile();
+        purgeLogPartitionTimestamp = Long.MAX_VALUE;
+        this.purgeLogWriter = purgeLogWriter;
+        this.updateCompleteColumnWriterIndex = updateCompleteColumnWriterIndex;
     }
 
     private static boolean couldNotRemove(FilesFacade ff, LPSZ path) {
@@ -358,7 +408,9 @@ public class ColumnPurgeOperator implements Closeable {
 
                 path.trimTo(pathTableLen).concat(TXN_FILE_NAME);
                 txReader.ofRO(path.$(), task.getTimestampType(), task.getPartitionBy());
-                txReader.unsafeLoadAll();
+                if (!txReader.unsafeLoadAll()) {
+                    return TABLE_STATE_RETRY;
+                }
                 if (txReader.getTruncateVersion() != task.getTruncateVersion()) {
                     LOG.info().$("cannot purge, purge request overlaps with truncate [path=").$(path.trimTo(pathTableLen)).I$();
                     return TABLE_STATE_TRUNCATE_REFUSED;
@@ -390,6 +442,7 @@ public class ColumnPurgeOperator implements Closeable {
             long minUnlockedTxnRangeStarts = Long.MAX_VALUE;
             boolean allDone = true;
             boolean setupScoreboard = scoreboardUseMode != ScoreboardUseMode.VACUUM_TABLE;
+            TableReader deltaReader = null;
 
             try {
                 completedRowIds.clear();
@@ -585,6 +638,22 @@ public class ColumnPurgeOperator implements Closeable {
                         continue;
                     }
 
+                    // Only a partition with a Delta catalog can hold Runs referencing historical keys.
+                    // Prove key reachability from a coherent reader at this exact transaction.
+                    if (txReader.getPartitionHasDeltaByPartitionTimestamp(partitionTimestamp)) {
+                        if (deltaReader == null) {
+                            deltaReader = engine.getReader(task.getTableToken());
+                        }
+                        if (deltaReader.getTxn() != txReader.getTxn()) {
+                            allDone = false;
+                            continue;
+                        }
+                        if (isHistoricalKeyFile(deltaReader, partitionTimestamp, partitionTxnName, columnName, columnVersion)) {
+                            completedRowIds.add(updateRowId);
+                            continue;
+                        }
+                    }
+
                     if (columnVersion < minUnlockedTxnRangeStarts) {
                         // When a backup checkpoint is in progress, defer column purge — the
                         // checkpoint may reference these column versions via snapshotted metadata.
@@ -665,6 +734,7 @@ public class ColumnPurgeOperator implements Closeable {
                     completedRowIds.add(updateRowId);
                 }
             } finally {
+                Misc.free(deltaReader);
                 if (scoreboardUseMode != ScoreboardUseMode.VACUUM_TABLE) {
                     txnScoreboard = Misc.free(txnScoreboard);
                     // txReader is a reusable object, do not NULL it

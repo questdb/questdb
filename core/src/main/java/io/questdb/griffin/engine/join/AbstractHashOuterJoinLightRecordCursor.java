@@ -119,6 +119,34 @@ public abstract class AbstractHashOuterJoinLightRecordCursor extends AbstractJoi
         }
     }
 
+    /**
+     * Hashes the row ids of the cursor by key, as {@link #populateRowIDHashMap} does, and marks each key's rows
+     * untested by the match filter, see {@link HashJoinBucketStates#UNFILTERED}, in the LONG at value index 1.
+     */
+    protected static void populateRowIDHashMapWithBucketState(
+            SqlExecutionCircuitBreaker circuitBreaker,
+            RecordCursor cursor,
+            Map keyMap,
+            RecordSink recordSink,
+            LongChain rowIDChain,
+            Record keyRecord
+    ) {
+        final Record record = cursor.getRecord();
+        while (cursor.hasNext()) {
+            circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+
+            MapKey key = keyMap.withKey();
+            key.put(keyRecord, recordSink);
+            MapValue value = key.createValue();
+            if (value.isNew()) {
+                value.putInt(0, rowIDChain.put(record.getRowId(), -1));
+                value.putLong(1, HashJoinBucketStates.UNFILTERED);
+            } else {
+                value.putInt(0, rowIDChain.put(record.getRowId(), value.getInt(0)));
+            }
+        }
+    }
+
     protected static void populateRowIDHashMapWithMatchedFlag(
             SqlExecutionCircuitBreaker circuitBreaker,
             RecordCursor cursor,

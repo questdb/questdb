@@ -118,10 +118,10 @@ public class StrBindVariable extends StrFunction implements Mutable {
 
     public void setUuidValue(long lo, long hi) {
         utf16Sink.clear();
-        if (SqlUtil.implicitCastUuidAsStr(lo, hi, utf16Sink)) {
+        isNull = !SqlUtil.implicitCastUuidAsStr(lo, hi, utf16Sink);
+        if (!isNull) {
             utf8Sink.clear();
             Numbers.appendUuid(lo, hi, utf8Sink);
-            isNull = false;
         }
     }
 

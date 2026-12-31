@@ -612,6 +612,7 @@ public class RecordComparatorCompiler {
             CharSequence fieldType;
             @SuppressWarnings("rawtypes") Class comparatorClass;
             CharSequence comparatorDesc = null;
+            int comparatorNameIndex = compareMethodIndex;
             int index = keyColumnIndices.getQuick(i);
 
             if (index < 0) {
@@ -641,11 +642,13 @@ public class RecordComparatorCompiler {
                     fieldType = "D";
                     poolFieldRecordAccessor(recordClassIndex, asm.poolUtf8("(I)D"), "getDouble");
                     comparatorClass = Numbers.class;
+                    comparatorNameIndex = asm.poolUtf8("compareNullLowest");
                     break;
                 case ColumnType.FLOAT:
                     fieldType = "F";
                     poolFieldRecordAccessor(recordClassIndex, asm.poolUtf8("(I)F"), "getFloat");
                     comparatorClass = Numbers.class;
+                    comparatorNameIndex = asm.poolUtf8("compareNullLowest");
                     break;
                 case ColumnType.GEOBYTE:
                     fieldType = "B";
@@ -832,7 +835,7 @@ public class RecordComparatorCompiler {
             comparatorAccessorIndices.add(
                     asm.poolMethod(asm.poolClass(comparatorClass),
                             asm.poolNameAndType(
-                                    compareMethodIndex,
+                                    comparatorNameIndex,
                                     comparatorDesc == null
                                             ? asm.poolUtf8().putAscii('(').put(fieldType).put(fieldType).putAscii(")I").$()
                                             : asm.poolUtf8(comparatorDesc))

@@ -49,6 +49,11 @@ import static io.questdb.std.Numbers.pow10max;
 public class DoubleArrayRoundFunctionFactory implements FunctionFactory {
 
     @Override
+    public int getResultType(IntList argTypes) {
+        return argTypes.getQuick(0);
+    }
+
+    @Override
     public String getSignature() {
         return "round(D[]I)";
     }
@@ -67,8 +72,10 @@ public class DoubleArrayRoundFunctionFactory implements FunctionFactory {
             int scaleValue = scale.getInt(null);
             if (scaleValue > -1) {
                 if (scaleValue + 2 < pow10max) {
+                    Misc.free(scale);
                     return new PositiveScaleFunc(configuration, arg, scaleValue, position);
                 }
+                Misc.free(scale);
                 return new DegenerateScaleFunc(configuration, arg, position);
             }
         }
@@ -88,8 +95,8 @@ public class DoubleArrayRoundFunctionFactory implements FunctionFactory {
 
         @Override
         public void close() {
-            UnaryFunction.super.close();
             Misc.free(array);
+            UnaryFunction.super.close();
         }
 
         @Override
@@ -150,8 +157,8 @@ public class DoubleArrayRoundFunctionFactory implements FunctionFactory {
 
         @Override
         public void close() {
-            UnaryFunction.super.close();
             Misc.free(array);
+            UnaryFunction.super.close();
         }
 
         @Override
@@ -241,8 +248,8 @@ public class DoubleArrayRoundFunctionFactory implements FunctionFactory {
 
         @Override
         public void close() {
-            BinaryFunction.super.close();
             Misc.free(array);
+            BinaryFunction.super.close();
         }
 
         @Override

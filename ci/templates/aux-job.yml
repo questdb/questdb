@@ -50,7 +50,7 @@ jobs:
       - template: compat-steps.yml
 
       # Javadoc
-      - task: Maven@3
+      - task: Maven@4
         displayName: "Javadoc"
         inputs:
           mavenVersionOption: "$(MAVEN_VERSION_OPTION)"

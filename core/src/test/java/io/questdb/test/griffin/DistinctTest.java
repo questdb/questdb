@@ -25,6 +25,7 @@
 package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
+import io.questdb.std.Numbers;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Test;
 
@@ -45,32 +46,49 @@ public class DistinctTest extends AbstractCairoTest {
 
     @Test
     public void testDistinctConstAliasOrderByLimitFromFuzzer() throws Exception {
-        // Original failing query from the query fuzzer (seed s0=104514844543552, s1=1779785264959).
+        // Fuzzer seed s0=104514844543552, s1=1779785264959; e1 breaks ties on the constant e0.
         assertQuery("SELECT DISTINCT -676 AS e0, t0.x AS e1, -97 AS e2," +
                 " '2024-01-23T16:57:00.000000Z'::TIMESTAMP AS e3, t0.x AS e4" +
                 " FROM long_sequence(73) t0" +
                 " WHERE (t0.x > (t0.x - t0.x) AND t0.x IS NOT NULL)" +
-                " ORDER BY e0 DESC LIMIT 2")
+                " ORDER BY e0 DESC, e1 LIMIT 2")
                 .expectSize()
                 .returns("""
                         e0	e1	e2	e3	e4
-                        -676	26	-97	2024-01-23T16:57:00.000000Z	26
-                        -676	36	-97	2024-01-23T16:57:00.000000Z	36
+                        -676	1	-97	2024-01-23T16:57:00.000000Z	1
+                        -676	2	-97	2024-01-23T16:57:00.000000Z	2
                         """);
     }
 
     @Test
     public void testDistinctConstAliasOrderByLimitWithDuplicateCol() throws Exception {
-        // Duplicate column refs trigger rewriteTrivialGroupByExpressions which used to push
-        // LIMIT past the virtual carrying the constant alias; ORDER BY e0 then resolved at the
-        // limited group-by and crashed with AIOOBE.
-        assertQuery("SELECT DISTINCT -1 AS e0, t0.x AS e1, t0.x AS e4 FROM long_sequence(3) t0 ORDER BY e0 DESC LIMIT 2")
+        // Duplicate column refs put a projection over the group-by, and a LIMIT used to move
+        // past the projection carrying the constant alias (ProjectionMerge.limitBelowProjection
+        // owns that move now); ORDER BY e0 then resolved at the limited group-by and crashed
+        // with AIOOBE.
+        assertQuery("SELECT DISTINCT -1 AS e0, t0.x AS e1, t0.x AS e4 FROM long_sequence(3) t0 ORDER BY e0 DESC, e1 LIMIT 2")
                 .expectSize()
                 .returns("""
                         e0	e1	e4
+                        -1	1	1
                         -1	2	2
-                        -1	3	3
                         """);
+    }
+
+    @Test
+    public void testDistinctEarlyExitFollowsResolvedLimitBounds() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x AS (SELECT x % 40 k FROM long_sequence(100))");
+            final String distinct = "SELECT DISTINCT k, max(k) OVER () m FROM x";
+            printSql(distinct);
+            final String[] rows = sink.toString().split("\n");
+            assertDistinctLimitSlice(distinct + " LIMIT 28, 20", "earlyExit: 28", rows, 20, 28);
+            assertDistinctLimitSlice(distinct + " LIMIT 0, 5", "earlyExit: 5", rows, 0, 5);
+            assertDistinctLimitSlice(distinct + " LIMIT NULL::LONG, 5", "earlyExit: 5", rows, 0, 5);
+            bindVariableService.setLong(0, Numbers.LONG_NULL);
+            bindVariableService.setLong(1, 5);
+            assertDistinctLimitSlice(distinct + " LIMIT $1, $2", "earlyExit: 5", rows, 0, 5);
+        });
     }
 
     @Test
@@ -160,16 +178,15 @@ public class DistinctTest extends AbstractCairoTest {
         // no early exit
         assertQuery("SELECT DISTINCT sym, origin, lag(origin) over() from x order by 1 limit 5")
                 .withPlan("""
-                        Limit value: 5 skip-rows: 0 take-rows: 5
-                            Encode sort
-                              keys: [sym]
-                                Distinct
-                                  keys: sym,origin,lag
-                                    Window
-                                      functions: [lag(origin, 1, NULL) over ()]
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: x
+                        Encode sort lo: 5
+                          keys: [sym]
+                            Distinct
+                              keys: sym,origin,lag
+                                Window
+                                  functions: [lag(origin, 1, NULL) over ()]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: x
                         """)
                 .expectSize()
                 .returns("""
@@ -187,7 +204,7 @@ public class DistinctTest extends AbstractCairoTest {
         // The trivial-group-by rewrite pushes the outer LIMIT onto the nested group by, but the
         // gate runs before ORDER BY tokens are normalized, so it resolves positions/qualifiers
         // itself. A position over a key (2 == e1) must push like the alias form; one over the
-        // virtual-only constant (1 == e0) must not, else rewriteOrderBy later crashes (AIOOBE).
+        // virtual-only constant (1 == e0) must not, else OrderBinder later crashes (AIOOBE).
         assertMemoryLeak(() -> {
             final String base = "SELECT DISTINCT -1 AS e0, t0.x AS e1, t0.x AS e4 FROM long_sequence(3) t0 ";
 
@@ -211,11 +228,11 @@ public class DistinctTest extends AbstractCairoTest {
 
             // position 1 == e0 (virtual-only constant): not pushed, same plan as the alias form, no AIOOBE.
             final String notPushedPlan = """
-                    Encode sort light lo: 2
+                    Encode sort lo: 2
                       keys: [e0 desc]
                         VirtualRecord
                           functions: [-1,e1,e4]
-                            GroupBy vectorized: false
+                            Stream Group By
                               keys: [e1,e4]
                                 long_sequence count: 3
                     """;
@@ -273,11 +290,9 @@ public class DistinctTest extends AbstractCairoTest {
     public void testDistinctQualifiedColumnInExprWithBindVariableFromFuzzer() throws Exception {
         // Bind-form of the prior fuzzer query. The bind cast steals the early aliases
         // ("cast", "cast1") so the bare t0.x projection keeps its user alias "x". The
-        // earlier qualified emit for (t0.x)::CHAR had already registered "x" in the
-        // translating model under the stripped key, and createSelectColumn needed the
-        // same qualified-vs-stripped retry as doReplaceLiteral0 to reuse that entry
-        // instead of renaming the bare projection to "x1" and breaking the DISTINCT
-        // wrapper's lookup.
+        // earlier qualified emit for (t0.x)::CHAR had already registered "x" under the
+        // stripped key, and SqlBinder must reuse that entry instead of renaming the
+        // bare projection to "x1" and breaking the DISTINCT wrapper's lookup.
         assertMemoryLeak(() -> {
             bindVariableService.clear();
             bindVariableService.setStr("b0", "Y");
@@ -306,7 +321,7 @@ public class DistinctTest extends AbstractCairoTest {
                 " (278444 * t0.x) AS e4" +
                 " FROM long_sequence(2) t0" +
                 " ORDER BY e1")
-                .expectSize()
+                .noRandomAccess()
                 .returns("""
                         e0\te1\te2\te3\te4
                         -614\t1\t786\t-716\t278444
@@ -318,9 +333,9 @@ public class DistinctTest extends AbstractCairoTest {
     public void testDistinctReusedColumnWithUserAliasRepro() throws Exception {
         // Duplicate aliased refs to the same column (x AS e1, x AS e2) under DISTINCT
         // pointed the outer projection at the translating-model alias "x" while the
-        // group-by metadata only exposed "e1"; generateSelectChoose hit "wtf? x".
+        // group-by metadata only exposed "e1"; ProjectionFactoryGenerator hit "wtf? x".
         assertQuery("SELECT DISTINCT abs(x) AS e0, x AS e1, x AS e2 FROM long_sequence(3)")
-                .expectSize()
+                .noRandomAccess()
                 .returns("""
                         e0\te1\te2
                         1\t1\t1
@@ -340,7 +355,7 @@ public class DistinctTest extends AbstractCairoTest {
                         "    timestamp_sequence(0, 0) created" +
                         "  from long_sequence(10)" +
                         ") timestamp(created);")
-                .expectSize()
+                .noRandomAccess()
                 .returns("""
                         created
                         1970-01-01T00:00:00.000000Z
@@ -497,6 +512,45 @@ public class DistinctTest extends AbstractCairoTest {
     @Test
     public void testInnerJoinAliases2_columnAliasExprDisabled() throws Exception {
         testInnerJoinAliases2(false);
+    }
+
+    @Test
+    public void testOrderByTimestampOverDistinctOfDescendingInput() throws Exception {
+        execute("CREATE TABLE t (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("INSERT INTO t VALUES ('2024-01-01T00:00', 1), ('2024-01-01T01:00', 2), ('2024-01-01T02:00', 3), ('2024-01-01T03:00', 4)");
+        final String distinct = "SELECT DISTINCT ts, s, lag(s) OVER () l FROM (SELECT ts, sum(v) s FROM t SAMPLE BY 1h ORDER BY ts DESC LIMIT 3)";
+        assertQuery("SELECT * FROM (" + distinct + ") ORDER BY ts")
+                .timestamp("ts")
+                .expectSize()
+                .returns("""
+                        ts\ts\tl
+                        2024-01-01T01:00:00.000000Z\t2\t3
+                        2024-01-01T02:00:00.000000Z\t3\t4
+                        2024-01-01T03:00:00.000000Z\t4\tnull
+                        """);
+        assertQuery("SELECT * FROM (" + distinct + ") ORDER BY ts DESC")
+                .timestampDesc("ts")
+                .noRandomAccess()
+                .expectSize()
+                .returns("""
+                        ts\ts\tl
+                        2024-01-01T03:00:00.000000Z\t4\tnull
+                        2024-01-01T02:00:00.000000Z\t3\t4
+                        2024-01-01T01:00:00.000000Z\t2\t3
+                        """);
+    }
+
+    private void assertDistinctLimitSlice(String query, String earlyExit, String[] rows, int lo, int hi) throws Exception {
+        final StringBuilder expected = new StringBuilder(rows[0]).append('\n');
+        for (int i = lo; i < hi; i++) {
+            expected.append(rows[i + 1]).append('\n');
+        }
+        assertQuery(query)
+                .noLeakCheck()
+                .withPlanContaining(earlyExit)
+                .noRandomAccess()
+                .expectSize()
+                .returns(expected);
     }
 
     private void testColumnPrefixes(boolean columnAliasExprEnabled) throws Exception {

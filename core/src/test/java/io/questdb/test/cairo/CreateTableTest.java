@@ -27,13 +27,17 @@ package io.questdb.test.cairo;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.DefaultDdlListener;
+import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TxReader;
+import io.questdb.cairo.pool.PoolListener;
 import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
@@ -42,6 +46,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.ops.CreateTableOperationFuture;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.log.Log;
+import io.questdb.std.Chars;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
@@ -55,19 +60,30 @@ import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.Nullable;
 import org.junit.Assume;
 import org.junit.Test;
 
 import java.io.File;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.Lock;
 
 import static org.junit.Assert.*;
 
 @SuppressWarnings("SameParameterValue")
 public class CreateTableTest extends AbstractCairoTest {
+    // the CREATE statements of table t that make a non-WAL table
+    private static final String[] CREATES_OF_T = {
+            "CREATE TABLE t (x INT)",
+            "CREATE TABLE IF NOT EXISTS t (x INT)",
+            "CREATE TABLE t AS (SELECT x::INT x FROM long_sequence(3))",
+            "CREATE TABLE IF NOT EXISTS t AS (SELECT x::INT x FROM long_sequence(3))"
+    };
 
     @Override
     public void setUp() {
@@ -397,6 +413,341 @@ public class CreateTableTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCreateTableAfterDropBusyWhenPoolsStayHeld() throws Exception {
+        // the CREATE waits for the pools of the dropped table's directory until the spin lock timeout
+        // has passed, then fails as busy, not as a table that exists, and leaves the name free
+        assertMemoryLeak(() -> {
+            final long createThread = Thread.currentThread().threadId();
+            final TableToken droppedToken = createAndDropNonWalTable();
+            final CountDownLatch release = new CountDownLatch(1);
+            final AtomicReference<Throwable> holderError = new AtomicReference<>();
+            final Thread holder = startPoolsHolder(droppedToken, release, holderError);
+            final AtomicInteger busyCount = new AtomicInteger();
+            engine.setPoolListener((factoryType, thread, tableToken, event, segment, position) -> {
+                if (event == PoolListener.EV_LOCK_BUSY && thread == createThread && Chars.equals(tableToken.getTableName(), "t")
+                        && busyCount.incrementAndGet() == 2) {
+                    setEngineMillis(spinLockTimeout + 1);
+                }
+            });
+            try {
+                for (String create : CREATES_OF_T) {
+                    busyCount.set(0);
+                    setEngineMillis(0);
+                    assertExceptionNoLeakCheck(create, create.indexOf(" t ") + 1, "table busy [reason=busyTableReaderMetaPool]");
+                    assertEquals(create, 2, busyCount.get());
+                    assertNull(engine.getTableTokenIfExists("t"));
+                }
+            } finally {
+                engine.setPoolListener(null);
+                setEngineMillis(-1);
+                release.countDown();
+                holder.join();
+            }
+            assertNull(holderError.get());
+            execute("CREATE TABLE t (x INT)");
+            assertQuery("SELECT count() FROM t")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            0
+                            """);
+        });
+    }
+
+    @Test
+    public void testCreateTableAfterDropBusyWhileRoleSwitchWaits() throws Exception {
+        // pg-wire and HTTP run DDL under the role-switch read lock. A CREATE that waits there for the pools of a dropped
+        // table's directory fails as busy as soon as a role switch, such as a demote, waits for the write lock: the
+        // switch, and every fenced commit queued behind it, would otherwise wait for the pools too. The engine's clock
+        // stands still, so the CREATE's own timeout never ends the wait.
+        assertMemoryLeak(() -> {
+            final long createThread = Thread.currentThread().threadId();
+            final TableToken droppedToken = createAndDropNonWalTable();
+            final CountDownLatch release = new CountDownLatch(1);
+            final AtomicReference<Throwable> holderError = new AtomicReference<>();
+            final Thread holder = startPoolsHolder(droppedToken, release, holderError);
+            final CountDownLatch isWaiting = new CountDownLatch(1);
+            final AtomicBoolean isSwitched = new AtomicBoolean();
+            final AtomicReference<Throwable> switchError = new AtomicReference<>();
+            final Thread roleSwitch = new Thread(() -> {
+                try {
+                    assertTrue(isWaiting.await(30, TimeUnit.SECONDS));
+                    final Lock writeLock = engine.getRoleSwitchWriteLock();
+                    if (writeLock.tryLock(30, TimeUnit.SECONDS)) {
+                        isSwitched.set(true);
+                        writeLock.unlock();
+                    }
+                } catch (Throwable th) {
+                    switchError.set(th);
+                } finally {
+                    // ends a CREATE that kept waiting past the role switch
+                    release.countDown();
+                }
+            }, "role-switch");
+            roleSwitch.start();
+            engine.setPoolListener((factoryType, thread, tableToken, event, segment, position) -> {
+                if (event == PoolListener.EV_LOCK_BUSY && thread == createThread && Chars.equals(tableToken.getTableName(), "t")) {
+                    isWaiting.countDown();
+                }
+            });
+            setEngineMillis(0);
+            final Lock readLock = engine.getRoleSwitchReadLock();
+            readLock.lock();
+            try {
+                assertExceptionNoLeakCheck("CREATE TABLE t (x INT)", 13, "table busy [reason=busyTableReaderMetaPool]");
+            } finally {
+                readLock.unlock();
+                engine.setPoolListener(null);
+                setEngineMillis(-1);
+                isWaiting.countDown();
+                roleSwitch.join();
+                holder.join();
+            }
+            assertNull(holderError.get());
+            assertNull(switchError.get());
+            assertTrue("the role switch did not get the write lock", isSwitched.get());
+            assertNull(engine.getTableTokenIfExists("t"));
+            execute("CREATE TABLE t (x INT)");
+            assertQuery("SELECT count() FROM t")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            0
+                            """);
+        });
+    }
+
+    @Test
+    public void testCreateTableAfterDropKeepsNameFromRacingCreate() throws Exception {
+        // A CTAS IF NOT EXISTS of the name of a dropped non-WAL table waits for the pools of the table's directory,
+        // while another session creates a WAL table of the name, whose directory is its own. The CTAS keeps the name
+        // through its wait: each CREATE of the other session fails, and the CTAS makes its own table, rather than
+        // copy its rows into the other session's table, or drop that table when the copy fails.
+        assertMemoryLeak(() -> {
+            final long createThread = Thread.currentThread().threadId();
+            execute("CREATE TABLE src AS (SELECT x::INT x, (x * 1_000_000)::TIMESTAMP ts FROM long_sequence(3)) TIMESTAMP(ts)");
+            // the racing CREATE, the racing INSERT or null, the SELECT of the CTAS
+            final String[][] races = {
+                    {"CREATE TABLE t (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL", null, "SELECT x, ts FROM src"},
+                    {"CREATE TABLE t (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL", "INSERT INTO t VALUES (999, 0)", "SELECT x, ts FROM src"},
+                    {"CREATE TABLE t (s STRING, d DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL", "INSERT INTO t VALUES ('keep', 1.5, 0)", "SELECT x, ts FROM src"},
+                    {"CREATE TABLE t (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL", "INSERT INTO t VALUES (999, 0)", "SELECT x, NULL::TIMESTAMP ts FROM src"}
+            };
+            for (String[] race : races) {
+                final String ctas = "CREATE TABLE IF NOT EXISTS t AS (" + race[2] + ") TIMESTAMP(ts)";
+                final TableToken droppedToken = createAndDropNonWalTable();
+                final CountDownLatch release = new CountDownLatch(1);
+                final AtomicReference<Throwable> holderError = new AtomicReference<>();
+                final Thread holder = startPoolsHolder(droppedToken, release, holderError);
+                final AtomicBoolean isRacerStopped = new AtomicBoolean();
+                final AtomicBoolean isRacerCreated = new AtomicBoolean();
+                final AtomicInteger racerFailures = new AtomicInteger();
+                final AtomicReference<Throwable> racerError = new AtomicReference<>();
+                final Thread racer = new Thread(() -> {
+                    try (SqlExecutionContext racerContext = TestUtils.createSqlExecutionCtx(engine)) {
+                        while (!isRacerStopped.get()) {
+                            try {
+                                execute(race[0], racerContext);
+                            } catch (SqlException e) {
+                                TestUtils.assertEquals("table already exists", e.getFlyweightMessage());
+                                racerFailures.incrementAndGet();
+                                continue;
+                            }
+                            isRacerCreated.set(true);
+                            if (race[1] != null) {
+                                execute(race[1], racerContext);
+                            }
+                            break;
+                        }
+                    } catch (Throwable th) {
+                        racerError.set(th);
+                    } finally {
+                        Path.clearThreadLocals();
+                    }
+                }, "racing-create");
+                final AtomicInteger busyCount = new AtomicInteger();
+                engine.setPoolListener((factoryType, thread, tableToken, event, segment, position) -> {
+                    if (event == PoolListener.EV_LOCK_BUSY && thread == createThread && Chars.equals(tableToken.getTableName(), "t")) {
+                        if (busyCount.incrementAndGet() == 1) {
+                            racer.start();
+                        } else if (isRacerCreated.get() || racerFailures.get() >= 3) {
+                            // the racer is done before the CTAS can lock the pools
+                            isRacerStopped.set(true);
+                            try {
+                                racer.join();
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                            }
+                            release.countDown();
+                        }
+                    }
+                });
+                setEngineMillis(0);
+                Throwable ctasError = null;
+                try {
+                    execute(ctas);
+                } catch (Throwable th) {
+                    ctasError = th;
+                } finally {
+                    engine.setPoolListener(null);
+                    setEngineMillis(-1);
+                    isRacerStopped.set(true);
+                    release.countDown();
+                    holder.join();
+                    racer.join();
+                }
+                assertNull(holderError.get());
+                assertNull(racerError.get());
+                assertFalse(ctas, isRacerCreated.get());
+                assertTrue(ctas, racerFailures.get() > 0);
+                if (race[2].contains("NULL")) {
+                    assertTrue(ctas + ": " + ctasError, ctasError instanceof CairoException);
+                    TestUtils.assertContains(((CairoException) ctasError).getFlyweightMessage(), "designated timestamp column cannot be NULL");
+                    assertNull(engine.getTableTokenIfExists("t"));
+                } else {
+                    assertNull(ctas + ": " + ctasError, ctasError);
+                    assertFalse(engine.verifyTableName("t").isWal());
+                    assertQuery("SELECT * FROM t")
+                            .noLeakCheck()
+                            .expectSize()
+                            .timestamp("ts")
+                            .returns("""
+                                    x\tts
+                                    1\t1970-01-01T00:00:01.000000Z
+                                    2\t1970-01-01T00:00:02.000000Z
+                                    3\t1970-01-01T00:00:03.000000Z
+                                    """);
+                    execute("DROP TABLE t");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testCreateTableAfterDropKeepsNameWhileWaiting() throws Exception {
+        // A CREATE that waits for the pools of a dropped table's directory keeps the name reserved. Were the name
+        // free between attempts, another session could make its own table of that name in the meantime, and a
+        // CREATE TABLE IF NOT EXISTS ... AS SELECT would then copy its rows into that session's table.
+        assertMemoryLeak(() -> {
+            final long createThread = Thread.currentThread().threadId();
+            for (String create : CREATES_OF_T) {
+                final TableToken droppedToken = createAndDropNonWalTable();
+                final CountDownLatch release = new CountDownLatch(1);
+                final AtomicReference<Throwable> holderError = new AtomicReference<>();
+                final Thread holder = startPoolsHolder(droppedToken, release, holderError);
+                final CountDownLatch isWaiting = new CountDownLatch(1);
+                final AtomicBoolean isCreateDone = new AtomicBoolean();
+                final AtomicInteger racerReservations = new AtomicInteger();
+                final AtomicReference<Throwable> racerError = new AtomicReference<>();
+                final Thread racer = new Thread(() -> {
+                    try {
+                        assertTrue(isWaiting.await(30, TimeUnit.SECONDS));
+                        while (!isCreateDone.get()) {
+                            final TableToken token = engine.lockTableName("t", Integer.MAX_VALUE, false, false, false);
+                            if (token != null) {
+                                racerReservations.incrementAndGet();
+                                engine.unlockTableName(token);
+                            }
+                            Os.pause();
+                        }
+                    } catch (Throwable th) {
+                        racerError.set(th);
+                    }
+                }, "name-racer");
+                racer.start();
+                final AtomicInteger busyCount = new AtomicInteger();
+                engine.setPoolListener((factoryType, thread, tableToken, event, segment, position) -> {
+                    if (event == PoolListener.EV_LOCK_BUSY && thread == createThread && Chars.equals(tableToken.getTableName(), "t")) {
+                        switch (busyCount.incrementAndGet()) {
+                            case 1 -> isWaiting.countDown();
+                            // the CREATE has slept 1 + 2 + 4 + 8 + 16 ms between its attempts, and its next attempt
+                            // finds the pools free
+                            case 6 -> {
+                                release.countDown();
+                                TestUtils.unchecked(() -> holder.join());
+                            }
+                        }
+                    }
+                });
+                // the clock stands still, so the spin lock timeout cannot end the wait before the pools are free
+                setEngineMillis(0);
+                try {
+                    execute(create);
+                } finally {
+                    isCreateDone.set(true);
+                    engine.setPoolListener(null);
+                    setEngineMillis(-1);
+                    isWaiting.countDown();
+                    release.countDown();
+                    holder.join();
+                    racer.join();
+                }
+                assertNull(holderError.get());
+                assertNull(racerError.get());
+                assertEquals(create, 0, racerReservations.get());
+                assertQuery("SELECT count() FROM t")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n" + (create.contains("long_sequence(3)") ? 3 : 0) + "\n");
+                execute("DROP TABLE t");
+            }
+        });
+    }
+
+    @Test
+    public void testCreateTableAfterDropWaitsForPoolsOfDroppedTable() throws Exception {
+        // A borrow that resolved a non-WAL table before its DROP can take a pool slot of the table's
+        // directory after the DROP let go of the pools, and keeps it until opening the table fails.
+        // A CREATE of the same name makes its table in that directory, so it waits for the borrow,
+        // up to and including the moment the spin lock timeout ends.
+        assertMemoryLeak(() -> {
+            final long createThread = Thread.currentThread().threadId();
+            for (String create : CREATES_OF_T) {
+                final TableToken droppedToken = createAndDropNonWalTable();
+                final CountDownLatch release = new CountDownLatch(1);
+                final AtomicReference<Throwable> holderError = new AtomicReference<>();
+                final Thread holder = startPoolsHolder(droppedToken, release, holderError);
+                final AtomicInteger busyCount = new AtomicInteger();
+                engine.setPoolListener((factoryType, thread, tableToken, event, segment, position) -> {
+                    if (event == PoolListener.EV_LOCK_BUSY && thread == createThread && Chars.equals(tableToken.getTableName(), "t")) {
+                        switch (busyCount.incrementAndGet()) {
+                            case 2 -> setEngineMillis(spinLockTimeout);
+                            case 3 -> {
+                                // The CREATE holds no pool here: a busy attempt fails at the table metadata pool,
+                                // which it locks first. Its next attempt, 4 ms on, finds the pools free.
+                                release.countDown();
+                                TestUtils.unchecked(() -> holder.join());
+                            }
+                        }
+                    }
+                });
+                setEngineMillis(0);
+                try {
+                    execute(create);
+                } finally {
+                    engine.setPoolListener(null);
+                    setEngineMillis(-1);
+                    release.countDown();
+                    holder.join();
+                }
+                assertNull(holderError.get());
+                assertEquals(create, 3, busyCount.get());
+                assertQuery("SELECT count() FROM t")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n" + (create.contains("long_sequence(3)") ? 3 : 0) + "\n");
+                execute("DROP TABLE t");
+            }
+        });
+    }
+
+    @Test
     public void testCreateTableArrayWithMismatchedBrackets() throws Exception {
         assertMemoryLeak(() -> {
             assertException("create table x (arr double[);", 26, "syntax error at column type definition, expected array type: 'DOUBLE[]...', but found: 'double[)'");
@@ -404,6 +755,55 @@ public class CreateTableTest extends AbstractCairoTest {
             assertException("create table x (arr double]);", 16, "arr has an unmatched `]` - were you trying to define an array?");
             assertException("create table x (arr double[]]);", 16, "arr has an unmatched `]` - were you trying to define an array?");
         });
+    }
+
+    @Test
+    public void testCreateTableAsSelectIfNotExistsKeepsEmptyTableOfRacingCreate() throws Exception {
+        assertCreateAsSelectIfNotExistsKeepsRacingTable(
+                "CREATE TABLE t (x INT, ts TIMESTAMP) TIMESTAMP(ts)",
+                null,
+                "SELECT x, ts FROM src",
+                "x\tts\n"
+        );
+    }
+
+    @Test
+    public void testCreateTableAsSelectIfNotExistsKeepsRacingTableOfOtherSchema() throws Exception {
+        assertCreateAsSelectIfNotExistsKeepsRacingTable(
+                "CREATE TABLE t (s STRING, d DOUBLE, ts TIMESTAMP) TIMESTAMP(ts)",
+                "INSERT INTO t VALUES ('keep', 1.5, 0)",
+                "SELECT x, ts FROM src",
+                """
+                        s\td\tts
+                        keep\t1.5\t1970-01-01T00:00:00.000000Z
+                        """
+        );
+    }
+
+    @Test
+    public void testCreateTableAsSelectIfNotExistsKeepsRacingTableWhenCopyWouldFail() throws Exception {
+        assertCreateAsSelectIfNotExistsKeepsRacingTable(
+                "CREATE TABLE t (x INT, ts TIMESTAMP) TIMESTAMP(ts)",
+                "INSERT INTO t VALUES (999, 0)",
+                "SELECT x, NULL::TIMESTAMP ts FROM src",
+                """
+                        x\tts
+                        999\t1970-01-01T00:00:00.000000Z
+                        """
+        );
+    }
+
+    @Test
+    public void testCreateTableAsSelectIfNotExistsKeepsRowsOfRacingCreate() throws Exception {
+        assertCreateAsSelectIfNotExistsKeepsRacingTable(
+                "CREATE TABLE t (x INT, ts TIMESTAMP) TIMESTAMP(ts)",
+                "INSERT INTO t VALUES (999, 0)",
+                "SELECT x, ts FROM src",
+                """
+                        x\tts
+                        999\t1970-01-01T00:00:00.000000Z
+                        """
+        );
     }
 
     @Test
@@ -635,6 +1035,37 @@ public class CreateTableTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCreateTableBusyDdlListenerTableFailsAsBusy() throws Exception {
+        // a table that the DDL listener writes to for the new table is busy: the CREATE fails as busy,
+        // not as a table that exists, and leaves the name free
+        assertMemoryLeak(() -> {
+            engine.setDdlListener(new DefaultDdlListener() {
+                @Override
+                public void onTableOrViewOrMatViewCreated(SecurityContext securityContext, TableToken tableToken, int tableKind) {
+                    throw EntryUnavailableException.instance("listener table");
+                }
+            });
+            try {
+                for (String create : CREATES_OF_T) {
+                    assertExceptionNoLeakCheck(create, create.indexOf(" t ") + 1, "table busy [reason=listener table]");
+                    assertNull(engine.getTableTokenIfExists("t"));
+                }
+            } finally {
+                engine.setDdlListener(DefaultDdlListener.INSTANCE);
+            }
+            execute("CREATE TABLE t (x INT)");
+            assertQuery("SELECT count() FROM t")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            0
+                            """);
+        });
+    }
+
+    @Test
     public void testCreateTableFromLikeTableWithIndex() throws Exception {
         execute("create table tab (s symbol), index(s)");
         execute("create table x (like tab)");
@@ -789,6 +1220,54 @@ public class CreateTableTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .expectSize()
                 .returns("s2\n");
+    }
+
+    @Test
+    public void testCreateTableIfNotExistsFailsOnRacingViewOfName() throws Exception {
+        // IF NOT EXISTS is satisfied by a table only: a view, materialized view or live view that took the name
+        // after the CREATE checked it fails the CREATE, as it does when the CREATE finds it at its check
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE src (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final String[][] racingViews = {
+                    {
+                            "CREATE VIEW t AS (SELECT x FROM src)",
+                            "DROP VIEW t",
+                            "view or materialized view with the requested name already exists"
+                    },
+                    {
+                            "CREATE MATERIALIZED VIEW t AS (SELECT ts, sum(x) s FROM src SAMPLE BY 1d) PARTITION BY DAY",
+                            "DROP MATERIALIZED VIEW t",
+                            "view or materialized view with the requested name already exists"
+                    },
+                    {
+                            "CREATE LIVE VIEW t FLUSH EVERY 1s START FROM NOW AS SELECT x, ts, count(*) OVER (PARTITION BY 0 ORDER BY ts ROWS BETWEEN 10 PRECEDING AND CURRENT ROW) rn FROM src",
+                            "DROP LIVE VIEW t",
+                            "live view with the requested name already exists"
+                    }
+            };
+            final String[] creates = {
+                    "CREATE TABLE IF NOT EXISTS t (x INT)",
+                    "CREATE TABLE IF NOT EXISTS t (LIKE src)",
+                    "CREATE TABLE IF NOT EXISTS t AS (SELECT x FROM src)"
+            };
+            try (SqlExecutionContext staleContext = newContextMissing("t")) {
+                for (String[] racingView : racingViews) {
+                    execute(racingView[0]);
+                    final TableToken viewToken = engine.verifyTableName("t");
+                    for (String create : creates) {
+                        try {
+                            execute(create, staleContext);
+                            fail("expected to fail: " + create);
+                        } catch (SqlException e) {
+                            assertEquals(create, 27, e.getPosition());
+                            TestUtils.assertEquals(racingView[2], e.getFlyweightMessage());
+                        }
+                        assertEquals(create, viewToken, engine.verifyTableName("t"));
+                    }
+                    execute(racingView[1]);
+                }
+            }
+        });
     }
 
     @Test
@@ -986,6 +1465,33 @@ public class CreateTableTest extends AbstractCairoTest {
     @Test
     public void testCreateTableLikeTableWithWALEnabled() throws Exception {
         createTableLike(true);
+    }
+
+    @Test
+    public void testCreateTableLosingNameRaceFailsAsExisting() throws Exception {
+        // the CREATE checked the name before another session made the table
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x INT)");
+            try (SqlExecutionContext staleContext = newContextMissing("t")) {
+                for (String create : new String[]{"CREATE TABLE t (x INT)", "CREATE TABLE t AS (SELECT x::INT x FROM long_sequence(3))"}) {
+                    try {
+                        execute(create, staleContext);
+                        fail("expected to fail: " + create);
+                    } catch (SqlException e) {
+                        assertEquals(13, e.getPosition());
+                        TestUtils.assertEquals("table already exists", e.getFlyweightMessage());
+                    }
+                }
+            }
+            assertQuery("SELECT count() FROM t")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            0
+                            """);
+        });
     }
 
     @Test
@@ -1473,6 +1979,50 @@ public class CreateTableTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCtasCopiesAllNullCaseCast() throws Exception {
+        // The cast an all-NULL CASE takes is the follow-up the NULL-column refusal suggests. The copy
+        // read the CASE as an INT, which threw before the CASE folded to the NULL literal.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO t VALUES
+                      ('2026-04-01T00:00:00.000000Z', 1),
+                      ('2026-04-01T00:30:00.000000Z', -1),
+                      ('2026-04-01T01:00:00.000000Z', NULL)""");
+            drainWalQueue();
+            for (String walMode : new String[]{"WAL", "BYPASS WAL"}) {
+                execute("CREATE TABLE t2 AS (SELECT ts, (CASE WHEN x > 0 THEN NULL END)::int c FROM t) TIMESTAMP(ts) PARTITION BY DAY " + walMode);
+                drainWalQueue();
+                assertQuery("SELECT \"column\", type FROM table_columns('t2')")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("""
+                                column\ttype
+                                ts\tTIMESTAMP
+                                c\tINT
+                                """);
+                assertQuery("SELECT ts, c FROM t2")
+                        .noLeakCheck()
+                        .expectSize()
+                        .timestamp("ts")
+                        .returns("""
+                                ts\tc
+                                2026-04-01T00:00:00.000000Z\tnull
+                                2026-04-01T00:30:00.000000Z\tnull
+                                2026-04-01T01:00:00.000000Z\tnull
+                                """);
+                execute("DROP TABLE t2");
+            }
+            // without the cast the CASE stays of the NULL type, which no column can store
+            assertExceptionNoLeakCheck(
+                    "CREATE TABLE t4 AS (SELECT ts, (CASE WHEN x > 0 THEN NULL END) c FROM t)",
+                    0,
+                    "cannot create NULL-type column, please use type cast, e.g. c::type"
+            );
+        });
+    }
+
+    @Test
     public void testDropIndexPosting() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (ts TIMESTAMP, s SYMBOL INDEX TYPE POSTING) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
@@ -1670,6 +2220,15 @@ public class CreateTableTest extends AbstractCairoTest {
         });
     }
 
+    // the rows of the dropped table must not show in a table that a CREATE makes in its directory
+    private static TableToken createAndDropNonWalTable() throws SqlException {
+        execute("CREATE TABLE t (x INT)");
+        execute("INSERT INTO t VALUES (42)");
+        final TableToken droppedToken = engine.verifyTableName("t");
+        execute("DROP TABLE t");
+        return droppedToken;
+    }
+
     private static int createTableCountingMsyncs(AtomicInteger msyncs, String table, int symbolCount) throws SqlException {
         final StringBuilder ddl = new StringBuilder("CREATE TABLE ").append(table).append(" (ts TIMESTAMP");
         for (int i = 0; i < symbolCount; i++) {
@@ -1695,6 +2254,68 @@ public class CreateTableTest extends AbstractCairoTest {
                 super.msync(addr, len, async);
             }
         };
+    }
+
+    // the engine's clock stops at the given milliseconds, or runs with the wall clock again for -1
+    private static void setEngineMillis(long millis) {
+        currentMicros = millis < 0 ? -1 : millis * 1000;
+    }
+
+    // holds the pools of the table's directory, as a borrow of the table does, until released
+    private static Thread startPoolsHolder(TableToken tableToken, CountDownLatch release, AtomicReference<Throwable> error) throws InterruptedException {
+        final CountDownLatch locked = new CountDownLatch(1);
+        final Thread holder = new Thread(() -> {
+            try {
+                assertTrue(engine.lockReadersAndMetadata(tableToken));
+                try {
+                    locked.countDown();
+                    assertTrue(release.await(30, TimeUnit.SECONDS));
+                } finally {
+                    engine.unlockReadersAndMetadata(tableToken);
+                }
+            } catch (Throwable th) {
+                error.set(th);
+            } finally {
+                locked.countDown();
+                Path.clearThreadLocals();
+            }
+        }, "pools-holder");
+        holder.start();
+        assertTrue(locked.await(30, TimeUnit.SECONDS));
+        return holder;
+    }
+
+    // The CTAS found the name t free, and another session made its own table t before the CTAS made one: the CTAS
+    // finds the name taken, as IF NOT EXISTS allows, and leaves that table as it is, a non-WAL and a WAL table alike.
+    private void assertCreateAsSelectIfNotExistsKeepsRacingTable(
+            String racingCreate,
+            @Nullable String racingInsert,
+            String select,
+            String expected
+    ) throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE src AS (SELECT x::INT x, (x * 1_000_000)::TIMESTAMP ts FROM long_sequence(3)) TIMESTAMP(ts)");
+            try (SqlExecutionContext staleContext = newContextMissing("t")) {
+                for (String walClause : new String[]{"", " PARTITION BY DAY WAL"}) {
+                    execute(racingCreate + walClause);
+                    if (racingInsert != null) {
+                        execute(racingInsert);
+                    }
+                    drainWalQueue();
+                    final TableToken racingToken = engine.verifyTableName("t");
+                    final String ctas = "CREATE TABLE IF NOT EXISTS t AS (" + select + ") TIMESTAMP(ts)" + walClause;
+                    execute(ctas, staleContext);
+                    drainWalQueue();
+                    assertEquals(ctas, racingToken, engine.verifyTableName("t"));
+                    assertQuery("SELECT * FROM t")
+                            .noLeakCheck()
+                            .expectSize()
+                            .timestamp("ts")
+                            .returns(expected);
+                    execute("DROP TABLE t");
+                }
+            }
+        });
     }
 
     private void assertColumnTypes(String[][] columnTypes) throws Exception {

@@ -31,7 +31,6 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
-import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.TimeFrameCursor;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -52,16 +51,21 @@ public class LtJoinNoKeyFastRecordCursorFactory extends AbstractJoinRecordCursor
     ) {
         super(metadata, null, masterFactory, slaveFactory);
         assert slaveFactory.supportsTimeFrameCursor();
-        this.cursor = new LtJoinFastRecordCursor(
-                columnSplit,
-                NullRecordFactory.getInstance(slaveFactory.getMetadata()),
-                masterFactory.getMetadata().getTimestampIndex(),
-                slaveFactory.getMetadata().getTimestampIndex(),
-                masterFactory.getMetadata().getTimestampType(),
-                slaveFactory.getMetadata().getTimestampType(),
-                configuration.getSqlAsOfJoinLookAhead(),
-                toleranceInterval
-        );
+        try {
+            this.cursor = new LtJoinFastRecordCursor(
+                    columnSplit,
+                    NullRecordFactory.getInstance(slaveFactory.getMetadata()),
+                    masterFactory.getMetadata().getTimestampIndex(),
+                    slaveFactory.getMetadata().getTimestampIndex(),
+                    masterFactory.getMetadata().getTimestampType(),
+                    slaveFactory.getMetadata().getTimestampType(),
+                    configuration.getSqlAsOfJoinLookAhead(),
+                    toleranceInterval
+            );
+        } catch (Throwable th) {
+            Misc.free(this, th);
+            throw th;
+        }
     }
 
     @Override
@@ -91,6 +95,11 @@ public class LtJoinNoKeyFastRecordCursorFactory extends AbstractJoinRecordCursor
     }
 
     @Override
+    public RecordCursorFactory getTailWindowBase() {
+        return masterFactory;
+    }
+
+    @Override
     public boolean recordCursorSupportsRandomAccess() {
         return false;
     }
@@ -110,7 +119,6 @@ public class LtJoinNoKeyFastRecordCursorFactory extends AbstractJoinRecordCursor
 
     private static class LtJoinFastRecordCursor extends AbstractAsOfJoinFastRecordCursor {
         private final long toleranceInterval;
-        private SqlExecutionCircuitBreaker circuitBreaker;
         private long slaveTimestamp = Numbers.LONG_NULL;
 
         public LtJoinFastRecordCursor(
@@ -146,11 +154,6 @@ public class LtJoinNoKeyFastRecordCursorFactory extends AbstractJoinRecordCursor
                 return true;
             }
             return false;
-        }
-
-        public void of(RecordCursor masterCursor, TimeFrameCursor slaveCursor, SqlExecutionCircuitBreaker circuitBreaker) {
-            super.of(masterCursor, slaveCursor);
-            this.circuitBreaker = circuitBreaker;
         }
 
         @Override

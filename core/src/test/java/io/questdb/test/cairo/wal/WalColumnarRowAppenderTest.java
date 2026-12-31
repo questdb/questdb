@@ -49,6 +49,7 @@ import io.questdb.cutlass.qwp.protocol.QwpStringColumnCursor;
 import io.questdb.cutlass.qwp.protocol.QwpSymbolColumnCursor;
 import io.questdb.cutlass.qwp.protocol.QwpTimestampColumnCursor;
 import io.questdb.cutlass.qwp.protocol.QwpVarint;
+import io.questdb.std.Decimals;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
@@ -6951,6 +6952,182 @@ public class WalColumnarRowAppenderTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testPutStringToIPv4Column() throws Exception {
+        assertMemoryLeak(() -> {
+            TableToken tableToken = createTable(new TableModel(configuration, "test_str_ipv4", PartitionBy.HOUR)
+                    .col("value", ColumnType.IPv4)
+                    .timestamp("ts")
+                    .wal()
+            );
+
+            String[][] batches = {
+                    // Mixed valid boundary IPs and wire NULLs (null bitmap present).
+                    {"0.0.0.1", null, "01.02.03.04", "10.0.0.1", "128.0.0.0", "192.168.1.1", "255.255.255.255", null},
+                    // Non-null only (no null bitmap).
+                    {"0.0.0.01", "001.002.003.004", "255.255.255.254"},
+                    // All-NULL rows.
+                    {null, null},
+            };
+
+            long nextTs = makeTimestamps(1)[0];
+            for (String[] batch : batches) {
+                long[] ts = new long[batch.length];
+                for (int i = 0; i < batch.length; i++) {
+                    ts[i] = nextTs;
+                    nextTs += 1_000_000L;
+                }
+                try (WalWriter walWriter = engine.getWalWriter(tableToken);
+                     StringColumnWireFormat wireFormat = new StringColumnWireFormat(batch)) {
+                    ColumnarRowAppender appender = walWriter.getColumnarRowAppender();
+                    appender.beginColumnarWrite(batch.length);
+                    appender.putStringToIPv4Column(0, wireFormat.cursor, batch.length);
+                    putTimestampColumn(appender, walWriter, ts, batch.length);
+                    appender.endColumnarWrite(ts[0], ts[ts.length - 1], false);
+                    walWriter.commit();
+                }
+            }
+
+            drainWalQueue();
+            assertQuery("SELECT value, value IS NULL n FROM test_str_ipv4 ORDER BY ts")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            value\tn
+                            0.0.0.1\tfalse
+                            \ttrue
+                            1.2.3.4\tfalse
+                            10.0.0.1\tfalse
+                            128.0.0.0\tfalse
+                            192.168.1.1\tfalse
+                            255.255.255.255\tfalse
+                            \ttrue
+                            0.0.0.1\tfalse
+                            1.2.3.4\tfalse
+                            255.255.255.254\tfalse
+                            \ttrue
+                            \ttrue
+                            """);
+        });
+    }
+
+    @Test
+    public void testPutStringToIPv4Column_RejectsInvalidValues() throws Exception {
+        assertMemoryLeak(() -> {
+            TableToken tableToken = createTable(new TableModel(configuration, "test_str_ipv4_err", PartitionBy.HOUR)
+                    .col("value", ColumnType.IPv4)
+                    .timestamp("ts")
+                    .wal()
+            );
+
+            String[] invalidValues = {
+                    "",
+                    "   ",
+                    "null",
+                    "NULL",
+                    "Null",
+                    "0.0.0.0",
+                    "00.0.0.0",
+                    "000.000.000.000",
+                    ".0.0.0.0.",
+                    ".1.2.3.4",
+                    "1.2.3.4.",
+                    ".....1.2.3.4......",
+                    "1..2.3.4",
+                    ".",
+                    "....",
+                    "1.-2.3.4",
+                    "-1.2.3.4",
+                    "1.-0.3.4",
+                    "1.+2.3.4",
+                    "+1.2.3.4",
+                    "1.2_3.4.5",
+                    "256.0.0.1",
+                    "1.2.3.256",
+                    "1.2.3.999",
+                    "0001.0.0.1",
+                    "0000000000000000.0.0.1",
+                    "1.2.3",
+                    "100.200.1",
+                    "100.200.1.",
+                    "1.2.3.4.5",
+                    " 1.2.3.4",
+                    "1.2.3.4 ",
+                    "1. 2.3.4",
+                    "1.2.3.4\n",
+                    "1.2.3.x",
+                    "not-an-ip",
+                    "1.2.3.\uff14",
+                    "1.2.3.\u00e9",
+            };
+
+            try (WalWriter walWriter = engine.getWalWriter(tableToken)) {
+                ColumnarRowAppender appender = walWriter.getColumnarRowAppender();
+                for (String invalid : invalidValues) {
+                    String[] batch = {"10.0.0.1", invalid};
+                    try (StringColumnWireFormat wireFormat = new StringColumnWireFormat(batch)) {
+                        appender.beginColumnarWrite(batch.length);
+                        try {
+                            appender.putStringToIPv4Column(0, wireFormat.cursor, batch.length);
+                            fail("expected QwpParseException for invalid IPv4: " + invalid);
+                        } catch (QwpParseException e) {
+                            assertEquals(invalid, QwpParseException.ErrorCode.SCHEMA_MISMATCH, e.getErrorCode());
+                            TestUtils.assertContains(e.getMessage(), "cannot parse IPv4 from string");
+                            TestUtils.assertContains(e.getMessage(), "column=value");
+                        } finally {
+                            appender.cancelColumnarWrite();
+                        }
+                    }
+                }
+
+                // Verify putStringToIPv4Column() rejects invalid raw UTF-8 bytes in the wire buffer.
+                byte[] badUtf8 = {'1', '.', '2', '.', '3', '.', (byte) 0xFF};
+                int dataLen = 1 + 8 + badUtf8.length;
+                long dataAddr = Unsafe.malloc(dataLen, MemoryTag.NATIVE_DEFAULT);
+                try {
+                    Unsafe.putByte(dataAddr, (byte) 0); // no null bitmap
+                    Unsafe.putInt(dataAddr + 1, 0);
+                    Unsafe.putInt(dataAddr + 5, badUtf8.length);
+                    for (int i = 0; i < badUtf8.length; i++) {
+                        Unsafe.putByte(dataAddr + 9 + i, badUtf8[i]);
+                    }
+                    QwpStringColumnCursor rawCursor = new QwpStringColumnCursor();
+                    rawCursor.of(dataAddr, dataLen, 1, QwpConstants.TYPE_VARCHAR);
+                    appender.beginColumnarWrite(1);
+                    try {
+                        appender.putStringToIPv4Column(0, rawCursor, 1);
+                        fail("expected QwpParseException for invalid UTF-8 bytes");
+                    } catch (QwpParseException e) {
+                        assertEquals(QwpParseException.ErrorCode.SCHEMA_MISMATCH, e.getErrorCode());
+                        TestUtils.assertContains(e.getMessage(), "cannot parse IPv4 from string");
+                        TestUtils.assertContains(e.getMessage(), "column=value");
+                    } finally {
+                        appender.cancelColumnarWrite();
+                    }
+                } finally {
+                    Unsafe.free(dataAddr, dataLen, MemoryTag.NATIVE_DEFAULT);
+                }
+
+                // WAL remains usable after cancelled writes.
+                String[] valid = {"192.168.0.1"};
+                long[] ts = makeTimestamps(1);
+                try (StringColumnWireFormat wireFormat = new StringColumnWireFormat(valid)) {
+                    appender.beginColumnarWrite(1);
+                    appender.putStringToIPv4Column(0, wireFormat.cursor, 1);
+                    putTimestampColumn(appender, walWriter, ts, 1);
+                    appender.endColumnarWrite(ts[0], ts[0], false);
+                    walWriter.commit();
+                }
+            }
+
+            drainWalQueue();
+            assertQuery("SELECT value FROM test_str_ipv4_err ORDER BY ts")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("value\n192.168.0.1\n");
+        });
+    }
+
+    @Test
     public void testPutStringToLong256Column() throws Exception {
         assertMemoryLeak(() -> {
             TableToken tableToken = createTable(new TableModel(configuration, "test_str_l256", PartitionBy.HOUR)
@@ -8296,6 +8473,249 @@ public class WalColumnarRowAppenderTest extends AbstractCairoTest {
                 assertEquals("Wire lo should match", expectedLo, Unsafe.getLong(cursor.getValuesAddress()));
                 assertEquals("Wire hi should match", expectedHi, Unsafe.getLong(cursor.getValuesAddress() + 8));
 
+            } finally {
+                Unsafe.free(dataAddress, dataLength, MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
+    @Test
+    public void testPutDateToTimestampHandlesRawLongNullSentinel() throws Exception {
+        assertMemoryLeak(() -> {
+            TableToken tableToken = createTable(new TableModel(configuration, "date_raw_null_ts", PartitionBy.HOUR)
+                    .col("value", ColumnType.TIMESTAMP)
+                    .timestamp("ts")
+                    .wal()
+            );
+
+            int noBitmapLen = 1 + 8;
+            long noBitmapAddr = Unsafe.malloc(noBitmapLen, MemoryTag.NATIVE_DEFAULT);
+            int withBitmapLen = 1 + 1 + 8;
+            long withBitmapAddr = Unsafe.malloc(withBitmapLen, MemoryTag.NATIVE_DEFAULT);
+            try {
+                Unsafe.putByte(noBitmapAddr, (byte) 0);
+                Unsafe.putLong(noBitmapAddr + 1, Numbers.LONG_NULL);
+
+                Unsafe.putByte(withBitmapAddr, (byte) 1);
+                Unsafe.putByte(withBitmapAddr + 1, (byte) 0);
+                Unsafe.putLong(withBitmapAddr + 2, Numbers.LONG_NULL);
+
+                QwpFixedWidthColumnCursor cursor1 = new QwpFixedWidthColumnCursor();
+                cursor1.of(noBitmapAddr, noBitmapLen, 1, QwpConstants.TYPE_DATE);
+                QwpFixedWidthColumnCursor cursor2 = new QwpFixedWidthColumnCursor();
+                cursor2.of(withBitmapAddr, withBitmapLen, 1, QwpConstants.TYPE_DATE);
+                long[] timestamps = makeTimestamps(2);
+
+                try (WalWriter w = engine.getWalWriter(tableToken)) {
+                    ColumnarRowAppender appender = w.getColumnarRowAppender();
+                    appender.beginColumnarWrite(1);
+                    appender.putDateToTimestampColumn(0, cursor1, 1, ColumnType.TIMESTAMP);
+                    putTimestampColumn(appender, w, new long[]{timestamps[0]}, 1);
+                    appender.endColumnarWrite(timestamps[0], timestamps[0], false);
+
+                    appender.beginColumnarWrite(1);
+                    appender.putDateToTimestampColumn(0, cursor2, 1, ColumnType.TIMESTAMP);
+                    putTimestampColumn(appender, w, new long[]{timestamps[1]}, 1);
+                    appender.endColumnarWrite(timestamps[1], timestamps[1], false);
+                    w.commit();
+                }
+
+                drainWalQueue();
+                assertQuery("SELECT value::LONG AS raw FROM date_raw_null_ts ORDER BY ts")
+                        .noLeakCheck().expectSize().returns("raw\nnull\nnull\n");
+            } finally {
+                Unsafe.free(noBitmapAddr, noBitmapLen, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(withBitmapAddr, withBitmapLen, MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
+    @Test
+    public void testPutDecimalToFloatHandlesRawDecimal256NullSentinel() throws Exception {
+        assertMemoryLeak(() -> {
+            TableToken doubleToken = createTable(new TableModel(configuration, "dec256_null_dbl", PartitionBy.HOUR)
+                    .col("value", ColumnType.DOUBLE)
+                    .timestamp("ts")
+                    .wal()
+            );
+            TableToken floatToken = createTable(new TableModel(configuration, "dec256_null_flt", PartitionBy.HOUR)
+                    .col("value", ColumnType.FLOAT)
+                    .timestamp("ts")
+                    .wal()
+            );
+
+            int dataLength = 1 + 1 + 32;
+            long dataAddress = Unsafe.malloc(dataLength, MemoryTag.NATIVE_DEFAULT);
+            try {
+                Unsafe.putByte(dataAddress, (byte) 0);
+                Unsafe.putByte(dataAddress + 1, (byte) 0);
+                Unsafe.putLong(dataAddress + 2, Decimals.DECIMAL256_LL_NULL);
+                Unsafe.putLong(dataAddress + 10, Decimals.DECIMAL256_LH_NULL);
+                Unsafe.putLong(dataAddress + 18, Decimals.DECIMAL256_HL_NULL);
+                Unsafe.putLong(dataAddress + 26, Decimals.DECIMAL256_HH_NULL);
+
+                QwpDecimalColumnCursor cursor = new QwpDecimalColumnCursor();
+                cursor.of(dataAddress, dataLength, 1, QwpConstants.TYPE_DECIMAL256);
+                long[] timestamps = makeTimestamps(1);
+
+                try (WalWriter w = engine.getWalWriter(doubleToken)) {
+                    ColumnarRowAppender appender = w.getColumnarRowAppender();
+                    appender.beginColumnarWrite(1);
+                    appender.putDecimalToFloatColumn(0, cursor, 1, ColumnType.DOUBLE);
+                    putTimestampColumn(appender, w, timestamps, 1);
+                    appender.endColumnarWrite(timestamps[0], timestamps[0], false);
+                    w.commit();
+                }
+
+                try (WalWriter w = engine.getWalWriter(floatToken)) {
+                    ColumnarRowAppender appender = w.getColumnarRowAppender();
+                    appender.beginColumnarWrite(1);
+                    appender.putDecimalToFloatColumn(0, cursor, 1, ColumnType.FLOAT);
+                    putTimestampColumn(appender, w, timestamps, 1);
+                    appender.endColumnarWrite(timestamps[0], timestamps[0], false);
+                    w.commit();
+                }
+
+                drainWalQueue();
+                assertQuery("SELECT value FROM dec256_null_dbl").noLeakCheck().expectSize().returns("value\nnull\n");
+                assertQuery("SELECT value FROM dec256_null_flt").noLeakCheck().expectSize().returns("value\nnull\n");
+            } finally {
+                Unsafe.free(dataAddress, dataLength, MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
+    @Test
+    public void testPutDecimalToFloatRejectsDecimal256ExceedingMaxPrecision() throws Exception {
+        assertMemoryLeak(() -> {
+            TableToken tableToken = createTable(new TableModel(configuration, "dec256_max_prec_dbl", PartitionBy.HOUR)
+                    .col("value", ColumnType.DOUBLE)
+                    .timestamp("ts")
+                    .wal()
+            );
+
+            // hh = Long.MAX_VALUE (~5.78e76 >= 10^76).
+            int dataLength = 1 + 1 + 32;
+            long dataAddress = Unsafe.malloc(dataLength, MemoryTag.NATIVE_DEFAULT);
+            try {
+                Unsafe.putByte(dataAddress, (byte) 0);
+                Unsafe.putByte(dataAddress + 1, (byte) 0);
+                Unsafe.putLong(dataAddress + 2, 0L);
+                Unsafe.putLong(dataAddress + 10, 0L);
+                Unsafe.putLong(dataAddress + 18, 0L);
+                Unsafe.putLong(dataAddress + 26, Long.MAX_VALUE);
+
+                QwpDecimalColumnCursor cursor = new QwpDecimalColumnCursor();
+                cursor.of(dataAddress, dataLength, 1, QwpConstants.TYPE_DECIMAL256);
+
+                try (WalWriter w = engine.getWalWriter(tableToken)) {
+                    ColumnarRowAppender appender = w.getColumnarRowAppender();
+                    appender.beginColumnarWrite(1);
+                    try {
+                        appender.putDecimalToFloatColumn(0, cursor, 1, ColumnType.DOUBLE);
+                        fail("expected schemaMismatch for DECIMAL256 exceeding max precision");
+                    } catch (CairoException e) {
+                        assertTrue(e.isSchemaMismatch());
+                        TestUtils.assertContains(e.getFlyweightMessage(), "maxPrecision=76");
+                        TestUtils.assertContains(e.getFlyweightMessage(), "column=value");
+                    } finally {
+                        appender.cancelColumnarWrite();
+                    }
+                }
+            } finally {
+                Unsafe.free(dataAddress, dataLength, MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
+    @Test
+    public void testPutDecimalToFloatRejectsScaleExceedingMaxPrecision() throws Exception {
+        assertMemoryLeak(() -> {
+            TableToken tableToken = createTable(new TableModel(configuration, "dec_bad_scale_dbl", PartitionBy.HOUR)
+                    .col("value", ColumnType.DOUBLE)
+                    .timestamp("ts")
+                    .wal()
+            );
+
+            int badLen = 1 + 1 + 8;
+            long badAddr = Unsafe.malloc(badLen, MemoryTag.NATIVE_DEFAULT);
+            int nullLen = 1 + 1 + 1;
+            long nullAddr = Unsafe.malloc(nullLen, MemoryTag.NATIVE_DEFAULT);
+            try {
+                Unsafe.putByte(badAddr, (byte) 0);
+                Unsafe.putByte(badAddr + 1, (byte) 77);
+                Unsafe.putLong(badAddr + 2, 123L);
+
+                Unsafe.putByte(nullAddr, (byte) 1);
+                Unsafe.putByte(nullAddr + 1, (byte) 1);
+                Unsafe.putByte(nullAddr + 2, (byte) 77);
+
+                QwpDecimalColumnCursor badCursor = new QwpDecimalColumnCursor();
+                badCursor.of(badAddr, badLen, 1, QwpConstants.TYPE_DECIMAL64);
+                QwpDecimalColumnCursor nullCursor = new QwpDecimalColumnCursor();
+                nullCursor.of(nullAddr, nullLen, 1, QwpConstants.TYPE_DECIMAL64);
+                long[] timestamps = makeTimestamps(1);
+
+                try (WalWriter w = engine.getWalWriter(tableToken)) {
+                    ColumnarRowAppender appender = w.getColumnarRowAppender();
+                    appender.beginColumnarWrite(1);
+                    try {
+                        appender.putDecimalToFloatColumn(0, badCursor, 1, ColumnType.DOUBLE);
+                        fail("expected schemaMismatch for decimal scale > 76");
+                    } catch (CairoException e) {
+                        assertTrue(e.isSchemaMismatch());
+                        TestUtils.assertContains(e.getFlyweightMessage(), "scale=77");
+                        TestUtils.assertContains(e.getFlyweightMessage(), "column=value");
+                    } finally {
+                        appender.cancelColumnarWrite();
+                    }
+
+                    appender.beginColumnarWrite(1);
+                    appender.putDecimalToFloatColumn(0, nullCursor, 1, ColumnType.DOUBLE);
+                    putTimestampColumn(appender, w, timestamps, 1);
+                    appender.endColumnarWrite(timestamps[0], timestamps[0], false);
+                    w.commit();
+                }
+
+                drainWalQueue();
+                assertQuery("SELECT value FROM dec_bad_scale_dbl").noLeakCheck().expectSize().returns("value\nnull\n");
+            } finally {
+                Unsafe.free(badAddr, badLen, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(nullAddr, nullLen, MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
+    @Test
+    public void testPutTimestampToDateHandlesRawLongNullSentinel() throws Exception {
+        assertMemoryLeak(() -> {
+            TableToken tableToken = createTable(new TableModel(configuration, "ts_raw_null_date", PartitionBy.HOUR)
+                    .col("value", ColumnType.DATE)
+                    .timestamp("ts")
+                    .wal()
+            );
+
+            int dataLength = 1 + 8;
+            long dataAddress = Unsafe.malloc(dataLength, MemoryTag.NATIVE_DEFAULT);
+            try {
+                Unsafe.putByte(dataAddress, (byte) 0);
+                Unsafe.putLong(dataAddress + 1, Numbers.LONG_NULL);
+
+                QwpTimestampColumnCursor cursor = new QwpTimestampColumnCursor();
+                cursor.of(dataAddress, dataLength, 1, QwpConstants.TYPE_TIMESTAMP, false);
+                long[] timestamps = makeTimestamps(1);
+
+                try (WalWriter w = engine.getWalWriter(tableToken)) {
+                    ColumnarRowAppender appender = w.getColumnarRowAppender();
+                    appender.beginColumnarWrite(1);
+                    appender.putTimestampToDateColumn(0, cursor, 1, QwpConstants.TYPE_TIMESTAMP);
+                    putTimestampColumn(appender, w, timestamps, 1);
+                    appender.endColumnarWrite(timestamps[0], timestamps[0], false);
+                    w.commit();
+                }
+
+                drainWalQueue();
+                assertQuery("SELECT value::LONG AS raw FROM ts_raw_null_date").noLeakCheck().expectSize().returns("raw\nnull\n");
             } finally {
                 Unsafe.free(dataAddress, dataLength, MemoryTag.NATIVE_DEFAULT);
             }

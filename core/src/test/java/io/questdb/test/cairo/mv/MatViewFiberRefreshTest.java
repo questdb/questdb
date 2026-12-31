@@ -341,7 +341,7 @@ public class MatViewFiberRefreshTest extends AbstractCairoTest {
             viewState.getViewDefinition().setMatViewSqlForTesting("""
                     SELECT b.sym, last(b.price) AS price, b.ts
                     FROM base_price b
-                    CROSS JOIN sleep(60.0) s
+                    CROSS JOIN test_fiber_sleep(60.0) s
                     WHERE s.sleep IS NOT NULL
                     SAMPLE BY 1h
                     """);

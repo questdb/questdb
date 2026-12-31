@@ -41,8 +41,8 @@ import static io.questdb.cairo.wal.WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE;
 
 /**
  * Verifies {@code EXPIRE ROWS KEEP LATEST [ON <ts>] PARTITION BY <cols>} on PASSTHROUGH materialized views
- * (the relative "keep only the latest row per key" retention mode). The read filter rewrites a reference to
- * a policied view into {@code SELECT * FROM v LATEST ON <ts> PARTITION BY <cols>}, so a passthrough view +
+ * (the relative "keep only the latest row per key" retention mode). The read filter reads a policied view as
+ * {@code SELECT * FROM v LATEST ON <ts> PARTITION BY <cols>}, so a passthrough view +
  * KEEP LATEST behaves as an incrementally-maintained "current state per key" table.
  * <p>
  * Physical cleanup is deferred for this mode (the read filter is authoritative), so these tests assert
@@ -321,7 +321,7 @@ public class RowExpiryKeepLatestTest extends AbstractCairoTest {
             drainWalAndMatViewQueues();
             assertExceptionNoLeakCheck(
                     "create materialized view mvbad as (select * from base) expire rows keep latest partition by nope",
-                    25,
+                    67,
                     "invalid EXPIRE ROWS KEEP LATEST PARTITION BY column: nope"
             );
         });
@@ -446,6 +446,18 @@ public class RowExpiryKeepLatestTest extends AbstractCairoTest {
             }
             drainWalAndMatViewQueues();
 
+            // The replace commit emptied, and so removed, the base's 2024-01-02 partition. The partition
+            // clip keeps the view's rows in a range the base no longer holds, so A@2024-01-02 stays latest.
+            assertQuery("SELECT k, v, ts FROM mv ORDER BY k").expectSize().noLeakCheck().returns("""
+                    k\tv\tts
+                    A\t2.0\t2024-01-02T00:00:00.000000Z
+                    B\t3.0\t2024-01-03T00:00:00.000000Z
+                    """);
+
+            // Dropping the view's 2024-01-02 partition removes A@2024-01-02. The fallback A@2024-01-01,
+            // which the cleanup kept, becomes the latest A.
+            execute("ALTER MATERIALIZED VIEW mv DROP PARTITION LIST '2024-01-02'");
+            drainWalAndMatViewQueues();
             assertQuery("SELECT k, v, ts FROM mv ORDER BY k").expectSize().noLeakCheck().returns("""
                     k\tv\tts
                     A\t1.0\t2024-01-01T00:00:00.000000Z
@@ -549,7 +561,7 @@ public class RowExpiryKeepLatestTest extends AbstractCairoTest {
     @Test
     public void testKeepLatestTiedMaxTimestampCleanupIsDeferred() throws Exception {
         // TIED max timestamps: key A has TWO rows sharing the SAME max ts, both in NON-active partitions.
-        // The read filter rewrites to LATEST ON ts PARTITION BY k, so it keeps exactly ONE of the tied rows
+        // The read filter is LATEST ON ts PARTITION BY k, so it keeps exactly ONE of the tied rows
         // (LATEST ON breaks the ts tie deterministically). Cleanup must preserve both candidates because a
         // later refresh can remove the current winner.
         assertMemoryLeak(() -> {
@@ -603,7 +615,7 @@ public class RowExpiryKeepLatestTest extends AbstractCairoTest {
             drainWalAndMatViewQueues();
             assertExceptionNoLeakCheck(
                     "create materialized view mv as (select * from base) expire rows keep latest on v partition by k",
-                    25,
+                    64,
                     "EXPIRE ROWS KEEP LATEST ON must name the designated timestamp 'ts', not 'v'"
             );
         });

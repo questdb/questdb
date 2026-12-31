@@ -25,24 +25,35 @@
 package io.questdb.griffin.engine.table;
 
 import io.questdb.cairo.EmptySymbolMapReader;
+import io.questdb.cairo.sql.NullIncludingSymbolTable;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.std.DirectLongLongSortedList;
+import io.questdb.std.IntList;
+import io.questdb.std.LongList;
 import io.questdb.std.Misc;
+import org.jetbrains.annotations.Nullable;
 
 class ExtraNullColumnRecordCursor implements RecordCursor {
+    // The symbol table of a spliced SYMBOL column, which holds NULL in every row: empty, and containing NULL.
+    static final NullIncludingSymbolTable NULL_SYMBOL_TABLE = new NullIncludingSymbolTable(EmptySymbolMapReader.INSTANCE, false);
     private final int columnSplit;
     private final ExtraNullColumnRecord recordA;
     private final ExtraNullColumnRecord recordB;
     private RecordCursor baseCursor;
 
-    public ExtraNullColumnRecordCursor(int columnSplit, boolean supportsRandomAccess) {
-        this.recordA = new ExtraNullColumnRecord(columnSplit);
+    public ExtraNullColumnRecordCursor(
+            int columnSplit,
+            boolean supportsRandomAccess,
+            @Nullable LongList emptyValues,
+            @Nullable IntList emptyValueTypes
+    ) {
+        this.recordA = newRecord(columnSplit, emptyValues, emptyValueTypes);
         if (supportsRandomAccess) {
-            this.recordB = new ExtraNullColumnRecord(columnSplit);
+            this.recordB = newRecord(columnSplit, emptyValues, emptyValueTypes);
         } else {
             this.recordB = null;
         }
@@ -74,7 +85,7 @@ class ExtraNullColumnRecordCursor implements RecordCursor {
 
     @Override
     public SymbolTable getSymbolTable(int columnIndex) {
-        return columnIndex < columnSplit ? baseCursor.getSymbolTable(columnIndex) : EmptySymbolMapReader.INSTANCE;
+        return columnIndex < columnSplit ? baseCursor.getSymbolTable(columnIndex) : NULL_SYMBOL_TABLE;
     }
 
     @Override
@@ -91,7 +102,7 @@ class ExtraNullColumnRecordCursor implements RecordCursor {
 
     @Override
     public SymbolTable newSymbolTable(int columnIndex) {
-        return columnIndex < columnSplit ? baseCursor.newSymbolTable(columnIndex) : EmptySymbolMapReader.INSTANCE;
+        return columnIndex < columnSplit ? baseCursor.newSymbolTable(columnIndex) : NULL_SYMBOL_TABLE;
     }
 
     @Override
@@ -110,8 +121,23 @@ class ExtraNullColumnRecordCursor implements RecordCursor {
     }
 
     @Override
+    public boolean isSizeCheap() {
+        return baseCursor.isSizeCheap();
+    }
+
+    @Override
     public long size() {
         return baseCursor.size();
+    }
+
+    @Override
+    public long sizeEstimate() {
+        return baseCursor.sizeEstimate();
+    }
+
+    @Override
+    public long sizeUpperBound() {
+        return baseCursor.sizeUpperBound();
     }
 
     @Override
@@ -130,5 +156,11 @@ class ExtraNullColumnRecordCursor implements RecordCursor {
         if (recordB != null) {
             recordB.of(cursor.getRecordB());
         }
+    }
+
+    static ExtraNullColumnRecord newRecord(int columnSplit, @Nullable LongList emptyValues, @Nullable IntList emptyValueTypes) {
+        return emptyValues != null
+                ? new ExtraEmptyValueColumnRecord(columnSplit, emptyValues, emptyValueTypes)
+                : new ExtraNullColumnRecord(columnSplit);
     }
 }

@@ -36,12 +36,15 @@ import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.RowCursorFactory;
+import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.TimeFrameCursor;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
 import io.questdb.std.str.CharSink;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -52,6 +55,9 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
     private final CairoConfiguration configuration;
     private final boolean followsOrderByAdvice;
     private final boolean framingSupported;
+    private final int[] fwdIndexedCursorFactoriesIdx = new int[]{0};
+    private final ObjList<SymbolIndexRowCursorFactory> fwdIndexedRowCursorFactories = new ObjList<>();
+    private final boolean isTimeFrameSupported;
     private final boolean singleRowFactory;
     private final boolean supportsRandomAccess;
     protected FwdTableReaderPageFrameCursor fwdPageFrameCursor;
@@ -62,6 +68,9 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
     private PageFrameRecordCursor bwdRecordCursor;
     private PageFrameRecordCursor cursor;
     private Function filter;
+    private int fwdIndexedColumnIndex = -1;
+    private HeapRowCursorFactory fwdIndexedHeapRowCursorFactory;
+    private PageFrameRecordCursor fwdIndexedRecordCursor;
     private RowCursorFactory rowCursorFactory;
     private TimeFrameCursorImpl timeFrameCursor;
 
@@ -77,24 +86,54 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
             @NotNull IntList columnIndexes,
             @NotNull IntList columnSizeShifts,
             boolean supportsRandomAccess,
+            boolean isTimeFrameSupported,
             boolean singleRowFactory
     ) {
         super(metadata, partitionFrameCursorFactory, columnIndexes, columnSizeShifts);
 
         this.configuration = configuration;
         this.rowCursorFactory = rowCursorFactory;
-        this.cursor = new PageFrameRecordCursorImpl(
-                configuration,
-                metadata,
-                rowCursorFactory,
-                rowCursorFactory.isEntity(),
-                filter
-        );
-        this.followsOrderByAdvice = followsOrderByAdvice;
         this.filter = filter;
+        try {
+            this.cursor = new PageFrameRecordCursorImpl(
+                    configuration,
+                    metadata,
+                    rowCursorFactory,
+                    rowCursorFactory.isEntity(),
+                    filter
+            );
+        } catch (Throwable th) {
+            Misc.free(this, th);
+            throw th;
+        }
+        this.followsOrderByAdvice = followsOrderByAdvice;
         this.framingSupported = framingSupported;
         this.supportsRandomAccess = supportsRandomAccess;
+        this.isTimeFrameSupported = isTimeFrameSupported;
         this.singleRowFactory = singleRowFactory;
+    }
+
+    /**
+     * Whether a factory over these inputs scans time frames: a full forward scan of the table, with no filter, that
+     * reads the table's designated timestamp as its own.
+     */
+    public static boolean isTimeFrameScan(
+            RecordMetadata metadata,
+            PartitionFrameCursorFactory partitionFrameCursorFactory,
+            RowCursorFactory rowCursorFactory,
+            boolean framingSupported,
+            IntList columnIndexes,
+            boolean supportsRandomAccess,
+            @Nullable Function filter
+    ) {
+        final int timestampIndex = metadata.getTimestampIndex();
+        final int tableTimestampIndex = partitionFrameCursorFactory.getTableDescriptor().getTimestampIndex();
+        return framingSupported && supportsRandomAccess
+                && rowCursorFactory.isEntity() && !rowCursorFactory.isUsingIndex()
+                && timestampIndex != -1
+                && (tableTimestampIndex == -1 || columnIndexes.getQuick(timestampIndex) == tableTimestampIndex)
+                && partitionFrameCursorFactory.getOrder() == ORDER_ASC
+                && filter == null;
     }
 
     @Override
@@ -118,22 +157,24 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
         return partitionFrameCursorFactory.isNonDeterministic();
     }
 
-    // Compose the weaker within-execution property from every value source. The row-cursor factory
-    // is the single authority on its own selecting values (index key(s) plus any inner filter): a
-    // plain entity scan reports stable, index cursors report stable only when their key/filter
-    // functions are (fixed literals and bind variables are, rnd_* is not). Unknown shapes keep the
-    // fail-safe default (unstable). This lets a provably-stable indexed symbol lookup used as a
-    // scalar sub-query timestamp bound prune to an interval scan instead of a full outer scan.
     @Override
-    public boolean isStableWithinExecution() {
-        if (!rowCursorFactory.isStableWithinExecution()) {
+    public boolean isLegacyStableWithinExecution() {
+        if (!rowCursorFactory.isLegacyStableWithinExecution()) {
             return false;
         }
         final Function filter = this.filter;
         if (filter != null && !filter.isStableWithinExecution()) {
             return false;
         }
-        return partitionFrameCursorFactory.isStableWithinExecution();
+        return partitionFrameCursorFactory.isLegacyStableWithinExecution();
+    }
+
+    // The cursor computes its partition frames when it opens, and a rewind replays them, so only the row cursor and
+    // the filter can select other rows on another pass.
+    @Override
+    public boolean isStableAcrossRewinds() {
+        final Function filter = this.filter;
+        return rowCursorFactory.isStableAcrossRewinds() && (filter == null || filter.isStableWithinExecution());
     }
 
     @Override
@@ -245,9 +286,6 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
         final PageFrameCursor frameCursor = initBwdPageFrameCursor(partitionFrameCursor, executionContext);
         try {
             bwdRecordCursor.of(frameCursor, executionContext);
-            if (filter != null) {
-                filter.init(bwdRecordCursor, executionContext);
-            }
             return bwdRecordCursor;
         } catch (Throwable th) {
             frameCursor.close();
@@ -328,14 +366,120 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
         final PageFrameCursor frameCursor = initBwdPageFrameCursor(partitionFrameCursor, executionContext);
         try {
             bwdIndexedRecordCursor.of(frameCursor, executionContext);
-            if (filter != null) {
-                filter.init(bwdIndexedRecordCursor, executionContext);
-            }
             return bwdIndexedRecordCursor;
         } catch (Throwable th) {
             frameCursor.close();
             throw th;
         }
+    }
+
+    /**
+     * Opens this full scan over {@code [timestampLo, timestampHi]}, <b>inclusive of both edges</b>,
+     * in ascending designated-timestamp order, restricted to the rows whose indexed SYMBOL column
+     * {@code columnIndex} holds one of {@code symbolKeys}. It yields exactly that subsequence of
+     * {@link #getCursorInTimestampRange(SqlExecutionContext, long, long)} and reads no other rows.
+     * <p>
+     * {@link HeapRowCursorFactory} merges one index-backed row cursor per key per page frame, so
+     * the scan costs an index open per partition, a seek per key per frame and an
+     * {@code O(rows * log |keys|)} merge; see {@code LiveViewCheckpointKeyedScanCost}.
+     * <p>
+     * {@code symbolKeys} are table-local keys: {@link SymbolTable#VALUE_IS_NULL} selects null rows,
+     * the caller must drop a {@link SymbolTable#VALUE_NOT_FOUND} key, and duplicates are not
+     * admitted, since each would yield its key's rows again.
+     * {@link #isIndexedForwardTimestampRangeSupported(int)} reports whether this factory qualifies.
+     */
+    public RecordCursor getCursorInTimestampRangeForwardIndexed(
+            SqlExecutionContext executionContext,
+            long timestampLo,
+            long timestampHi,
+            int columnIndex,
+            @Transient IntList symbolKeys
+    ) throws SqlException {
+        if (!(partitionFrameCursorFactory instanceof FullPartitionFrameCursorFactory fullFrameFactory)) {
+            throw CairoException.nonCritical().put("timestamp range cursor requires a full partition scan");
+        }
+        if (!isIndexedForwardTimestampRangeSupported(columnIndex)) {
+            throw CairoException.nonCritical()
+                    .put("indexed forward timestamp range cursor requires an indexed symbol column [columnIndex=")
+                    .put(columnIndex)
+                    .put(']');
+        }
+        if (symbolKeys.size() < 1) {
+            throw CairoException.nonCritical().put("indexed forward timestamp range cursor requires at least one symbol key");
+        }
+        if (fwdIndexedColumnIndex != columnIndex) {
+            // One factory serves every repair of one view, and a view keys on one column,
+            // so this rebuild is a first-call cost rather than a per-key one.
+            fwdIndexedRecordCursor = Misc.free(fwdIndexedRecordCursor);
+            // Row cursors a getCursor() that threw mid-build left behind are reachable only through
+            // the heap factory, so free it too, before clearing the per-key factories it reads.
+            fwdIndexedHeapRowCursorFactory = Misc.free(fwdIndexedHeapRowCursorFactory);
+            Misc.freeObjListAndClear(fwdIndexedRowCursorFactories);
+            fwdIndexedColumnIndex = columnIndex;
+        }
+        // Grow the per-key factories to this call's key count and trim back to it: a factory holds
+        // only its key, so rebinding one is a field write. The trim keeps the list exactly this
+        // call's keys for the heap factory's whole-list walks - init(), prepareCursor() and
+        // toPlan(). SymbolIndexRowCursorFactory holds no resource, so trimmed slots need no close.
+        final int keyCount = symbolKeys.size();
+        int builtCount = fwdIndexedRowCursorFactories.size();
+        if (builtCount < keyCount) {
+            // setPos() moves only the size, so the buffer still holds the factories a narrower call
+            // trimmed, with only nulls past them. A column change clear()s the whole buffer, so
+            // each factory left there reads this call's column. Take them back and build only past
+            // them: every slot below size() then stays built should an allocation fail.
+            fwdIndexedRowCursorFactories.setPos(keyCount);
+            while (builtCount < keyCount && fwdIndexedRowCursorFactories.getQuick(builtCount) != null) {
+                builtCount++;
+            }
+            fwdIndexedRowCursorFactories.setPos(builtCount);
+            for (int i = builtCount; i < keyCount; i++) {
+                fwdIndexedRowCursorFactories.add(new SymbolIndexRowCursorFactory(
+                        columnIndex,
+                        SymbolTable.VALUE_IS_NULL,
+                        IndexReader.DIR_FORWARD,
+                        null
+                ));
+            }
+        }
+        fwdIndexedRowCursorFactories.setPos(keyCount);
+        for (int i = 0; i < keyCount; i++) {
+            fwdIndexedRowCursorFactories.getQuick(i).of(symbolKeys.getQuick(i));
+        }
+        fwdIndexedCursorFactoriesIdx[0] = keyCount;
+        if (fwdIndexedRecordCursor == null) {
+            // This class owns the heap factory; the record cursor only borrows it and frees its own
+            // row cursor.
+            fwdIndexedHeapRowCursorFactory = new HeapRowCursorFactory(fwdIndexedRowCursorFactories, fwdIndexedCursorFactoriesIdx);
+            fwdIndexedRecordCursor = new PageFrameRecordCursorImpl(
+                    configuration,
+                    getMetadata(),
+                    fwdIndexedHeapRowCursorFactory,
+                    false,
+                    filter
+            );
+        }
+        final PartitionFrameCursor partitionFrameCursor = fullFrameFactory.getCursor(
+                executionContext,
+                columnIndexes,
+                timestampLo,
+                timestampHi
+        );
+        final PageFrameCursor frameCursor = initFwdPageFrameCursor(partitionFrameCursor, executionContext);
+        try {
+            fwdIndexedRecordCursor.of(frameCursor, executionContext);
+            return fwdIndexedRecordCursor;
+        } catch (Throwable th) {
+            frameCursor.close();
+            throw th;
+        }
+    }
+
+    /**
+     * Returns the base table's column index behind one of this factory's projected columns.
+     */
+    public int getBaseColumnIndex(int columnIndex) {
+        return columnIndexes.getQuick(columnIndex);
     }
 
     @Override
@@ -392,6 +536,23 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
         return filter != null;
     }
 
+    @Override
+    public boolean hasTableScanTimestamp() {
+        // The single-row factory serves LATEST ON and reports a forward scan whichever direction it reads in. The
+        // frames arrive in the order getScanDirection() reports, and the rows follow it when the row cursor walks each
+        // frame the same way.
+        return !singleRowFactory
+                && isTimestampTableDesignated()
+                && rowCursorFactory.isForwardScan() == (partitionFrameCursorFactory.getOrder() == ORDER_ASC);
+    }
+
+    public boolean isAscendingTimestamp(int columnIndex) {
+        final int timestampIndex = partitionFrameCursorFactory.getTableDescriptor().getTimestampIndex();
+        return timestampIndex >= 0 && columnIndexes.getQuick(columnIndex) == timestampIndex
+                && partitionFrameCursorFactory.getOrder() == ORDER_ASC
+                && rowCursorFactory.isEntity() && !rowCursorFactory.isUsingIndex();
+    }
+
     /**
      * Reports, without opening anything, whether
      * {@link #getCursorInTimestampRangeBackward(SqlExecutionContext, long, long)} would
@@ -421,6 +582,17 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
                 && getMetadata().isColumnIndexed(columnIndex);
     }
 
+    /**
+     * Reports, without opening anything, whether
+     * {@link #getCursorInTimestampRangeForwardIndexed(SqlExecutionContext, long, long, int, IntList)}
+     * accepts this column. It is the same predicate as
+     * {@link #isIndexedBackwardTimestampRangeSupported(int)}, kept separate so a caller of either
+     * direction need not know that they agree.
+     */
+    public boolean isIndexedForwardTimestampRangeSupported(int columnIndex) {
+        return isIndexedBackwardTimestampRangeSupported(columnIndex);
+    }
+
     public boolean isIntervalScan() {
         return partitionFrameCursorFactory.isIntervalScan();
     }
@@ -435,14 +607,27 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
         return framingSupported;
     }
 
+    /**
+     * Whether the cursor serves time frames, as the constructor was told: only a full forward table scan with random
+     * access and no filter that designates the table's own timestamp, or any timestamp of a table that has none, does,
+     * as the frames follow the table's partitions, and a table without a designated timestamp has one.
+     */
+    @Override
+    public boolean supportsReversePageFrameScan() {
+        final int order = partitionFrameCursorFactory.getOrder();
+        return framingSupported
+                && !singleRowFactory
+                && filter == null
+                && rowCursorFactory.isEntity()
+                && !rowCursorFactory.isUsingIndex()
+                && (order == ORDER_ASC || order == ORDER_DESC)
+                && rowCursorFactory.isForwardScan() == (order == ORDER_ASC);
+    }
+
     @Override
     public boolean supportsTimeFrameCursor() {
-        // Time frames are supported only for full table scan cursors, i.e. "x" queries.
-        return framingSupported && supportsRandomAccess
-                && rowCursorFactory.isEntity() && !rowCursorFactory.isUsingIndex()
-                && getMetadata().getTimestampIndex() != -1
-                && partitionFrameCursorFactory.getOrder() == ORDER_ASC
-                && filter == null;
+        assert isTimeFrameSupported == isTimeFrameScan() : "time-frame support differs from the scan";
+        return isTimeFrameSupported;
     }
 
     @Override
@@ -478,6 +663,11 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
         this.cursor = null;
         final Function filter = this.filter;
         this.filter = null;
+        final PageFrameRecordCursor fwdIndexedRecordCursor = this.fwdIndexedRecordCursor;
+        this.fwdIndexedRecordCursor = null;
+        final HeapRowCursorFactory fwdIndexedHeapRowCursorFactory = this.fwdIndexedHeapRowCursorFactory;
+        this.fwdIndexedHeapRowCursorFactory = null;
+        this.fwdIndexedColumnIndex = -1;
         final TablePageFrameCursor fwdPageFrameCursor = this.fwdPageFrameCursor;
         this.fwdPageFrameCursor = null;
         final RowCursorFactory rowCursorFactory = this.rowCursorFactory;
@@ -495,7 +685,24 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
         failure = Misc.freeBestEffort(failure, bwdIndexedRowCursorFactory);
         failure = Misc.freeBestEffort(failure, bwdRecordCursor);
         failure = Misc.freeBestEffort(failure, cursor);
+        failure = Misc.freeBestEffort(failure, fwdIndexedRecordCursor);
+        // the cursors release the filter's cursor state on close, so they close before the filter
         failure = Misc.freeBestEffort(failure, filter);
+        // The heap factory owns the row cursors it built per frame and the record cursor only
+        // borrows it, so free it after the cursor: a getCursor() that threw mid-build leaves its
+        // built cursors reachable only through the factory. Misc.freeObjListAndClear() empties the
+        // shared list, so the two closes cannot free a row cursor twice.
+        failure = Misc.freeBestEffort(failure, fwdIndexedHeapRowCursorFactory);
+        // The per-key factories are this factory's too, reused across repairs.
+        failure = Misc.freeObjListBestEffort(failure, fwdIndexedRowCursorFactories);
+        // close() must survive a half-built instance whose field initializers never ran, so the
+        // null guards keep cleanup going instead of losing the original failure to an NPE.
+        if (fwdIndexedRowCursorFactories != null) {
+            fwdIndexedRowCursorFactories.clear();
+        }
+        if (fwdIndexedCursorFactoriesIdx != null) {
+            fwdIndexedCursorFactoriesIdx[0] = 0;
+        }
         failure = Misc.freeBestEffort(failure, fwdPageFrameCursor);
         if (bwdPageFrameCursor != fwdPageFrameCursor) {
             failure = Misc.freeBestEffort(failure, bwdPageFrameCursor);
@@ -541,14 +748,15 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
             SqlExecutionContext executionContext
     ) throws SqlException {
         cursor.of(frameCursor, executionContext);
-        if (filter != null) {
-            filter.init(cursor, executionContext);
-        }
         return cursor;
     }
 
     protected void toPlanInner(PlanSink sink) {
         sink.child(rowCursorFactory);
         sink.child(partitionFrameCursorFactory);
+    }
+
+    private boolean isTimeFrameScan() {
+        return isTimeFrameScan(getMetadata(), partitionFrameCursorFactory, rowCursorFactory, framingSupported, columnIndexes, supportsRandomAccess, filter);
     }
 }

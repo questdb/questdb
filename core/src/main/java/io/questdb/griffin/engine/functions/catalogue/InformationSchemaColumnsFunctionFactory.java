@@ -75,6 +75,11 @@ public class InformationSchemaColumnsFunctionFactory implements FunctionFactory 
     }
 
     @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.CURSOR;
+    }
+
+    @Override
     public boolean isRuntimeConstant() {
         return true;
     }
@@ -87,7 +92,7 @@ public class InformationSchemaColumnsFunctionFactory implements FunctionFactory 
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) {
-        return new CursorFunction(new ColumnsCursorFactory(TYPE_TO_NAME, configuration));
+        return new CursorFunction(new ColumnsCursorFactory(TYPE_TO_NAME, configuration), true);
     }
 
     static class ColumnsCursorFactory extends AbstractRecordCursorFactory {

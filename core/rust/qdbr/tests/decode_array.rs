@@ -1,13 +1,17 @@
 mod common;
 
 use std::io::Cursor;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use parquet::basic::{LogicalType, Repetition, Type as PhysicalType};
+use parquet::basic::{Encoding as ParquetEncoding, LogicalType, Repetition, Type as PhysicalType};
 use parquet::data_type::{ByteArray, DoubleType};
-use parquet::file::properties::WriterVersion;
+use parquet::file::properties::{WriterProperties, WriterVersion};
 use parquet::file::writer::SerializedFileWriter;
+use parquet::format::KeyValue;
 use parquet::schema::types::Type;
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
 
 use common::{
     decode_file, decode_file_filtered, encode_decode_byte_array, encode_decode_byte_array_filtered,
@@ -15,6 +19,8 @@ use common::{
     required_byte_array_schema, Encoding, Null, ALL_NULLS, COUNT, VERSIONS,
 };
 use qdb_core::col_type::{encode_array_type, ColumnType, ColumnTypeTag};
+use questdbr::allocator::{MemTracking, QdbAllocator};
+use questdbr::parquet_read::{DecodeContext, ParquetDecoder, RowGroupBuffers};
 
 // ---- Raw ByteArray arrays ----
 
@@ -709,4 +715,489 @@ fn test_array_2d_double_plain() {
 #[test]
 fn test_array_2d_double_rle_dictionary() {
     run_double_2d_array_test("Double2DArray", Encoding::RleDictionary);
+}
+
+// ---- Randomized N-D Double-typed (LIST) fuzz tests ----
+
+#[derive(Clone, Copy, Debug)]
+enum ListSchemaKind {
+    QuestDbOptional,
+    ArrowOptional,
+    QuestDbRequired,
+}
+
+impl ListSchemaKind {
+    fn max_def(self, dims: usize) -> i16 {
+        match self {
+            Self::QuestDbOptional => (dims + 2) as i16,
+            Self::ArrowOptional => (2 * dims + 1) as i16,
+            Self::QuestDbRequired => (dims + 1) as i16,
+        }
+    }
+
+    fn empty_def(self, prefix: usize) -> i16 {
+        match self {
+            Self::QuestDbOptional => (prefix + 1) as i16,
+            Self::ArrowOptional => (2 * prefix + 1) as i16,
+            Self::QuestDbRequired => unreachable!("required outer LIST has no empty rows"),
+        }
+    }
+}
+
+fn list_double_nd_schema(dims: usize, kind: ListSchemaKind) -> Type {
+    let mut node = Arc::new(
+        Type::primitive_type_builder("element", PhysicalType::DOUBLE)
+            .with_repetition(Repetition::OPTIONAL)
+            .build()
+            .unwrap(),
+    );
+    for depth in (0..dims).rev() {
+        let list = Arc::new(
+            Type::group_type_builder("list")
+                .with_repetition(Repetition::REPEATED)
+                .with_fields(vec![node])
+                .build()
+                .unwrap(),
+        );
+        let (name, rep) = match (depth == 0, kind) {
+            (true, ListSchemaKind::QuestDbRequired) => ("col", Repetition::REQUIRED),
+            (true, _) => ("col", Repetition::OPTIONAL),
+            (false, ListSchemaKind::ArrowOptional) => ("element", Repetition::OPTIONAL),
+            (false, _) => ("element", Repetition::REQUIRED),
+        };
+        node = Arc::new(
+            Type::group_type_builder(name)
+                .with_repetition(rep)
+                .with_logical_type(Some(LogicalType::List))
+                .with_fields(vec![list])
+                .build()
+                .unwrap(),
+        );
+    }
+    Type::group_type_builder("schema")
+        .with_fields(vec![node])
+        .build()
+        .unwrap()
+}
+
+#[derive(Clone, Debug)]
+enum FuzzArray {
+    Null,
+    Empty(Vec<u32>),
+    Values {
+        shape: Vec<u32>,
+        elements: Vec<Option<f64>>,
+    },
+}
+
+fn push_nd_rep_levels(shape: &[u32], rep_levels: &mut Vec<i16>) {
+    if shape.is_empty() {
+        rep_levels.push(0);
+        return;
+    }
+    let total: usize = shape.iter().map(|&d| d as usize).product();
+    let mut coords = vec![0u32; shape.len()];
+    for flat in 0..total {
+        if flat == 0 {
+            rep_levels.push(0);
+        } else {
+            let mut changed = 0;
+            for d in (0..shape.len()).rev() {
+                coords[d] += 1;
+                if coords[d] < shape[d] {
+                    changed = d;
+                    break;
+                }
+                coords[d] = 0;
+            }
+            rep_levels.push((changed + 1) as i16);
+        }
+    }
+}
+
+fn flatten_nd_arrays(
+    rows: &[FuzzArray],
+    dims: usize,
+    kind: ListSchemaKind,
+) -> (Vec<f64>, Vec<i16>, Vec<i16>) {
+    let max_def = kind.max_def(dims);
+    let mut values = Vec::new();
+    let mut def_levels = Vec::new();
+    let mut rep_levels = Vec::new();
+    for row in rows {
+        match row {
+            FuzzArray::Null => {
+                rep_levels.push(0);
+                def_levels.push(0);
+            }
+            FuzzArray::Empty(shape) => {
+                let prefix = shape.iter().position(|&d| d == 0).unwrap();
+                let empty_def = kind.empty_def(prefix);
+                let before = rep_levels.len();
+                push_nd_rep_levels(&shape[..prefix], &mut rep_levels);
+                def_levels.resize(def_levels.len() + (rep_levels.len() - before), empty_def);
+            }
+            FuzzArray::Values { shape, elements } => {
+                push_nd_rep_levels(shape, &mut rep_levels);
+                for elem in elements {
+                    if let Some(v) = elem {
+                        def_levels.push(max_def);
+                        values.push(*v);
+                    } else {
+                        def_levels.push(max_def - 1);
+                    }
+                }
+            }
+        }
+    }
+    (values, def_levels, rep_levels)
+}
+
+fn random_double(rng: &mut StdRng, pool: Option<&[f64]>, next_id: &mut usize) -> f64 {
+    if let Some(pool) = pool {
+        return pool[rng.random_range(0..pool.len())];
+    }
+    *next_id += 1;
+    match rng.random_range(0..20) {
+        0 => -0.0,
+        1 => 0.0,
+        2 => f64::INFINITY,
+        3 => f64::NEG_INFINITY,
+        4 => f64::MIN_POSITIVE,
+        _ => (*next_id as f64) * if rng.random_bool(0.5) { 1.25 } else { -0.75 },
+    }
+}
+
+fn fill_random_dims(rng: &mut StdRng, target: &mut [u32], budget: usize, cap: usize) -> usize {
+    let mut order: Vec<usize> = (0..target.len()).collect();
+    for i in (1..order.len()).rev() {
+        order.swap(i, rng.random_range(0..=i));
+    }
+    let mut prod = 1usize;
+    for d in order {
+        let max_d = (budget / prod).clamp(1, cap);
+        let len = rng.random_range(1..=max_d) as u32;
+        target[d] = len;
+        prod *= len as usize;
+    }
+    prod
+}
+
+fn generate_fuzz_rows(rng: &mut StdRng, dims: usize, kind: ListSchemaKind) -> Vec<FuzzArray> {
+    let max_rows = if dims <= 2 { 350 } else { 180 };
+    let row_count = rng.random_range(1..=max_rows);
+    let (null_prob, empty_prob) = match kind {
+        ListSchemaKind::QuestDbRequired => (0.0, 0.0),
+        ListSchemaKind::QuestDbOptional | ListSchemaKind::ArrowOptional => (
+            [0.0, 0.05, 0.25, 0.5, 1.0][rng.random_range(0..5)],
+            [0.0, 0.15, 0.4][rng.random_range(0..3)],
+        ),
+    };
+    let leaf_null_prob = [0.0, 0.15, 0.5, 1.0][rng.random_range(0..4)];
+    const LOW_CARD_POOL: [f64; 4] = [-0.0, 42.5, f64::INFINITY, -1e-9];
+    let low_card_pool = rng
+        .random_bool(0.4)
+        .then(|| &LOW_CARD_POOL[..rng.random_range(1..=LOW_CARD_POOL.len())]);
+
+    let mut rows = Vec::with_capacity(row_count);
+    let mut next_id = 0usize;
+    while rows.len() < row_count {
+        let p: f64 = rng.random();
+        let row = if p < null_prob {
+            FuzzArray::Null
+        } else if p < null_prob + empty_prob {
+            let prefix = rng.random_range(0..dims);
+            let mut shape = vec![0u32; dims];
+            fill_random_dims(rng, &mut shape[..prefix], 32, 6);
+            FuzzArray::Empty(shape)
+        } else {
+            let mut shape = vec![1u32; dims];
+            let (budget, cap) = if dims == 1 && rng.random_bool(0.15) {
+                let b = rng.random_range(64..=140);
+                (b, b)
+            } else if dims == 2 && rng.random_bool(0.15) {
+                (rng.random_range(48..=96), 72)
+            } else {
+                let b = rng.random_range(1..=24);
+                (b, if dims == 1 { b } else { 5 })
+            };
+            let prod = fill_random_dims(rng, &mut shape, budget, cap);
+            let mut elements = Vec::with_capacity(prod);
+            for _ in 0..prod {
+                if rng.random_bool(leaf_null_prob) {
+                    elements.push(None);
+                } else {
+                    elements.push(Some(random_double(rng, low_card_pool, &mut next_id)));
+                }
+            }
+            FuzzArray::Values { shape, elements }
+        };
+
+        // Occasional short bursts of identical rows to exercise RLE level runs.
+        let repeat = if rng.random_bool(0.15) {
+            rng.random_range(2..=10).min(row_count - rows.len())
+        } else {
+            1
+        };
+        for _ in 0..repeat {
+            rows.push(row.clone());
+        }
+    }
+    rows
+}
+
+fn generate_fuzz_filter(rng: &mut StdRng, len: usize) -> Vec<i64> {
+    if len == 0 {
+        return Vec::new();
+    }
+    match rng.random_range(0..6) {
+        0 => Vec::new(),
+        1 => vec![rng.random_range(0..len) as i64],
+        2 => (0..len)
+            .filter(|_| rng.random_bool(0.1))
+            .map(|i| i as i64)
+            .collect(),
+        3 => (0..len)
+            .filter(|_| rng.random_bool(0.5))
+            .map(|i| i as i64)
+            .collect(),
+        4 => {
+            let start = rng.random_range(0..len);
+            let end = rng.random_range(start..=len);
+            (start..end).map(|i| i as i64).collect()
+        }
+        _ => {
+            let mut out = Vec::new();
+            let mut idx = rng.random_range(0..len.min(5));
+            while idx < len {
+                let burst = rng.random_range(1..=4);
+                for k in 0..burst {
+                    if idx + k < len {
+                        out.push((idx + k) as i64);
+                    }
+                }
+                idx += burst + rng.random_range(1..=80);
+            }
+            out
+        }
+    }
+}
+
+fn assert_fuzz_arrays(ctx: &str, dims: usize, expected: &[FuzzArray], data: &[u8], aux: &[u8]) {
+    assert_eq!(
+        aux.len(),
+        expected.len() * 16,
+        "{ctx}: aux length mismatch (expected {} rows)",
+        expected.len()
+    );
+    let shape_size = (dims * 4 + 7) & !7;
+    let mut want = Vec::new();
+    for (row_idx, row) in expected.iter().enumerate() {
+        let base = row_idx * 16;
+        let offset = u64::from_le_bytes(aux[base..base + 8].try_into().unwrap()) as usize;
+        let size = u64::from_le_bytes(aux[base + 8..base + 16].try_into().unwrap()) as usize;
+        match row {
+            FuzzArray::Null => {
+                assert_eq!(size, 0, "{ctx}: row {row_idx} expected NULL (size 0)");
+            }
+            FuzzArray::Empty(shape) | FuzzArray::Values { shape, .. } => {
+                want.clear();
+                for &d in shape {
+                    want.extend_from_slice(&d.to_le_bytes());
+                }
+                want.resize(shape_size, 0);
+                if let FuzzArray::Values { elements, .. } = row {
+                    for elem in elements {
+                        let bits = elem.unwrap_or(f64::NAN).to_bits();
+                        want.extend_from_slice(&bits.to_le_bytes());
+                    }
+                }
+                assert_eq!(size, want.len(), "{ctx}: row {row_idx} size mismatch");
+                assert_eq!(
+                    &data[offset..offset + size],
+                    want.as_slice(),
+                    "{ctx}: row {row_idx} data mismatch (expected shape {shape:?})"
+                );
+            }
+        }
+    }
+}
+
+fn run_fuzz_case(base_seed: u64, seed: u64, case_idx: usize, dims: usize, kind: ListSchemaKind) {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let version = VERSIONS[rng.random_range(0..VERSIONS.len())];
+    let use_dict = rng.random_bool(0.5);
+    let page_size = [64, 128, 256, 1024, 65_536][rng.random_range(0..5)];
+    let batch_size = [8, 32, 128, 1024][rng.random_range(0..4)];
+    let dict_limit = [64, 256, 1024, 1_048_576][rng.random_range(0..4)];
+    let rows = generate_fuzz_rows(&mut rng, dims, kind);
+    let (values, def_levels, rep_levels) = flatten_nd_arrays(&rows, dims, kind);
+
+    let col_type = encode_array_type(ColumnTypeTag::Double, dims as i32).unwrap();
+    let qdb_json = format!(
+        r#"{{"version":1,"schema":[{{"column_type":{},"column_top":0}}]}}"#,
+        col_type.code()
+    );
+    let mut builder = WriterProperties::builder()
+        .set_writer_version(version)
+        .set_data_page_size_limit(page_size)
+        .set_write_batch_size(batch_size)
+        .set_key_value_metadata(Some(vec![KeyValue::new("questdb".to_string(), qdb_json)]));
+    builder = if use_dict {
+        builder
+            .set_dictionary_enabled(true)
+            .set_dictionary_page_size_limit(dict_limit)
+    } else {
+        builder
+            .set_dictionary_enabled(false)
+            .set_encoding(ParquetEncoding::PLAIN)
+    };
+    let props = builder.build();
+    let schema = list_double_nd_schema(dims, kind);
+
+    let mut cursor = Cursor::new(Vec::new());
+    let mut file_writer =
+        SerializedFileWriter::new(&mut cursor, Arc::new(schema), Arc::new(props)).unwrap();
+    let mut rg_writer = file_writer.next_row_group().unwrap();
+    if let Some(mut col_writer) = rg_writer.next_column().unwrap() {
+        col_writer
+            .typed::<DoubleType>()
+            .write_batch(&values, Some(&def_levels), Some(&rep_levels))
+            .unwrap();
+        col_writer.close().unwrap();
+    }
+    rg_writer.close().unwrap();
+    file_writer.close().unwrap();
+    let buf = cursor.into_inner();
+
+    let ctx_label = format!(
+        "QDB_FUZZ_SEED={base_seed} case={case_idx} case_seed={seed} dims={dims} kind={kind:?} ver={version:?} dict={use_dict} page={page_size} batch={batch_size} rows={}",
+        rows.len()
+    );
+
+    let mem_tracking = Box::new(MemTracking::new());
+    let tagged_used = Box::new(AtomicUsize::new(0));
+    let allocator = QdbAllocator::new(&*mem_tracking, std::ptr::null(), &*tagged_used, 65);
+    {
+        let buf_len = buf.len() as u64;
+        let mut reader = Cursor::new(buf.as_slice());
+        let decoder = ParquetDecoder::read(allocator.clone(), &mut reader, buf_len)
+            .unwrap_or_else(|e| panic!("{ctx_label}: ParquetDecoder::read failed: {e}"));
+        assert_eq!(decoder.row_group_count, 1, "{ctx_label}");
+        assert_eq!(
+            decoder.row_group_sizes[0] as usize,
+            rows.len(),
+            "{ctx_label}"
+        );
+
+        let columns = [(0i32, col_type)];
+        let mut rgb = RowGroupBuffers::new(allocator.clone());
+        let mut ctx = DecodeContext::new(buf.as_ptr(), buf_len);
+
+        decoder
+            .decode_row_group(&mut ctx, &mut rgb, &columns, 0, 0, rows.len() as u32)
+            .unwrap_or_else(|e| panic!("{ctx_label}: full decode failed: {e}"));
+        let bufs = &rgb.column_buffers()[0];
+        assert_fuzz_arrays(
+            &format!("{ctx_label} [full]"),
+            dims,
+            &rows,
+            &bufs.data_vec,
+            &bufs.aux_vec,
+        );
+
+        let lo = rng.random_range(0..=rows.len());
+        let hi = rng.random_range(lo..=rows.len());
+        decoder
+            .decode_row_group(&mut ctx, &mut rgb, &columns, 0, lo as u32, hi as u32)
+            .unwrap_or_else(|e| panic!("{ctx_label}: slice {lo}..{hi} failed: {e}"));
+        let bufs = &rgb.column_buffers()[0];
+        assert_fuzz_arrays(
+            &format!("{ctx_label} [slice {lo}..{hi}]"),
+            dims,
+            &rows[lo..hi],
+            &bufs.data_vec,
+            &bufs.aux_vec,
+        );
+
+        for _ in 0..3 {
+            let flo = rng.random_range(0..=rows.len());
+            let fhi = rng.random_range(flo..=rows.len());
+            let filter = generate_fuzz_filter(&mut rng, fhi - flo);
+
+            decoder
+                .decode_row_group_filtered::<false>(
+                    &mut ctx, &mut rgb, 0, &columns, 0, flo as u32, fhi as u32, &filter,
+                )
+                .unwrap_or_else(|e| {
+                    panic!("{ctx_label}: filtered compact {flo}..{fhi} filter={filter:?}: {e}")
+                });
+            let compact_expected: Vec<FuzzArray> = filter
+                .iter()
+                .map(|&r| rows[flo + r as usize].clone())
+                .collect();
+            let bufs = &rgb.column_buffers()[0];
+            assert_fuzz_arrays(
+                &format!("{ctx_label} [compact {flo}..{fhi}]"),
+                dims,
+                &compact_expected,
+                &bufs.data_vec,
+                &bufs.aux_vec,
+            );
+
+            decoder
+                .decode_row_group_filtered::<true>(
+                    &mut ctx, &mut rgb, 0, &columns, 0, flo as u32, fhi as u32, &filter,
+                )
+                .unwrap_or_else(|e| {
+                    panic!("{ctx_label}: filtered fill_nulls {flo}..{fhi} filter={filter:?}: {e}")
+                });
+            let mut fill_expected = vec![FuzzArray::Null; fhi - flo];
+            for &r in &filter {
+                let idx = r as usize;
+                fill_expected[idx] = rows[flo + idx].clone();
+            }
+            let bufs = &rgb.column_buffers()[0];
+            assert_fuzz_arrays(
+                &format!("{ctx_label} [fill_nulls {flo}..{fhi}]"),
+                dims,
+                &fill_expected,
+                &bufs.data_vec,
+                &bufs.aux_vec,
+            );
+        }
+    }
+    assert_eq!(
+        tagged_used.load(Ordering::Relaxed),
+        0,
+        "{ctx_label}: allocator leaked bytes"
+    );
+}
+
+#[test]
+fn test_array_list_decode_fuzz() {
+    let base_seed: u64 = match std::env::var("QDB_FUZZ_SEED") {
+        Ok(s) => s.parse().expect("invalid QDB_FUZZ_SEED"),
+        Err(_) => rand::rng().random(),
+    };
+    let iters: usize = match std::env::var("QDB_FUZZ_ITERS") {
+        Ok(s) => s.parse().expect("invalid QDB_FUZZ_ITERS"),
+        Err(_) => 72,
+    };
+    println!("test_array_list_decode_fuzz: QDB_FUZZ_SEED={base_seed} QDB_FUZZ_ITERS={iters}");
+
+    // Covers D=1 (1b), D=2 (2b), 3D (2b), 4D/5D even/odd (3b), and 8D (4b).
+    const DIMS: [usize; 6] = [1, 2, 3, 4, 5, 8];
+    const KINDS: [ListSchemaKind; 3] = [
+        ListSchemaKind::QuestDbOptional,
+        ListSchemaKind::ArrowOptional,
+        ListSchemaKind::QuestDbRequired,
+    ];
+    let mut master = StdRng::seed_from_u64(base_seed);
+    for i in 0..iters {
+        let dims = DIMS[i % DIMS.len()];
+        let kind = KINDS[(i / DIMS.len()) % KINDS.len()];
+        let case_seed: u64 = master.random();
+        run_fuzz_case(base_seed, case_seed, i, dims, kind);
+    }
 }

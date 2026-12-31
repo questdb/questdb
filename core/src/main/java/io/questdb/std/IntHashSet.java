@@ -27,11 +27,12 @@ package io.questdb.std;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.Sinkable;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.TestOnly;
 
 import java.util.Arrays;
 
 
-public class IntHashSet extends AbstractIntHashSet implements Sinkable {
+public class IntHashSet extends AbstractIntHashSet implements Sinkable, Trimmable {
 
     private static final int MIN_INITIAL_CAPACITY = 16;
     private final IntList list;
@@ -91,9 +92,9 @@ public class IntHashSet extends AbstractIntHashSet implements Sinkable {
         }
     }
 
+    @Override
     public final void clear() {
-        free = capacity;
-        Arrays.fill(keys, noEntryKeyValue);
+        super.clear();
         list.clear();
     }
 
@@ -107,6 +108,14 @@ public class IntHashSet extends AbstractIntHashSet implements Sinkable {
 
     public int getLast() {
         return list.getLast();
+    }
+
+    /**
+     * @return the slots of the set's key table, which is what a clear sweeps, for a test
+     */
+    @TestOnly
+    public int getSlotCount() {
+        return keys.length;
     }
 
     @Override
@@ -127,6 +136,12 @@ public class IntHashSet extends AbstractIntHashSet implements Sinkable {
             super.removeAt(index);
             list.remove(key);
         }
+    }
+
+    @Override
+    public void restoreInitialCapacity() {
+        restoreInitialKeys();
+        list.restoreInitialCapacity();
     }
 
     @Override

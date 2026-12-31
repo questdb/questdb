@@ -148,8 +148,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
 
     @Test
     public void testFillNullBucketRenameKeepsConcatKeyNano() throws Exception {
-        // Nanosecond variant of the chained alias rename: avg(val) claims avg, the bucket
-        // is renamed avg1 and the concat key avg1 is renamed avg11. The fill must key on
+        // Nanosecond variant of the bucket aliased like an aggregate. The fill must key on
         // the bucket and print the TIMESTAMP_NS grid with nine fractional digits.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tn (k SYMBOL, val DOUBLE, ets TIMESTAMP_NS, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
@@ -162,15 +161,15 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
             assertQuery("SELECT avg(val) * 2 AS v, ts AS avg, concat(k, 'x') AS avg1 FROM tn SAMPLE BY 1h FILL(NULL) ORDER BY v")
                     .noLeakCheck()
                     .returns("""
-                            v\tavg1\tavg11
-                            2.0\t2024-01-01T00:00:00.000000000Z\tax
-                            4.0\t2024-01-01T01:00:00.000000000Z\tbx
-                            6.0\t2024-01-01T03:00:00.000000000Z\tax
-                            8.0\t2024-01-01T03:00:00.000000000Z\tbx
+                            v\tavg\tavg1
                             null\t2024-01-01T00:00:00.000000000Z\tbx
                             null\t2024-01-01T01:00:00.000000000Z\tax
                             null\t2024-01-01T02:00:00.000000000Z\tax
                             null\t2024-01-01T02:00:00.000000000Z\tbx
+                            2.0\t2024-01-01T00:00:00.000000000Z\tax
+                            4.0\t2024-01-01T01:00:00.000000000Z\tbx
+                            6.0\t2024-01-01T03:00:00.000000000Z\tax
+                            8.0\t2024-01-01T03:00:00.000000000Z\tbx
                             """);
         });
     }
@@ -401,6 +400,95 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                             2024-06-01T00:30:00.000000000Z\tnull
                             2024-06-01T01:30:00.000000000Z\t42.0
                             2024-06-01T02:30:00.000000000Z\tnull
+                            """);
+        });
+    }
+
+    @Test
+    public void testFillNullDstDayStrideWithOffsetNano() throws Exception {
+        // Nanosecond parity for a day stride whose OFFSET puts the local grid line in
+        // Berlin's DST gap and overlap. The fill grid matches timestamp_floor_utc:
+        // 2021-03-28 starts at 01:00Z (03:00 CEST), and 2021-10-31 starts at its first
+        // 02:00 (00:00Z, CEST) and lasts 25 hours.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (val DOUBLE, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO x VALUES
+                    (1.0, '2021-03-26T12:00:00.000000000Z'),
+                    (2.0, '2021-03-28T12:00:00.000000000Z'),
+                    (3.0, '2021-03-30T12:00:00.000000000Z'),
+                    (4.0, '2021-10-29T12:00:00.000000000Z'),
+                    (5.0, '2021-10-31T12:00:00.000000000Z'),
+                    (6.0, '2021-11-02T12:00:00.000000000Z')
+                    """);
+            assertQuery("""
+                    SELECT sum(val) s, ts FROM x WHERE ts < '2021-06-01'
+                    SAMPLE BY 1d FILL(NULL) ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin' WITH OFFSET '02:00'""")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            s\tts
+                            1.0\t2021-03-26T01:00:00.000000000Z
+                            null\t2021-03-27T01:00:00.000000000Z
+                            2.0\t2021-03-28T01:00:00.000000000Z
+                            null\t2021-03-29T00:00:00.000000000Z
+                            3.0\t2021-03-30T00:00:00.000000000Z
+                            """);
+            assertQuery("""
+                    SELECT sum(val) s, ts FROM x WHERE ts > '2021-06-01'
+                    SAMPLE BY 1d FILL(NULL) ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin' WITH OFFSET '02:00'""")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            s\tts
+                            4.0\t2021-10-29T00:00:00.000000000Z
+                            null\t2021-10-30T00:00:00.000000000Z
+                            5.0\t2021-10-31T00:00:00.000000000Z
+                            null\t2021-11-01T01:00:00.000000000Z
+                            6.0\t2021-11-02T01:00:00.000000000Z
+                            """);
+        });
+    }
+
+    @Test
+    public void testFillNullNegativeOffsetMonthNano() throws Exception {
+        // A negative OFFSET starts each month at 23:00 local on the previous day.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (val DOUBLE, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO x VALUES
+                    (1.0, '2021-01-15T12:00:00.000000000Z'),
+                    (2.0, '2021-03-15T12:00:00.000000000Z')
+                    """);
+            assertQuery("SELECT sum(val) s, ts FROM x SAMPLE BY 1M FILL(NULL) ALIGN TO CALENDAR WITH OFFSET '-01:00'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            s\tts
+                            1.0\t2020-12-31T23:00:00.000000000Z
+                            null\t2021-01-31T23:00:00.000000000Z
+                            2.0\t2021-02-28T23:00:00.000000000Z
+                            """);
+            assertQuery("SELECT sum(val) s, ts FROM x SAMPLE BY 1M FILL(NULL) ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin' WITH OFFSET '-01:00'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            s\tts
+                            1.0\t2020-12-31T22:00:00.000000000Z
+                            null\t2021-01-31T22:00:00.000000000Z
+                            2.0\t2021-02-28T22:00:00.000000000Z
+                            """);
+            assertQuery("SELECT sum(val) s, ts FROM x SAMPLE BY 1y FILL(NULL) ALIGN TO CALENDAR WITH OFFSET '-01:00'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            s\tts
+                            3.0\t2020-12-31T23:00:00.000000000Z
                             """);
         });
     }
@@ -808,7 +896,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         " long_sequence(5)" +
                         ") timestamp(k)")
                 .timestamp("k")
-                .expectSize()
+                .noRandomAccess()
                 .returns("""
                         k\tsum\tsum1\tsum2\tsum3\tsum4\tsum5
                         1970-01-03T00:00:00.000000000Z\t11.42798\t42.17768841969397\t426455968\t42\t4924\t4086802474270249591
@@ -890,8 +978,8 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                 "from x " +
                 "where k > '1970-01-04' and s in ('a') " +
                 "sample by 1h")
+                .noRandomAccess()
                 .timestamp("k")
-                .expectSize()
                 .returns("""
                         k\ts\tlat\tlon
                         1970-01-04T00:00:00.000000000Z\ta\t70.00560222114518\t168.04971262491318
@@ -902,8 +990,8 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                 "from x " +
                 "where k > '1970-01-04' and s in ('a') " +
                 "sample by 1h align to calendar")
+                .noRandomAccess()
                 .timestamp("k")
-                .expectSize()
                 .returns("""
                         k\ts\tlat\tlon
                         1970-01-04T00:00:00.000000000Z\ta\t70.00560222114518\t168.04971262491318
@@ -929,8 +1017,8 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                 "from xx " +
                 "where k in '1970-01-01T00:00:00.000000000Z;30m;5h;10' and s in ('a')" +
                 "sample by 2h align to calendar")
+                .noRandomAccess()
                 .timestamp("k")
-                .expectSize()
                 .returns("k\ts\tlat\tlon\n");
     }
 
@@ -1046,9 +1134,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         timestamp_sequence(0, 10 * 60 * 1000000L) k
                         from
                         long_sequence(150)
-                        """,
-                true,
-                true
+                        """
         );
     }
 
@@ -1140,10 +1226,10 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                 "from xx " +
                 "where k in '1970-01-01T00:00:00.000000000Z;30m;5h;10' and s in ('a')" +
                 "sample by 2h align to calendar")
+                .noRandomAccess()
                 .ddl("create table xx (lat double, lon double, s symbol, k timestamp_ns)" +
                         ", index(s capacity 256) timestamp(k) partition by DAY")
                 .timestamp("k")
-                .expectSize()
                 .returns("k\ts\tlat\tlon\n");
 
         assertSampleByIndexQuery(
@@ -1187,9 +1273,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         timestamp_sequence(0, 10 * 60 * 1000000L) k
                         from
                         long_sequence(150)
-                        """,
-                true,
-                true
+                        """
         );
 
         assertWithSymbolColumnTop(
@@ -1213,9 +1297,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         select k, s, first(lat) lat, last(lon) lon\s
                         from xx\s
                         where k > '1970-01-01' and s = null\s
-                        sample by 2h align to calendar""",
-                true,
-                true
+                        sample by 2h align to calendar"""
         );
     }
 
@@ -1236,8 +1318,8 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                 "from xx " +
                 "where k in '1970-01-01T00:00:00.000000000Z;30m;5h;10' and s in ('a')" +
                 "sample by 2h align to calendar")
+                .noRandomAccess()
                 .timestamp("k")
-                .expectSize()
                 .returns("k\ts\tlat\tlon\n");
     }
 
@@ -1313,9 +1395,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         timestamp_sequence(0, 10 * 60 * 1000000L) k
                         from
                         long_sequence(180)
-                        """,
-                true,
-                true
+                        """
         );
     }
 
@@ -1380,10 +1460,10 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                 "from xx " +
                 "where k in '1970-01-01T00:00:00.000000000Z;30m;5h;10' and s in ('a')" +
                 "sample by 2h align to calendar")
+                .noRandomAccess()
                 .ddl("create table xx (lat double, lon double, s symbol, k timestamp_ns)" +
                         ", index(s capacity 256) timestamp(k) partition by DAY")
                 .timestamp("k")
-                .expectSize()
                 .returns("k\ts\tlat\tlon\n");
 
         assertSampleByIndexQuery(
@@ -1407,9 +1487,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         timestamp_sequence(0, 10 * 60 * 1000000L) k
                         from
                         long_sequence(180)
-                        """,
-                true,
-                true
+                        """
         );
 
         assertWithSymbolColumnTop(
@@ -1422,9 +1500,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                 "select k, s, first(lat) lat, first(lon) lon " +
                         "from xx " +
                         "where k > '1970-01-01T21:00' and s = null " +
-                        "sample by 2h align to calendar",
-                true,
-                true
+                        "sample by 2h align to calendar"
         );
     }
 
@@ -1447,6 +1523,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                 """;
 
         assertQuery(forceNoIndexQuery)
+                .noRandomAccess()
                 .ddl("create table x as " +
                         "(" +
                         "select" +
@@ -1458,12 +1535,11 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         "   long_sequence(100)" +
                         "),index(s) timestamp(k) partition by DAY")
                 .timestamp("k")
-                .expectSize()
                 .returns(expected);
 
         assertQuery(query)
+                .noRandomAccess()
                 .timestamp("k")
-                .expectSize()
                 .returns(expected);
     }
 
@@ -1962,9 +2038,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         "   timestamp_sequence_ns('2021-03-26T20:30:00.000000000Z', 13 * 60 * 1000000000L) k" +
                         "   from" +
                         "   long_sequence(1000)" +
-                        "),index(s) timestamp(k)",
-                true,
-                true
+                        "),index(s) timestamp(k)"
         );
     }
 
@@ -2027,9 +2101,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         "   timestamp_sequence_ns('2020-10-23 20:30:00.000000000Z', 259 * 1000000000L) k" +
                         "   from" +
                         "   long_sequence(1000)" +
-                        "),index(s) timestamp(k)",
-                true,
-                true
+                        "),index(s) timestamp(k)"
         );
     }
 
@@ -2814,7 +2886,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     where s = null or s = 'none'
                     sample by 1h""")
                     .noLeakCheck()
-                    .expectSize()
+                    .noRandomAccess()
                     .timestamp("k")
                     .returns(expected);
 
@@ -2824,8 +2896,8 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     from xx
                     where s = null
                     sample by 1h""")
+                    .noRandomAccess()
                     .noLeakCheck()
-                    .expectSize()
                     .timestamp("k")
                     .returns(expected);
         });
@@ -3125,7 +3197,8 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         " timestamp_sequence_ns(172800000000000, 3600000000000) ts" +
                         " from long_sequence(20)" +
                         ") timestamp(ts) partition by day")
-                .fails(0, "FROM-TO intervals are not supported for keyed SAMPLE BY queries");
+                .noRandomAccess()
+                .returns("day\tsym2\tc\n");
     }
 
     @Test
@@ -3282,7 +3355,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     "SAMPLE BY 27m FROM '2021-03-01' ALIGN TO CALENDAR WITH OFFSET '+00:15';")
                     .noLeakCheck()
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .returns("""
                             min\tmax\tcount\tts
                             1\t5\t5\t2021-03-01T00:15:00.000000000Z
@@ -3325,7 +3398,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     "SAMPLE BY 27m FROM '2021-03-01' ALIGN TO CALENDAR TIME ZONE 'America/Anchorage' WITH OFFSET '-00:20';")
                     .noLeakCheck()
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .returns("""
                             min\tmax\tcount\tts
                             1\t3\t3\t2021-03-14T08:58:00.000000000Z
@@ -3797,7 +3870,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     "sample by 17m from '2021-03-27' align to calendar time zone 'Europe/Berlin';")
                     .noLeakCheck()
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .returns("""
                             min\tmax\tts
                             2821\t2825\t2021-03-27T22:48:00.000000000Z
@@ -3820,7 +3893,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     "sample by 17m from '2021-03-28' align to calendar time zone 'Europe/Berlin';")
                     .noLeakCheck()
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .returns("""
                             min\tmax\tts
                             2984\t2990\t2021-03-28T01:33:00.000000000Z
@@ -3971,7 +4044,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         " long_sequence(20)" +
                         ") timestamp(k) partition by NONE")
                 .timestamp("k")
-                .expectSize()
+                .noRandomAccess()
                 .returns("""
                         k\tcount
                         1970-01-03T00:00:00.000000000Z\t6
@@ -4033,7 +4106,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         " long_sequence(20)" +
                         ") timestamp(k) partition by NONE")
                 .timestamp("k")
-                .expectSize()
+                .noRandomAccess()
                 .returns("""
                         k\tcount
                         1970-01-03T00:00:00.000000000Z\t6
@@ -4053,7 +4126,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         " long_sequence(20)" +
                         ") timestamp(k) partition by NONE")
                 .timestamp("k")
-                .expectSize()
+                .noRandomAccess()
                 .returns("""
                         k\tcount
                         1970-01-03T00:00:00.000000000Z\t6
@@ -4170,8 +4243,23 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                                 Frame forward scan on: #TABLE#
                 """;
 
-        testSampleByPushdown("", "align to calendar", plan);
-        testSampleByPushdown("none", "align to calendar", plan);
+        String streamPlan = """
+                Filter filter: (tstmp>=2022-12-01T00:00:00.000000000Z and 0<length(sym)*tstmp::long)
+                    Async JIT Stream Group By workers: 1
+                      segmentKey: timestamp_floor_utc('1m',ts)
+                      keys: [tstmp,sym]
+                      keyFunctions: [timestamp_floor_utc('1m',ts)]
+                      values: [first(val),avg(val),last(val),max(val)]
+                      filter: sym='B'
+                        PageFrame
+                            Row forward scan
+                            Frame forward scan on: #TABLE#
+                """;
+
+        for (String fill : new String[]{"", "none"}) {
+            testSampleByPushdownWithDesignatedTs(fill, "align to calendar", streamPlan);
+            testSampleByPushdownWithoutDesignatedTs(fill, "align to calendar", plan);
+        }
     }
 
     @Test
@@ -4186,16 +4274,15 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .assertsPlan("""
                             SelectedRecord
-                                Encode sort light
-                                  keys: [ts1]
-                                    Async Group By workers: 1
-                                      keys: [tstmp,sym,ts1]
-                                      keyFunctions: [timestamp_floor_utc('1m',ts1)]
-                                      values: [first(val),avg(val),last(val),max(val)]
-                                      filter: (ts2>=2022-12-01T00:00:00.000000000Z and sym='B' and 0<length(sym)*ts2::long)
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: x
+                                Async JIT Stream Group By workers: 1
+                                  segmentKey: timestamp_floor_utc('1m',ts1)
+                                  keys: [tstmp,sym,ts1]
+                                  keyFunctions: [timestamp_floor_utc('1m',ts1)]
+                                  values: [first(val),avg(val),last(val),max(val)]
+                                  filter: (ts2>=2022-12-01T00:00:00.000000000Z and sym='B' and 0<length(sym)*ts2::long)
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: x
                             """);
         });
     }
@@ -4394,13 +4481,13 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
             if (isNone(fill)) {
                 continue;
             }
-            testSampleByPushdown(fill, align, sampleByPushdownPlan(fill, align));
+            testSampleByPushdown(fill, align);
         }
 
         align = "align to first observation";
 
         for (String fill : Arrays.asList("", "none", "null", "linear", "prev")) {
-            testSampleByPushdown(fill, align, sampleByPushdownPlan(fill, align));
+            testSampleByPushdown(fill, align);
         }
 
         align = "align to calendar";
@@ -4409,7 +4496,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
             if (isNone(fill)) {
                 continue;
             }
-            testSampleByPushdown(fill, align, sampleByPushdownPlan(fill, align));
+            testSampleByPushdown(fill, align);
         }
 
     }
@@ -4439,11 +4526,12 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
             assertQuery("select * from (select ts, s, first(v) from tab sample by 30m fill(prev) align to first observation) where s = 'B'")
                     .noLeakCheck()
                     .assertsPlan("""
-                            SelectedRecord
-                                Filter filter: s='B'
+                            Filter filter: s='B'
+                                Sample By Fill
+                                  stride: '30m'
+                                  fill: prev
                                     Sample By
-                                      fill: prev
-                                      keys: [s,ts]
+                                      keys: [ts,s]
                                       values: [first(v)]
                                         PageFrame
                                             Row forward scan
@@ -4474,12 +4562,15 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .assertsPlan("""
                             Filter filter: 2022-12-01T01:10:00.000000000Z<ts
-                                Sample By
+                                Sample By Fill
+                                  stride: '30m'
                                   fill: prev
-                                  values: [first(v)]
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: tab
+                                    Sample By
+                                      fill: none
+                                      values: [first(v)]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: tab
                             """);
 
             assertQuery("select * from (select ts, first(v) from tab sample by 30m fill(prev) align to first observation) where ts > '2022-12-01T01:10:00.000000000Z' ")
@@ -4596,10 +4687,9 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
 
     @Test
     public void testSampleByDstFallBackFirstRowAfterClockMovesBack() throws Exception {
-        // The Europe/Berlin clock moves back at 2021-10-31T01:00Z, where 03:00 CEST becomes 02:00 CET. On
-        // the SAMPLE BY cursors the first row after that, S3 at 01:14Z (02:14 CET), joins the bucket in
-        // progress at 00:00Z, and so does S4 at 01:51Z. Key A has S1 at 00:00Z before S3; key B has S2 at
-        // 00:37Z before S4, and S0 at 02:28Z in the next bucket. See SampleByTest.DST_FALL_BACK_ROWS.
+        // The Europe/Berlin fall-back at 2021-10-31T01:00Z: the repeated hour splits into the UTC buckets at 00:00Z
+        // and 01:00Z, as on the table, so S3 at 01:14Z and S4 at 01:51Z share the bucket at 01:00Z. See
+        // SampleByTest.DST_FALL_BACK_ROWS.
         assertMemoryLeak(() -> {
             execute("""
                     CREATE TABLE trades AS (
@@ -4627,8 +4717,10 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                             2021-10-30T22:00:00.000000000Z\tA\t1\t101.0\t101.0
                             2021-10-30T22:00:00.000000000Z\tB\t1\t102.0\t102.0
                             2021-10-30T23:00:00.000000000Z\tB\t1\t103.0\t103.0
-                            2021-10-31T00:00:00.000000000Z\tA\t2\t104.0\t106.0
-                            2021-10-31T00:00:00.000000000Z\tB\t2\t105.0\t100.0
+                            2021-10-31T00:00:00.000000000Z\tA\t1\t104.0\t104.0
+                            2021-10-31T00:00:00.000000000Z\tB\t1\t105.0\t105.0
+                            2021-10-31T01:00:00.000000000Z\tA\t1\t106.0\t106.0
+                            2021-10-31T01:00:00.000000000Z\tB\t1\t100.0\t100.0
                             2021-10-31T02:00:00.000000000Z\tB\t1\t101.0\t101.0
                             2021-10-31T03:00:00.000000000Z\tA\t1\t102.0\t102.0
                             """);
@@ -4636,16 +4728,18 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
-                    .withPlanContaining("Sample By\n  fill: prev\n  keys: [ts,k]\n")
+                    .withPlanContaining("Sample By Fill\n", "fill: prev\n", "Sample By\n", "keys: [ts,k]\n")
                     .returns("""
                             ts\tk\tc\tf\tl
                             2021-10-30T22:00:00.000000000Z\tA\t1\t101.0\t101.0
                             2021-10-30T22:00:00.000000000Z\tB\t1\t102.0\t102.0
                             2021-10-30T23:00:00.000000000Z\tA\t1\t101.0\t101.0
                             2021-10-30T23:00:00.000000000Z\tB\t1\t103.0\t103.0
-                            2021-10-31T00:00:00.000000000Z\tA\t2\t104.0\t106.0
-                            2021-10-31T00:00:00.000000000Z\tB\t2\t105.0\t100.0
-                            2021-10-31T02:00:00.000000000Z\tA\t2\t104.0\t106.0
+                            2021-10-31T00:00:00.000000000Z\tA\t1\t104.0\t104.0
+                            2021-10-31T00:00:00.000000000Z\tB\t1\t105.0\t105.0
+                            2021-10-31T01:00:00.000000000Z\tA\t1\t106.0\t106.0
+                            2021-10-31T01:00:00.000000000Z\tB\t1\t100.0\t100.0
+                            2021-10-31T02:00:00.000000000Z\tA\t1\t106.0\t106.0
                             2021-10-31T02:00:00.000000000Z\tB\t1\t101.0\t101.0
                             2021-10-31T03:00:00.000000000Z\tA\t1\t102.0\t102.0
                             2021-10-31T03:00:00.000000000Z\tB\t1\t101.0\t101.0
@@ -4654,15 +4748,17 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
-                    .withPlanContaining("Sample By\n  fill: null\n  keys: [ts,k]\n")
+                    .withPlanContaining("Sample By Fill\n", "fill: null\n", "Sample By\n", "keys: [ts,k]\n")
                     .returns("""
                             ts\tk\tc\tf\tl
                             2021-10-30T22:00:00.000000000Z\tA\t1\t101.0\t101.0
                             2021-10-30T22:00:00.000000000Z\tB\t1\t102.0\t102.0
                             2021-10-30T23:00:00.000000000Z\tA\tnull\tnull\tnull
                             2021-10-30T23:00:00.000000000Z\tB\t1\t103.0\t103.0
-                            2021-10-31T00:00:00.000000000Z\tA\t2\t104.0\t106.0
-                            2021-10-31T00:00:00.000000000Z\tB\t2\t105.0\t100.0
+                            2021-10-31T00:00:00.000000000Z\tA\t1\t104.0\t104.0
+                            2021-10-31T00:00:00.000000000Z\tB\t1\t105.0\t105.0
+                            2021-10-31T01:00:00.000000000Z\tA\t1\t106.0\t106.0
+                            2021-10-31T01:00:00.000000000Z\tB\t1\t100.0\t100.0
                             2021-10-31T02:00:00.000000000Z\tA\tnull\tnull\tnull
                             2021-10-31T02:00:00.000000000Z\tB\t1\t101.0\t101.0
                             2021-10-31T03:00:00.000000000Z\tA\t1\t102.0\t102.0
@@ -4677,7 +4773,8 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                             ts\tc\tf\tl
                             2021-10-30T22:00:00.000000000Z\t2\t101.0\t102.0
                             2021-10-30T23:00:00.000000000Z\t1\t103.0\t103.0
-                            2021-10-31T00:00:00.000000000Z\t4\t104.0\t100.0
+                            2021-10-31T00:00:00.000000000Z\t2\t104.0\t105.0
+                            2021-10-31T01:00:00.000000000Z\t2\t106.0\t100.0
                             2021-10-31T02:00:00.000000000Z\t1\t101.0\t101.0
                             2021-10-31T03:00:00.000000000Z\t1\t102.0\t102.0
                             """);
@@ -4745,7 +4842,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                 "WHERE ts BETWEEN '2023-05-16T00:00:00.00Z' AND '2023-05-16T00:10:00.00Z' " +
                 "AND s2 = ('foo') " +
                 "SAMPLE BY 5m ALIGN TO CALENDAR;")
-                .expectSize()
+                .noRandomAccess()
                 .returns("""
                         time\ts1\tdd
                         2023-05-16T00:04:00.000000000Z\ta\tnull
@@ -4773,15 +4870,14 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     " where id = 'A' sample by 15m ALIGN to CALENDAR")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
+                            Stream Group By
                               keys: [time]
-                                GroupBy vectorized: false
-                                  keys: [time]
-                                  values: [last(lat),last(lon)]
-                                    DeferredSingleSymbolFilterPageFrame
-                                        Index forward scan on: id deferred: true
-                                          filter: id='A'
-                                        Frame forward scan on: pos
+                              keyFunctions: [timestamp_floor_utc('15m',time)]
+                              values: [last(lat),last(lon)]
+                                DeferredSingleSymbolFilterPageFrame
+                                    Index forward scan on: id deferred: true
+                                      filter: id='A'
+                                    Frame forward scan on: pos
                             """);
         });
     }
@@ -4803,15 +4899,15 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     " where id = 'A' sample by 15m ALIGN to CALENDAR")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
-                              keys: [time]
-                                GroupBy vectorized: false
-                                  keys: [id,time,ts]
-                                  values: [last(lat),last(lon)]
-                                    DeferredSingleSymbolFilterPageFrame
-                                        Index forward scan on: id deferred: true
-                                          filter: id='A'
-                                        Frame forward scan on: pos
+                            Stream Group By
+                              segmentKey: timestamp_floor_utc('15m',time)
+                              keys: [id,time,ts]
+                              keyFunctions: [timestamp_floor_utc('15m',time)]
+                              values: [last(lat),last(lon)]
+                                DeferredSingleSymbolFilterPageFrame
+                                    Index forward scan on: id deferred: true
+                                      filter: id='A'
+                                    Frame forward scan on: pos
                             """);
         });
     }
@@ -4833,15 +4929,15 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     " where id = 'A' sample by 15m ALIGN to CALENDAR")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
-                              keys: [time]
-                                GroupBy vectorized: false
-                                  keys: [time,type]
-                                  values: [last(lat),last(lon)]
-                                    DeferredSingleSymbolFilterPageFrame
-                                        Index forward scan on: id deferred: true
-                                          filter: id='A'
-                                        Frame forward scan on: pos
+                            Stream Group By
+                              segmentKey: timestamp_floor_utc('15m',time)
+                              keys: [time,type]
+                              keyFunctions: [timestamp_floor_utc('15m',time)]
+                              values: [last(lat),last(lon)]
+                                DeferredSingleSymbolFilterPageFrame
+                                    Index forward scan on: id deferred: true
+                                      filter: id='A'
+                                    Frame forward scan on: pos
                             """);
 
             assertQuery("select   id, time, type, last(lat) lat, last(lon) lon " +
@@ -4849,15 +4945,15 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     " where id = 'A' sample by 15m ALIGN to CALENDAR")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
-                              keys: [time]
-                                GroupBy vectorized: false
-                                  keys: [id,time,type]
-                                  values: [last(lat),last(lon)]
-                                    DeferredSingleSymbolFilterPageFrame
-                                        Index forward scan on: id deferred: true
-                                          filter: id='A'
-                                        Frame forward scan on: pos
+                            Stream Group By
+                              segmentKey: timestamp_floor_utc('15m',time)
+                              keys: [id,time,type]
+                              keyFunctions: [timestamp_floor_utc('15m',time)]
+                              values: [last(lat),last(lon)]
+                                DeferredSingleSymbolFilterPageFrame
+                                    Index forward scan on: id deferred: true
+                                      filter: id='A'
+                                    Frame forward scan on: pos
                             """);
         });
     }
@@ -4878,15 +4974,15 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     " where id = 'A' sample by 15m ALIGN to CALENDAR")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
-                              keys: [time]
-                                GroupBy vectorized: false
-                                  keys: [id,time,geo6]
-                                  values: [last(lat),last(lon)]
-                                    DeferredSingleSymbolFilterPageFrame
-                                        Index forward scan on: id deferred: true
-                                          filter: id='A'
-                                        Frame forward scan on: pos
+                            Stream Group By
+                              segmentKey: timestamp_floor_utc('15m',time)
+                              keys: [id,time,geo6]
+                              keyFunctions: [timestamp_floor_utc('15m',time)]
+                              values: [last(lat),last(lon)]
+                                DeferredSingleSymbolFilterPageFrame
+                                    Index forward scan on: id deferred: true
+                                      filter: id='A'
+                                    Frame forward scan on: pos
                             """);
 
             assertQuery("select   id, time, lat, last(lat) lastlat, last(lon) lon " +
@@ -4894,15 +4990,15 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     " where id = 'A' sample by 15m ALIGN to CALENDAR")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
-                              keys: [time]
-                                GroupBy vectorized: false
-                                  keys: [id,time,lat]
-                                  values: [last(lat),last(lon)]
-                                    DeferredSingleSymbolFilterPageFrame
-                                        Index forward scan on: id deferred: true
-                                          filter: id='A'
-                                        Frame forward scan on: pos
+                            Stream Group By
+                              segmentKey: timestamp_floor_utc('15m',time)
+                              keys: [id,time,lat]
+                              keyFunctions: [timestamp_floor_utc('15m',time)]
+                              values: [last(lat),last(lon)]
+                                DeferredSingleSymbolFilterPageFrame
+                                    Index forward scan on: id deferred: true
+                                      filter: id='A'
+                                    Frame forward scan on: pos
                             """);
         });
     }
@@ -4950,7 +5046,6 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         "union all " +
                         "select '1970-01-01T01:01:00.000000000Z'::timestamp, 'A', 101, 101, #zzzzzz from long_sequence(1)")
                 .timestamp("time")
-                .expectSize()
                 .returns("id\ttime\tgeo6\tlat\tlon\n", """
                         id\ttime\tgeo6\tlat\tlon
                         A\t1970-01-01T00:00:00.000000000Z\tzzzzzz\t13.0\t13.0
@@ -4998,7 +5093,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
             assertQuery("select ts, avg(x) from fromto\n" +
                     "sample by 5d")
                     .noLeakCheck()
-                    .expectSize()
+                    .noRandomAccess()
                     .timestamp("ts")
                     .returns("""
                             ts\tavg
@@ -5086,7 +5181,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
             assertQuery("select ts, avg(x) from fromto\n" +
                     "sample by 5d")
                     .noLeakCheck()
-                    .expectSize()
+                    .noRandomAccess()
                     .timestamp("ts")
                     .returns("""
                             ts\tavg
@@ -5097,7 +5192,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
             assertQuery("select ts, avg(x) from fromto\n" +
                     "sample by 5d from '2017-12-20'")
                     .noLeakCheck()
-                    .expectSize()
+                    .noRandomAccess()
                     .timestamp("ts")
                     .returns("""
                             ts\tavg
@@ -5108,7 +5203,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
             assertQuery("select ts, avg(x) from fromto\n" +
                     "sample by 5d from '2018-01-01'")
                     .noLeakCheck()
-                    .expectSize()
+                    .noRandomAccess()
                     .timestamp("ts")
                     .returns("""
                             ts\tavg
@@ -5118,7 +5213,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
             assertQuery("select ts, avg(x) from fromto\n" +
                     "sample by 5d from '2018-01-01' to '2018-01-31'")
                     .noLeakCheck()
-                    .expectSize()
+                    .noRandomAccess()
                     .timestamp("ts")
                     .returns("""
                             ts\tavg
@@ -5143,64 +5238,52 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
             assertQuery("select ts, avg(price) from tbl sample by 5m from '2018-01-01' to '2019-01-01' align to calendar with offset '10:00'")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
+                            Async Stream Group By workers: 1
                               keys: [ts]
-                                Async Group By workers: 1
-                                  keys: [ts]
-                                  keyFunctions: [timestamp_floor_utc('5m',ts,'2018-01-01T10:00:00.000Z')]
-                                  values: [avg(price)]
-                                  filter: null
-                                    PageFrame
-                                        Row forward scan
-                                        Interval forward scan on: tbl
-                                          intervals: [("2018-01-01T00:00:00.000000000Z","2018-12-31T23:59:59.999999999Z")]
+                              keyFunctions: [timestamp_floor_utc('5m',ts,'2018-01-01T10:00:00.000Z')]
+                              values: [avg(price)]
+                                PageFrame
+                                    Row forward scan
+                                    Interval forward scan on: tbl
+                                      intervals: [("2018-01-01T00:00:00.000000000Z","2018-12-31T23:59:59.999999999Z")]
                             """);
 
             assertQuery("select ts, avg(price) from tbl sample by 5m from '2018-01-01' align to calendar with offset '10:00'")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
+                            Async Stream Group By workers: 1
                               keys: [ts]
-                                Async Group By workers: 1
-                                  keys: [ts]
-                                  keyFunctions: [timestamp_floor_utc('5m',ts,'2018-01-01T10:00:00.000Z')]
-                                  values: [avg(price)]
-                                  filter: null
-                                    PageFrame
-                                        Row forward scan
-                                        Interval forward scan on: tbl
-                                          intervals: [("2018-01-01T00:00:00.000000000Z","MAX")]
+                              keyFunctions: [timestamp_floor_utc('5m',ts,'2018-01-01T10:00:00.000Z')]
+                              values: [avg(price)]
+                                PageFrame
+                                    Row forward scan
+                                    Interval forward scan on: tbl
+                                      intervals: [("2018-01-01T00:00:00.000000000Z","MAX")]
                             """);
 
             assertQuery("select ts, avg(price) from tbl sample by 5m to '2019-01-01' align to calendar with offset '10:00'")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
+                            Async Stream Group By workers: 1
                               keys: [ts]
-                                Async Group By workers: 1
-                                  keys: [ts]
-                                  keyFunctions: [timestamp_floor_utc('5m',ts,'1970-01-01T10:00:00.000Z')]
-                                  values: [avg(price)]
-                                  filter: null
-                                    PageFrame
-                                        Row forward scan
-                                        Interval forward scan on: tbl
-                                          intervals: [("MIN","2018-12-31T23:59:59.999999999Z")]
+                              keyFunctions: [timestamp_floor_utc('5m',ts,'1970-01-01T10:00:00.000Z')]
+                              values: [avg(price)]
+                                PageFrame
+                                    Row forward scan
+                                    Interval forward scan on: tbl
+                                      intervals: [("MIN","2018-12-31T23:59:59.999999999Z")]
                             """);
 
             assertQuery("select ts, avg(price) from tbl sample by 5m align to calendar with offset '10:00'")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
+                            Async Stream Group By workers: 1
                               keys: [ts]
-                                Async Group By workers: 1
-                                  keys: [ts]
-                                  keyFunctions: [timestamp_floor_utc('5m',ts,'1970-01-01T10:00:00.000Z')]
-                                  values: [avg(price)]
-                                  filter: null
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: tbl
+                              keyFunctions: [timestamp_floor_utc('5m',ts,'1970-01-01T10:00:00.000Z')]
+                              values: [avg(price)]
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: tbl
                             """);
         });
     }
@@ -5293,6 +5376,33 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSampleByFromToSubDayTimeZoneMatchesGroupBy() throws Exception {
+        // see SampleByTest.testSampleByFromToSubDayTimeZoneMatchesGroupBy()
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t AS (
+                        SELECT (100 + (x % 7))::DOUBLE v, timestamp_sequence('2021-10-29T20:15:00', 37 * 60_000_000L)::TIMESTAMP_NS ts
+                        FROM long_sequence(240)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            assertSampleByCursorMatchesGroupBy(
+                    "t",
+                    " SAMPLE BY 5h FROM '2021-10-29' TO '2021-10-31' ALIGN TO CALENDAR TIME ZONE '+02:00'",
+                    null,
+                    """
+                            ts\tc\ts
+                            2021-10-29T18:00:00.000000000Z\t5\t515.0
+                            2021-10-29T23:00:00.000000000Z\t8\t827.0
+                            2021-10-30T04:00:00.000000000Z\t8\t821.0
+                            2021-10-30T09:00:00.000000000Z\t8\t822.0
+                            2021-10-30T14:00:00.000000000Z\t8\t823.0
+                            2021-10-30T19:00:00.000000000Z\t5\t518.0
+                            """
+            );
+        });
+    }
+
+    @Test
     public void testSampleByLastIndexFilterByNullConcurrent() throws Exception {
         testSampleByFirstLastIndexedConcurrent(
                 """
@@ -5375,7 +5485,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
 
         assertQuery("select sum(a), k from x sample by 100U fill(none) align to calendar")
                 .timestamp("k")
-                .expectSize()
+                .noRandomAccess()
                 .returns("""
                         sum\tk
                         11.427984775756228\t1970-01-04T05:00:00.000000000Z
@@ -5474,7 +5584,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
 
         assertQuery("select sum(a), k from x sample by 100T fill(none) align to calendar")
                 .timestamp("k")
-                .expectSize()
+                .noRandomAccess()
                 .returns("""
                         sum\tk
                         0.35983672154330515\t1970-01-04T05:00:00.000000000Z
@@ -5743,8 +5853,8 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                             1969-12-31T20:00:00.000000000Z\tb\t1\t2.0
                             1969-12-31T21:00:00.000000000Z\ta\t1\t3.0
                             1969-12-31T21:00:00.000000000Z\tb\t1\t3.0
-                            1969-12-31T22:00:00.000000000Z\tb\t1\t4.0
                             1969-12-31T22:00:00.000000000Z\ta\t1\t4.0
+                            1969-12-31T22:00:00.000000000Z\tb\t1\t4.0
                             1969-12-31T23:00:00.000000000Z\ta\t1\t5.0
                             1969-12-31T23:00:00.000000000Z\tb\t1\t6.0
                             """);
@@ -5827,8 +5937,8 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                             ts\tsym\tc\ts
                             1969-12-31T20:00:00.000000000Z\ta\t1\t1.0
                             1969-12-31T20:00:00.000000000Z\tb\tnull\tnull
-                            1969-12-31T21:00:00.000000000Z\tb\t1\t2.0
                             1969-12-31T21:00:00.000000000Z\ta\t1\t2.0
+                            1969-12-31T21:00:00.000000000Z\tb\t1\t2.0
                             1969-12-31T22:00:00.000000000Z\ta\t1\t3.0
                             1969-12-31T22:00:00.000000000Z\tb\tnull\tnull
                             1969-12-31T23:00:00.000000000Z\ta\t1\t4.0
@@ -6226,7 +6336,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         " long_sequence(100)" +
                         ") timestamp(k) partition by NONE")
                 .timestamp("k")
-                .expectSize()
+                .noRandomAccess()
                 .returns("""
                         k\tcount
                         1970-01-03T00:00:00.000000000Z\t18
@@ -6251,7 +6361,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         " long_sequence(100)" +
                         ") timestamp(k) partition by NONE")
                 .timestamp("k")
-                .expectSize()
+                .noRandomAccess()
                 .returns("""
                         k\tcount
                         1970-01-02T23:12:00.000000000Z\t9
@@ -6538,25 +6648,22 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                                   condition: b.sym=a.sym
                                   symbolKeyJoin: true
                                     SelectedRecord
-                                        Encode sort light
-                                          keys: [ts1]
-                                            Async Group By workers: 1
-                                              keys: [sym,ts1]
-                                              keyFunctions: [timestamp_floor_utc('1m',ts1)]
-                                              values: [first(val),avg(val),last(val),max(val)]
-                                              filter: null
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: x
+                                        Async Stream Group By workers: 1
+                                          segmentKey: timestamp_floor_utc('1m',ts1)
+                                          keys: [sym,ts1]
+                                          keyFunctions: [timestamp_floor_utc('1m',ts1)]
+                                          values: [first(val),avg(val),last(val),max(val)]
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: x
                                     Hash
-                                        SelectedRecord
-                                            Encode sort light
-                                              keys: [ts1]
-                                                Async Group By workers: 1
+                                        Materialize
+                                            SelectedRecord
+                                                Async Stream Group By workers: 1
+                                                  segmentKey: timestamp_floor_utc('1m',ts1)
                                                   keys: [sym,ts1]
                                                   keyFunctions: [timestamp_floor_utc('1m',ts1)]
                                                   values: [first(val),avg(val),last(val),max(val)]
-                                                  filter: null
                                                     PageFrame
                                                         Row forward scan
                                                         Frame forward scan on: x
@@ -6580,33 +6687,30 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     .assertsPlan("""
                             SelectedRecord
                                 AsOf Join
-                                    Encode sort light
-                                      keys: [ts1]
-                                        Async Group By workers: 1
-                                          keys: [ts1,sym]
-                                          keyFunctions: [timestamp_floor_utc('1m',ts1)]
-                                          values: [first(val),avg(val),last(val),max(val)]
-                                          filter: null
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: x
-                                    Encode sort light
-                                      keys: [ts1]
-                                        Async Group By workers: 1
-                                          keys: [ts1,sym]
-                                          keyFunctions: [timestamp_floor_utc('1m',ts1)]
-                                          values: [first(val),avg(val),last(val),max(val)]
-                                          filter: null
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: x
+                                  condition:\s
+                                    Async Stream Group By workers: 1
+                                      segmentKey: timestamp_floor_utc('1m',ts1)
+                                      keys: [ts1,sym]
+                                      keyFunctions: [timestamp_floor_utc('1m',ts1)]
+                                      values: [first(val),avg(val),last(val),max(val)]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: x
+                                    Async Stream Group By workers: 1
+                                      segmentKey: timestamp_floor_utc('1m',ts1)
+                                      keys: [ts1,sym]
+                                      keyFunctions: [timestamp_floor_utc('1m',ts1)]
+                                      values: [first(val),avg(val),last(val),max(val)]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: x
                             """);
         });
     }
 
     @Test
     public void testSampleByRewriteMaintainTimestamp() throws Exception {
-        assertQuery("select k, sum(lat) from x sample by 6h  align to calendar order by k")
+        assertQuery("select k, round(sum(lat), 8) sum from x sample by 6h  align to calendar order by k")
                 .ddl("create table x as " +
                         "(" +
                         "select" +
@@ -6618,27 +6722,27 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         "   long_sequence(120)" +
                         ") timestamp(k)")
                 .timestamp("k")
-                .expectSize()
+                .noRandomAccess()
                 .returns("""
                         k\tsum
-                        2021-03-25T18:00:00.000000000Z\t144.77803379943109
-                        2021-03-26T00:00:00.000000000Z\t698.7189685053112
-                        2021-03-26T06:00:00.000000000Z\t421.5252426971489
-                        2021-03-26T12:00:00.000000000Z\t857.8810676038881
-                        2021-03-26T18:00:00.000000000Z\t524.368651615222
-                        2021-03-27T00:00:00.000000000Z\t288.92342312668086
-                        2021-03-27T06:00:00.000000000Z\t678.7325602767398
-                        2021-03-27T12:00:00.000000000Z\t58.67828100564961
-                        2021-03-27T18:00:00.000000000Z\t762.6041348070386
-                        2021-03-28T00:00:00.000000000Z\t573.4016951272048
-                        2021-03-28T06:00:00.000000000Z\t410.12198091384363
-                        2021-03-28T12:00:00.000000000Z\t271.0334715592426
-                        2021-03-28T18:00:00.000000000Z\t315.30154566415314
-                        2021-03-29T00:00:00.000000000Z\t344.7845399344325
-                        2021-03-29T06:00:00.000000000Z\t736.152959556984
-                        2021-03-29T12:00:00.000000000Z\t620.835997838767
-                        2021-03-29T18:00:00.000000000Z\t464.7487719927086
-                        2021-03-30T00:00:00.000000000Z\t200.4147829883567
+                        2021-03-25T18:00:00.000000000Z\t144.7780338
+                        2021-03-26T00:00:00.000000000Z\t698.71896851
+                        2021-03-26T06:00:00.000000000Z\t421.52524270000004
+                        2021-03-26T12:00:00.000000000Z\t857.8810676
+                        2021-03-26T18:00:00.000000000Z\t524.36865162
+                        2021-03-27T00:00:00.000000000Z\t288.92342313
+                        2021-03-27T06:00:00.000000000Z\t678.73256028
+                        2021-03-27T12:00:00.000000000Z\t58.67828101
+                        2021-03-27T18:00:00.000000000Z\t762.60413481
+                        2021-03-28T00:00:00.000000000Z\t573.40169513
+                        2021-03-28T06:00:00.000000000Z\t410.12198091
+                        2021-03-28T12:00:00.000000000Z\t271.03347156
+                        2021-03-28T18:00:00.000000000Z\t315.30154566
+                        2021-03-29T00:00:00.000000000Z\t344.78453993
+                        2021-03-29T06:00:00.000000000Z\t736.15295956
+                        2021-03-29T12:00:00.000000000Z\t620.83599784
+                        2021-03-29T18:00:00.000000000Z\t464.74877199
+                        2021-03-30T00:00:00.000000000Z\t200.41478299
                         """);
     }
 
@@ -6651,17 +6755,15 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     "sample by 1m align to calendar ")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
-                              keys: [b]
-                                SelectedRecord
-                                    Async Group By workers: 1
-                                      keys: [b,sym]
-                                      keyFunctions: [timestamp_floor_utc('1m',ts1)]
-                                      values: [first(val),avg(val),last(val),max(val)]
-                                      filter: null
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: x
+                            SelectedRecord
+                                Async Stream Group By workers: 1
+                                  segmentKey: timestamp_floor_utc('1m',ts1)
+                                  keys: [b,sym]
+                                  keyFunctions: [timestamp_floor_utc('1m',ts1)]
+                                  values: [first(val),avg(val),last(val),max(val)]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: x
                             """);
         });
     }
@@ -6675,17 +6777,14 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     "sample by 1m align to calendar ")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
-                              keys: [b]
-                                SelectedRecord
-                                    Async Group By workers: 1
-                                      keys: [b]
-                                      keyFunctions: [timestamp_floor_utc('1m',ts1)]
-                                      values: [first(val),avg(val),last(val),max(val)]
-                                      filter: null
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: x
+                            SelectedRecord
+                                Async Stream Group By workers: 1
+                                  keys: [b]
+                                  keyFunctions: [timestamp_floor_utc('1m',ts1)]
+                                  values: [first(val),avg(val),last(val),max(val)]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: x
                             """);
         });
     }
@@ -6699,17 +6798,15 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     "sample by 1m align to calendar ")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
-                              keys: [d]
-                                SelectedRecord
-                                    Async Group By workers: 1
-                                      keys: [d,sym]
-                                      keyFunctions: [timestamp_floor_utc('1m',ts1)]
-                                      values: [first(val),avg(val),last(val),max(val)]
-                                      filter: null
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: x
+                            SelectedRecord
+                                Async Stream Group By workers: 1
+                                  segmentKey: timestamp_floor_utc('1m',ts1)
+                                  keys: [d,sym]
+                                  keyFunctions: [timestamp_floor_utc('1m',ts1)]
+                                  values: [first(val),avg(val),last(val),max(val)]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: x
                             """);
         });
     }
@@ -6723,16 +6820,14 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     "sample by 1m align to calendar time zone 'UTC'")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
-                              keys: [ts1]
-                                Async Group By workers: 1
-                                  keys: [ts1,sym]
-                                  keyFunctions: [timestamp_floor_utc('1m',ts1)]
-                                  values: [min(val),avg(val),max(val)]
-                                  filter: null
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: x
+                            Async Stream Group By workers: 1
+                              segmentKey: timestamp_floor_utc('1m',ts1)
+                              keys: [ts1,sym]
+                              keyFunctions: [timestamp_floor_utc('1m',ts1)]
+                              values: [min(val),avg(val),max(val)]
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: x
                             """);
         });
     }
@@ -6754,27 +6849,23 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                               functions: [sym::symbol,first,avg,last,max]
                                 Union All
                                     SelectedRecord
-                                        Encode sort light
-                                          keys: [ts1]
-                                            Async Group By workers: 1
-                                              keys: [sym,ts1]
-                                              keyFunctions: [timestamp_floor_utc('1m',ts1)]
-                                              values: [first(val),avg(val),last(val),max(val)]
-                                              filter: null
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: x
+                                        Async Stream Group By workers: 1
+                                          segmentKey: timestamp_floor_utc('1m',ts1)
+                                          keys: [sym,ts1]
+                                          keyFunctions: [timestamp_floor_utc('1m',ts1)]
+                                          values: [first(val),avg(val),last(val),max(val)]
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: x
                                     SelectedRecord
-                                        Encode sort light
-                                          keys: [ts1]
-                                            Async Group By workers: 1
-                                              keys: [sym,ts1]
-                                              keyFunctions: [timestamp_floor_utc('1m',ts1)]
-                                              values: [first(val),avg(val),last(val),max(val)]
-                                              filter: null
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: x
+                                        Async Stream Group By workers: 1
+                                          segmentKey: timestamp_floor_utc('1m',ts1)
+                                          keys: [sym,ts1]
+                                          keyFunctions: [timestamp_floor_utc('1m',ts1)]
+                                          values: [first(val),avg(val),last(val),max(val)]
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: x
                             """);
         });
     }
@@ -6795,26 +6886,22 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                             UnionSymbolCast
                               functions: [tstmp,sym::symbol,first,avg,last,max]
                                 Union All
-                                    Encode sort light
-                                      keys: [tstmp]
-                                        Async Group By workers: 1
-                                          keys: [tstmp,sym]
-                                          keyFunctions: [timestamp_floor_utc('1m',ts1)]
-                                          values: [first(val),avg(val),last(val),max(val)]
-                                          filter: null
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: x
-                                    Encode sort light
-                                      keys: [tstmp]
-                                        Async Group By workers: 1
-                                          keys: [tstmp,sym]
-                                          keyFunctions: [timestamp_floor_utc('1m',ts1)]
-                                          values: [first(val),avg(val),last(val),max(val)]
-                                          filter: null
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: x
+                                    Async Stream Group By workers: 1
+                                      segmentKey: timestamp_floor_utc('1m',ts1)
+                                      keys: [tstmp,sym]
+                                      keyFunctions: [timestamp_floor_utc('1m',ts1)]
+                                      values: [first(val),avg(val),last(val),max(val)]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: x
+                                    Async Stream Group By workers: 1
+                                      segmentKey: timestamp_floor_utc('1m',ts1)
+                                      keys: [tstmp,sym]
+                                      keyFunctions: [timestamp_floor_utc('1m',ts1)]
+                                      values: [first(val),avg(val),last(val),max(val)]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: x
                             """);
         });
     }
@@ -6828,17 +6915,15 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     "sample by 1m align to calendar) select * from y ")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
-                              keys: [d]
-                                SelectedRecord
-                                    Async Group By workers: 1
-                                      keys: [d,sym]
-                                      keyFunctions: [timestamp_floor_utc('1m',ts1)]
-                                      values: [first(val),avg(val),last(val),max(val)]
-                                      filter: null
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: x
+                            SelectedRecord
+                                Async Stream Group By workers: 1
+                                  segmentKey: timestamp_floor_utc('1m',ts1)
+                                  keys: [d,sym]
+                                  keyFunctions: [timestamp_floor_utc('1m',ts1)]
+                                  values: [first(val),avg(val),last(val),max(val)]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: x
                             """);
         });
     }
@@ -6865,14 +6950,18 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
             formatter.setTimeZone(TimeZone.getTimeZone("UTC"));
             assertQuery(query)
                     .noLeakCheck()
-                    .assertsPlan("Sample By\n" +
+                    .assertsPlan("Sample By Fill\n" +
+                            "  range: (timestamp_floor('day',now()),null)\n" +
+                            "  stride: '1m'\n" +
                             "  fill: null\n" +
-                            "  range: (timestamp_floor('day',now()),)\n" +
-                            "  values: [count(*)]\n" +
-                            "    PageFrame\n" +
-                            "        Row forward scan\n" +
-                            "        Interval forward scan on: trades\n" +
-                            "          intervals: [(\"" + formatter.format(Os.currentTimeMicros() / 1000) + "T00:00:00.000000000Z\",\"MAX\")]\n");
+                            "    Sample By\n" +
+                            "      fill: none\n" +
+                            "      range: (timestamp_floor('day',now()),null)\n" +
+                            "      values: [count(*)]\n" +
+                            "        PageFrame\n" +
+                            "            Row forward scan\n" +
+                            "            Interval forward scan on: trades\n" +
+                            "              intervals: [(\"" + formatter.format(Os.currentTimeMicros() / 1000) + "T00:00:00.000000000Z\",\"MAX\")]\n");
 
             assertQuery(query)
                     .noLeakCheck()
@@ -6884,9 +6973,8 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
 
     @Test
     public void testSampleBySubDayDstBucketStartInSkippedHour() throws Exception {
-        // Europe/Berlin moves the clock forward at 2021-03-28T01:00Z and skips the 40m grid points 02:00 and
-        // 02:40 local. The bucket from 02:40 to 03:20 local, 01:00Z to 01:20Z, used to come out at 01:40Z, after
-        // the next bucket at 01:20Z. See SampleByTest.testSampleBySubDayDstBucketStartInSkippedHour().
+        // A 40m stride at the Europe/Berlin spring-forward steps on one grid in the standard offset of the zone, so
+        // the buckets stay 40m apart in UTC. See SampleByTest.testSampleBySubDayDstBucketStartInSkippedHour().
         assertMemoryLeak(() -> {
             execute("CREATE TABLE berlin (ts TIMESTAMP_NS, sym SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
@@ -6907,10 +6995,10 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     """
                             ts\tc\ts
                             2021-03-28T00:20:00.000000000Z\t2\t3.0
-                            2021-03-28T01:00:00.000000000Z\t1\t3.0
-                            2021-03-28T01:20:00.000000000Z\t1\t4.0
-                            2021-03-28T02:00:00.000000000Z\t2\t11.0
-                            2021-03-28T04:00:00.000000000Z\t1\t7.0
+                            2021-03-28T01:00:00.000000000Z\t2\t7.0
+                            2021-03-28T01:40:00.000000000Z\t1\t5.0
+                            2021-03-28T02:20:00.000000000Z\t1\t6.0
+                            2021-03-28T03:40:00.000000000Z\t1\t7.0
                             """
             );
             assertSampleByCursorDst(
@@ -6919,12 +7007,11 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     """
                             ts\tc\ts
                             2021-03-28T00:20:00.000000000Z\t2\t3.0
-                            2021-03-28T01:00:00.000000000Z\t1\t3.0
-                            2021-03-28T01:20:00.000000000Z\t1\t4.0
-                            2021-03-28T02:00:00.000000000Z\t2\t11.0
-                            2021-03-28T02:40:00.000000000Z\tnull\tnull
-                            2021-03-28T03:20:00.000000000Z\tnull\tnull
-                            2021-03-28T04:00:00.000000000Z\t1\t7.0
+                            2021-03-28T01:00:00.000000000Z\t2\t7.0
+                            2021-03-28T01:40:00.000000000Z\t1\t5.0
+                            2021-03-28T02:20:00.000000000Z\t1\t6.0
+                            2021-03-28T03:00:00.000000000Z\tnull\tnull
+                            2021-03-28T03:40:00.000000000Z\t1\t7.0
                             """
             );
             assertSampleByCursorDst(
@@ -6935,17 +7022,15 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                             2021-03-28T00:20:00.000000000Z\ta\t1\t1.0
                             2021-03-28T00:20:00.000000000Z\tb\t1\t2.0
                             2021-03-28T01:00:00.000000000Z\ta\t1\t3.0
-                            2021-03-28T01:00:00.000000000Z\tb\tnull\tnull
-                            2021-03-28T01:20:00.000000000Z\ta\tnull\tnull
-                            2021-03-28T01:20:00.000000000Z\tb\t1\t4.0
-                            2021-03-28T02:00:00.000000000Z\ta\t1\t5.0
-                            2021-03-28T02:00:00.000000000Z\tb\t1\t6.0
-                            2021-03-28T02:40:00.000000000Z\ta\tnull\tnull
-                            2021-03-28T02:40:00.000000000Z\tb\tnull\tnull
-                            2021-03-28T03:20:00.000000000Z\ta\tnull\tnull
-                            2021-03-28T03:20:00.000000000Z\tb\tnull\tnull
-                            2021-03-28T04:00:00.000000000Z\ta\t1\t7.0
-                            2021-03-28T04:00:00.000000000Z\tb\tnull\tnull
+                            2021-03-28T01:00:00.000000000Z\tb\t1\t4.0
+                            2021-03-28T01:40:00.000000000Z\ta\t1\t5.0
+                            2021-03-28T01:40:00.000000000Z\tb\tnull\tnull
+                            2021-03-28T02:20:00.000000000Z\ta\tnull\tnull
+                            2021-03-28T02:20:00.000000000Z\tb\t1\t6.0
+                            2021-03-28T03:00:00.000000000Z\ta\tnull\tnull
+                            2021-03-28T03:00:00.000000000Z\tb\tnull\tnull
+                            2021-03-28T03:40:00.000000000Z\ta\t1\t7.0
+                            2021-03-28T03:40:00.000000000Z\tb\tnull\tnull
                             """
             );
         });
@@ -6953,11 +7038,8 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
 
     @Test
     public void testSampleBySubDayDstGapBeforeFallBackMultiHour() throws Exception {
-        // GitHub issue #7753 at a fall-back, with a stride that the change of the offset moves off the grid.
-        // America/New_York moves the clock back at 2021-11-07T06:00Z. The 6h bucket at 04:00Z follows a
-        // gap and holds rows on both sides of the change, so crossing the change moves the gap chain back by
-        // an hour, off the 6h grid. The bucket of the row at 20:00Z starts at 17:00Z. Labelled from the
-        // chain, it would come 5h late, at 22:00Z. See SampleByTest.testSampleBySubDayDstGapBeforeFallBackMultiHour().
+        // A 6h stride across the America/New_York fall-back steps in the standard offset of the zone, 6h apart in
+        // UTC, so every fill mode fills on that grid. See SampleByTest.testSampleBySubDayDstGapBeforeFallBackMultiHour().
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (ts TIMESTAMP_NS, id LONG, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
@@ -6971,37 +7053,32 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
             // the sub-queries keep the statements on the SAMPLE BY cursor
             final String notKeyed = "SELECT ts, count() c, min(id) mn FROM (SELECT ts, id, sym FROM t WHERE id > 0) SAMPLE BY 6h";
             final String timeZone = " ALIGN TO CALENDAR TIME ZONE 'America/New_York'";
-            // The fills at 10:00Z and 16:00Z are off the local 6h grid, which has a single fill at 11:00Z.
-            // They are the cursor path's existing off-grid fills: kludge() moves the gap chain by the offset
-            // delta at the change, in every fill mode. See GitHub issue #7439 for the same defect with a
-            // stride of a day.
             assertSampleByCursorDst(
                     notKeyed + " FILL(NULL)" + timeZone,
                     "fill: null\n",
                     """
                             ts\tc\tmn
-                            2021-11-06T16:00:00.000000000Z\t1\t1
-                            2021-11-06T22:00:00.000000000Z\tnull\tnull
-                            2021-11-07T04:00:00.000000000Z\t2\t2
-                            2021-11-07T10:00:00.000000000Z\tnull\tnull
-                            2021-11-07T16:00:00.000000000Z\tnull\tnull
+                            2021-11-06T11:00:00.000000000Z\t1\t1
+                            2021-11-06T17:00:00.000000000Z\tnull\tnull
+                            2021-11-06T23:00:00.000000000Z\t1\t2
+                            2021-11-07T05:00:00.000000000Z\t1\t3
+                            2021-11-07T11:00:00.000000000Z\tnull\tnull
                             2021-11-07T17:00:00.000000000Z\t1\t4
                             2021-11-07T23:00:00.000000000Z\tnull\tnull
                             2021-11-08T05:00:00.000000000Z\tnull\tnull
                             2021-11-08T11:00:00.000000000Z\t1\t5
                             """
             );
-            // the same off-grid fills at 10:00Z and 16:00Z, GitHub issue #7439
             assertSampleByCursorDst(
                     notKeyed + " FILL(0, 0)" + timeZone,
                     "fill: value\n",
                     """
                             ts\tc\tmn
-                            2021-11-06T16:00:00.000000000Z\t1\t1
-                            2021-11-06T22:00:00.000000000Z\t0\t0
-                            2021-11-07T04:00:00.000000000Z\t2\t2
-                            2021-11-07T10:00:00.000000000Z\t0\t0
-                            2021-11-07T16:00:00.000000000Z\t0\t0
+                            2021-11-06T11:00:00.000000000Z\t1\t1
+                            2021-11-06T17:00:00.000000000Z\t0\t0
+                            2021-11-06T23:00:00.000000000Z\t1\t2
+                            2021-11-07T05:00:00.000000000Z\t1\t3
+                            2021-11-07T11:00:00.000000000Z\t0\t0
                             2021-11-07T17:00:00.000000000Z\t1\t4
                             2021-11-07T23:00:00.000000000Z\t0\t0
                             2021-11-08T05:00:00.000000000Z\t0\t0
@@ -7013,8 +7090,9 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     null,
                     """
                             ts\tc\tmn
-                            2021-11-06T16:00:00.000000000Z\t1\t1
-                            2021-11-07T04:00:00.000000000Z\t2\t2
+                            2021-11-06T11:00:00.000000000Z\t1\t1
+                            2021-11-06T23:00:00.000000000Z\t1\t2
+                            2021-11-07T05:00:00.000000000Z\t1\t3
                             2021-11-07T17:00:00.000000000Z\t1\t4
                             2021-11-08T11:00:00.000000000Z\t1\t5
                             """
@@ -8369,11 +8447,9 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
 
     @Test
     public void testSampleByToNullNoEndFill() throws Exception {
-        // A TO that reads NULL sets no upper bound, so the not-keyed FILL(NULL) and FILL(value) cursor fills no
-        // bucket after the last bucket with rows, see SampleByTest.testSampleByToNullNoEndFill(). The optimiser
-        // adds a filter on the NULL TO, which keeps no rows, to the first branch of the UNION ALL only. That branch
-        // selects no rows here anyway, so the rows of the second branch reach the cursor. LIMIT bounds each
-        // statement. Table t has a gap before its last bucket of 30 minutes, and table u has none.
+        // A TO that reads NULL keeps no rows on every SAMPLE BY path, as the NULL bound of
+        // testSampleByFromToScalarSubQuery() does: TO NULL, a NULL DECLARE variable and a NULL of the
+        // other timestamp type.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (ts TIMESTAMP_NS, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
@@ -8400,11 +8476,6 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     "fill: null\n",
                     """
                             ts\tc\ts
-                            2021-01-10T00:00:00.000000000Z\tnull\tnull
-                            2021-01-11T00:00:00.000000000Z\tnull\tnull
-                            2021-01-12T00:00:00.000000000Z\tnull\tnull
-                            2021-01-13T00:00:00.000000000Z\tnull\tnull
-                            2021-01-14T00:00:00.000000000Z\t3\t11.0
                             """
             );
             assertSampleByCursorFrom(
@@ -8412,11 +8483,6 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     "fill: value\n",
                     """
                             ts\tc\ts
-                            2021-01-10T00:00:00.000000000Z\t0\t0.0
-                            2021-01-11T00:00:00.000000000Z\t0\t0.0
-                            2021-01-12T00:00:00.000000000Z\t0\t0.0
-                            2021-01-13T00:00:00.000000000Z\t0\t0.0
-                            2021-01-14T00:00:00.000000000Z\t3\t11.0
                             """
             );
             // no gap precedes the only bucket of a day with rows
@@ -8425,18 +8491,12 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     "fill: null\n",
                     """
                             ts\tc\ts
-                            2021-01-14T00:00:00.000000000Z\t3\t11.0
                             """
             );
 
             // a gap precedes the last bucket of 30 minutes with rows of t
             final String subDayNull = """
                     ts\tc\ts
-                    2021-01-14T07:00:00.000000000Z\t1\t1.0
-                    2021-01-14T07:30:00.000000000Z\t1\t2.0
-                    2021-01-14T08:00:00.000000000Z\tnull\tnull
-                    2021-01-14T08:30:00.000000000Z\tnull\tnull
-                    2021-01-14T09:00:00.000000000Z\t1\t8.0
                     """;
             assertSampleByCursorFrom(
                     selectT + " SAMPLE BY 30m TO NULL FILL(NULL) ALIGN TO CALENDAR TIME ZONE 'UTC' LIMIT 100",
@@ -8448,11 +8508,6 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     "fill: value\n",
                     """
                             ts\tc\ts
-                            2021-01-14T07:00:00.000000000Z\t1\t1.0
-                            2021-01-14T07:30:00.000000000Z\t1\t2.0
-                            2021-01-14T08:00:00.000000000Z\t0\t4.0
-                            2021-01-14T08:30:00.000000000Z\t0\t6.0
-                            2021-01-14T09:00:00.000000000Z\t1\t8.0
                             """
             );
             // LIMIT -3 rewinds the cursor
@@ -8460,15 +8515,9 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     selectT + " SAMPLE BY 30m TO NULL FILL(NULL) ALIGN TO CALENDAR",
                     """
                             ts\tc\ts
-                            2021-01-14T07:00:00.000000000Z\t1\t1.0
-                            2021-01-14T07:30:00.000000000Z\t1\t2.0
-                            2021-01-14T08:00:00.000000000Z\tnull\tnull
                             """,
                     """
                             ts\tc\ts
-                            2021-01-14T08:00:00.000000000Z\tnull\tnull
-                            2021-01-14T08:30:00.000000000Z\tnull\tnull
-                            2021-01-14T09:00:00.000000000Z\t1\t8.0
                             """
             );
             // no gap precedes the last bucket of 30 minutes with rows of u, and TO is a NULL of the other
@@ -8478,9 +8527,6 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     "fill: null\n",
                     """
                             ts\tc\ts
-                            2021-01-14T07:00:00.000000000Z\t1\t1.0
-                            2021-01-14T07:30:00.000000000Z\t1\t2.0
-                            2021-01-14T08:00:00.000000000Z\t1\t8.0
                             """
             );
         });
@@ -8705,6 +8751,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         " from long_sequence(20)" +
                         ") timestamp(created_at) partition by day")
                 .timestampDesc("timestamp")
+                .expectSize()
                 .returns("""
                         open\thigh\tlow\tclose\tvolume\ttimestamp
                         22.463013424972587\t90.75843364017028\t16.381374773748515\t75.88175403454873\t440.2232295756601\t1970-01-03T00:00:00.000000000Z
@@ -8733,6 +8780,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         " from long_sequence(20)" +
                         ") timestamp(created_at) partition by day")
                 .timestampDesc("timestamp")
+                .expectSize()
                 .returns("""
                         open\thigh\tlow\tclose\tvolume\ttimestamp
                         65.51335839796312\t94.55893004802432\t18.336217509438512\t77.0079809007092\t519.2795145577336\t1970-01-03T00:00:00.000000000Z
@@ -8833,16 +8881,18 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Sample By
+                            Sample By Fill
+                              stride: '30m'
                               fill: prev
-                              keys: [ts,s]
-                              values: [first(v)]
-                                Async Filter workers: 1
-                                  filter: s='B'
-                                    PageFrame
-                                        Row forward scan
-                                        Interval forward scan on: tab
-                                          intervals: [("2022-12-01T00:00:00.000000001Z","MAX")]
+                                Sample By
+                                  keys: [ts,s]
+                                  values: [first(v)]
+                                    Async Filter workers: 1
+                                      filter: s='B'
+                                        PageFrame
+                                            Row forward scan
+                                            Interval forward scan on: tab
+                                              intervals: [("2022-12-01T00:00:00.000000001Z","MAX")]
                             """);
 
             assertQuery(query)
@@ -9052,19 +9102,19 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         CPSW\t2\t1970-01-03T02:00:00.000000000Z
                         \t14\t1970-01-03T05:00:00.000000000Z
                         VTJW\t4\t1970-01-03T05:00:00.000000000Z
-                        CPSW\t5\t1970-01-03T05:00:00.000000000Z
-                        HYRX\t4\t1970-01-03T05:00:00.000000000Z
                         RXGZ\t2\t1970-01-03T05:00:00.000000000Z
                         PEHN\t1\t1970-01-03T05:00:00.000000000Z
+                        HYRX\t4\t1970-01-03T05:00:00.000000000Z
+                        CPSW\t5\t1970-01-03T05:00:00.000000000Z
                         \t17\t1970-01-03T08:00:00.000000000Z
                         VTJW\t4\t1970-01-03T08:00:00.000000000Z
-                        HYRX\t3\t1970-01-03T08:00:00.000000000Z
                         RXGZ\t4\t1970-01-03T08:00:00.000000000Z
                         PEHN\t2\t1970-01-03T08:00:00.000000000Z
+                        HYRX\t3\t1970-01-03T08:00:00.000000000Z
                         CPSW\t8\t1970-01-03T08:00:00.000000000Z
                         \t4\t1970-01-03T11:00:00.000000000Z
-                        RXGZ\t3\t1970-01-03T11:00:00.000000000Z
                         VTJW\t3\t1970-01-03T11:00:00.000000000Z
+                        RXGZ\t3\t1970-01-03T11:00:00.000000000Z
                         PEHN\t3\t1970-01-03T11:00:00.000000000Z
                         HYRX\t2\t1970-01-03T11:00:00.000000000Z
                         CPSW\t11\t1970-01-03T11:00:00.000000000Z
@@ -9083,10 +9133,10 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         ZNFK\tnull\t1970-01-03T02:00:00.000000000Z
                         \t14\t1970-01-03T05:00:00.000000000Z
                         VTJW\t4\t1970-01-03T05:00:00.000000000Z
-                        CPSW\t5\t1970-01-03T05:00:00.000000000Z
-                        HYRX\t4\t1970-01-03T05:00:00.000000000Z
                         RXGZ\t2\t1970-01-03T05:00:00.000000000Z
                         PEHN\t1\t1970-01-03T05:00:00.000000000Z
+                        HYRX\t4\t1970-01-03T05:00:00.000000000Z
+                        CPSW\t5\t1970-01-03T05:00:00.000000000Z
                         CGFN\t-1\t1970-01-03T05:00:00.000000000Z
                         NPIW\t1\t1970-01-03T05:00:00.000000000Z
                         PEVM\t-1\t1970-01-03T05:00:00.000000000Z
@@ -9094,9 +9144,9 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         ZNFK\tnull\t1970-01-03T05:00:00.000000000Z
                         \t17\t1970-01-03T08:00:00.000000000Z
                         VTJW\t4\t1970-01-03T08:00:00.000000000Z
-                        HYRX\t3\t1970-01-03T08:00:00.000000000Z
                         RXGZ\t4\t1970-01-03T08:00:00.000000000Z
                         PEHN\t2\t1970-01-03T08:00:00.000000000Z
+                        HYRX\t3\t1970-01-03T08:00:00.000000000Z
                         CPSW\t8\t1970-01-03T08:00:00.000000000Z
                         CGFN\t0\t1970-01-03T08:00:00.000000000Z
                         NPIW\t1\t1970-01-03T08:00:00.000000000Z
@@ -9104,32 +9154,32 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         WGRM\tnull\t1970-01-03T08:00:00.000000000Z
                         ZNFK\tnull\t1970-01-03T08:00:00.000000000Z
                         \t10\t1970-01-03T11:00:00.000000000Z
-                        RXGZ\t3\t1970-01-03T11:00:00.000000000Z
                         VTJW\t3\t1970-01-03T11:00:00.000000000Z
-                        CGFN\t1\t1970-01-03T11:00:00.000000000Z
-                        NPIW\t1\t1970-01-03T11:00:00.000000000Z
-                        PEVM\t1\t1970-01-03T11:00:00.000000000Z
+                        RXGZ\t3\t1970-01-03T11:00:00.000000000Z
                         PEHN\t3\t1970-01-03T11:00:00.000000000Z
                         HYRX\t2\t1970-01-03T11:00:00.000000000Z
                         CPSW\t11\t1970-01-03T11:00:00.000000000Z
+                        CGFN\t1\t1970-01-03T11:00:00.000000000Z
+                        NPIW\t1\t1970-01-03T11:00:00.000000000Z
+                        PEVM\t1\t1970-01-03T11:00:00.000000000Z
                         WGRM\tnull\t1970-01-03T11:00:00.000000000Z
                         ZNFK\tnull\t1970-01-03T11:00:00.000000000Z
                         \t15\t1970-01-03T14:00:00.000000000Z
-                        WGRM\t3\t1970-01-03T14:00:00.000000000Z
-                        CGFN\t2\t1970-01-03T14:00:00.000000000Z
-                        PEVM\t2\t1970-01-03T14:00:00.000000000Z
-                        ZNFK\t3\t1970-01-03T14:00:00.000000000Z
-                        NPIW\t1\t1970-01-03T14:00:00.000000000Z
                         VTJW\t2\t1970-01-03T14:00:00.000000000Z
                         RXGZ\t2\t1970-01-03T14:00:00.000000000Z
                         PEHN\t4\t1970-01-03T14:00:00.000000000Z
                         HYRX\t1\t1970-01-03T14:00:00.000000000Z
                         CPSW\t14\t1970-01-03T14:00:00.000000000Z
+                        CGFN\t2\t1970-01-03T14:00:00.000000000Z
+                        NPIW\t1\t1970-01-03T14:00:00.000000000Z
+                        PEVM\t2\t1970-01-03T14:00:00.000000000Z
+                        WGRM\t3\t1970-01-03T14:00:00.000000000Z
+                        ZNFK\t3\t1970-01-03T14:00:00.000000000Z
                         """);
 
         execute("drop table x");
 
-        assertQuery("select b, count(), k from x sample by 3h fill(linear) align to calendar")
+        assertQuery("select b, count(), k from x sample by 3h fill(linear) align to calendar order by k, b")
                 .ddl("create table x as " +
                         "(" +
                         "select" +
@@ -9152,97 +9202,97 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                 .returns("""
                         b\tcount\tk
                         \t6\t1970-01-03T00:00:00.000000000Z
+                        CBWL\t2\t1970-01-03T00:00:00.000000000Z
                         NLRH\t2\t1970-01-03T00:00:00.000000000Z
                         PFYX\t1\t1970-01-03T00:00:00.000000000Z
-                        WQXY\t1\t1970-01-03T00:00:00.000000000Z
                         PVKN\t1\t1970-01-03T00:00:00.000000000Z
-                        CBWL\t2\t1970-01-03T00:00:00.000000000Z
-                        NLRH\t4\t1970-01-03T03:00:00.000000000Z
+                        WQXY\t1\t1970-01-03T00:00:00.000000000Z
                         \t14\t1970-01-03T03:00:00.000000000Z
-                        PVKN\t3\t1970-01-03T03:00:00.000000000Z
                         CBWL\t4\t1970-01-03T03:00:00.000000000Z
-                        WQXY\t3\t1970-01-03T03:00:00.000000000Z
+                        NLRH\t4\t1970-01-03T03:00:00.000000000Z
                         PFYX\t2\t1970-01-03T03:00:00.000000000Z
+                        PVKN\t3\t1970-01-03T03:00:00.000000000Z
+                        WQXY\t3\t1970-01-03T03:00:00.000000000Z
                         \t13\t1970-01-03T06:00:00.000000000Z
-                        NLRH\t4\t1970-01-03T06:00:00.000000000Z
-                        PVKN\t5\t1970-01-03T06:00:00.000000000Z
-                        PFYX\t4\t1970-01-03T06:00:00.000000000Z
-                        WQXY\t4\t1970-01-03T06:00:00.000000000Z
                         CBWL\t5\t1970-01-03T06:00:00.000000000Z
+                        NLRH\t4\t1970-01-03T06:00:00.000000000Z
+                        PFYX\t4\t1970-01-03T06:00:00.000000000Z
+                        PVKN\t5\t1970-01-03T06:00:00.000000000Z
+                        WQXY\t4\t1970-01-03T06:00:00.000000000Z
                         \t15\t1970-01-03T09:00:00.000000000Z
-                        PFYX\t4\t1970-01-03T09:00:00.000000000Z
-                        WQXY\t2\t1970-01-03T09:00:00.000000000Z
                         CBWL\t7\t1970-01-03T09:00:00.000000000Z
                         NLRH\t2\t1970-01-03T09:00:00.000000000Z
+                        PFYX\t4\t1970-01-03T09:00:00.000000000Z
                         PVKN\t7\t1970-01-03T09:00:00.000000000Z
+                        WQXY\t2\t1970-01-03T09:00:00.000000000Z
                         """, """
                         b\tcount\tk
                         \t6\t1970-01-03T00:00:00.000000000Z
-                        NLRH\t2\t1970-01-03T00:00:00.000000000Z
-                        PFYX\t1\t1970-01-03T00:00:00.000000000Z
-                        WQXY\t1\t1970-01-03T00:00:00.000000000Z
-                        PVKN\t1\t1970-01-03T00:00:00.000000000Z
                         CBWL\t2\t1970-01-03T00:00:00.000000000Z
-                        QWPK\tnull\t1970-01-03T00:00:00.000000000Z
-                        ONNL\t2\t1970-01-03T00:00:00.000000000Z
                         ITWG\t7\t1970-01-03T00:00:00.000000000Z
                         LFCY\t1\t1970-01-03T00:00:00.000000000Z
                         LHTI\tnull\t1970-01-03T00:00:00.000000000Z
-                        NLRH\t4\t1970-01-03T03:00:00.000000000Z
+                        NLRH\t2\t1970-01-03T00:00:00.000000000Z
+                        ONNL\t2\t1970-01-03T00:00:00.000000000Z
+                        PFYX\t1\t1970-01-03T00:00:00.000000000Z
+                        PVKN\t1\t1970-01-03T00:00:00.000000000Z
+                        QWPK\tnull\t1970-01-03T00:00:00.000000000Z
+                        WQXY\t1\t1970-01-03T00:00:00.000000000Z
                         \t14\t1970-01-03T03:00:00.000000000Z
-                        PVKN\t3\t1970-01-03T03:00:00.000000000Z
                         CBWL\t4\t1970-01-03T03:00:00.000000000Z
-                        WQXY\t3\t1970-01-03T03:00:00.000000000Z
-                        PFYX\t2\t1970-01-03T03:00:00.000000000Z
-                        QWPK\tnull\t1970-01-03T03:00:00.000000000Z
-                        ONNL\t2\t1970-01-03T03:00:00.000000000Z
                         ITWG\t6\t1970-01-03T03:00:00.000000000Z
                         LFCY\t1\t1970-01-03T03:00:00.000000000Z
                         LHTI\tnull\t1970-01-03T03:00:00.000000000Z
+                        NLRH\t4\t1970-01-03T03:00:00.000000000Z
+                        ONNL\t2\t1970-01-03T03:00:00.000000000Z
+                        PFYX\t2\t1970-01-03T03:00:00.000000000Z
+                        PVKN\t3\t1970-01-03T03:00:00.000000000Z
+                        QWPK\tnull\t1970-01-03T03:00:00.000000000Z
+                        WQXY\t3\t1970-01-03T03:00:00.000000000Z
                         \t13\t1970-01-03T06:00:00.000000000Z
-                        NLRH\t4\t1970-01-03T06:00:00.000000000Z
-                        PVKN\t5\t1970-01-03T06:00:00.000000000Z
-                        PFYX\t4\t1970-01-03T06:00:00.000000000Z
-                        WQXY\t4\t1970-01-03T06:00:00.000000000Z
                         CBWL\t5\t1970-01-03T06:00:00.000000000Z
-                        QWPK\tnull\t1970-01-03T06:00:00.000000000Z
-                        ONNL\t2\t1970-01-03T06:00:00.000000000Z
                         ITWG\t5\t1970-01-03T06:00:00.000000000Z
                         LFCY\t1\t1970-01-03T06:00:00.000000000Z
                         LHTI\tnull\t1970-01-03T06:00:00.000000000Z
+                        NLRH\t4\t1970-01-03T06:00:00.000000000Z
+                        ONNL\t2\t1970-01-03T06:00:00.000000000Z
+                        PFYX\t4\t1970-01-03T06:00:00.000000000Z
+                        PVKN\t5\t1970-01-03T06:00:00.000000000Z
+                        QWPK\tnull\t1970-01-03T06:00:00.000000000Z
+                        WQXY\t4\t1970-01-03T06:00:00.000000000Z
                         \t15\t1970-01-03T09:00:00.000000000Z
-                        PFYX\t4\t1970-01-03T09:00:00.000000000Z
-                        WQXY\t2\t1970-01-03T09:00:00.000000000Z
                         CBWL\t7\t1970-01-03T09:00:00.000000000Z
-                        NLRH\t2\t1970-01-03T09:00:00.000000000Z
-                        PVKN\t7\t1970-01-03T09:00:00.000000000Z
-                        QWPK\tnull\t1970-01-03T09:00:00.000000000Z
-                        ONNL\t2\t1970-01-03T09:00:00.000000000Z
                         ITWG\t4\t1970-01-03T09:00:00.000000000Z
                         LFCY\t1\t1970-01-03T09:00:00.000000000Z
                         LHTI\tnull\t1970-01-03T09:00:00.000000000Z
-                        QWPK\t1\t1970-01-03T12:00:00.000000000Z
+                        NLRH\t2\t1970-01-03T09:00:00.000000000Z
+                        ONNL\t2\t1970-01-03T09:00:00.000000000Z
+                        PFYX\t4\t1970-01-03T09:00:00.000000000Z
+                        PVKN\t7\t1970-01-03T09:00:00.000000000Z
+                        QWPK\tnull\t1970-01-03T09:00:00.000000000Z
+                        WQXY\t2\t1970-01-03T09:00:00.000000000Z
                         \t12\t1970-01-03T12:00:00.000000000Z
-                        ONNL\t2\t1970-01-03T12:00:00.000000000Z
+                        CBWL\t9\t1970-01-03T12:00:00.000000000Z
                         ITWG\t3\t1970-01-03T12:00:00.000000000Z
                         LFCY\t1\t1970-01-03T12:00:00.000000000Z
-                        NLRH\t0\t1970-01-03T12:00:00.000000000Z
-                        PFYX\t4\t1970-01-03T12:00:00.000000000Z
-                        WQXY\t0\t1970-01-03T12:00:00.000000000Z
-                        PVKN\t9\t1970-01-03T12:00:00.000000000Z
-                        CBWL\t9\t1970-01-03T12:00:00.000000000Z
                         LHTI\tnull\t1970-01-03T12:00:00.000000000Z
+                        NLRH\t0\t1970-01-03T12:00:00.000000000Z
+                        ONNL\t2\t1970-01-03T12:00:00.000000000Z
+                        PFYX\t4\t1970-01-03T12:00:00.000000000Z
+                        PVKN\t9\t1970-01-03T12:00:00.000000000Z
+                        QWPK\t1\t1970-01-03T12:00:00.000000000Z
+                        WQXY\t0\t1970-01-03T12:00:00.000000000Z
                         \t10\t1970-01-03T15:00:00.000000000Z
-                        ONNL\t2\t1970-01-03T15:00:00.000000000Z
-                        LHTI\t1\t1970-01-03T15:00:00.000000000Z
-                        LFCY\t1\t1970-01-03T15:00:00.000000000Z
-                        ITWG\t2\t1970-01-03T15:00:00.000000000Z
-                        NLRH\t-2\t1970-01-03T15:00:00.000000000Z
-                        PFYX\t4\t1970-01-03T15:00:00.000000000Z
-                        WQXY\t-2\t1970-01-03T15:00:00.000000000Z
-                        PVKN\t11\t1970-01-03T15:00:00.000000000Z
                         CBWL\t11\t1970-01-03T15:00:00.000000000Z
+                        ITWG\t2\t1970-01-03T15:00:00.000000000Z
+                        LFCY\t1\t1970-01-03T15:00:00.000000000Z
+                        LHTI\t1\t1970-01-03T15:00:00.000000000Z
+                        NLRH\t-2\t1970-01-03T15:00:00.000000000Z
+                        ONNL\t2\t1970-01-03T15:00:00.000000000Z
+                        PFYX\t4\t1970-01-03T15:00:00.000000000Z
+                        PVKN\t11\t1970-01-03T15:00:00.000000000Z
                         QWPK\tnull\t1970-01-03T15:00:00.000000000Z
+                        WQXY\t-2\t1970-01-03T15:00:00.000000000Z
                         """);
     }
 
@@ -9276,12 +9326,12 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         VTJW\tnull\t1970-01-03T05:24:00.000000000Z
                         RXGZ\tnull\t1970-01-03T05:24:00.000000000Z
                         \tnull\t1970-01-03T05:24:00.000000000Z
-                        VTJW\t1\t1970-01-03T08:24:00.000000000Z
-                        RXGZ\t1\t1970-01-03T08:24:00.000000000Z
-                        \t1\t1970-01-03T08:24:00.000000000Z
                         CPSW\tnull\t1970-01-03T08:24:00.000000000Z
                         PEHN\tnull\t1970-01-03T08:24:00.000000000Z
                         HYRX\tnull\t1970-01-03T08:24:00.000000000Z
+                        VTJW\t1\t1970-01-03T08:24:00.000000000Z
+                        RXGZ\t1\t1970-01-03T08:24:00.000000000Z
+                        \t1\t1970-01-03T08:24:00.000000000Z
                         """, """
                         b\tcount\tk
                         CPSW\t1\t1970-01-03T05:24:00.000000000Z
@@ -9295,11 +9345,11 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         ZNFK\tnull\t1970-01-03T05:24:00.000000000Z
                         PEVM\tnull\t1970-01-03T05:24:00.000000000Z
                         \tnull\t1970-01-03T05:24:00.000000000Z
-                        VTJW\t1\t1970-01-03T08:24:00.000000000Z
-                        RXGZ\t1\t1970-01-03T08:24:00.000000000Z
                         CPSW\tnull\t1970-01-03T08:24:00.000000000Z
                         PEHN\tnull\t1970-01-03T08:24:00.000000000Z
                         HYRX\tnull\t1970-01-03T08:24:00.000000000Z
+                        VTJW\t1\t1970-01-03T08:24:00.000000000Z
+                        RXGZ\t1\t1970-01-03T08:24:00.000000000Z
                         WGRM\tnull\t1970-01-03T08:24:00.000000000Z
                         NPIW\tnull\t1970-01-03T08:24:00.000000000Z
                         CGFN\tnull\t1970-01-03T08:24:00.000000000Z
@@ -9372,18 +9422,17 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         ZNFK\tnull\t1970-01-04T02:24:00.000000000Z
                         PEVM\tnull\t1970-01-04T02:24:00.000000000Z
                         \tnull\t1970-01-04T02:24:00.000000000Z
-                        WGRM\t1\t1970-01-04T05:24:00.000000000Z
-                        NPIW\t1\t1970-01-04T05:24:00.000000000Z
-                        CGFN\t1\t1970-01-04T05:24:00.000000000Z
-                        ZNFK\t1\t1970-01-04T05:24:00.000000000Z
-                        PEVM\t1\t1970-01-04T05:24:00.000000000Z
                         CPSW\tnull\t1970-01-04T05:24:00.000000000Z
                         PEHN\tnull\t1970-01-04T05:24:00.000000000Z
                         HYRX\tnull\t1970-01-04T05:24:00.000000000Z
                         VTJW\tnull\t1970-01-04T05:24:00.000000000Z
                         RXGZ\tnull\t1970-01-04T05:24:00.000000000Z
+                        WGRM\t1\t1970-01-04T05:24:00.000000000Z
+                        NPIW\t1\t1970-01-04T05:24:00.000000000Z
+                        CGFN\t1\t1970-01-04T05:24:00.000000000Z
+                        ZNFK\t1\t1970-01-04T05:24:00.000000000Z
+                        PEVM\t1\t1970-01-04T05:24:00.000000000Z
                         \tnull\t1970-01-04T05:24:00.000000000Z
-                        \t1\t1970-01-04T08:24:00.000000000Z
                         CPSW\tnull\t1970-01-04T08:24:00.000000000Z
                         PEHN\tnull\t1970-01-04T08:24:00.000000000Z
                         HYRX\tnull\t1970-01-04T08:24:00.000000000Z
@@ -9394,10 +9443,13 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         CGFN\tnull\t1970-01-04T08:24:00.000000000Z
                         ZNFK\tnull\t1970-01-04T08:24:00.000000000Z
                         PEVM\tnull\t1970-01-04T08:24:00.000000000Z
+                        \t1\t1970-01-04T08:24:00.000000000Z
                         """);
 
         execute("drop table x");
 
+        // LATEST ON yields the same rows on every evaluation, so a stream GROUP BY aggregates its buckets, as it does
+        // over a table, and the fill emits the keys in the order that GROUP BY first yields them
         assertQuery("select b, count(), k from (x latest on k partition by b) sample by 3h fill(linear) align to calendar")
                 .ddl("create table x as " +
                         "(" +
@@ -9420,119 +9472,119 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                 .expectSize()
                 .returns("""
                         b\tcount\tk
-                        PVKN\t1\t1970-01-03T06:00:00.000000000Z
                         WQXY\t1\t1970-01-03T06:00:00.000000000Z
-                        NLRH\tnull\t1970-01-03T06:00:00.000000000Z
+                        PVKN\t1\t1970-01-03T06:00:00.000000000Z
                         CBWL\tnull\t1970-01-03T06:00:00.000000000Z
                         PFYX\tnull\t1970-01-03T06:00:00.000000000Z
                         \tnull\t1970-01-03T06:00:00.000000000Z
-                        NLRH\t1\t1970-01-03T09:00:00.000000000Z
+                        NLRH\tnull\t1970-01-03T06:00:00.000000000Z
+                        WQXY\tnull\t1970-01-03T09:00:00.000000000Z
+                        PVKN\tnull\t1970-01-03T09:00:00.000000000Z
                         CBWL\t1\t1970-01-03T09:00:00.000000000Z
                         PFYX\t1\t1970-01-03T09:00:00.000000000Z
                         \t1\t1970-01-03T09:00:00.000000000Z
-                        PVKN\tnull\t1970-01-03T09:00:00.000000000Z
-                        WQXY\tnull\t1970-01-03T09:00:00.000000000Z
+                        NLRH\t1\t1970-01-03T09:00:00.000000000Z
                         """, """
                         b\tcount\tk
-                        PVKN\t1\t1970-01-03T06:00:00.000000000Z
                         WQXY\t1\t1970-01-03T06:00:00.000000000Z
-                        NLRH\tnull\t1970-01-03T06:00:00.000000000Z
+                        PVKN\t1\t1970-01-03T06:00:00.000000000Z
                         CBWL\tnull\t1970-01-03T06:00:00.000000000Z
                         PFYX\tnull\t1970-01-03T06:00:00.000000000Z
+                        NLRH\tnull\t1970-01-03T06:00:00.000000000Z
                         QWPK\tnull\t1970-01-03T06:00:00.000000000Z
-                        ONNL\tnull\t1970-01-03T06:00:00.000000000Z
                         LHTI\tnull\t1970-01-03T06:00:00.000000000Z
                         LFCY\tnull\t1970-01-03T06:00:00.000000000Z
-                        \tnull\t1970-01-03T06:00:00.000000000Z
                         ITWG\tnull\t1970-01-03T06:00:00.000000000Z
-                        NLRH\t1\t1970-01-03T09:00:00.000000000Z
+                        \tnull\t1970-01-03T06:00:00.000000000Z
+                        ONNL\tnull\t1970-01-03T06:00:00.000000000Z
+                        WQXY\tnull\t1970-01-03T09:00:00.000000000Z
+                        PVKN\tnull\t1970-01-03T09:00:00.000000000Z
                         CBWL\t1\t1970-01-03T09:00:00.000000000Z
                         PFYX\t1\t1970-01-03T09:00:00.000000000Z
-                        PVKN\tnull\t1970-01-03T09:00:00.000000000Z
-                        WQXY\tnull\t1970-01-03T09:00:00.000000000Z
+                        NLRH\t1\t1970-01-03T09:00:00.000000000Z
                         QWPK\tnull\t1970-01-03T09:00:00.000000000Z
-                        ONNL\tnull\t1970-01-03T09:00:00.000000000Z
                         LHTI\tnull\t1970-01-03T09:00:00.000000000Z
                         LFCY\tnull\t1970-01-03T09:00:00.000000000Z
-                        \tnull\t1970-01-03T09:00:00.000000000Z
                         ITWG\tnull\t1970-01-03T09:00:00.000000000Z
-                        PVKN\tnull\t1970-01-03T12:00:00.000000000Z
+                        \tnull\t1970-01-03T09:00:00.000000000Z
+                        ONNL\tnull\t1970-01-03T09:00:00.000000000Z
                         WQXY\tnull\t1970-01-03T12:00:00.000000000Z
-                        NLRH\tnull\t1970-01-03T12:00:00.000000000Z
+                        PVKN\tnull\t1970-01-03T12:00:00.000000000Z
                         CBWL\tnull\t1970-01-03T12:00:00.000000000Z
                         PFYX\tnull\t1970-01-03T12:00:00.000000000Z
+                        NLRH\tnull\t1970-01-03T12:00:00.000000000Z
                         QWPK\tnull\t1970-01-03T12:00:00.000000000Z
-                        ONNL\tnull\t1970-01-03T12:00:00.000000000Z
                         LHTI\tnull\t1970-01-03T12:00:00.000000000Z
                         LFCY\tnull\t1970-01-03T12:00:00.000000000Z
-                        \tnull\t1970-01-03T12:00:00.000000000Z
                         ITWG\tnull\t1970-01-03T12:00:00.000000000Z
-                        PVKN\tnull\t1970-01-03T15:00:00.000000000Z
+                        \tnull\t1970-01-03T12:00:00.000000000Z
+                        ONNL\tnull\t1970-01-03T12:00:00.000000000Z
                         WQXY\tnull\t1970-01-03T15:00:00.000000000Z
-                        NLRH\tnull\t1970-01-03T15:00:00.000000000Z
+                        PVKN\tnull\t1970-01-03T15:00:00.000000000Z
                         CBWL\tnull\t1970-01-03T15:00:00.000000000Z
                         PFYX\tnull\t1970-01-03T15:00:00.000000000Z
+                        NLRH\tnull\t1970-01-03T15:00:00.000000000Z
                         QWPK\tnull\t1970-01-03T15:00:00.000000000Z
-                        ONNL\tnull\t1970-01-03T15:00:00.000000000Z
                         LHTI\tnull\t1970-01-03T15:00:00.000000000Z
                         LFCY\tnull\t1970-01-03T15:00:00.000000000Z
-                        \tnull\t1970-01-03T15:00:00.000000000Z
                         ITWG\tnull\t1970-01-03T15:00:00.000000000Z
-                        PVKN\tnull\t1970-01-03T18:00:00.000000000Z
+                        \tnull\t1970-01-03T15:00:00.000000000Z
+                        ONNL\tnull\t1970-01-03T15:00:00.000000000Z
                         WQXY\tnull\t1970-01-03T18:00:00.000000000Z
-                        NLRH\tnull\t1970-01-03T18:00:00.000000000Z
+                        PVKN\tnull\t1970-01-03T18:00:00.000000000Z
                         CBWL\tnull\t1970-01-03T18:00:00.000000000Z
                         PFYX\tnull\t1970-01-03T18:00:00.000000000Z
+                        NLRH\tnull\t1970-01-03T18:00:00.000000000Z
                         QWPK\tnull\t1970-01-03T18:00:00.000000000Z
-                        ONNL\tnull\t1970-01-03T18:00:00.000000000Z
                         LHTI\tnull\t1970-01-03T18:00:00.000000000Z
                         LFCY\tnull\t1970-01-03T18:00:00.000000000Z
-                        \tnull\t1970-01-03T18:00:00.000000000Z
                         ITWG\tnull\t1970-01-03T18:00:00.000000000Z
-                        PVKN\tnull\t1970-01-03T21:00:00.000000000Z
+                        \tnull\t1970-01-03T18:00:00.000000000Z
+                        ONNL\tnull\t1970-01-03T18:00:00.000000000Z
                         WQXY\tnull\t1970-01-03T21:00:00.000000000Z
-                        NLRH\tnull\t1970-01-03T21:00:00.000000000Z
+                        PVKN\tnull\t1970-01-03T21:00:00.000000000Z
                         CBWL\tnull\t1970-01-03T21:00:00.000000000Z
                         PFYX\tnull\t1970-01-03T21:00:00.000000000Z
+                        NLRH\tnull\t1970-01-03T21:00:00.000000000Z
                         QWPK\tnull\t1970-01-03T21:00:00.000000000Z
-                        ONNL\tnull\t1970-01-03T21:00:00.000000000Z
                         LHTI\tnull\t1970-01-03T21:00:00.000000000Z
                         LFCY\tnull\t1970-01-03T21:00:00.000000000Z
-                        \tnull\t1970-01-03T21:00:00.000000000Z
                         ITWG\tnull\t1970-01-03T21:00:00.000000000Z
-                        PVKN\tnull\t1970-01-04T00:00:00.000000000Z
+                        \tnull\t1970-01-03T21:00:00.000000000Z
+                        ONNL\tnull\t1970-01-03T21:00:00.000000000Z
                         WQXY\tnull\t1970-01-04T00:00:00.000000000Z
-                        NLRH\tnull\t1970-01-04T00:00:00.000000000Z
+                        PVKN\tnull\t1970-01-04T00:00:00.000000000Z
                         CBWL\tnull\t1970-01-04T00:00:00.000000000Z
                         PFYX\tnull\t1970-01-04T00:00:00.000000000Z
+                        NLRH\tnull\t1970-01-04T00:00:00.000000000Z
                         QWPK\tnull\t1970-01-04T00:00:00.000000000Z
-                        ONNL\tnull\t1970-01-04T00:00:00.000000000Z
                         LHTI\tnull\t1970-01-04T00:00:00.000000000Z
                         LFCY\tnull\t1970-01-04T00:00:00.000000000Z
-                        \tnull\t1970-01-04T00:00:00.000000000Z
                         ITWG\tnull\t1970-01-04T00:00:00.000000000Z
-                        QWPK\t1\t1970-01-04T03:00:00.000000000Z
-                        PVKN\tnull\t1970-01-04T03:00:00.000000000Z
+                        \tnull\t1970-01-04T00:00:00.000000000Z
+                        ONNL\tnull\t1970-01-04T00:00:00.000000000Z
                         WQXY\tnull\t1970-01-04T03:00:00.000000000Z
-                        NLRH\tnull\t1970-01-04T03:00:00.000000000Z
+                        PVKN\tnull\t1970-01-04T03:00:00.000000000Z
                         CBWL\tnull\t1970-01-04T03:00:00.000000000Z
                         PFYX\tnull\t1970-01-04T03:00:00.000000000Z
-                        ONNL\tnull\t1970-01-04T03:00:00.000000000Z
+                        NLRH\tnull\t1970-01-04T03:00:00.000000000Z
+                        QWPK\t1\t1970-01-04T03:00:00.000000000Z
                         LHTI\tnull\t1970-01-04T03:00:00.000000000Z
                         LFCY\tnull\t1970-01-04T03:00:00.000000000Z
-                        \tnull\t1970-01-04T03:00:00.000000000Z
                         ITWG\tnull\t1970-01-04T03:00:00.000000000Z
-                        ONNL\t1\t1970-01-04T06:00:00.000000000Z
-                        LHTI\t1\t1970-01-04T06:00:00.000000000Z
-                        LFCY\t1\t1970-01-04T06:00:00.000000000Z
-                        \t1\t1970-01-04T06:00:00.000000000Z
-                        ITWG\t1\t1970-01-04T06:00:00.000000000Z
-                        PVKN\tnull\t1970-01-04T06:00:00.000000000Z
+                        \tnull\t1970-01-04T03:00:00.000000000Z
+                        ONNL\tnull\t1970-01-04T03:00:00.000000000Z
                         WQXY\tnull\t1970-01-04T06:00:00.000000000Z
-                        NLRH\tnull\t1970-01-04T06:00:00.000000000Z
+                        PVKN\tnull\t1970-01-04T06:00:00.000000000Z
                         CBWL\tnull\t1970-01-04T06:00:00.000000000Z
                         PFYX\tnull\t1970-01-04T06:00:00.000000000Z
+                        NLRH\tnull\t1970-01-04T06:00:00.000000000Z
                         QWPK\tnull\t1970-01-04T06:00:00.000000000Z
+                        LHTI\t1\t1970-01-04T06:00:00.000000000Z
+                        LFCY\t1\t1970-01-04T06:00:00.000000000Z
+                        ITWG\t1\t1970-01-04T06:00:00.000000000Z
+                        \t1\t1970-01-04T06:00:00.000000000Z
+                        ONNL\t1\t1970-01-04T06:00:00.000000000Z
                         """);
     }
 
@@ -9560,98 +9612,104 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                 .expectSize()
                 .returns("""
                         b\tcount\tk
-                        \t9\t1970-01-03T00:45:00.000000000Z
-                        VTJW\t2\t1970-01-03T00:45:00.000000000Z
-                        RXGZ\t1\t1970-01-03T00:45:00.000000000Z
-                        PEHN\t4\t1970-01-03T00:45:00.000000000Z
-                        HYRX\t2\t1970-01-03T00:45:00.000000000Z
-                        CPSW\t5\t1970-01-03T00:45:00.000000000Z
-                        \t15\t1970-01-03T03:45:00.000000000Z
-                        RXGZ\t2\t1970-01-03T03:45:00.000000000Z
-                        PEHN\t1\t1970-01-03T03:45:00.000000000Z
-                        VTJW\t5\t1970-01-03T03:45:00.000000000Z
-                        CPSW\t4\t1970-01-03T03:45:00.000000000Z
-                        HYRX\t3\t1970-01-03T03:45:00.000000000Z
-                        \t15\t1970-01-03T06:45:00.000000000Z
-                        CPSW\t3\t1970-01-03T06:45:00.000000000Z
-                        PEHN\t2\t1970-01-03T06:45:00.000000000Z
-                        HYRX\t4\t1970-01-03T06:45:00.000000000Z
-                        RXGZ\t3\t1970-01-03T06:45:00.000000000Z
-                        VTJW\t3\t1970-01-03T06:45:00.000000000Z
-                        \t11\t1970-01-03T09:45:00.000000000Z
-                        RXGZ\t5\t1970-01-03T09:45:00.000000000Z
-                        PEHN\t1\t1970-01-03T09:45:00.000000000Z
-                        HYRX\t1\t1970-01-03T09:45:00.000000000Z
-                        VTJW\t4\t1970-01-03T09:45:00.000000000Z
-                        CPSW\t2\t1970-01-03T09:45:00.000000000Z
+                        \t3\t1970-01-02T23:45:00.000000000Z
+                        VTJW\t1\t1970-01-02T23:45:00.000000000Z
+                        RXGZ\t1\t1970-01-02T23:45:00.000000000Z
+                        PEHN\t2\t1970-01-02T23:45:00.000000000Z
+                        HYRX\t1\t1970-01-02T23:45:00.000000000Z
+                        CPSW\t2\t1970-01-02T23:45:00.000000000Z
+                        \t14\t1970-01-03T02:45:00.000000000Z
+                        VTJW\t5\t1970-01-03T02:45:00.000000000Z
+                        RXGZ\t2\t1970-01-03T02:45:00.000000000Z
+                        PEHN\t3\t1970-01-03T02:45:00.000000000Z
+                        HYRX\t3\t1970-01-03T02:45:00.000000000Z
+                        CPSW\t3\t1970-01-03T02:45:00.000000000Z
+                        \t17\t1970-01-03T05:45:00.000000000Z
+                        VTJW\t2\t1970-01-03T05:45:00.000000000Z
+                        RXGZ\t2\t1970-01-03T05:45:00.000000000Z
+                        PEHN\t1\t1970-01-03T05:45:00.000000000Z
+                        HYRX\t4\t1970-01-03T05:45:00.000000000Z
+                        CPSW\t4\t1970-01-03T05:45:00.000000000Z
+                        \t15\t1970-01-03T08:45:00.000000000Z
+                        VTJW\t6\t1970-01-03T08:45:00.000000000Z
+                        RXGZ\t5\t1970-01-03T08:45:00.000000000Z
+                        PEHN\t2\t1970-01-03T08:45:00.000000000Z
+                        HYRX\t2\t1970-01-03T08:45:00.000000000Z
+                        CPSW\t5\t1970-01-03T08:45:00.000000000Z
+                        \t1\t1970-01-03T11:45:00.000000000Z
+                        VTJW\t10\t1970-01-03T11:45:00.000000000Z
+                        RXGZ\t1\t1970-01-03T11:45:00.000000000Z
+                        PEHN\t3\t1970-01-03T11:45:00.000000000Z
+                        HYRX\t0\t1970-01-03T11:45:00.000000000Z
+                        CPSW\t6\t1970-01-03T11:45:00.000000000Z
                         """, """
                         b\tcount\tk
-                        \t9\t1970-01-03T00:45:00.000000000Z
-                        VTJW\t2\t1970-01-03T00:45:00.000000000Z
-                        RXGZ\t1\t1970-01-03T00:45:00.000000000Z
-                        PEHN\t4\t1970-01-03T00:45:00.000000000Z
-                        HYRX\t2\t1970-01-03T00:45:00.000000000Z
-                        CPSW\t5\t1970-01-03T00:45:00.000000000Z
-                        CGFN\tnull\t1970-01-03T00:45:00.000000000Z
-                        NPIW\tnull\t1970-01-03T00:45:00.000000000Z
-                        PEVM\t6\t1970-01-03T00:45:00.000000000Z
-                        WGRM\tnull\t1970-01-03T00:45:00.000000000Z
-                        ZNFK\t6\t1970-01-03T00:45:00.000000000Z
-                        \t15\t1970-01-03T03:45:00.000000000Z
-                        RXGZ\t2\t1970-01-03T03:45:00.000000000Z
-                        PEHN\t1\t1970-01-03T03:45:00.000000000Z
-                        VTJW\t5\t1970-01-03T03:45:00.000000000Z
-                        CPSW\t4\t1970-01-03T03:45:00.000000000Z
-                        HYRX\t3\t1970-01-03T03:45:00.000000000Z
-                        CGFN\tnull\t1970-01-03T03:45:00.000000000Z
-                        NPIW\tnull\t1970-01-03T03:45:00.000000000Z
-                        PEVM\t5\t1970-01-03T03:45:00.000000000Z
-                        WGRM\tnull\t1970-01-03T03:45:00.000000000Z
-                        ZNFK\t5\t1970-01-03T03:45:00.000000000Z
-                        \t15\t1970-01-03T06:45:00.000000000Z
-                        CPSW\t3\t1970-01-03T06:45:00.000000000Z
-                        PEHN\t2\t1970-01-03T06:45:00.000000000Z
-                        HYRX\t4\t1970-01-03T06:45:00.000000000Z
-                        RXGZ\t3\t1970-01-03T06:45:00.000000000Z
-                        VTJW\t3\t1970-01-03T06:45:00.000000000Z
-                        CGFN\tnull\t1970-01-03T06:45:00.000000000Z
-                        NPIW\tnull\t1970-01-03T06:45:00.000000000Z
-                        PEVM\t4\t1970-01-03T06:45:00.000000000Z
-                        WGRM\tnull\t1970-01-03T06:45:00.000000000Z
-                        ZNFK\t4\t1970-01-03T06:45:00.000000000Z
-                        \t11\t1970-01-03T09:45:00.000000000Z
-                        RXGZ\t5\t1970-01-03T09:45:00.000000000Z
-                        PEHN\t1\t1970-01-03T09:45:00.000000000Z
-                        HYRX\t1\t1970-01-03T09:45:00.000000000Z
-                        VTJW\t4\t1970-01-03T09:45:00.000000000Z
-                        CPSW\t2\t1970-01-03T09:45:00.000000000Z
-                        CGFN\tnull\t1970-01-03T09:45:00.000000000Z
-                        NPIW\tnull\t1970-01-03T09:45:00.000000000Z
-                        PEVM\t3\t1970-01-03T09:45:00.000000000Z
-                        WGRM\tnull\t1970-01-03T09:45:00.000000000Z
-                        ZNFK\t3\t1970-01-03T09:45:00.000000000Z
-                        \t14\t1970-01-03T12:45:00.000000000Z
-                        CGFN\t3\t1970-01-03T12:45:00.000000000Z
-                        NPIW\t2\t1970-01-03T12:45:00.000000000Z
-                        PEVM\t2\t1970-01-03T12:45:00.000000000Z
-                        WGRM\t3\t1970-01-03T12:45:00.000000000Z
-                        ZNFK\t2\t1970-01-03T12:45:00.000000000Z
-                        VTJW\t5\t1970-01-03T12:45:00.000000000Z
-                        RXGZ\t7\t1970-01-03T12:45:00.000000000Z
-                        PEHN\t0\t1970-01-03T12:45:00.000000000Z
-                        HYRX\t-2\t1970-01-03T12:45:00.000000000Z
-                        CPSW\t1\t1970-01-03T12:45:00.000000000Z
-                        \t7\t1970-01-03T15:45:00.000000000Z
-                        ZNFK\t1\t1970-01-03T15:45:00.000000000Z
-                        PEVM\t1\t1970-01-03T15:45:00.000000000Z
-                        VTJW\t6\t1970-01-03T15:45:00.000000000Z
-                        RXGZ\t9\t1970-01-03T15:45:00.000000000Z
-                        PEHN\t-1\t1970-01-03T15:45:00.000000000Z
-                        HYRX\t-5\t1970-01-03T15:45:00.000000000Z
-                        CPSW\t0\t1970-01-03T15:45:00.000000000Z
-                        CGFN\tnull\t1970-01-03T15:45:00.000000000Z
-                        NPIW\tnull\t1970-01-03T15:45:00.000000000Z
-                        WGRM\tnull\t1970-01-03T15:45:00.000000000Z
+                        \t3\t1970-01-02T23:45:00.000000000Z
+                        VTJW\t1\t1970-01-02T23:45:00.000000000Z
+                        RXGZ\t1\t1970-01-02T23:45:00.000000000Z
+                        PEHN\t2\t1970-01-02T23:45:00.000000000Z
+                        HYRX\t1\t1970-01-02T23:45:00.000000000Z
+                        CPSW\t2\t1970-01-02T23:45:00.000000000Z
+                        CGFN\t6\t1970-01-02T23:45:00.000000000Z
+                        NPIW\t1\t1970-01-02T23:45:00.000000000Z
+                        PEVM\t6\t1970-01-02T23:45:00.000000000Z
+                        WGRM\t6\t1970-01-02T23:45:00.000000000Z
+                        ZNFK\tnull\t1970-01-02T23:45:00.000000000Z
+                        \t14\t1970-01-03T02:45:00.000000000Z
+                        VTJW\t5\t1970-01-03T02:45:00.000000000Z
+                        RXGZ\t2\t1970-01-03T02:45:00.000000000Z
+                        PEHN\t3\t1970-01-03T02:45:00.000000000Z
+                        HYRX\t3\t1970-01-03T02:45:00.000000000Z
+                        CPSW\t3\t1970-01-03T02:45:00.000000000Z
+                        CGFN\t5\t1970-01-03T02:45:00.000000000Z
+                        NPIW\t1\t1970-01-03T02:45:00.000000000Z
+                        PEVM\t5\t1970-01-03T02:45:00.000000000Z
+                        WGRM\t5\t1970-01-03T02:45:00.000000000Z
+                        ZNFK\tnull\t1970-01-03T02:45:00.000000000Z
+                        \t17\t1970-01-03T05:45:00.000000000Z
+                        VTJW\t2\t1970-01-03T05:45:00.000000000Z
+                        RXGZ\t2\t1970-01-03T05:45:00.000000000Z
+                        PEHN\t1\t1970-01-03T05:45:00.000000000Z
+                        HYRX\t4\t1970-01-03T05:45:00.000000000Z
+                        CPSW\t4\t1970-01-03T05:45:00.000000000Z
+                        CGFN\t4\t1970-01-03T05:45:00.000000000Z
+                        NPIW\t1\t1970-01-03T05:45:00.000000000Z
+                        PEVM\t4\t1970-01-03T05:45:00.000000000Z
+                        WGRM\t4\t1970-01-03T05:45:00.000000000Z
+                        ZNFK\tnull\t1970-01-03T05:45:00.000000000Z
+                        \t15\t1970-01-03T08:45:00.000000000Z
+                        VTJW\t6\t1970-01-03T08:45:00.000000000Z
+                        RXGZ\t5\t1970-01-03T08:45:00.000000000Z
+                        PEHN\t2\t1970-01-03T08:45:00.000000000Z
+                        HYRX\t2\t1970-01-03T08:45:00.000000000Z
+                        CPSW\t5\t1970-01-03T08:45:00.000000000Z
+                        CGFN\t3\t1970-01-03T08:45:00.000000000Z
+                        NPIW\t1\t1970-01-03T08:45:00.000000000Z
+                        PEVM\t3\t1970-01-03T08:45:00.000000000Z
+                        WGRM\t3\t1970-01-03T08:45:00.000000000Z
+                        ZNFK\tnull\t1970-01-03T08:45:00.000000000Z
+                        \t10\t1970-01-03T11:45:00.000000000Z
+                        VTJW\t10\t1970-01-03T11:45:00.000000000Z
+                        RXGZ\t1\t1970-01-03T11:45:00.000000000Z
+                        PEHN\t3\t1970-01-03T11:45:00.000000000Z
+                        HYRX\t0\t1970-01-03T11:45:00.000000000Z
+                        CPSW\t6\t1970-01-03T11:45:00.000000000Z
+                        CGFN\t2\t1970-01-03T11:45:00.000000000Z
+                        NPIW\t1\t1970-01-03T11:45:00.000000000Z
+                        PEVM\t2\t1970-01-03T11:45:00.000000000Z
+                        WGRM\t2\t1970-01-03T11:45:00.000000000Z
+                        ZNFK\tnull\t1970-01-03T11:45:00.000000000Z
+                        \t12\t1970-01-03T14:45:00.000000000Z
+                        VTJW\t14\t1970-01-03T14:45:00.000000000Z
+                        RXGZ\t-3\t1970-01-03T14:45:00.000000000Z
+                        PEHN\t4\t1970-01-03T14:45:00.000000000Z
+                        HYRX\t-2\t1970-01-03T14:45:00.000000000Z
+                        CPSW\t7\t1970-01-03T14:45:00.000000000Z
+                        CGFN\t1\t1970-01-03T14:45:00.000000000Z
+                        NPIW\t1\t1970-01-03T14:45:00.000000000Z
+                        PEVM\t1\t1970-01-03T14:45:00.000000000Z
+                        WGRM\t1\t1970-01-03T14:45:00.000000000Z
+                        ZNFK\t3\t1970-01-03T14:45:00.000000000Z
                         """);
     }
 
@@ -9693,9 +9751,9 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         \t25.168644428253174\t96.69784438858017\t1715501826\t97\t28323\t-3537127814486931722\t1970-01-04T05:00:00.000000000Z
                         DEYY\t96.87422943115234\t67.00476391801053\t44173540\t34\t3282\t6794405451419334859\t1970-01-04T05:00:00.000000000Z
                         SXUX\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-04T05:00:00.000000000Z
-                        SXUX\t26.922100067138672\t52.98405941762054\t936627841\t16\t5741\t7153335833712179123\t1970-01-04T08:00:00.000000000Z
-                        DEYY\t29.313718795776367\t16.47436916993191\t66297136\t4\t3428\t9036423629723776443\t1970-01-04T08:00:00.000000000Z
                         \tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-04T08:00:00.000000000Z
+                        DEYY\t29.313718795776367\t16.47436916993191\t66297136\t4\t3428\t9036423629723776443\t1970-01-04T08:00:00.000000000Z
+                        SXUX\t26.922100067138672\t52.98405941762054\t936627841\t16\t5741\t7153335833712179123\t1970-01-04T08:00:00.000000000Z
                         """);
 
         execute("drop table x");
@@ -9735,18 +9793,18 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         UVSD\t76.92382049560547\t49.42890511958454\t2075675260\t27\t1756\t6190031864817509934\t1970-01-04T03:00:00.000000000Z
                         \t96.74316048622131\t93.12424109486786\t1636133449\t-32\t50923\t7035175691104559104\t1970-01-04T03:00:00.000000000Z
                         KGHV\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-04T03:00:00.000000000Z
+                        UVSD\t24.008358001708984\t94.55893004802432\t2111250190\t24\t5869\t7973684666911773753\t1970-01-04T06:00:00.000000000Z
                         \t49.71342086791992\t48.55868295807066\t876466531\t5\t29572\t5710210982977201267\t1970-01-04T06:00:00.000000000Z
                         KGHV\t34.947265625\t28.799739396819312\t2124174232\t11\t25974\t7103100524321179064\t1970-01-04T06:00:00.000000000Z
-                        UVSD\t24.008358001708984\t94.55893004802432\t2111250190\t24\t5869\t7973684666911773753\t1970-01-04T06:00:00.000000000Z
-                        \t2.6836812496185303\t3.993124821273464\t116799613\t42\t8221\t4385246274849842834\t1970-01-04T09:00:00.000000000Z
                         UVSD\t-28.907104492187493\t139.6889549764641\t2146825120\t21\t9982\t9223372036854775807\t1970-01-04T09:00:00.000000000Z
+                        \t2.6836812496185303\t3.993124821273464\t116799613\t42\t8221\t4385246274849842834\t1970-01-04T09:00:00.000000000Z
                         KGHV\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-04T09:00:00.000000000Z
                         """);
     }
 
     @Test
     public void testSampleFillLinear() throws Exception {
-        assertQuery("select b, sum(a), k from x sample by 3h fill(linear)")
+        assertQuery("select b, sum(a), k from x sample by 3h fill(linear) order by k, b")
                 .ddl("create table x as " +
                         "(" +
                         "select" +
@@ -9769,126 +9827,126 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                 .returns("""
                         b\tsum\tk
                         \t11.427984775756228\t1970-01-03T00:00:00.000000000Z
-                        VTJW\t42.17768841969397\t1970-01-03T00:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000000Z
-                        PEHN\t60.41913029841844\t1970-01-03T00:00:00.000000000Z
                         HYRX\t269.08084955586986\t1970-01-03T00:00:00.000000000Z
-                        PEHN\t70.94360487171201\t1970-01-03T03:00:00.000000000Z
+                        PEHN\t60.41913029841844\t1970-01-03T00:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000000Z
+                        VTJW\t42.17768841969397\t1970-01-03T00:00:00.000000000Z
                         \t120.87811633071126\t1970-01-03T03:00:00.000000000Z
-                        VTJW\t44.39196261932496\t1970-01-03T03:00:00.000000000Z
-                        RXGZ\tnull\t1970-01-03T03:00:00.000000000Z
                         HYRX\t183.39594050819096\t1970-01-03T03:00:00.000000000Z
+                        PEHN\t70.94360487171201\t1970-01-03T03:00:00.000000000Z
+                        RXGZ\tnull\t1970-01-03T03:00:00.000000000Z
+                        VTJW\t44.39196261932496\t1970-01-03T03:00:00.000000000Z
+                        \t57.93466326862211\t1970-01-03T06:00:00.000000000Z
                         HYRX\t97.71103146051203\t1970-01-03T06:00:00.000000000Z
                         PEHN\t81.46807944500559\t1970-01-03T06:00:00.000000000Z
-                        \t57.93466326862211\t1970-01-03T06:00:00.000000000Z
-                        VTJW\t46.60623681895594\t1970-01-03T06:00:00.000000000Z
                         RXGZ\tnull\t1970-01-03T06:00:00.000000000Z
-                        HYRX\t12.026122412833129\t1970-01-03T09:00:00.000000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T09:00:00.000000000Z
+                        VTJW\t46.60623681895594\t1970-01-03T06:00:00.000000000Z
                         \t26.922103479744898\t1970-01-03T09:00:00.000000000Z
-                        RXGZ\tnull\t1970-01-03T09:00:00.000000000Z
+                        HYRX\t12.026122412833129\t1970-01-03T09:00:00.000000000Z
                         PEHN\t82.96033060855811\t1970-01-03T09:00:00.000000000Z
+                        RXGZ\tnull\t1970-01-03T09:00:00.000000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T09:00:00.000000000Z
                         \t150.48604795487125\t1970-01-03T12:00:00.000000000Z
-                        PEHN\t84.45258177211063\t1970-01-03T12:00:00.000000000Z
-                        VTJW\t51.03478521821792\t1970-01-03T12:00:00.000000000Z
-                        RXGZ\tnull\t1970-01-03T12:00:00.000000000Z
                         HYRX\t-73.65878663484578\t1970-01-03T12:00:00.000000000Z
-                        PEHN\t49.00510449885239\t1970-01-03T15:00:00.000000000Z
+                        PEHN\t84.45258177211063\t1970-01-03T12:00:00.000000000Z
+                        RXGZ\tnull\t1970-01-03T12:00:00.000000000Z
+                        VTJW\t51.03478521821792\t1970-01-03T12:00:00.000000000Z
                         \t172.06125086724973\t1970-01-03T15:00:00.000000000Z
-                        VTJW\t53.249059417848926\t1970-01-03T15:00:00.000000000Z
-                        RXGZ\tnull\t1970-01-03T15:00:00.000000000Z
                         HYRX\t-159.34369568252467\t1970-01-03T15:00:00.000000000Z
+                        PEHN\t49.00510449885239\t1970-01-03T15:00:00.000000000Z
+                        RXGZ\tnull\t1970-01-03T15:00:00.000000000Z
+                        VTJW\t53.249059417848926\t1970-01-03T15:00:00.000000000Z
                         \t86.08992670884706\t1970-01-03T18:00:00.000000000Z
-                        VTJW\t55.463333617479904\t1970-01-03T18:00:00.000000000Z
-                        RXGZ\tnull\t1970-01-03T18:00:00.000000000Z
-                        PEHN\t13.557627225594144\t1970-01-03T18:00:00.000000000Z
                         HYRX\t-245.02860473020363\t1970-01-03T18:00:00.000000000Z
+                        PEHN\t13.557627225594144\t1970-01-03T18:00:00.000000000Z
+                        RXGZ\tnull\t1970-01-03T18:00:00.000000000Z
+                        VTJW\t55.463333617479904\t1970-01-03T18:00:00.000000000Z
                         """, """
                         b\tsum\tk
                         \t11.427984775756228\t1970-01-03T00:00:00.000000000Z
-                        VTJW\t42.17768841969397\t1970-01-03T00:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000000Z
-                        PEHN\t60.41913029841844\t1970-01-03T00:00:00.000000000Z
                         HYRX\t269.08084955586986\t1970-01-03T00:00:00.000000000Z
-                        UVSD\tnull\t1970-01-03T00:00:00.000000000Z
                         KGHV\tnull\t1970-01-03T00:00:00.000000000Z
-                        PEHN\t70.94360487171201\t1970-01-03T03:00:00.000000000Z
+                        PEHN\t60.41913029841844\t1970-01-03T00:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000000Z
+                        UVSD\tnull\t1970-01-03T00:00:00.000000000Z
+                        VTJW\t42.17768841969397\t1970-01-03T00:00:00.000000000Z
                         \t120.87811633071126\t1970-01-03T03:00:00.000000000Z
-                        VTJW\t44.39196261932496\t1970-01-03T03:00:00.000000000Z
-                        RXGZ\tnull\t1970-01-03T03:00:00.000000000Z
                         HYRX\t183.39594050819096\t1970-01-03T03:00:00.000000000Z
-                        UVSD\tnull\t1970-01-03T03:00:00.000000000Z
                         KGHV\tnull\t1970-01-03T03:00:00.000000000Z
-                        HYRX\t97.71103146051203\t1970-01-03T06:00:00.000000000Z
-                        PEHN\t81.46807944500559\t1970-01-03T06:00:00.000000000Z
+                        PEHN\t70.94360487171201\t1970-01-03T03:00:00.000000000Z
+                        RXGZ\tnull\t1970-01-03T03:00:00.000000000Z
+                        UVSD\tnull\t1970-01-03T03:00:00.000000000Z
+                        VTJW\t44.39196261932496\t1970-01-03T03:00:00.000000000Z
                         \t57.93466326862211\t1970-01-03T06:00:00.000000000Z
-                        VTJW\t46.60623681895594\t1970-01-03T06:00:00.000000000Z
+                        HYRX\t97.71103146051203\t1970-01-03T06:00:00.000000000Z
+                        KGHV\tnull\t1970-01-03T06:00:00.000000000Z
+                        PEHN\t81.46807944500559\t1970-01-03T06:00:00.000000000Z
                         RXGZ\tnull\t1970-01-03T06:00:00.000000000Z
                         UVSD\tnull\t1970-01-03T06:00:00.000000000Z
-                        KGHV\tnull\t1970-01-03T06:00:00.000000000Z
-                        HYRX\t12.026122412833129\t1970-01-03T09:00:00.000000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T09:00:00.000000000Z
+                        VTJW\t46.60623681895594\t1970-01-03T06:00:00.000000000Z
                         \t26.922103479744898\t1970-01-03T09:00:00.000000000Z
-                        RXGZ\tnull\t1970-01-03T09:00:00.000000000Z
-                        PEHN\t82.96033060855811\t1970-01-03T09:00:00.000000000Z
-                        UVSD\tnull\t1970-01-03T09:00:00.000000000Z
+                        HYRX\t12.026122412833129\t1970-01-03T09:00:00.000000000Z
                         KGHV\tnull\t1970-01-03T09:00:00.000000000Z
+                        PEHN\t82.96033060855811\t1970-01-03T09:00:00.000000000Z
+                        RXGZ\tnull\t1970-01-03T09:00:00.000000000Z
+                        UVSD\tnull\t1970-01-03T09:00:00.000000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T09:00:00.000000000Z
                         \t150.48604795487125\t1970-01-03T12:00:00.000000000Z
-                        PEHN\t84.45258177211063\t1970-01-03T12:00:00.000000000Z
-                        VTJW\t51.03478521821792\t1970-01-03T12:00:00.000000000Z
-                        RXGZ\tnull\t1970-01-03T12:00:00.000000000Z
                         HYRX\t-73.65878663484578\t1970-01-03T12:00:00.000000000Z
-                        UVSD\tnull\t1970-01-03T12:00:00.000000000Z
                         KGHV\tnull\t1970-01-03T12:00:00.000000000Z
-                        PEHN\t49.00510449885239\t1970-01-03T15:00:00.000000000Z
+                        PEHN\t84.45258177211063\t1970-01-03T12:00:00.000000000Z
+                        RXGZ\tnull\t1970-01-03T12:00:00.000000000Z
+                        UVSD\tnull\t1970-01-03T12:00:00.000000000Z
+                        VTJW\t51.03478521821792\t1970-01-03T12:00:00.000000000Z
                         \t172.06125086724973\t1970-01-03T15:00:00.000000000Z
-                        VTJW\t53.249059417848926\t1970-01-03T15:00:00.000000000Z
-                        RXGZ\tnull\t1970-01-03T15:00:00.000000000Z
                         HYRX\t-159.34369568252467\t1970-01-03T15:00:00.000000000Z
-                        UVSD\tnull\t1970-01-03T15:00:00.000000000Z
                         KGHV\tnull\t1970-01-03T15:00:00.000000000Z
+                        PEHN\t49.00510449885239\t1970-01-03T15:00:00.000000000Z
+                        RXGZ\tnull\t1970-01-03T15:00:00.000000000Z
+                        UVSD\tnull\t1970-01-03T15:00:00.000000000Z
+                        VTJW\t53.249059417848926\t1970-01-03T15:00:00.000000000Z
                         \t86.08992670884706\t1970-01-03T18:00:00.000000000Z
-                        VTJW\t55.463333617479904\t1970-01-03T18:00:00.000000000Z
-                        RXGZ\tnull\t1970-01-03T18:00:00.000000000Z
-                        PEHN\t13.557627225594144\t1970-01-03T18:00:00.000000000Z
                         HYRX\t-245.02860473020363\t1970-01-03T18:00:00.000000000Z
-                        UVSD\tnull\t1970-01-03T18:00:00.000000000Z
                         KGHV\tnull\t1970-01-03T18:00:00.000000000Z
+                        PEHN\t13.557627225594144\t1970-01-03T18:00:00.000000000Z
+                        RXGZ\tnull\t1970-01-03T18:00:00.000000000Z
+                        UVSD\tnull\t1970-01-03T18:00:00.000000000Z
+                        VTJW\t55.463333617479904\t1970-01-03T18:00:00.000000000Z
                         \t75.55713454429454\t1970-01-03T21:00:00.000000000Z
-                        VTJW\t57.6776078171109\t1970-01-03T21:00:00.000000000Z
-                        RXGZ\tnull\t1970-01-03T21:00:00.000000000Z
-                        PEHN\t-21.889850047664098\t1970-01-03T21:00:00.000000000Z
                         HYRX\t-330.7135137778825\t1970-01-03T21:00:00.000000000Z
-                        UVSD\tnull\t1970-01-03T21:00:00.000000000Z
                         KGHV\tnull\t1970-01-03T21:00:00.000000000Z
+                        PEHN\t-21.889850047664098\t1970-01-03T21:00:00.000000000Z
+                        RXGZ\tnull\t1970-01-03T21:00:00.000000000Z
+                        UVSD\tnull\t1970-01-03T21:00:00.000000000Z
+                        VTJW\t57.6776078171109\t1970-01-03T21:00:00.000000000Z
                         \t65.02434237974201\t1970-01-04T00:00:00.000000000Z
-                        VTJW\t59.891882016741896\t1970-01-04T00:00:00.000000000Z
-                        RXGZ\tnull\t1970-01-04T00:00:00.000000000Z
-                        PEHN\t-57.33732732092234\t1970-01-04T00:00:00.000000000Z
                         HYRX\t-416.3984228255614\t1970-01-04T00:00:00.000000000Z
-                        UVSD\tnull\t1970-01-04T00:00:00.000000000Z
                         KGHV\tnull\t1970-01-04T00:00:00.000000000Z
+                        PEHN\t-57.33732732092234\t1970-01-04T00:00:00.000000000Z
+                        RXGZ\tnull\t1970-01-04T00:00:00.000000000Z
+                        UVSD\tnull\t1970-01-04T00:00:00.000000000Z
+                        VTJW\t59.891882016741896\t1970-01-04T00:00:00.000000000Z
                         \t54.49155021518948\t1970-01-04T03:00:00.000000000Z
-                        VTJW\t62.106156216372874\t1970-01-04T03:00:00.000000000Z
-                        RXGZ\tnull\t1970-01-04T03:00:00.000000000Z
-                        PEHN\t-92.7848045941806\t1970-01-04T03:00:00.000000000Z
                         HYRX\t-502.08333187324035\t1970-01-04T03:00:00.000000000Z
-                        UVSD\tnull\t1970-01-04T03:00:00.000000000Z
                         KGHV\tnull\t1970-01-04T03:00:00.000000000Z
+                        PEHN\t-92.7848045941806\t1970-01-04T03:00:00.000000000Z
+                        RXGZ\tnull\t1970-01-04T03:00:00.000000000Z
+                        UVSD\tnull\t1970-01-04T03:00:00.000000000Z
+                        VTJW\t62.106156216372874\t1970-01-04T03:00:00.000000000Z
                         \t135.835983782176\t1970-01-04T06:00:00.000000000Z
-                        UVSD\t49.42890511958454\t1970-01-04T06:00:00.000000000Z
-                        VTJW\t64.32043041600389\t1970-01-04T06:00:00.000000000Z
-                        RXGZ\tnull\t1970-01-04T06:00:00.000000000Z
-                        PEHN\t-128.2322818674388\t1970-01-04T06:00:00.000000000Z
                         HYRX\t-587.7682409209193\t1970-01-04T06:00:00.000000000Z
                         KGHV\tnull\t1970-01-04T06:00:00.000000000Z
-                        KGHV\t67.52509547112409\t1970-01-04T09:00:00.000000000Z
+                        PEHN\t-128.2322818674388\t1970-01-04T06:00:00.000000000Z
+                        RXGZ\tnull\t1970-01-04T06:00:00.000000000Z
+                        UVSD\t49.42890511958454\t1970-01-04T06:00:00.000000000Z
+                        VTJW\t64.32043041600389\t1970-01-04T06:00:00.000000000Z
                         \t217.1804173491625\t1970-01-04T09:00:00.000000000Z
-                        VTJW\t66.53470461563487\t1970-01-04T09:00:00.000000000Z
-                        RXGZ\tnull\t1970-01-04T09:00:00.000000000Z
-                        PEHN\t-163.6797591406971\t1970-01-04T09:00:00.000000000Z
                         HYRX\t-673.4531499685982\t1970-01-04T09:00:00.000000000Z
+                        KGHV\t67.52509547112409\t1970-01-04T09:00:00.000000000Z
+                        PEHN\t-163.6797591406971\t1970-01-04T09:00:00.000000000Z
+                        RXGZ\tnull\t1970-01-04T09:00:00.000000000Z
                         UVSD\tnull\t1970-01-04T09:00:00.000000000Z
+                        VTJW\t66.53470461563487\t1970-01-04T09:00:00.000000000Z
                         """);
     }
 
@@ -9933,29 +9991,29 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         HYRX\t11272.942252172881\t1970-01-03T00:00:00.000000000Z
                         CPSW\t9549.728356483236\t1970-01-03T00:00:00.000000000Z
                         \t53480.15115633946\t1970-04-03T00:00:00.000000000Z
-                        CPSW\t11636.209302114898\t1970-04-03T00:00:00.000000000Z
                         VTJW\t11390.234559637041\t1970-04-03T00:00:00.000000000Z
                         RXGZ\t12440.107683784532\t1970-04-03T00:00:00.000000000Z
                         PEHN\t11450.78558033701\t1970-04-03T00:00:00.000000000Z
                         HYRX\t10356.509551414398\t1970-04-03T00:00:00.000000000Z
+                        CPSW\t11636.209302114898\t1970-04-03T00:00:00.000000000Z
                         \t54114.54355982458\t1970-07-03T00:00:00.000000000Z
+                        VTJW\t10511.596334423533\t1970-07-03T00:00:00.000000000Z
+                        RXGZ\t11949.011789400207\t1970-07-03T00:00:00.000000000Z
                         PEHN\t11989.334543549547\t1970-07-03T00:00:00.000000000Z
                         HYRX\t10581.79116275676\t1970-07-03T00:00:00.000000000Z
-                        VTJW\t10511.596334423533\t1970-07-03T00:00:00.000000000Z
                         CPSW\t11160.449030359112\t1970-07-03T00:00:00.000000000Z
-                        RXGZ\t11949.011789400207\t1970-07-03T00:00:00.000000000Z
                         \t53746.717765655616\t1970-10-03T00:00:00.000000000Z
+                        VTJW\t10933.352039216545\t1970-10-03T00:00:00.000000000Z
+                        RXGZ\t11675.396635775045\t1970-10-03T00:00:00.000000000Z
                         PEHN\t11547.526370144547\t1970-10-03T00:00:00.000000000Z
                         HYRX\t11615.62616490242\t1970-10-03T00:00:00.000000000Z
-                        RXGZ\t11675.396635775045\t1970-10-03T00:00:00.000000000Z
-                        VTJW\t10933.352039216545\t1970-10-03T00:00:00.000000000Z
                         CPSW\t11749.28339631865\t1970-10-03T00:00:00.000000000Z
-                        HYRX\t5996.400733173654\t1971-01-03T00:00:00.000000000Z
-                        PEHN\t6609.39249773434\t1971-01-03T00:00:00.000000000Z
                         \t32342.983255769585\t1971-01-03T00:00:00.000000000Z
                         VTJW\t6569.949280068554\t1971-01-03T00:00:00.000000000Z
-                        CPSW\t5769.910688298849\t1971-01-03T00:00:00.000000000Z
                         RXGZ\t5669.474123661225\t1971-01-03T00:00:00.000000000Z
+                        PEHN\t6609.39249773434\t1971-01-03T00:00:00.000000000Z
+                        HYRX\t5996.400733173654\t1971-01-03T00:00:00.000000000Z
+                        CPSW\t5769.910688298849\t1971-01-03T00:00:00.000000000Z
                         """);
 
         assertQuery("select b, sum_t(a), k from x sample by 3M fill(linear) align to calendar")
@@ -9970,29 +10028,29 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         HYRX\t11080.174817969955\t1970-01-01T00:00:00.000000000Z
                         CPSW\t9310.397369439\t1970-01-01T00:00:00.000000000Z
                         \t53936.039113863764\t1970-04-01T00:00:00.000000000Z
+                        VTJW\t11574.354700279142\t1970-04-01T00:00:00.000000000Z
+                        RXGZ\t12082.97398092452\t1970-04-01T00:00:00.000000000Z
+                        PEHN\t11225.427167029598\t1970-04-01T00:00:00.000000000Z
                         HYRX\t10382.092656987053\t1970-04-01T00:00:00.000000000Z
                         CPSW\t11677.451781387846\t1970-04-01T00:00:00.000000000Z
-                        RXGZ\t12082.97398092452\t1970-04-01T00:00:00.000000000Z
-                        VTJW\t11574.354700279142\t1970-04-01T00:00:00.000000000Z
-                        PEHN\t11225.427167029598\t1970-04-01T00:00:00.000000000Z
                         \t53719.38559836983\t1970-07-01T00:00:00.000000000Z
                         VTJW\t10645.216313875992\t1970-07-01T00:00:00.000000000Z
                         RXGZ\t12441.881371617534\t1970-07-01T00:00:00.000000000Z
+                        PEHN\t12053.625707887684\t1970-07-01T00:00:00.000000000Z
                         HYRX\t10478.918039106036\t1970-07-01T00:00:00.000000000Z
                         CPSW\t11215.534064219255\t1970-07-01T00:00:00.000000000Z
-                        PEHN\t12053.625707887684\t1970-07-01T00:00:00.000000000Z
                         \t54106.362147164444\t1970-10-01T00:00:00.000000000Z
-                        HYRX\t11883.354138407445\t1970-10-01T00:00:00.000000000Z
-                        RXGZ\t11608.715762809448\t1970-10-01T00:00:00.000000000Z
-                        CPSW\t11623.362686708584\t1970-10-01T00:00:00.000000000Z
-                        PEHN\t11258.550294609915\t1970-10-01T00:00:00.000000000Z
                         VTJW\t10865.136275604094\t1970-10-01T00:00:00.000000000Z
+                        RXGZ\t11608.715762809448\t1970-10-01T00:00:00.000000000Z
+                        PEHN\t11258.550294609915\t1970-10-01T00:00:00.000000000Z
+                        HYRX\t11883.354138407445\t1970-10-01T00:00:00.000000000Z
+                        CPSW\t11623.362686708584\t1970-10-01T00:00:00.000000000Z
                         \t33152.56289929654\t1971-01-01T00:00:00.000000000Z
-                        PEHN\t7219.25966062438\t1971-01-01T00:00:00.000000000Z
-                        CPSW\t6038.83487182006\t1971-01-01T00:00:00.000000000Z
-                        RXGZ\t5862.505042201944\t1971-01-01T00:00:00.000000000Z
                         VTJW\t6677.581919995402\t1971-01-01T00:00:00.000000000Z
+                        RXGZ\t5862.505042201944\t1971-01-01T00:00:00.000000000Z
+                        PEHN\t7219.25966062438\t1971-01-01T00:00:00.000000000Z
                         HYRX\t5998.730211949621\t1971-01-01T00:00:00.000000000Z
+                        CPSW\t6038.83487182006\t1971-01-01T00:00:00.000000000Z
                         """);
     }
 
@@ -10063,6 +10121,87 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     Assert.assertEquals(0, engine.getBusyWriterCount());
                 }
             }
+        });
+    }
+
+    @Test
+    public void testSampleFillLinearNullNeighbour() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (sym SYMBOL, x INT, d DOUBLE, c CHAR, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('B', 1, 1.0, 'b', '2024-01-01'), ('A', 10, 10.0, 'a', '2024-01-01'), ('C', NULL, NULL, NULL, '2024-01-01'),
+                        ('B', 1, 1.0, 'b', '2024-01-02'), ('D', NULL, NULL, NULL, '2024-01-02'),
+                        ('B', 1, 1.0, 'b', '2024-01-03'), ('A', NULL, NULL, NULL, '2024-01-03'), ('C', NULL, NULL, NULL, '2024-01-03'),
+                        ('D', 20, 20.0, 'd', '2024-01-03'),
+                        ('B', 1, 1.0, 'b', '2024-01-04'),
+                        ('B', 1, 1.0, 'b', '2024-01-05'), ('A', 30, 30.0, 'f', '2024-01-05'), ('D', 40, 40.0, 'h', '2024-01-05'),
+                        ('B', 1, 1.0, 'b', '2024-01-06')
+                    """);
+            assertQuery("SELECT ts, sym, min(x) i, sum(x) s, min(d) d FROM t SAMPLE BY 1d FILL(LINEAR) ORDER BY ts, sym")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .withPlanContaining("fill: linear")
+                    .returns("""
+                            ts\tsym\ti\ts\td
+                            2024-01-01T00:00:00.000000000Z\tA\t10\t10\t10.0
+                            2024-01-01T00:00:00.000000000Z\tB\t1\t1\t1.0
+                            2024-01-01T00:00:00.000000000Z\tC\tnull\tnull\tnull
+                            2024-01-01T00:00:00.000000000Z\tD\tnull\tnull\tnull
+                            2024-01-02T00:00:00.000000000Z\tA\tnull\tnull\tnull
+                            2024-01-02T00:00:00.000000000Z\tB\t1\t1\t1.0
+                            2024-01-02T00:00:00.000000000Z\tC\tnull\tnull\tnull
+                            2024-01-02T00:00:00.000000000Z\tD\tnull\tnull\tnull
+                            2024-01-03T00:00:00.000000000Z\tA\tnull\tnull\tnull
+                            2024-01-03T00:00:00.000000000Z\tB\t1\t1\t1.0
+                            2024-01-03T00:00:00.000000000Z\tC\tnull\tnull\tnull
+                            2024-01-03T00:00:00.000000000Z\tD\t20\t20\t20.0
+                            2024-01-04T00:00:00.000000000Z\tA\tnull\tnull\tnull
+                            2024-01-04T00:00:00.000000000Z\tB\t1\t1\t1.0
+                            2024-01-04T00:00:00.000000000Z\tC\tnull\tnull\tnull
+                            2024-01-04T00:00:00.000000000Z\tD\t30\t30\t30.0
+                            2024-01-05T00:00:00.000000000Z\tA\t30\t30\t30.0
+                            2024-01-05T00:00:00.000000000Z\tB\t1\t1\t1.0
+                            2024-01-05T00:00:00.000000000Z\tC\tnull\tnull\tnull
+                            2024-01-05T00:00:00.000000000Z\tD\t40\t40\t40.0
+                            2024-01-06T00:00:00.000000000Z\tA\tnull\tnull\tnull
+                            2024-01-06T00:00:00.000000000Z\tB\t1\t1\t1.0
+                            2024-01-06T00:00:00.000000000Z\tC\tnull\tnull\tnull
+                            2024-01-06T00:00:00.000000000Z\tD\t50\t50\t50.0
+                            """);
+            assertQuery("SELECT ts, min(x) i, sum(x) s, min(d) d FROM t WHERE sym = 'A' SAMPLE BY 1d FROM '2024-01-01' TO '2024-01-06' FILL(LINEAR)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .withPlanContaining("fill: linear")
+                    .returns("""
+                            ts\ti\ts\td
+                            2024-01-01T00:00:00.000000000Z\t10\t10\t10.0
+                            2024-01-02T00:00:00.000000000Z\tnull\tnull\tnull
+                            2024-01-03T00:00:00.000000000Z\tnull\tnull\tnull
+                            2024-01-04T00:00:00.000000000Z\tnull\tnull\tnull
+                            2024-01-05T00:00:00.000000000Z\t30\t30\t30.0
+                            """);
+            assertQuery("""
+                    SELECT ts, min(x) i, sum(x) s, min(d) d, first(c) c, count() n FROM t WHERE sym = 'A'
+                    SAMPLE BY 1d FROM '2023-12-31' TO '2024-01-08' FILL(LINEAR, LINEAR, LINEAR, LINEAR, NULL)
+                    """)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .withPlanContaining("fill: value")
+                    .returns("""
+                            ts\ti\ts\td\tc\tn
+                            2023-12-31T00:00:00.000000000Z\tnull\tnull\tnull\t\tnull
+                            2024-01-01T00:00:00.000000000Z\t10\t10\t10.0\ta\t1
+                            2024-01-02T00:00:00.000000000Z\tnull\tnull\tnull\t\tnull
+                            2024-01-03T00:00:00.000000000Z\tnull\tnull\tnull\t\t1
+                            2024-01-04T00:00:00.000000000Z\tnull\tnull\tnull\t\tnull
+                            2024-01-05T00:00:00.000000000Z\t30\t30\t30.0\tf\t1
+                            2024-01-06T00:00:00.000000000Z\t30\t30\t30.0\tf\tnull
+                            2024-01-07T00:00:00.000000000Z\t30\t30\t30.0\tf\tnull
+                            """);
         });
     }
 
@@ -10227,7 +10366,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
             assertQuery("select ts, count() from x sample by 5m align to calendar\n")
                     .noLeakCheck()
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .returns("""
                             ts\tcount
                             2024-03-30T12:20:00.000000000Z\t2
@@ -10655,7 +10794,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         " long_sequence(5)" +
                         ") timestamp(k)")
                 .timestamp("k")
-                .expectSize()
+                .noRandomAccess()
                 .returns("""
                         b\tsum\tk
                         \t11.427984775756228\t1970-01-03T01:00:00.000000000Z
@@ -10854,7 +10993,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
 
     @Test
     public void testSampleFillNull() throws Exception {
-        assertQuery("select b, sum(a), k from x sample by 3h fill(null)")
+        assertQuery("select b, sum(a), k from x sample by 3h fill(null) order by k, b")
                 .ddl("create table x as " +
                         "(" +
                         "select" +
@@ -10873,130 +11012,129 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         " long_sequence(5)" +
                         ") timestamp(k)")
                 .timestamp("k")
-                .noRandomAccess()
                 .returns("""
                         b\tsum\tk
                         \t11.427984775756228\t1970-01-03T00:00:00.000000000Z
-                        VTJW\t42.17768841969397\t1970-01-03T00:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000000Z
-                        PEHN\tnull\t1970-01-03T00:00:00.000000000Z
                         HYRX\tnull\t1970-01-03T00:00:00.000000000Z
-                        PEHN\t70.94360487171201\t1970-01-03T03:00:00.000000000Z
+                        PEHN\tnull\t1970-01-03T00:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000000Z
+                        VTJW\t42.17768841969397\t1970-01-03T00:00:00.000000000Z
                         \t120.87811633071126\t1970-01-03T03:00:00.000000000Z
-                        VTJW\tnull\t1970-01-03T03:00:00.000000000Z
-                        RXGZ\tnull\t1970-01-03T03:00:00.000000000Z
                         HYRX\tnull\t1970-01-03T03:00:00.000000000Z
+                        PEHN\t70.94360487171201\t1970-01-03T03:00:00.000000000Z
+                        RXGZ\tnull\t1970-01-03T03:00:00.000000000Z
+                        VTJW\tnull\t1970-01-03T03:00:00.000000000Z
+                        \t57.93466326862211\t1970-01-03T06:00:00.000000000Z
                         HYRX\t97.71103146051203\t1970-01-03T06:00:00.000000000Z
                         PEHN\t81.46807944500559\t1970-01-03T06:00:00.000000000Z
-                        \t57.93466326862211\t1970-01-03T06:00:00.000000000Z
-                        VTJW\tnull\t1970-01-03T06:00:00.000000000Z
                         RXGZ\tnull\t1970-01-03T06:00:00.000000000Z
-                        HYRX\t12.026122412833129\t1970-01-03T09:00:00.000000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T09:00:00.000000000Z
+                        VTJW\tnull\t1970-01-03T06:00:00.000000000Z
                         \t26.922103479744898\t1970-01-03T09:00:00.000000000Z
-                        RXGZ\tnull\t1970-01-03T09:00:00.000000000Z
+                        HYRX\t12.026122412833129\t1970-01-03T09:00:00.000000000Z
                         PEHN\tnull\t1970-01-03T09:00:00.000000000Z
+                        RXGZ\tnull\t1970-01-03T09:00:00.000000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T09:00:00.000000000Z
                         \t150.48604795487125\t1970-01-03T12:00:00.000000000Z
-                        PEHN\t84.45258177211063\t1970-01-03T12:00:00.000000000Z
-                        VTJW\tnull\t1970-01-03T12:00:00.000000000Z
-                        RXGZ\tnull\t1970-01-03T12:00:00.000000000Z
                         HYRX\tnull\t1970-01-03T12:00:00.000000000Z
-                        PEHN\t49.00510449885239\t1970-01-03T15:00:00.000000000Z
+                        PEHN\t84.45258177211063\t1970-01-03T12:00:00.000000000Z
+                        RXGZ\tnull\t1970-01-03T12:00:00.000000000Z
+                        VTJW\tnull\t1970-01-03T12:00:00.000000000Z
                         \t172.06125086724973\t1970-01-03T15:00:00.000000000Z
-                        VTJW\tnull\t1970-01-03T15:00:00.000000000Z
-                        RXGZ\tnull\t1970-01-03T15:00:00.000000000Z
                         HYRX\tnull\t1970-01-03T15:00:00.000000000Z
+                        PEHN\t49.00510449885239\t1970-01-03T15:00:00.000000000Z
+                        RXGZ\tnull\t1970-01-03T15:00:00.000000000Z
+                        VTJW\tnull\t1970-01-03T15:00:00.000000000Z
                         \t86.08992670884706\t1970-01-03T18:00:00.000000000Z
-                        VTJW\tnull\t1970-01-03T18:00:00.000000000Z
-                        RXGZ\tnull\t1970-01-03T18:00:00.000000000Z
-                        PEHN\tnull\t1970-01-03T18:00:00.000000000Z
                         HYRX\tnull\t1970-01-03T18:00:00.000000000Z
+                        PEHN\tnull\t1970-01-03T18:00:00.000000000Z
+                        RXGZ\tnull\t1970-01-03T18:00:00.000000000Z
+                        VTJW\tnull\t1970-01-03T18:00:00.000000000Z
                         """, """
                         b\tsum\tk
                         \t11.427984775756228\t1970-01-03T00:00:00.000000000Z
-                        VTJW\t42.17768841969397\t1970-01-03T00:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000000Z
-                        PEHN\tnull\t1970-01-03T00:00:00.000000000Z
                         HYRX\tnull\t1970-01-03T00:00:00.000000000Z
-                        UVSD\tnull\t1970-01-03T00:00:00.000000000Z
                         KGHV\tnull\t1970-01-03T00:00:00.000000000Z
-                        PEHN\t70.94360487171201\t1970-01-03T03:00:00.000000000Z
+                        PEHN\tnull\t1970-01-03T00:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000000Z
+                        UVSD\tnull\t1970-01-03T00:00:00.000000000Z
+                        VTJW\t42.17768841969397\t1970-01-03T00:00:00.000000000Z
                         \t120.87811633071126\t1970-01-03T03:00:00.000000000Z
-                        VTJW\tnull\t1970-01-03T03:00:00.000000000Z
-                        RXGZ\tnull\t1970-01-03T03:00:00.000000000Z
                         HYRX\tnull\t1970-01-03T03:00:00.000000000Z
-                        UVSD\tnull\t1970-01-03T03:00:00.000000000Z
                         KGHV\tnull\t1970-01-03T03:00:00.000000000Z
-                        HYRX\t97.71103146051203\t1970-01-03T06:00:00.000000000Z
-                        PEHN\t81.46807944500559\t1970-01-03T06:00:00.000000000Z
+                        PEHN\t70.94360487171201\t1970-01-03T03:00:00.000000000Z
+                        RXGZ\tnull\t1970-01-03T03:00:00.000000000Z
+                        UVSD\tnull\t1970-01-03T03:00:00.000000000Z
+                        VTJW\tnull\t1970-01-03T03:00:00.000000000Z
                         \t57.93466326862211\t1970-01-03T06:00:00.000000000Z
-                        VTJW\tnull\t1970-01-03T06:00:00.000000000Z
+                        HYRX\t97.71103146051203\t1970-01-03T06:00:00.000000000Z
+                        KGHV\tnull\t1970-01-03T06:00:00.000000000Z
+                        PEHN\t81.46807944500559\t1970-01-03T06:00:00.000000000Z
                         RXGZ\tnull\t1970-01-03T06:00:00.000000000Z
                         UVSD\tnull\t1970-01-03T06:00:00.000000000Z
-                        KGHV\tnull\t1970-01-03T06:00:00.000000000Z
-                        HYRX\t12.026122412833129\t1970-01-03T09:00:00.000000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T09:00:00.000000000Z
+                        VTJW\tnull\t1970-01-03T06:00:00.000000000Z
                         \t26.922103479744898\t1970-01-03T09:00:00.000000000Z
-                        RXGZ\tnull\t1970-01-03T09:00:00.000000000Z
-                        PEHN\tnull\t1970-01-03T09:00:00.000000000Z
-                        UVSD\tnull\t1970-01-03T09:00:00.000000000Z
+                        HYRX\t12.026122412833129\t1970-01-03T09:00:00.000000000Z
                         KGHV\tnull\t1970-01-03T09:00:00.000000000Z
+                        PEHN\tnull\t1970-01-03T09:00:00.000000000Z
+                        RXGZ\tnull\t1970-01-03T09:00:00.000000000Z
+                        UVSD\tnull\t1970-01-03T09:00:00.000000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T09:00:00.000000000Z
                         \t150.48604795487125\t1970-01-03T12:00:00.000000000Z
-                        PEHN\t84.45258177211063\t1970-01-03T12:00:00.000000000Z
-                        VTJW\tnull\t1970-01-03T12:00:00.000000000Z
-                        RXGZ\tnull\t1970-01-03T12:00:00.000000000Z
                         HYRX\tnull\t1970-01-03T12:00:00.000000000Z
-                        UVSD\tnull\t1970-01-03T12:00:00.000000000Z
                         KGHV\tnull\t1970-01-03T12:00:00.000000000Z
-                        PEHN\t49.00510449885239\t1970-01-03T15:00:00.000000000Z
+                        PEHN\t84.45258177211063\t1970-01-03T12:00:00.000000000Z
+                        RXGZ\tnull\t1970-01-03T12:00:00.000000000Z
+                        UVSD\tnull\t1970-01-03T12:00:00.000000000Z
+                        VTJW\tnull\t1970-01-03T12:00:00.000000000Z
                         \t172.06125086724973\t1970-01-03T15:00:00.000000000Z
-                        VTJW\tnull\t1970-01-03T15:00:00.000000000Z
-                        RXGZ\tnull\t1970-01-03T15:00:00.000000000Z
                         HYRX\tnull\t1970-01-03T15:00:00.000000000Z
-                        UVSD\tnull\t1970-01-03T15:00:00.000000000Z
                         KGHV\tnull\t1970-01-03T15:00:00.000000000Z
+                        PEHN\t49.00510449885239\t1970-01-03T15:00:00.000000000Z
+                        RXGZ\tnull\t1970-01-03T15:00:00.000000000Z
+                        UVSD\tnull\t1970-01-03T15:00:00.000000000Z
+                        VTJW\tnull\t1970-01-03T15:00:00.000000000Z
                         \t86.08992670884706\t1970-01-03T18:00:00.000000000Z
-                        VTJW\tnull\t1970-01-03T18:00:00.000000000Z
-                        RXGZ\tnull\t1970-01-03T18:00:00.000000000Z
-                        PEHN\tnull\t1970-01-03T18:00:00.000000000Z
                         HYRX\tnull\t1970-01-03T18:00:00.000000000Z
-                        UVSD\tnull\t1970-01-03T18:00:00.000000000Z
                         KGHV\tnull\t1970-01-03T18:00:00.000000000Z
+                        PEHN\tnull\t1970-01-03T18:00:00.000000000Z
+                        RXGZ\tnull\t1970-01-03T18:00:00.000000000Z
+                        UVSD\tnull\t1970-01-03T18:00:00.000000000Z
+                        VTJW\tnull\t1970-01-03T18:00:00.000000000Z
                         \tnull\t1970-01-03T21:00:00.000000000Z
-                        VTJW\tnull\t1970-01-03T21:00:00.000000000Z
-                        RXGZ\tnull\t1970-01-03T21:00:00.000000000Z
-                        PEHN\tnull\t1970-01-03T21:00:00.000000000Z
                         HYRX\tnull\t1970-01-03T21:00:00.000000000Z
-                        UVSD\tnull\t1970-01-03T21:00:00.000000000Z
                         KGHV\tnull\t1970-01-03T21:00:00.000000000Z
+                        PEHN\tnull\t1970-01-03T21:00:00.000000000Z
+                        RXGZ\tnull\t1970-01-03T21:00:00.000000000Z
+                        UVSD\tnull\t1970-01-03T21:00:00.000000000Z
+                        VTJW\tnull\t1970-01-03T21:00:00.000000000Z
                         \tnull\t1970-01-04T00:00:00.000000000Z
-                        VTJW\tnull\t1970-01-04T00:00:00.000000000Z
-                        RXGZ\tnull\t1970-01-04T00:00:00.000000000Z
-                        PEHN\tnull\t1970-01-04T00:00:00.000000000Z
                         HYRX\tnull\t1970-01-04T00:00:00.000000000Z
-                        UVSD\tnull\t1970-01-04T00:00:00.000000000Z
                         KGHV\tnull\t1970-01-04T00:00:00.000000000Z
+                        PEHN\tnull\t1970-01-04T00:00:00.000000000Z
+                        RXGZ\tnull\t1970-01-04T00:00:00.000000000Z
+                        UVSD\tnull\t1970-01-04T00:00:00.000000000Z
+                        VTJW\tnull\t1970-01-04T00:00:00.000000000Z
                         \t54.49155021518948\t1970-01-04T03:00:00.000000000Z
-                        VTJW\tnull\t1970-01-04T03:00:00.000000000Z
-                        RXGZ\tnull\t1970-01-04T03:00:00.000000000Z
-                        PEHN\tnull\t1970-01-04T03:00:00.000000000Z
                         HYRX\tnull\t1970-01-04T03:00:00.000000000Z
-                        UVSD\tnull\t1970-01-04T03:00:00.000000000Z
                         KGHV\tnull\t1970-01-04T03:00:00.000000000Z
+                        PEHN\tnull\t1970-01-04T03:00:00.000000000Z
+                        RXGZ\tnull\t1970-01-04T03:00:00.000000000Z
+                        UVSD\tnull\t1970-01-04T03:00:00.000000000Z
+                        VTJW\tnull\t1970-01-04T03:00:00.000000000Z
                         \t135.835983782176\t1970-01-04T06:00:00.000000000Z
-                        UVSD\t49.42890511958454\t1970-01-04T06:00:00.000000000Z
-                        VTJW\tnull\t1970-01-04T06:00:00.000000000Z
-                        RXGZ\tnull\t1970-01-04T06:00:00.000000000Z
-                        PEHN\tnull\t1970-01-04T06:00:00.000000000Z
                         HYRX\tnull\t1970-01-04T06:00:00.000000000Z
                         KGHV\tnull\t1970-01-04T06:00:00.000000000Z
-                        KGHV\t67.52509547112409\t1970-01-04T09:00:00.000000000Z
+                        PEHN\tnull\t1970-01-04T06:00:00.000000000Z
+                        RXGZ\tnull\t1970-01-04T06:00:00.000000000Z
+                        UVSD\t49.42890511958454\t1970-01-04T06:00:00.000000000Z
+                        VTJW\tnull\t1970-01-04T06:00:00.000000000Z
                         \tnull\t1970-01-04T09:00:00.000000000Z
-                        VTJW\tnull\t1970-01-04T09:00:00.000000000Z
-                        RXGZ\tnull\t1970-01-04T09:00:00.000000000Z
-                        PEHN\tnull\t1970-01-04T09:00:00.000000000Z
                         HYRX\tnull\t1970-01-04T09:00:00.000000000Z
+                        KGHV\t67.52509547112409\t1970-01-04T09:00:00.000000000Z
+                        PEHN\tnull\t1970-01-04T09:00:00.000000000Z
+                        RXGZ\tnull\t1970-01-04T09:00:00.000000000Z
                         UVSD\tnull\t1970-01-04T09:00:00.000000000Z
+                        VTJW\tnull\t1970-01-04T09:00:00.000000000Z
                         """);
     }
 
@@ -11005,7 +11143,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
         // EST timezone has clock go back on 7 Nov. From -4 UTC to -5 UTC
         // at 6am UTC EST time is 2am (DTS), when clock goes back 7am also becomes 2am UTC
         // hence 6am UTC is duplicate timestamp and is expected to be compounded
-        assertQuery("select b, s, to_timezone(k, 'EST') k from (select b, sum(a) s, k from x sample by 1h fill(null) align to calendar time zone 'EST')")
+        assertQuery("select b, s, to_timezone(k, 'EST') k from (select b, sum(a) s, k from x sample by 1h fill(null) align to calendar time zone 'EST' order by k, b)")
                 .ddl("create table x as " +
                         "(" +
                         "select" +
@@ -11015,94 +11153,93 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         " from" +
                         " long_sequence(20)" +
                         ") timestamp(k) partition by NONE")
-                .noRandomAccess()
                 .returns("""
                         b\ts\tk
                         \t11.427984775756228\t2021-11-06T18:00:00.000000000Z
-                        VTJW\tnull\t2021-11-06T18:00:00.000000000Z
-                        RXGZ\tnull\t2021-11-06T18:00:00.000000000Z
-                        PEHN\tnull\t2021-11-06T18:00:00.000000000Z
                         HYRX\tnull\t2021-11-06T18:00:00.000000000Z
-                        VTJW\t42.17768841969397\t2021-11-06T19:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t2021-11-06T19:00:00.000000000Z
+                        PEHN\tnull\t2021-11-06T18:00:00.000000000Z
+                        RXGZ\tnull\t2021-11-06T18:00:00.000000000Z
+                        VTJW\tnull\t2021-11-06T18:00:00.000000000Z
                         \tnull\t2021-11-06T19:00:00.000000000Z
-                        PEHN\tnull\t2021-11-06T19:00:00.000000000Z
                         HYRX\tnull\t2021-11-06T19:00:00.000000000Z
-                        PEHN\t70.94360487171201\t2021-11-06T20:00:00.000000000Z
+                        PEHN\tnull\t2021-11-06T19:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t2021-11-06T19:00:00.000000000Z
+                        VTJW\t42.17768841969397\t2021-11-06T19:00:00.000000000Z
                         \tnull\t2021-11-06T20:00:00.000000000Z
-                        VTJW\tnull\t2021-11-06T20:00:00.000000000Z
-                        RXGZ\tnull\t2021-11-06T20:00:00.000000000Z
                         HYRX\tnull\t2021-11-06T20:00:00.000000000Z
+                        PEHN\t70.94360487171201\t2021-11-06T20:00:00.000000000Z
+                        RXGZ\tnull\t2021-11-06T20:00:00.000000000Z
+                        VTJW\tnull\t2021-11-06T20:00:00.000000000Z
                         \t87.99634725391621\t2021-11-06T21:00:00.000000000Z
-                        VTJW\tnull\t2021-11-06T21:00:00.000000000Z
-                        RXGZ\tnull\t2021-11-06T21:00:00.000000000Z
-                        PEHN\tnull\t2021-11-06T21:00:00.000000000Z
                         HYRX\tnull\t2021-11-06T21:00:00.000000000Z
+                        PEHN\tnull\t2021-11-06T21:00:00.000000000Z
+                        RXGZ\tnull\t2021-11-06T21:00:00.000000000Z
+                        VTJW\tnull\t2021-11-06T21:00:00.000000000Z
                         \t32.881769076795045\t2021-11-06T22:00:00.000000000Z
-                        VTJW\tnull\t2021-11-06T22:00:00.000000000Z
-                        RXGZ\tnull\t2021-11-06T22:00:00.000000000Z
-                        PEHN\tnull\t2021-11-06T22:00:00.000000000Z
                         HYRX\tnull\t2021-11-06T22:00:00.000000000Z
-                        HYRX\t97.71103146051203\t2021-11-06T23:00:00.000000000Z
+                        PEHN\tnull\t2021-11-06T22:00:00.000000000Z
+                        RXGZ\tnull\t2021-11-06T22:00:00.000000000Z
+                        VTJW\tnull\t2021-11-06T22:00:00.000000000Z
                         \tnull\t2021-11-06T23:00:00.000000000Z
-                        VTJW\tnull\t2021-11-06T23:00:00.000000000Z
-                        RXGZ\tnull\t2021-11-06T23:00:00.000000000Z
+                        HYRX\t97.71103146051203\t2021-11-06T23:00:00.000000000Z
                         PEHN\tnull\t2021-11-06T23:00:00.000000000Z
-                        PEHN\t81.46807944500559\t2021-11-07T00:00:00.000000000Z
+                        RXGZ\tnull\t2021-11-06T23:00:00.000000000Z
+                        VTJW\tnull\t2021-11-06T23:00:00.000000000Z
                         \tnull\t2021-11-07T00:00:00.000000000Z
-                        VTJW\tnull\t2021-11-07T00:00:00.000000000Z
-                        RXGZ\tnull\t2021-11-07T00:00:00.000000000Z
                         HYRX\tnull\t2021-11-07T00:00:00.000000000Z
+                        PEHN\t81.46807944500559\t2021-11-07T00:00:00.000000000Z
+                        RXGZ\tnull\t2021-11-07T00:00:00.000000000Z
+                        VTJW\tnull\t2021-11-07T00:00:00.000000000Z
                         \t57.93466326862211\t2021-11-07T01:00:00.000000000Z
                         HYRX\t12.026122412833129\t2021-11-07T01:00:00.000000000Z
+                        PEHN\tnull\t2021-11-07T01:00:00.000000000Z
+                        RXGZ\tnull\t2021-11-07T01:00:00.000000000Z
                         VTJW\tnull\t2021-11-07T01:00:00.000000000Z
-                        RXGZ\tnull\t2021-11-07T01:00:00.000000000Z
-                        PEHN\tnull\t2021-11-07T01:00:00.000000000Z
-                        VTJW\t48.820511018586934\t2021-11-07T01:00:00.000000000Z
                         \tnull\t2021-11-07T01:00:00.000000000Z
-                        RXGZ\tnull\t2021-11-07T01:00:00.000000000Z
-                        PEHN\tnull\t2021-11-07T01:00:00.000000000Z
                         HYRX\tnull\t2021-11-07T01:00:00.000000000Z
+                        PEHN\tnull\t2021-11-07T01:00:00.000000000Z
+                        RXGZ\tnull\t2021-11-07T01:00:00.000000000Z
+                        VTJW\t48.820511018586934\t2021-11-07T01:00:00.000000000Z
                         \t26.922103479744898\t2021-11-07T02:00:00.000000000Z
-                        VTJW\tnull\t2021-11-07T02:00:00.000000000Z
-                        RXGZ\tnull\t2021-11-07T02:00:00.000000000Z
-                        PEHN\tnull\t2021-11-07T02:00:00.000000000Z
                         HYRX\tnull\t2021-11-07T02:00:00.000000000Z
+                        PEHN\tnull\t2021-11-07T02:00:00.000000000Z
+                        RXGZ\tnull\t2021-11-07T02:00:00.000000000Z
+                        VTJW\tnull\t2021-11-07T02:00:00.000000000Z
                         \t52.98405941762054\t2021-11-07T03:00:00.000000000Z
-                        VTJW\tnull\t2021-11-07T03:00:00.000000000Z
-                        RXGZ\tnull\t2021-11-07T03:00:00.000000000Z
-                        PEHN\tnull\t2021-11-07T03:00:00.000000000Z
                         HYRX\tnull\t2021-11-07T03:00:00.000000000Z
-                        PEHN\t84.45258177211063\t2021-11-07T04:00:00.000000000Z
+                        PEHN\tnull\t2021-11-07T03:00:00.000000000Z
+                        RXGZ\tnull\t2021-11-07T03:00:00.000000000Z
+                        VTJW\tnull\t2021-11-07T03:00:00.000000000Z
                         \tnull\t2021-11-07T04:00:00.000000000Z
-                        VTJW\tnull\t2021-11-07T04:00:00.000000000Z
-                        RXGZ\tnull\t2021-11-07T04:00:00.000000000Z
                         HYRX\tnull\t2021-11-07T04:00:00.000000000Z
+                        PEHN\t84.45258177211063\t2021-11-07T04:00:00.000000000Z
+                        RXGZ\tnull\t2021-11-07T04:00:00.000000000Z
+                        VTJW\tnull\t2021-11-07T04:00:00.000000000Z
                         \t97.5019885372507\t2021-11-07T05:00:00.000000000Z
-                        VTJW\tnull\t2021-11-07T05:00:00.000000000Z
-                        RXGZ\tnull\t2021-11-07T05:00:00.000000000Z
-                        PEHN\tnull\t2021-11-07T05:00:00.000000000Z
                         HYRX\tnull\t2021-11-07T05:00:00.000000000Z
-                        PEHN\t49.00510449885239\t2021-11-07T06:00:00.000000000Z
+                        PEHN\tnull\t2021-11-07T05:00:00.000000000Z
+                        RXGZ\tnull\t2021-11-07T05:00:00.000000000Z
+                        VTJW\tnull\t2021-11-07T05:00:00.000000000Z
                         \t80.01121139739173\t2021-11-07T06:00:00.000000000Z
-                        VTJW\tnull\t2021-11-07T06:00:00.000000000Z
-                        RXGZ\tnull\t2021-11-07T06:00:00.000000000Z
                         HYRX\tnull\t2021-11-07T06:00:00.000000000Z
+                        PEHN\t49.00510449885239\t2021-11-07T06:00:00.000000000Z
+                        RXGZ\tnull\t2021-11-07T06:00:00.000000000Z
+                        VTJW\tnull\t2021-11-07T06:00:00.000000000Z
                         \t92.050039469858\t2021-11-07T07:00:00.000000000Z
-                        VTJW\tnull\t2021-11-07T07:00:00.000000000Z
-                        RXGZ\tnull\t2021-11-07T07:00:00.000000000Z
-                        PEHN\tnull\t2021-11-07T07:00:00.000000000Z
                         HYRX\tnull\t2021-11-07T07:00:00.000000000Z
+                        PEHN\tnull\t2021-11-07T07:00:00.000000000Z
+                        RXGZ\tnull\t2021-11-07T07:00:00.000000000Z
+                        VTJW\tnull\t2021-11-07T07:00:00.000000000Z
                         \t45.6344569609078\t2021-11-07T08:00:00.000000000Z
-                        VTJW\tnull\t2021-11-07T08:00:00.000000000Z
-                        RXGZ\tnull\t2021-11-07T08:00:00.000000000Z
-                        PEHN\tnull\t2021-11-07T08:00:00.000000000Z
                         HYRX\tnull\t2021-11-07T08:00:00.000000000Z
+                        PEHN\tnull\t2021-11-07T08:00:00.000000000Z
+                        RXGZ\tnull\t2021-11-07T08:00:00.000000000Z
+                        VTJW\tnull\t2021-11-07T08:00:00.000000000Z
                         \t40.455469747939254\t2021-11-07T09:00:00.000000000Z
-                        VTJW\tnull\t2021-11-07T09:00:00.000000000Z
-                        RXGZ\tnull\t2021-11-07T09:00:00.000000000Z
-                        PEHN\tnull\t2021-11-07T09:00:00.000000000Z
                         HYRX\tnull\t2021-11-07T09:00:00.000000000Z
+                        PEHN\tnull\t2021-11-07T09:00:00.000000000Z
+                        RXGZ\tnull\t2021-11-07T09:00:00.000000000Z
+                        VTJW\tnull\t2021-11-07T09:00:00.000000000Z
                         """);
     }
 
@@ -11779,7 +11916,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
 
     @Test
     public void testSampleFillNullMonthAlignToCalendar() throws Exception {
-        assertQuery("select b, sum(a), k from x sample by 1M fill(null) align to calendar")
+        assertQuery("select b, sum(a), k from x sample by 1M fill(null) align to calendar order by k, b")
                 .ddl("create table x as " +
                         "(" +
                         "select" +
@@ -11790,33 +11927,32 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         " long_sequence(2200)" +
                         ") timestamp(k) partition by NONE")
                 .timestamp("k")
-                .noRandomAccess()
                 .returns("""
                         b\tsum\tk
                         \t752.2523117908589\t2020-01-01T00:00:00.000000000Z
-                        VTJW\t177.84974249247676\t2020-01-01T00:00:00.000000000Z
-                        RXGZ\t80.49958150707765\t2020-01-01T00:00:00.000000000Z
-                        PEHN\t297.9750008612368\t2020-01-01T00:00:00.000000000Z
-                        HYRX\t159.16605899292972\t2020-01-01T00:00:00.000000000Z
                         CPSW\t12.02416087573498\t2020-01-01T00:00:00.000000000Z
-                        CPSW\t3857.95047972562\t2020-02-01T00:00:00.000000000Z
+                        HYRX\t159.16605899292972\t2020-01-01T00:00:00.000000000Z
+                        PEHN\t297.9750008612368\t2020-01-01T00:00:00.000000000Z
+                        RXGZ\t80.49958150707765\t2020-01-01T00:00:00.000000000Z
+                        VTJW\t177.84974249247676\t2020-01-01T00:00:00.000000000Z
                         \t20982.992943772188\t2020-02-01T00:00:00.000000000Z
-                        VTJW\t4052.7570641301963\t2020-02-01T00:00:00.000000000Z
+                        CPSW\t3857.95047972562\t2020-02-01T00:00:00.000000000Z
                         HYRX\t4024.0173141255395\t2020-02-01T00:00:00.000000000Z
-                        RXGZ\t4063.6346983106814\t2020-02-01T00:00:00.000000000Z
                         PEHN\t3822.787218703387\t2020-02-01T00:00:00.000000000Z
-                        PEHN\t4978.97740950064\t2020-03-01T00:00:00.000000000Z
+                        RXGZ\t4063.6346983106814\t2020-02-01T00:00:00.000000000Z
+                        VTJW\t4052.7570641301963\t2020-02-01T00:00:00.000000000Z
                         \t22044.41664067389\t2020-03-01T00:00:00.000000000Z
-                        RXGZ\t3810.211911971742\t2020-03-01T00:00:00.000000000Z
                         CPSW\t3600.963491125638\t2020-03-01T00:00:00.000000000Z
-                        VTJW\t4217.430402136565\t2020-03-01T00:00:00.000000000Z
                         HYRX\t4829.549935728278\t2020-03-01T00:00:00.000000000Z
+                        PEHN\t4978.97740950064\t2020-03-01T00:00:00.000000000Z
+                        RXGZ\t3810.211911971742\t2020-03-01T00:00:00.000000000Z
+                        VTJW\t4217.430402136565\t2020-03-01T00:00:00.000000000Z
                         \t12362.897601301143\t2020-04-01T00:00:00.000000000Z
-                        PEHN\t2303.0347534138255\t2020-04-01T00:00:00.000000000Z
-                        VTJW\t3442.2595700377174\t2020-04-01T00:00:00.000000000Z
                         CPSW\t2284.4297223007393\t2020-04-01T00:00:00.000000000Z
                         HYRX\t2554.8026818426815\t2020-04-01T00:00:00.000000000Z
+                        PEHN\t2303.0347534138255\t2020-04-01T00:00:00.000000000Z
                         RXGZ\t2519.8254806241976\t2020-04-01T00:00:00.000000000Z
+                        VTJW\t3442.2595700377174\t2020-04-01T00:00:00.000000000Z
                         """);
     }
 
@@ -12238,7 +12374,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
 
     @Test
     public void testSampleFillNullYearAlignToCalendar() throws Exception {
-        assertQuery("select b, sum(a), k from x sample by 1y fill(null) align to calendar")
+        assertQuery("select b, sum(a), k from x sample by 1y fill(null) align to calendar order by k, b")
                 .ddl("create table x as " +
                         "(" +
                         "select" +
@@ -12249,39 +12385,38 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         " long_sequence(30000)" +
                         ") timestamp(k) partition by NONE")
                 .timestamp("k")
-                .noRandomAccess()
                 .returns("""
                         b\tsum\tk
                         \t192977.39674906916\t2020-01-01T00:00:00.000000000Z
-                        VTJW\t38819.17900889909\t2020-01-01T00:00:00.000000000Z
-                        RXGZ\t41231.89396856814\t2020-01-01T00:00:00.000000000Z
-                        PEHN\t41154.26693020971\t2020-01-01T00:00:00.000000000Z
-                        HYRX\t38585.79005800996\t2020-01-01T00:00:00.000000000Z
                         CPSW\t39995.23576507835\t2020-01-01T00:00:00.000000000Z
-                        VTJW\t46031.90714575466\t2021-01-01T00:00:00.000000000Z
+                        HYRX\t38585.79005800996\t2020-01-01T00:00:00.000000000Z
+                        PEHN\t41154.26693020971\t2020-01-01T00:00:00.000000000Z
+                        RXGZ\t41231.89396856814\t2020-01-01T00:00:00.000000000Z
+                        VTJW\t38819.17900889909\t2020-01-01T00:00:00.000000000Z
                         \t230201.98037264214\t2021-01-01T00:00:00.000000000Z
-                        HYRX\t45639.52581429897\t2021-01-01T00:00:00.000000000Z
                         CPSW\t46157.93033664501\t2021-01-01T00:00:00.000000000Z
+                        HYRX\t45639.52581429897\t2021-01-01T00:00:00.000000000Z
                         PEHN\t48339.24529983588\t2021-01-01T00:00:00.000000000Z
                         RXGZ\t45630.841778811395\t2021-01-01T00:00:00.000000000Z
-                        VTJW\t47672.22031275194\t2022-01-01T00:00:00.000000000Z
-                        RXGZ\t46381.871992904176\t2022-01-01T00:00:00.000000000Z
+                        VTJW\t46031.90714575466\t2021-01-01T00:00:00.000000000Z
                         \t232716.0885252789\t2022-01-01T00:00:00.000000000Z
+                        CPSW\t44254.55436645622\t2022-01-01T00:00:00.000000000Z
                         HYRX\t47593.89994935438\t2022-01-01T00:00:00.000000000Z
                         PEHN\t47004.12204168089\t2022-01-01T00:00:00.000000000Z
-                        CPSW\t44254.55436645622\t2022-01-01T00:00:00.000000000Z
+                        RXGZ\t46381.871992904176\t2022-01-01T00:00:00.000000000Z
+                        VTJW\t47672.22031275194\t2022-01-01T00:00:00.000000000Z
                         \t92574.9318100312\t2023-01-01T00:00:00.000000000Z
+                        CPSW\t18169.52371202805\t2023-01-01T00:00:00.000000000Z
                         HYRX\t19887.875742375127\t2023-01-01T00:00:00.000000000Z
-                        VTJW\t15913.049745259726\t2023-01-01T00:00:00.000000000Z
                         PEHN\t19107.977604407188\t2023-01-01T00:00:00.000000000Z
                         RXGZ\t19292.04735492167\t2023-01-01T00:00:00.000000000Z
-                        CPSW\t18169.52371202805\t2023-01-01T00:00:00.000000000Z
+                        VTJW\t15913.049745259726\t2023-01-01T00:00:00.000000000Z
                         """);
     }
 
     @Test
     public void testSampleFillPrev() throws Exception {
-        assertQuery("select b, sum(a), k from x sample by 3h fill(prev)")
+        assertQuery("select b, sum(a), k from x sample by 3h fill(prev) order by k, b")
                 .ddl("create table x as " +
                         "(" +
                         "select" +
@@ -12300,136 +12435,135 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         " long_sequence(5)" +
                         ") timestamp(k)")
                 .timestamp("k")
-                .noRandomAccess()
                 .returns("""
                         b\tsum\tk
                         \t11.427984775756228\t1970-01-03T00:00:00.000000000Z
-                        VTJW\t42.17768841969397\t1970-01-03T00:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000000Z
-                        PEHN\tnull\t1970-01-03T00:00:00.000000000Z
                         HYRX\tnull\t1970-01-03T00:00:00.000000000Z
-                        PEHN\t70.94360487171201\t1970-01-03T03:00:00.000000000Z
+                        PEHN\tnull\t1970-01-03T00:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000000Z
+                        VTJW\t42.17768841969397\t1970-01-03T00:00:00.000000000Z
                         \t120.87811633071126\t1970-01-03T03:00:00.000000000Z
-                        VTJW\t42.17768841969397\t1970-01-03T03:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T03:00:00.000000000Z
                         HYRX\tnull\t1970-01-03T03:00:00.000000000Z
+                        PEHN\t70.94360487171201\t1970-01-03T03:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T03:00:00.000000000Z
+                        VTJW\t42.17768841969397\t1970-01-03T03:00:00.000000000Z
+                        \t57.93466326862211\t1970-01-03T06:00:00.000000000Z
                         HYRX\t97.71103146051203\t1970-01-03T06:00:00.000000000Z
                         PEHN\t81.46807944500559\t1970-01-03T06:00:00.000000000Z
-                        \t57.93466326862211\t1970-01-03T06:00:00.000000000Z
-                        VTJW\t42.17768841969397\t1970-01-03T06:00:00.000000000Z
                         RXGZ\t23.90529010846525\t1970-01-03T06:00:00.000000000Z
-                        HYRX\t12.026122412833129\t1970-01-03T09:00:00.000000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T09:00:00.000000000Z
+                        VTJW\t42.17768841969397\t1970-01-03T06:00:00.000000000Z
                         \t26.922103479744898\t1970-01-03T09:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T09:00:00.000000000Z
+                        HYRX\t12.026122412833129\t1970-01-03T09:00:00.000000000Z
                         PEHN\t81.46807944500559\t1970-01-03T09:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T09:00:00.000000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T09:00:00.000000000Z
                         \t150.48604795487125\t1970-01-03T12:00:00.000000000Z
-                        PEHN\t84.45258177211063\t1970-01-03T12:00:00.000000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T12:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T12:00:00.000000000Z
                         HYRX\t12.026122412833129\t1970-01-03T12:00:00.000000000Z
-                        PEHN\t49.00510449885239\t1970-01-03T15:00:00.000000000Z
+                        PEHN\t84.45258177211063\t1970-01-03T12:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T12:00:00.000000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T12:00:00.000000000Z
                         \t172.06125086724973\t1970-01-03T15:00:00.000000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T15:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T15:00:00.000000000Z
                         HYRX\t12.026122412833129\t1970-01-03T15:00:00.000000000Z
+                        PEHN\t49.00510449885239\t1970-01-03T15:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T15:00:00.000000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T15:00:00.000000000Z
                         \t86.08992670884706\t1970-01-03T18:00:00.000000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T18:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T18:00:00.000000000Z
-                        PEHN\t49.00510449885239\t1970-01-03T18:00:00.000000000Z
                         HYRX\t12.026122412833129\t1970-01-03T18:00:00.000000000Z
+                        PEHN\t49.00510449885239\t1970-01-03T18:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T18:00:00.000000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T18:00:00.000000000Z
                         """, """
                         b\tsum\tk
                         \t11.427984775756228\t1970-01-03T00:00:00.000000000Z
-                        VTJW\t42.17768841969397\t1970-01-03T00:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000000Z
-                        PEHN\tnull\t1970-01-03T00:00:00.000000000Z
                         HYRX\tnull\t1970-01-03T00:00:00.000000000Z
-                        UVSD\tnull\t1970-01-03T00:00:00.000000000Z
                         KGHV\tnull\t1970-01-03T00:00:00.000000000Z
-                        PEHN\t70.94360487171201\t1970-01-03T03:00:00.000000000Z
+                        PEHN\tnull\t1970-01-03T00:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000000Z
+                        UVSD\tnull\t1970-01-03T00:00:00.000000000Z
+                        VTJW\t42.17768841969397\t1970-01-03T00:00:00.000000000Z
                         \t120.87811633071126\t1970-01-03T03:00:00.000000000Z
-                        VTJW\t42.17768841969397\t1970-01-03T03:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T03:00:00.000000000Z
                         HYRX\tnull\t1970-01-03T03:00:00.000000000Z
-                        UVSD\tnull\t1970-01-03T03:00:00.000000000Z
                         KGHV\tnull\t1970-01-03T03:00:00.000000000Z
-                        HYRX\t97.71103146051203\t1970-01-03T06:00:00.000000000Z
-                        PEHN\t81.46807944500559\t1970-01-03T06:00:00.000000000Z
+                        PEHN\t70.94360487171201\t1970-01-03T03:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T03:00:00.000000000Z
+                        UVSD\tnull\t1970-01-03T03:00:00.000000000Z
+                        VTJW\t42.17768841969397\t1970-01-03T03:00:00.000000000Z
                         \t57.93466326862211\t1970-01-03T06:00:00.000000000Z
-                        VTJW\t42.17768841969397\t1970-01-03T06:00:00.000000000Z
+                        HYRX\t97.71103146051203\t1970-01-03T06:00:00.000000000Z
+                        KGHV\tnull\t1970-01-03T06:00:00.000000000Z
+                        PEHN\t81.46807944500559\t1970-01-03T06:00:00.000000000Z
                         RXGZ\t23.90529010846525\t1970-01-03T06:00:00.000000000Z
                         UVSD\tnull\t1970-01-03T06:00:00.000000000Z
-                        KGHV\tnull\t1970-01-03T06:00:00.000000000Z
-                        HYRX\t12.026122412833129\t1970-01-03T09:00:00.000000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T09:00:00.000000000Z
+                        VTJW\t42.17768841969397\t1970-01-03T06:00:00.000000000Z
                         \t26.922103479744898\t1970-01-03T09:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T09:00:00.000000000Z
-                        PEHN\t81.46807944500559\t1970-01-03T09:00:00.000000000Z
-                        UVSD\tnull\t1970-01-03T09:00:00.000000000Z
+                        HYRX\t12.026122412833129\t1970-01-03T09:00:00.000000000Z
                         KGHV\tnull\t1970-01-03T09:00:00.000000000Z
+                        PEHN\t81.46807944500559\t1970-01-03T09:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T09:00:00.000000000Z
+                        UVSD\tnull\t1970-01-03T09:00:00.000000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T09:00:00.000000000Z
                         \t150.48604795487125\t1970-01-03T12:00:00.000000000Z
-                        PEHN\t84.45258177211063\t1970-01-03T12:00:00.000000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T12:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T12:00:00.000000000Z
                         HYRX\t12.026122412833129\t1970-01-03T12:00:00.000000000Z
-                        UVSD\tnull\t1970-01-03T12:00:00.000000000Z
                         KGHV\tnull\t1970-01-03T12:00:00.000000000Z
-                        PEHN\t49.00510449885239\t1970-01-03T15:00:00.000000000Z
+                        PEHN\t84.45258177211063\t1970-01-03T12:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T12:00:00.000000000Z
+                        UVSD\tnull\t1970-01-03T12:00:00.000000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T12:00:00.000000000Z
                         \t172.06125086724973\t1970-01-03T15:00:00.000000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T15:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T15:00:00.000000000Z
                         HYRX\t12.026122412833129\t1970-01-03T15:00:00.000000000Z
-                        UVSD\tnull\t1970-01-03T15:00:00.000000000Z
                         KGHV\tnull\t1970-01-03T15:00:00.000000000Z
+                        PEHN\t49.00510449885239\t1970-01-03T15:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T15:00:00.000000000Z
+                        UVSD\tnull\t1970-01-03T15:00:00.000000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T15:00:00.000000000Z
                         \t86.08992670884706\t1970-01-03T18:00:00.000000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T18:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T18:00:00.000000000Z
-                        PEHN\t49.00510449885239\t1970-01-03T18:00:00.000000000Z
                         HYRX\t12.026122412833129\t1970-01-03T18:00:00.000000000Z
-                        UVSD\tnull\t1970-01-03T18:00:00.000000000Z
                         KGHV\tnull\t1970-01-03T18:00:00.000000000Z
+                        PEHN\t49.00510449885239\t1970-01-03T18:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T18:00:00.000000000Z
+                        UVSD\tnull\t1970-01-03T18:00:00.000000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T18:00:00.000000000Z
                         \t86.08992670884706\t1970-01-03T21:00:00.000000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T21:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T21:00:00.000000000Z
-                        PEHN\t49.00510449885239\t1970-01-03T21:00:00.000000000Z
                         HYRX\t12.026122412833129\t1970-01-03T21:00:00.000000000Z
-                        UVSD\tnull\t1970-01-03T21:00:00.000000000Z
                         KGHV\tnull\t1970-01-03T21:00:00.000000000Z
+                        PEHN\t49.00510449885239\t1970-01-03T21:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T21:00:00.000000000Z
+                        UVSD\tnull\t1970-01-03T21:00:00.000000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T21:00:00.000000000Z
                         \t86.08992670884706\t1970-01-04T00:00:00.000000000Z
-                        VTJW\t48.820511018586934\t1970-01-04T00:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t1970-01-04T00:00:00.000000000Z
-                        PEHN\t49.00510449885239\t1970-01-04T00:00:00.000000000Z
                         HYRX\t12.026122412833129\t1970-01-04T00:00:00.000000000Z
-                        UVSD\tnull\t1970-01-04T00:00:00.000000000Z
                         KGHV\tnull\t1970-01-04T00:00:00.000000000Z
+                        PEHN\t49.00510449885239\t1970-01-04T00:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t1970-01-04T00:00:00.000000000Z
+                        UVSD\tnull\t1970-01-04T00:00:00.000000000Z
+                        VTJW\t48.820511018586934\t1970-01-04T00:00:00.000000000Z
                         \t54.49155021518948\t1970-01-04T03:00:00.000000000Z
-                        VTJW\t48.820511018586934\t1970-01-04T03:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t1970-01-04T03:00:00.000000000Z
-                        PEHN\t49.00510449885239\t1970-01-04T03:00:00.000000000Z
                         HYRX\t12.026122412833129\t1970-01-04T03:00:00.000000000Z
-                        UVSD\tnull\t1970-01-04T03:00:00.000000000Z
                         KGHV\tnull\t1970-01-04T03:00:00.000000000Z
+                        PEHN\t49.00510449885239\t1970-01-04T03:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t1970-01-04T03:00:00.000000000Z
+                        UVSD\tnull\t1970-01-04T03:00:00.000000000Z
+                        VTJW\t48.820511018586934\t1970-01-04T03:00:00.000000000Z
                         \t135.835983782176\t1970-01-04T06:00:00.000000000Z
-                        UVSD\t49.42890511958454\t1970-01-04T06:00:00.000000000Z
-                        VTJW\t48.820511018586934\t1970-01-04T06:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t1970-01-04T06:00:00.000000000Z
-                        PEHN\t49.00510449885239\t1970-01-04T06:00:00.000000000Z
                         HYRX\t12.026122412833129\t1970-01-04T06:00:00.000000000Z
                         KGHV\tnull\t1970-01-04T06:00:00.000000000Z
-                        KGHV\t67.52509547112409\t1970-01-04T09:00:00.000000000Z
+                        PEHN\t49.00510449885239\t1970-01-04T06:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t1970-01-04T06:00:00.000000000Z
+                        UVSD\t49.42890511958454\t1970-01-04T06:00:00.000000000Z
+                        VTJW\t48.820511018586934\t1970-01-04T06:00:00.000000000Z
                         \t135.835983782176\t1970-01-04T09:00:00.000000000Z
-                        VTJW\t48.820511018586934\t1970-01-04T09:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t1970-01-04T09:00:00.000000000Z
-                        PEHN\t49.00510449885239\t1970-01-04T09:00:00.000000000Z
                         HYRX\t12.026122412833129\t1970-01-04T09:00:00.000000000Z
+                        KGHV\t67.52509547112409\t1970-01-04T09:00:00.000000000Z
+                        PEHN\t49.00510449885239\t1970-01-04T09:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t1970-01-04T09:00:00.000000000Z
                         UVSD\t49.42890511958454\t1970-01-04T09:00:00.000000000Z
+                        VTJW\t48.820511018586934\t1970-01-04T09:00:00.000000000Z
                         """);
     }
 
     @Test
     public void testSampleFillPrevAlignToCalendar() throws Exception {
-        assertQuery("select b, sum(a), k from x sample by 3h fill(prev) align to calendar")
+        assertQuery("select b, sum(a), k from x sample by 3h fill(prev) align to calendar order by k, b")
                 .ddl("create table x as " +
                         "(" +
                         "select" +
@@ -12448,118 +12582,117 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         " long_sequence(5)" +
                         ") timestamp(k)")
                 .timestamp("k")
-                .noRandomAccess()
                 .returns("""
                         b\tsum\tk
                         \t11.427984775756228\t1970-01-03T00:00:00.000000000Z
-                        VTJW\t42.17768841969397\t1970-01-03T00:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000000Z
-                        PEHN\t70.94360487171201\t1970-01-03T00:00:00.000000000Z
                         HYRX\tnull\t1970-01-03T00:00:00.000000000Z
+                        PEHN\t70.94360487171201\t1970-01-03T00:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000000Z
+                        VTJW\t42.17768841969397\t1970-01-03T00:00:00.000000000Z
                         \t120.87811633071126\t1970-01-03T03:00:00.000000000Z
                         HYRX\t97.71103146051203\t1970-01-03T03:00:00.000000000Z
-                        VTJW\t42.17768841969397\t1970-01-03T03:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T03:00:00.000000000Z
                         PEHN\t70.94360487171201\t1970-01-03T03:00:00.000000000Z
-                        PEHN\t81.46807944500559\t1970-01-03T06:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T03:00:00.000000000Z
+                        VTJW\t42.17768841969397\t1970-01-03T03:00:00.000000000Z
                         \t57.93466326862211\t1970-01-03T06:00:00.000000000Z
                         HYRX\t12.026122412833129\t1970-01-03T06:00:00.000000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T06:00:00.000000000Z
+                        PEHN\t81.46807944500559\t1970-01-03T06:00:00.000000000Z
                         RXGZ\t23.90529010846525\t1970-01-03T06:00:00.000000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T06:00:00.000000000Z
                         \t79.90616289736545\t1970-01-03T09:00:00.000000000Z
-                        PEHN\t84.45258177211063\t1970-01-03T09:00:00.000000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T09:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T09:00:00.000000000Z
                         HYRX\t12.026122412833129\t1970-01-03T09:00:00.000000000Z
+                        PEHN\t84.45258177211063\t1970-01-03T09:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T09:00:00.000000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T09:00:00.000000000Z
                         \t269.56323940450045\t1970-01-03T12:00:00.000000000Z
-                        PEHN\t49.00510449885239\t1970-01-03T12:00:00.000000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T12:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T12:00:00.000000000Z
                         HYRX\t12.026122412833129\t1970-01-03T12:00:00.000000000Z
+                        PEHN\t49.00510449885239\t1970-01-03T12:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T12:00:00.000000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T12:00:00.000000000Z
                         \t86.08992670884706\t1970-01-03T15:00:00.000000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T15:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T15:00:00.000000000Z
-                        PEHN\t49.00510449885239\t1970-01-03T15:00:00.000000000Z
                         HYRX\t12.026122412833129\t1970-01-03T15:00:00.000000000Z
+                        PEHN\t49.00510449885239\t1970-01-03T15:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T15:00:00.000000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T15:00:00.000000000Z
                         """, """
                         b\tsum\tk
                         \t11.427984775756228\t1970-01-03T00:00:00.000000000Z
-                        VTJW\t42.17768841969397\t1970-01-03T00:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000000Z
-                        PEHN\t70.94360487171201\t1970-01-03T00:00:00.000000000Z
                         HYRX\tnull\t1970-01-03T00:00:00.000000000Z
-                        UVSD\tnull\t1970-01-03T00:00:00.000000000Z
                         KGHV\tnull\t1970-01-03T00:00:00.000000000Z
+                        PEHN\t70.94360487171201\t1970-01-03T00:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000000Z
+                        UVSD\tnull\t1970-01-03T00:00:00.000000000Z
+                        VTJW\t42.17768841969397\t1970-01-03T00:00:00.000000000Z
                         \t120.87811633071126\t1970-01-03T03:00:00.000000000Z
                         HYRX\t97.71103146051203\t1970-01-03T03:00:00.000000000Z
-                        VTJW\t42.17768841969397\t1970-01-03T03:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T03:00:00.000000000Z
-                        PEHN\t70.94360487171201\t1970-01-03T03:00:00.000000000Z
-                        UVSD\tnull\t1970-01-03T03:00:00.000000000Z
                         KGHV\tnull\t1970-01-03T03:00:00.000000000Z
-                        PEHN\t81.46807944500559\t1970-01-03T06:00:00.000000000Z
+                        PEHN\t70.94360487171201\t1970-01-03T03:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T03:00:00.000000000Z
+                        UVSD\tnull\t1970-01-03T03:00:00.000000000Z
+                        VTJW\t42.17768841969397\t1970-01-03T03:00:00.000000000Z
                         \t57.93466326862211\t1970-01-03T06:00:00.000000000Z
                         HYRX\t12.026122412833129\t1970-01-03T06:00:00.000000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T06:00:00.000000000Z
+                        KGHV\tnull\t1970-01-03T06:00:00.000000000Z
+                        PEHN\t81.46807944500559\t1970-01-03T06:00:00.000000000Z
                         RXGZ\t23.90529010846525\t1970-01-03T06:00:00.000000000Z
                         UVSD\tnull\t1970-01-03T06:00:00.000000000Z
-                        KGHV\tnull\t1970-01-03T06:00:00.000000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T06:00:00.000000000Z
                         \t79.90616289736545\t1970-01-03T09:00:00.000000000Z
-                        PEHN\t84.45258177211063\t1970-01-03T09:00:00.000000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T09:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T09:00:00.000000000Z
                         HYRX\t12.026122412833129\t1970-01-03T09:00:00.000000000Z
-                        UVSD\tnull\t1970-01-03T09:00:00.000000000Z
                         KGHV\tnull\t1970-01-03T09:00:00.000000000Z
+                        PEHN\t84.45258177211063\t1970-01-03T09:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T09:00:00.000000000Z
+                        UVSD\tnull\t1970-01-03T09:00:00.000000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T09:00:00.000000000Z
                         \t269.56323940450045\t1970-01-03T12:00:00.000000000Z
-                        PEHN\t49.00510449885239\t1970-01-03T12:00:00.000000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T12:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T12:00:00.000000000Z
                         HYRX\t12.026122412833129\t1970-01-03T12:00:00.000000000Z
-                        UVSD\tnull\t1970-01-03T12:00:00.000000000Z
                         KGHV\tnull\t1970-01-03T12:00:00.000000000Z
+                        PEHN\t49.00510449885239\t1970-01-03T12:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T12:00:00.000000000Z
+                        UVSD\tnull\t1970-01-03T12:00:00.000000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T12:00:00.000000000Z
                         \t86.08992670884706\t1970-01-03T15:00:00.000000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T15:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T15:00:00.000000000Z
-                        PEHN\t49.00510449885239\t1970-01-03T15:00:00.000000000Z
                         HYRX\t12.026122412833129\t1970-01-03T15:00:00.000000000Z
-                        UVSD\tnull\t1970-01-03T15:00:00.000000000Z
                         KGHV\tnull\t1970-01-03T15:00:00.000000000Z
+                        PEHN\t49.00510449885239\t1970-01-03T15:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T15:00:00.000000000Z
+                        UVSD\tnull\t1970-01-03T15:00:00.000000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T15:00:00.000000000Z
                         \t86.08992670884706\t1970-01-03T18:00:00.000000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T18:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T18:00:00.000000000Z
-                        PEHN\t49.00510449885239\t1970-01-03T18:00:00.000000000Z
                         HYRX\t12.026122412833129\t1970-01-03T18:00:00.000000000Z
-                        UVSD\tnull\t1970-01-03T18:00:00.000000000Z
                         KGHV\tnull\t1970-01-03T18:00:00.000000000Z
+                        PEHN\t49.00510449885239\t1970-01-03T18:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T18:00:00.000000000Z
+                        UVSD\tnull\t1970-01-03T18:00:00.000000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T18:00:00.000000000Z
                         \t86.08992670884706\t1970-01-03T21:00:00.000000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T21:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T21:00:00.000000000Z
-                        PEHN\t49.00510449885239\t1970-01-03T21:00:00.000000000Z
                         HYRX\t12.026122412833129\t1970-01-03T21:00:00.000000000Z
-                        UVSD\tnull\t1970-01-03T21:00:00.000000000Z
                         KGHV\tnull\t1970-01-03T21:00:00.000000000Z
+                        PEHN\t49.00510449885239\t1970-01-03T21:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T21:00:00.000000000Z
+                        UVSD\tnull\t1970-01-03T21:00:00.000000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T21:00:00.000000000Z
                         \t86.08992670884706\t1970-01-04T00:00:00.000000000Z
-                        VTJW\t48.820511018586934\t1970-01-04T00:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t1970-01-04T00:00:00.000000000Z
-                        PEHN\t49.00510449885239\t1970-01-04T00:00:00.000000000Z
                         HYRX\t12.026122412833129\t1970-01-04T00:00:00.000000000Z
-                        UVSD\tnull\t1970-01-04T00:00:00.000000000Z
                         KGHV\tnull\t1970-01-04T00:00:00.000000000Z
+                        PEHN\t49.00510449885239\t1970-01-04T00:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t1970-01-04T00:00:00.000000000Z
+                        UVSD\tnull\t1970-01-04T00:00:00.000000000Z
+                        VTJW\t48.820511018586934\t1970-01-04T00:00:00.000000000Z
                         \t131.41536915856756\t1970-01-04T03:00:00.000000000Z
-                        VTJW\t48.820511018586934\t1970-01-04T03:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t1970-01-04T03:00:00.000000000Z
-                        PEHN\t49.00510449885239\t1970-01-04T03:00:00.000000000Z
                         HYRX\t12.026122412833129\t1970-01-04T03:00:00.000000000Z
-                        UVSD\tnull\t1970-01-04T03:00:00.000000000Z
                         KGHV\tnull\t1970-01-04T03:00:00.000000000Z
-                        UVSD\t49.42890511958454\t1970-01-04T06:00:00.000000000Z
+                        PEHN\t49.00510449885239\t1970-01-04T03:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t1970-01-04T03:00:00.000000000Z
+                        UVSD\tnull\t1970-01-04T03:00:00.000000000Z
+                        VTJW\t48.820511018586934\t1970-01-04T03:00:00.000000000Z
                         \t58.912164838797885\t1970-01-04T06:00:00.000000000Z
-                        KGHV\t67.52509547112409\t1970-01-04T06:00:00.000000000Z
-                        VTJW\t48.820511018586934\t1970-01-04T06:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t1970-01-04T06:00:00.000000000Z
-                        PEHN\t49.00510449885239\t1970-01-04T06:00:00.000000000Z
                         HYRX\t12.026122412833129\t1970-01-04T06:00:00.000000000Z
+                        KGHV\t67.52509547112409\t1970-01-04T06:00:00.000000000Z
+                        PEHN\t49.00510449885239\t1970-01-04T06:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t1970-01-04T06:00:00.000000000Z
+                        UVSD\t49.42890511958454\t1970-01-04T06:00:00.000000000Z
+                        VTJW\t48.820511018586934\t1970-01-04T06:00:00.000000000Z
                         """);
     }
 
@@ -12568,7 +12701,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
         // EST timezone has clock go back on 7 Nov. From -4 UTC to -5 UTC
         // at 6am UTC EST time is 2am (DTS), when clock goes back 7am also becomes 2am UTC
         // hence 6am UTC is duplicate timestamp and is expected to be compounded
-        assertQuery("select b, s, to_timezone(k, 'EST') k from (select b, sum(a) s, k from x sample by 1h fill(prev) align to calendar time zone 'EST')")
+        assertQuery("select b, s, to_timezone(k, 'EST') k from (select b, sum(a) s, k from x sample by 1h fill(prev) align to calendar time zone 'EST' order by k, b)")
                 .ddl("create table x as " +
                         "(" +
                         "select" +
@@ -12578,94 +12711,93 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         " from" +
                         " long_sequence(20)" +
                         ") timestamp(k) partition by NONE")
-                .noRandomAccess()
                 .returns("""
                         b\ts\tk
                         \t11.427984775756228\t2021-11-06T18:00:00.000000000Z
-                        VTJW\tnull\t2021-11-06T18:00:00.000000000Z
-                        RXGZ\tnull\t2021-11-06T18:00:00.000000000Z
-                        PEHN\tnull\t2021-11-06T18:00:00.000000000Z
                         HYRX\tnull\t2021-11-06T18:00:00.000000000Z
-                        VTJW\t42.17768841969397\t2021-11-06T19:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t2021-11-06T19:00:00.000000000Z
+                        PEHN\tnull\t2021-11-06T18:00:00.000000000Z
+                        RXGZ\tnull\t2021-11-06T18:00:00.000000000Z
+                        VTJW\tnull\t2021-11-06T18:00:00.000000000Z
                         \t11.427984775756228\t2021-11-06T19:00:00.000000000Z
-                        PEHN\tnull\t2021-11-06T19:00:00.000000000Z
                         HYRX\tnull\t2021-11-06T19:00:00.000000000Z
-                        PEHN\t70.94360487171201\t2021-11-06T20:00:00.000000000Z
+                        PEHN\tnull\t2021-11-06T19:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t2021-11-06T19:00:00.000000000Z
+                        VTJW\t42.17768841969397\t2021-11-06T19:00:00.000000000Z
                         \t11.427984775756228\t2021-11-06T20:00:00.000000000Z
-                        VTJW\t42.17768841969397\t2021-11-06T20:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t2021-11-06T20:00:00.000000000Z
                         HYRX\tnull\t2021-11-06T20:00:00.000000000Z
+                        PEHN\t70.94360487171201\t2021-11-06T20:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t2021-11-06T20:00:00.000000000Z
+                        VTJW\t42.17768841969397\t2021-11-06T20:00:00.000000000Z
                         \t87.99634725391621\t2021-11-06T21:00:00.000000000Z
-                        VTJW\t42.17768841969397\t2021-11-06T21:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t2021-11-06T21:00:00.000000000Z
-                        PEHN\t70.94360487171201\t2021-11-06T21:00:00.000000000Z
                         HYRX\tnull\t2021-11-06T21:00:00.000000000Z
+                        PEHN\t70.94360487171201\t2021-11-06T21:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t2021-11-06T21:00:00.000000000Z
+                        VTJW\t42.17768841969397\t2021-11-06T21:00:00.000000000Z
                         \t32.881769076795045\t2021-11-06T22:00:00.000000000Z
-                        VTJW\t42.17768841969397\t2021-11-06T22:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t2021-11-06T22:00:00.000000000Z
-                        PEHN\t70.94360487171201\t2021-11-06T22:00:00.000000000Z
                         HYRX\tnull\t2021-11-06T22:00:00.000000000Z
-                        HYRX\t97.71103146051203\t2021-11-06T23:00:00.000000000Z
+                        PEHN\t70.94360487171201\t2021-11-06T22:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t2021-11-06T22:00:00.000000000Z
+                        VTJW\t42.17768841969397\t2021-11-06T22:00:00.000000000Z
                         \t32.881769076795045\t2021-11-06T23:00:00.000000000Z
-                        VTJW\t42.17768841969397\t2021-11-06T23:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t2021-11-06T23:00:00.000000000Z
+                        HYRX\t97.71103146051203\t2021-11-06T23:00:00.000000000Z
                         PEHN\t70.94360487171201\t2021-11-06T23:00:00.000000000Z
-                        PEHN\t81.46807944500559\t2021-11-07T00:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t2021-11-06T23:00:00.000000000Z
+                        VTJW\t42.17768841969397\t2021-11-06T23:00:00.000000000Z
                         \t32.881769076795045\t2021-11-07T00:00:00.000000000Z
-                        VTJW\t42.17768841969397\t2021-11-07T00:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t2021-11-07T00:00:00.000000000Z
                         HYRX\t97.71103146051203\t2021-11-07T00:00:00.000000000Z
+                        PEHN\t81.46807944500559\t2021-11-07T00:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t2021-11-07T00:00:00.000000000Z
+                        VTJW\t42.17768841969397\t2021-11-07T00:00:00.000000000Z
                         \t57.93466326862211\t2021-11-07T01:00:00.000000000Z
                         HYRX\t12.026122412833129\t2021-11-07T01:00:00.000000000Z
+                        PEHN\t81.46807944500559\t2021-11-07T01:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t2021-11-07T01:00:00.000000000Z
                         VTJW\t42.17768841969397\t2021-11-07T01:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t2021-11-07T01:00:00.000000000Z
-                        PEHN\t81.46807944500559\t2021-11-07T01:00:00.000000000Z
-                        VTJW\t48.820511018586934\t2021-11-07T01:00:00.000000000Z
                         \t57.93466326862211\t2021-11-07T01:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t2021-11-07T01:00:00.000000000Z
-                        PEHN\t81.46807944500559\t2021-11-07T01:00:00.000000000Z
                         HYRX\t12.026122412833129\t2021-11-07T01:00:00.000000000Z
+                        PEHN\t81.46807944500559\t2021-11-07T01:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t2021-11-07T01:00:00.000000000Z
+                        VTJW\t48.820511018586934\t2021-11-07T01:00:00.000000000Z
                         \t26.922103479744898\t2021-11-07T02:00:00.000000000Z
-                        VTJW\t48.820511018586934\t2021-11-07T02:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t2021-11-07T02:00:00.000000000Z
-                        PEHN\t81.46807944500559\t2021-11-07T02:00:00.000000000Z
                         HYRX\t12.026122412833129\t2021-11-07T02:00:00.000000000Z
+                        PEHN\t81.46807944500559\t2021-11-07T02:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t2021-11-07T02:00:00.000000000Z
+                        VTJW\t48.820511018586934\t2021-11-07T02:00:00.000000000Z
                         \t52.98405941762054\t2021-11-07T03:00:00.000000000Z
-                        VTJW\t48.820511018586934\t2021-11-07T03:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t2021-11-07T03:00:00.000000000Z
-                        PEHN\t81.46807944500559\t2021-11-07T03:00:00.000000000Z
                         HYRX\t12.026122412833129\t2021-11-07T03:00:00.000000000Z
-                        PEHN\t84.45258177211063\t2021-11-07T04:00:00.000000000Z
+                        PEHN\t81.46807944500559\t2021-11-07T03:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t2021-11-07T03:00:00.000000000Z
+                        VTJW\t48.820511018586934\t2021-11-07T03:00:00.000000000Z
                         \t52.98405941762054\t2021-11-07T04:00:00.000000000Z
-                        VTJW\t48.820511018586934\t2021-11-07T04:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t2021-11-07T04:00:00.000000000Z
                         HYRX\t12.026122412833129\t2021-11-07T04:00:00.000000000Z
+                        PEHN\t84.45258177211063\t2021-11-07T04:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t2021-11-07T04:00:00.000000000Z
+                        VTJW\t48.820511018586934\t2021-11-07T04:00:00.000000000Z
                         \t97.5019885372507\t2021-11-07T05:00:00.000000000Z
-                        VTJW\t48.820511018586934\t2021-11-07T05:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t2021-11-07T05:00:00.000000000Z
-                        PEHN\t84.45258177211063\t2021-11-07T05:00:00.000000000Z
                         HYRX\t12.026122412833129\t2021-11-07T05:00:00.000000000Z
-                        PEHN\t49.00510449885239\t2021-11-07T06:00:00.000000000Z
+                        PEHN\t84.45258177211063\t2021-11-07T05:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t2021-11-07T05:00:00.000000000Z
+                        VTJW\t48.820511018586934\t2021-11-07T05:00:00.000000000Z
                         \t80.01121139739173\t2021-11-07T06:00:00.000000000Z
-                        VTJW\t48.820511018586934\t2021-11-07T06:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t2021-11-07T06:00:00.000000000Z
                         HYRX\t12.026122412833129\t2021-11-07T06:00:00.000000000Z
+                        PEHN\t49.00510449885239\t2021-11-07T06:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t2021-11-07T06:00:00.000000000Z
+                        VTJW\t48.820511018586934\t2021-11-07T06:00:00.000000000Z
                         \t92.050039469858\t2021-11-07T07:00:00.000000000Z
-                        VTJW\t48.820511018586934\t2021-11-07T07:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t2021-11-07T07:00:00.000000000Z
-                        PEHN\t49.00510449885239\t2021-11-07T07:00:00.000000000Z
                         HYRX\t12.026122412833129\t2021-11-07T07:00:00.000000000Z
+                        PEHN\t49.00510449885239\t2021-11-07T07:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t2021-11-07T07:00:00.000000000Z
+                        VTJW\t48.820511018586934\t2021-11-07T07:00:00.000000000Z
                         \t45.6344569609078\t2021-11-07T08:00:00.000000000Z
-                        VTJW\t48.820511018586934\t2021-11-07T08:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t2021-11-07T08:00:00.000000000Z
-                        PEHN\t49.00510449885239\t2021-11-07T08:00:00.000000000Z
                         HYRX\t12.026122412833129\t2021-11-07T08:00:00.000000000Z
+                        PEHN\t49.00510449885239\t2021-11-07T08:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t2021-11-07T08:00:00.000000000Z
+                        VTJW\t48.820511018586934\t2021-11-07T08:00:00.000000000Z
                         \t40.455469747939254\t2021-11-07T09:00:00.000000000Z
-                        VTJW\t48.820511018586934\t2021-11-07T09:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t2021-11-07T09:00:00.000000000Z
-                        PEHN\t49.00510449885239\t2021-11-07T09:00:00.000000000Z
                         HYRX\t12.026122412833129\t2021-11-07T09:00:00.000000000Z
+                        PEHN\t49.00510449885239\t2021-11-07T09:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t2021-11-07T09:00:00.000000000Z
+                        VTJW\t48.820511018586934\t2021-11-07T09:00:00.000000000Z
                         """);
     }
 
@@ -12720,7 +12852,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
 
     @Test
     public void testSampleFillPrevDuplicateKey() throws Exception {
-        assertQuery("select b, b, b, sum(a), k from x sample by 3h fill(prev)")
+        assertQuery("select b, b, b, sum(a), k from x sample by 3h fill(prev) order by k, b")
                 .ddl("create table x as " +
                         "(" +
                         "select" +
@@ -12739,130 +12871,129 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         " long_sequence(5)" +
                         ") timestamp(k)")
                 .timestamp("k")
-                .noRandomAccess()
                 .returns("""
                         b\tb1\tb2\tsum\tk
                         \t\t\t11.427984775756228\t1970-01-03T00:00:00.000000000Z
-                        VTJW\tVTJW\tVTJW\t42.17768841969397\t1970-01-03T00:00:00.000000000Z
-                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000000Z
-                        PEHN\tPEHN\tPEHN\tnull\t1970-01-03T00:00:00.000000000Z
                         HYRX\tHYRX\tHYRX\tnull\t1970-01-03T00:00:00.000000000Z
-                        PEHN\tPEHN\tPEHN\t70.94360487171201\t1970-01-03T03:00:00.000000000Z
+                        PEHN\tPEHN\tPEHN\tnull\t1970-01-03T00:00:00.000000000Z
+                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000000Z
+                        VTJW\tVTJW\tVTJW\t42.17768841969397\t1970-01-03T00:00:00.000000000Z
                         \t\t\t120.87811633071126\t1970-01-03T03:00:00.000000000Z
-                        VTJW\tVTJW\tVTJW\t42.17768841969397\t1970-01-03T03:00:00.000000000Z
-                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T03:00:00.000000000Z
                         HYRX\tHYRX\tHYRX\tnull\t1970-01-03T03:00:00.000000000Z
+                        PEHN\tPEHN\tPEHN\t70.94360487171201\t1970-01-03T03:00:00.000000000Z
+                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T03:00:00.000000000Z
+                        VTJW\tVTJW\tVTJW\t42.17768841969397\t1970-01-03T03:00:00.000000000Z
+                        \t\t\t57.93466326862211\t1970-01-03T06:00:00.000000000Z
                         HYRX\tHYRX\tHYRX\t97.71103146051203\t1970-01-03T06:00:00.000000000Z
                         PEHN\tPEHN\tPEHN\t81.46807944500559\t1970-01-03T06:00:00.000000000Z
-                        \t\t\t57.93466326862211\t1970-01-03T06:00:00.000000000Z
-                        VTJW\tVTJW\tVTJW\t42.17768841969397\t1970-01-03T06:00:00.000000000Z
                         RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T06:00:00.000000000Z
-                        HYRX\tHYRX\tHYRX\t12.026122412833129\t1970-01-03T09:00:00.000000000Z
-                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-03T09:00:00.000000000Z
+                        VTJW\tVTJW\tVTJW\t42.17768841969397\t1970-01-03T06:00:00.000000000Z
                         \t\t\t26.922103479744898\t1970-01-03T09:00:00.000000000Z
-                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T09:00:00.000000000Z
+                        HYRX\tHYRX\tHYRX\t12.026122412833129\t1970-01-03T09:00:00.000000000Z
                         PEHN\tPEHN\tPEHN\t81.46807944500559\t1970-01-03T09:00:00.000000000Z
+                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T09:00:00.000000000Z
+                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-03T09:00:00.000000000Z
                         \t\t\t150.48604795487125\t1970-01-03T12:00:00.000000000Z
-                        PEHN\tPEHN\tPEHN\t84.45258177211063\t1970-01-03T12:00:00.000000000Z
-                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-03T12:00:00.000000000Z
-                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T12:00:00.000000000Z
                         HYRX\tHYRX\tHYRX\t12.026122412833129\t1970-01-03T12:00:00.000000000Z
-                        PEHN\tPEHN\tPEHN\t49.00510449885239\t1970-01-03T15:00:00.000000000Z
+                        PEHN\tPEHN\tPEHN\t84.45258177211063\t1970-01-03T12:00:00.000000000Z
+                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T12:00:00.000000000Z
+                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-03T12:00:00.000000000Z
                         \t\t\t172.06125086724973\t1970-01-03T15:00:00.000000000Z
-                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-03T15:00:00.000000000Z
-                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T15:00:00.000000000Z
                         HYRX\tHYRX\tHYRX\t12.026122412833129\t1970-01-03T15:00:00.000000000Z
+                        PEHN\tPEHN\tPEHN\t49.00510449885239\t1970-01-03T15:00:00.000000000Z
+                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T15:00:00.000000000Z
+                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-03T15:00:00.000000000Z
                         \t\t\t86.08992670884706\t1970-01-03T18:00:00.000000000Z
-                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-03T18:00:00.000000000Z
-                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T18:00:00.000000000Z
-                        PEHN\tPEHN\tPEHN\t49.00510449885239\t1970-01-03T18:00:00.000000000Z
                         HYRX\tHYRX\tHYRX\t12.026122412833129\t1970-01-03T18:00:00.000000000Z
+                        PEHN\tPEHN\tPEHN\t49.00510449885239\t1970-01-03T18:00:00.000000000Z
+                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T18:00:00.000000000Z
+                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-03T18:00:00.000000000Z
                         """, """
                         b\tb1\tb2\tsum\tk
                         \t\t\t11.427984775756228\t1970-01-03T00:00:00.000000000Z
-                        VTJW\tVTJW\tVTJW\t42.17768841969397\t1970-01-03T00:00:00.000000000Z
-                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000000Z
-                        PEHN\tPEHN\tPEHN\tnull\t1970-01-03T00:00:00.000000000Z
                         HYRX\tHYRX\tHYRX\tnull\t1970-01-03T00:00:00.000000000Z
-                        UVSD\tUVSD\tUVSD\tnull\t1970-01-03T00:00:00.000000000Z
                         KGHV\tKGHV\tKGHV\tnull\t1970-01-03T00:00:00.000000000Z
-                        PEHN\tPEHN\tPEHN\t70.94360487171201\t1970-01-03T03:00:00.000000000Z
+                        PEHN\tPEHN\tPEHN\tnull\t1970-01-03T00:00:00.000000000Z
+                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000000Z
+                        UVSD\tUVSD\tUVSD\tnull\t1970-01-03T00:00:00.000000000Z
+                        VTJW\tVTJW\tVTJW\t42.17768841969397\t1970-01-03T00:00:00.000000000Z
                         \t\t\t120.87811633071126\t1970-01-03T03:00:00.000000000Z
-                        VTJW\tVTJW\tVTJW\t42.17768841969397\t1970-01-03T03:00:00.000000000Z
-                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T03:00:00.000000000Z
                         HYRX\tHYRX\tHYRX\tnull\t1970-01-03T03:00:00.000000000Z
-                        UVSD\tUVSD\tUVSD\tnull\t1970-01-03T03:00:00.000000000Z
                         KGHV\tKGHV\tKGHV\tnull\t1970-01-03T03:00:00.000000000Z
-                        HYRX\tHYRX\tHYRX\t97.71103146051203\t1970-01-03T06:00:00.000000000Z
-                        PEHN\tPEHN\tPEHN\t81.46807944500559\t1970-01-03T06:00:00.000000000Z
+                        PEHN\tPEHN\tPEHN\t70.94360487171201\t1970-01-03T03:00:00.000000000Z
+                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T03:00:00.000000000Z
+                        UVSD\tUVSD\tUVSD\tnull\t1970-01-03T03:00:00.000000000Z
+                        VTJW\tVTJW\tVTJW\t42.17768841969397\t1970-01-03T03:00:00.000000000Z
                         \t\t\t57.93466326862211\t1970-01-03T06:00:00.000000000Z
-                        VTJW\tVTJW\tVTJW\t42.17768841969397\t1970-01-03T06:00:00.000000000Z
+                        HYRX\tHYRX\tHYRX\t97.71103146051203\t1970-01-03T06:00:00.000000000Z
+                        KGHV\tKGHV\tKGHV\tnull\t1970-01-03T06:00:00.000000000Z
+                        PEHN\tPEHN\tPEHN\t81.46807944500559\t1970-01-03T06:00:00.000000000Z
                         RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T06:00:00.000000000Z
                         UVSD\tUVSD\tUVSD\tnull\t1970-01-03T06:00:00.000000000Z
-                        KGHV\tKGHV\tKGHV\tnull\t1970-01-03T06:00:00.000000000Z
-                        HYRX\tHYRX\tHYRX\t12.026122412833129\t1970-01-03T09:00:00.000000000Z
-                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-03T09:00:00.000000000Z
+                        VTJW\tVTJW\tVTJW\t42.17768841969397\t1970-01-03T06:00:00.000000000Z
                         \t\t\t26.922103479744898\t1970-01-03T09:00:00.000000000Z
-                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T09:00:00.000000000Z
-                        PEHN\tPEHN\tPEHN\t81.46807944500559\t1970-01-03T09:00:00.000000000Z
-                        UVSD\tUVSD\tUVSD\tnull\t1970-01-03T09:00:00.000000000Z
+                        HYRX\tHYRX\tHYRX\t12.026122412833129\t1970-01-03T09:00:00.000000000Z
                         KGHV\tKGHV\tKGHV\tnull\t1970-01-03T09:00:00.000000000Z
+                        PEHN\tPEHN\tPEHN\t81.46807944500559\t1970-01-03T09:00:00.000000000Z
+                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T09:00:00.000000000Z
+                        UVSD\tUVSD\tUVSD\tnull\t1970-01-03T09:00:00.000000000Z
+                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-03T09:00:00.000000000Z
                         \t\t\t150.48604795487125\t1970-01-03T12:00:00.000000000Z
-                        PEHN\tPEHN\tPEHN\t84.45258177211063\t1970-01-03T12:00:00.000000000Z
-                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-03T12:00:00.000000000Z
-                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T12:00:00.000000000Z
                         HYRX\tHYRX\tHYRX\t12.026122412833129\t1970-01-03T12:00:00.000000000Z
-                        UVSD\tUVSD\tUVSD\tnull\t1970-01-03T12:00:00.000000000Z
                         KGHV\tKGHV\tKGHV\tnull\t1970-01-03T12:00:00.000000000Z
-                        PEHN\tPEHN\tPEHN\t49.00510449885239\t1970-01-03T15:00:00.000000000Z
+                        PEHN\tPEHN\tPEHN\t84.45258177211063\t1970-01-03T12:00:00.000000000Z
+                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T12:00:00.000000000Z
+                        UVSD\tUVSD\tUVSD\tnull\t1970-01-03T12:00:00.000000000Z
+                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-03T12:00:00.000000000Z
                         \t\t\t172.06125086724973\t1970-01-03T15:00:00.000000000Z
-                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-03T15:00:00.000000000Z
-                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T15:00:00.000000000Z
                         HYRX\tHYRX\tHYRX\t12.026122412833129\t1970-01-03T15:00:00.000000000Z
-                        UVSD\tUVSD\tUVSD\tnull\t1970-01-03T15:00:00.000000000Z
                         KGHV\tKGHV\tKGHV\tnull\t1970-01-03T15:00:00.000000000Z
+                        PEHN\tPEHN\tPEHN\t49.00510449885239\t1970-01-03T15:00:00.000000000Z
+                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T15:00:00.000000000Z
+                        UVSD\tUVSD\tUVSD\tnull\t1970-01-03T15:00:00.000000000Z
+                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-03T15:00:00.000000000Z
                         \t\t\t86.08992670884706\t1970-01-03T18:00:00.000000000Z
-                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-03T18:00:00.000000000Z
-                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T18:00:00.000000000Z
-                        PEHN\tPEHN\tPEHN\t49.00510449885239\t1970-01-03T18:00:00.000000000Z
                         HYRX\tHYRX\tHYRX\t12.026122412833129\t1970-01-03T18:00:00.000000000Z
-                        UVSD\tUVSD\tUVSD\tnull\t1970-01-03T18:00:00.000000000Z
                         KGHV\tKGHV\tKGHV\tnull\t1970-01-03T18:00:00.000000000Z
+                        PEHN\tPEHN\tPEHN\t49.00510449885239\t1970-01-03T18:00:00.000000000Z
+                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T18:00:00.000000000Z
+                        UVSD\tUVSD\tUVSD\tnull\t1970-01-03T18:00:00.000000000Z
+                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-03T18:00:00.000000000Z
                         \t\t\t86.08992670884706\t1970-01-03T21:00:00.000000000Z
-                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-03T21:00:00.000000000Z
-                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T21:00:00.000000000Z
-                        PEHN\tPEHN\tPEHN\t49.00510449885239\t1970-01-03T21:00:00.000000000Z
                         HYRX\tHYRX\tHYRX\t12.026122412833129\t1970-01-03T21:00:00.000000000Z
-                        UVSD\tUVSD\tUVSD\tnull\t1970-01-03T21:00:00.000000000Z
                         KGHV\tKGHV\tKGHV\tnull\t1970-01-03T21:00:00.000000000Z
+                        PEHN\tPEHN\tPEHN\t49.00510449885239\t1970-01-03T21:00:00.000000000Z
+                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T21:00:00.000000000Z
+                        UVSD\tUVSD\tUVSD\tnull\t1970-01-03T21:00:00.000000000Z
+                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-03T21:00:00.000000000Z
                         \t\t\t86.08992670884706\t1970-01-04T00:00:00.000000000Z
-                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-04T00:00:00.000000000Z
-                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-04T00:00:00.000000000Z
-                        PEHN\tPEHN\tPEHN\t49.00510449885239\t1970-01-04T00:00:00.000000000Z
                         HYRX\tHYRX\tHYRX\t12.026122412833129\t1970-01-04T00:00:00.000000000Z
-                        UVSD\tUVSD\tUVSD\tnull\t1970-01-04T00:00:00.000000000Z
                         KGHV\tKGHV\tKGHV\tnull\t1970-01-04T00:00:00.000000000Z
+                        PEHN\tPEHN\tPEHN\t49.00510449885239\t1970-01-04T00:00:00.000000000Z
+                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-04T00:00:00.000000000Z
+                        UVSD\tUVSD\tUVSD\tnull\t1970-01-04T00:00:00.000000000Z
+                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-04T00:00:00.000000000Z
                         \t\t\t54.49155021518948\t1970-01-04T03:00:00.000000000Z
-                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-04T03:00:00.000000000Z
-                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-04T03:00:00.000000000Z
-                        PEHN\tPEHN\tPEHN\t49.00510449885239\t1970-01-04T03:00:00.000000000Z
                         HYRX\tHYRX\tHYRX\t12.026122412833129\t1970-01-04T03:00:00.000000000Z
-                        UVSD\tUVSD\tUVSD\tnull\t1970-01-04T03:00:00.000000000Z
                         KGHV\tKGHV\tKGHV\tnull\t1970-01-04T03:00:00.000000000Z
+                        PEHN\tPEHN\tPEHN\t49.00510449885239\t1970-01-04T03:00:00.000000000Z
+                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-04T03:00:00.000000000Z
+                        UVSD\tUVSD\tUVSD\tnull\t1970-01-04T03:00:00.000000000Z
+                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-04T03:00:00.000000000Z
                         \t\t\t135.835983782176\t1970-01-04T06:00:00.000000000Z
-                        UVSD\tUVSD\tUVSD\t49.42890511958454\t1970-01-04T06:00:00.000000000Z
-                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-04T06:00:00.000000000Z
-                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-04T06:00:00.000000000Z
-                        PEHN\tPEHN\tPEHN\t49.00510449885239\t1970-01-04T06:00:00.000000000Z
                         HYRX\tHYRX\tHYRX\t12.026122412833129\t1970-01-04T06:00:00.000000000Z
                         KGHV\tKGHV\tKGHV\tnull\t1970-01-04T06:00:00.000000000Z
-                        KGHV\tKGHV\tKGHV\t67.52509547112409\t1970-01-04T09:00:00.000000000Z
+                        PEHN\tPEHN\tPEHN\t49.00510449885239\t1970-01-04T06:00:00.000000000Z
+                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-04T06:00:00.000000000Z
+                        UVSD\tUVSD\tUVSD\t49.42890511958454\t1970-01-04T06:00:00.000000000Z
+                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-04T06:00:00.000000000Z
                         \t\t\t135.835983782176\t1970-01-04T09:00:00.000000000Z
-                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-04T09:00:00.000000000Z
-                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-04T09:00:00.000000000Z
-                        PEHN\tPEHN\tPEHN\t49.00510449885239\t1970-01-04T09:00:00.000000000Z
                         HYRX\tHYRX\tHYRX\t12.026122412833129\t1970-01-04T09:00:00.000000000Z
+                        KGHV\tKGHV\tKGHV\t67.52509547112409\t1970-01-04T09:00:00.000000000Z
+                        PEHN\tPEHN\tPEHN\t49.00510449885239\t1970-01-04T09:00:00.000000000Z
+                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-04T09:00:00.000000000Z
                         UVSD\tUVSD\tUVSD\t49.42890511958454\t1970-01-04T09:00:00.000000000Z
+                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-04T09:00:00.000000000Z
                         """);
     }
 
@@ -13215,7 +13346,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
 
     @Test
     public void testSampleFillPrevNoTimestamp() throws Exception {
-        assertQuery("select b, sum(a) from x sample by 3h fill(prev)")
+        assertQuery("select b, sum(a) from x sample by 3h fill(prev) order by k, b")
                 .ddl("create table x as " +
                         "(" +
                         "select" +
@@ -13233,130 +13364,129 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         " from" +
                         " long_sequence(5)" +
                         ") timestamp(k)")
-                .noRandomAccess()
                 .returns("""
                         b\tsum
                         \t11.427984775756228
-                        VTJW\t42.17768841969397
-                        RXGZ\t23.90529010846525
+                        HYRX\tnull
                         PEHN\tnull
+                        RXGZ\t23.90529010846525
+                        VTJW\t42.17768841969397
+                        \t120.87811633071126
                         HYRX\tnull
                         PEHN\t70.94360487171201
-                        \t120.87811633071126
-                        VTJW\t42.17768841969397
                         RXGZ\t23.90529010846525
-                        HYRX\tnull
+                        VTJW\t42.17768841969397
+                        \t57.93466326862211
                         HYRX\t97.71103146051203
                         PEHN\t81.46807944500559
-                        \t57.93466326862211
+                        RXGZ\t23.90529010846525
                         VTJW\t42.17768841969397
-                        RXGZ\t23.90529010846525
-                        HYRX\t12.026122412833129
-                        VTJW\t48.820511018586934
                         \t26.922103479744898
-                        RXGZ\t23.90529010846525
+                        HYRX\t12.026122412833129
                         PEHN\t81.46807944500559
+                        RXGZ\t23.90529010846525
+                        VTJW\t48.820511018586934
                         \t150.48604795487125
+                        HYRX\t12.026122412833129
                         PEHN\t84.45258177211063
-                        VTJW\t48.820511018586934
                         RXGZ\t23.90529010846525
-                        HYRX\t12.026122412833129
-                        PEHN\t49.00510449885239
+                        VTJW\t48.820511018586934
                         \t172.06125086724973
-                        VTJW\t48.820511018586934
-                        RXGZ\t23.90529010846525
                         HYRX\t12.026122412833129
-                        \t86.08992670884706
-                        VTJW\t48.820511018586934
-                        RXGZ\t23.90529010846525
                         PEHN\t49.00510449885239
+                        RXGZ\t23.90529010846525
+                        VTJW\t48.820511018586934
+                        \t86.08992670884706
                         HYRX\t12.026122412833129
+                        PEHN\t49.00510449885239
+                        RXGZ\t23.90529010846525
+                        VTJW\t48.820511018586934
                         """, """
                         b\tsum
                         \t11.427984775756228
-                        VTJW\t42.17768841969397
-                        RXGZ\t23.90529010846525
-                        PEHN\tnull
                         HYRX\tnull
+                        KGHV\tnull
+                        PEHN\tnull
+                        RXGZ\t23.90529010846525
                         UVSD\tnull
+                        VTJW\t42.17768841969397
+                        \t120.87811633071126
+                        HYRX\tnull
                         KGHV\tnull
                         PEHN\t70.94360487171201
-                        \t120.87811633071126
-                        VTJW\t42.17768841969397
                         RXGZ\t23.90529010846525
-                        HYRX\tnull
                         UVSD\tnull
-                        KGHV\tnull
-                        HYRX\t97.71103146051203
-                        PEHN\t81.46807944500559
+                        VTJW\t42.17768841969397
                         \t57.93466326862211
-                        VTJW\t42.17768841969397
-                        RXGZ\t23.90529010846525
-                        UVSD\tnull
+                        HYRX\t97.71103146051203
                         KGHV\tnull
-                        HYRX\t12.026122412833129
-                        VTJW\t48.820511018586934
-                        \t26.922103479744898
-                        RXGZ\t23.90529010846525
                         PEHN\t81.46807944500559
+                        RXGZ\t23.90529010846525
                         UVSD\tnull
+                        VTJW\t42.17768841969397
+                        \t26.922103479744898
+                        HYRX\t12.026122412833129
                         KGHV\tnull
+                        PEHN\t81.46807944500559
+                        RXGZ\t23.90529010846525
+                        UVSD\tnull
+                        VTJW\t48.820511018586934
                         \t150.48604795487125
+                        HYRX\t12.026122412833129
+                        KGHV\tnull
                         PEHN\t84.45258177211063
-                        VTJW\t48.820511018586934
                         RXGZ\t23.90529010846525
-                        HYRX\t12.026122412833129
                         UVSD\tnull
-                        KGHV\tnull
-                        PEHN\t49.00510449885239
+                        VTJW\t48.820511018586934
                         \t172.06125086724973
-                        VTJW\t48.820511018586934
-                        RXGZ\t23.90529010846525
                         HYRX\t12.026122412833129
-                        UVSD\tnull
                         KGHV\tnull
-                        \t86.08992670884706
-                        VTJW\t48.820511018586934
-                        RXGZ\t23.90529010846525
                         PEHN\t49.00510449885239
-                        HYRX\t12.026122412833129
-                        UVSD\tnull
-                        KGHV\tnull
-                        \t86.08992670884706
-                        VTJW\t48.820511018586934
                         RXGZ\t23.90529010846525
-                        PEHN\t49.00510449885239
-                        HYRX\t12.026122412833129
                         UVSD\tnull
-                        KGHV\tnull
-                        \t86.08992670884706
                         VTJW\t48.820511018586934
-                        RXGZ\t23.90529010846525
-                        PEHN\t49.00510449885239
+                        \t86.08992670884706
                         HYRX\t12.026122412833129
-                        UVSD\tnull
                         KGHV\tnull
+                        PEHN\t49.00510449885239
+                        RXGZ\t23.90529010846525
+                        UVSD\tnull
+                        VTJW\t48.820511018586934
+                        \t86.08992670884706
+                        HYRX\t12.026122412833129
+                        KGHV\tnull
+                        PEHN\t49.00510449885239
+                        RXGZ\t23.90529010846525
+                        UVSD\tnull
+                        VTJW\t48.820511018586934
+                        \t86.08992670884706
+                        HYRX\t12.026122412833129
+                        KGHV\tnull
+                        PEHN\t49.00510449885239
+                        RXGZ\t23.90529010846525
+                        UVSD\tnull
+                        VTJW\t48.820511018586934
                         \t54.49155021518948
-                        VTJW\t48.820511018586934
-                        RXGZ\t23.90529010846525
-                        PEHN\t49.00510449885239
                         HYRX\t12.026122412833129
+                        KGHV\tnull
+                        PEHN\t49.00510449885239
+                        RXGZ\t23.90529010846525
                         UVSD\tnull
-                        KGHV\tnull
-                        \t135.835983782176
-                        UVSD\t49.42890511958454
                         VTJW\t48.820511018586934
-                        RXGZ\t23.90529010846525
-                        PEHN\t49.00510449885239
+                        \t135.835983782176
                         HYRX\t12.026122412833129
                         KGHV\tnull
+                        PEHN\t49.00510449885239
+                        RXGZ\t23.90529010846525
+                        UVSD\t49.42890511958454
+                        VTJW\t48.820511018586934
+                        \t135.835983782176
+                        HYRX\t12.026122412833129
                         KGHV\t67.52509547112409
-                        \t135.835983782176
-                        VTJW\t48.820511018586934
-                        RXGZ\t23.90529010846525
                         PEHN\t49.00510449885239
-                        HYRX\t12.026122412833129
+                        RXGZ\t23.90529010846525
                         UVSD\t49.42890511958454
+                        VTJW\t48.820511018586934
                         """);
     }
 
@@ -14348,7 +14478,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                 )
                 .timestamp("ts")
                 .noRandomAccess()
-                .withPlanContaining("Sample By\n  fill: prev\n")
+                .withPlanContaining("Sample By Fill\n", "fill: prev\n", "Sample By\n")
                 .returns("""
                         ts\tc\tsp\tfq\tll\tcd
                         2021-10-30T19:45:00.000000000Z\tnull\tnull\tnull\tnull\tnull
@@ -14460,7 +14590,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                 )
                 .timestamp("ts")
                 .noRandomAccess()
-                .withPlanContaining("Sample By\n  fill: prev\n")
+                .withPlanContaining("Sample By Fill\n", "fill: prev\n", "Sample By\n")
                 .returns("""
                         ts\ts
                         2024-01-01T05:00:00.000000000Z\t1.0
@@ -14533,7 +14663,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
 
     @Test
     public void testSampleFillValue() throws Exception {
-        assertQuery("select b, sum(a), k from x sample by 3h fill(20.56)")
+        assertQuery("select b, sum(a), k from x sample by 3h fill(20.56) order by k, b")
                 .ddl("create table x as " +
                         "(" +
                         "select" +
@@ -14552,130 +14682,129 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         " long_sequence(5)" +
                         ") timestamp(k)")
                 .timestamp("k")
-                .noRandomAccess()
                 .returns("""
                         b\tsum\tk
                         \t11.427984775756228\t1970-01-03T00:00:00.000000000Z
-                        VTJW\t42.17768841969397\t1970-01-03T00:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000000Z
-                        PEHN\t20.56\t1970-01-03T00:00:00.000000000Z
                         HYRX\t20.56\t1970-01-03T00:00:00.000000000Z
-                        PEHN\t70.94360487171201\t1970-01-03T03:00:00.000000000Z
+                        PEHN\t20.56\t1970-01-03T00:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000000Z
+                        VTJW\t42.17768841969397\t1970-01-03T00:00:00.000000000Z
                         \t120.87811633071126\t1970-01-03T03:00:00.000000000Z
-                        VTJW\t20.56\t1970-01-03T03:00:00.000000000Z
-                        RXGZ\t20.56\t1970-01-03T03:00:00.000000000Z
                         HYRX\t20.56\t1970-01-03T03:00:00.000000000Z
+                        PEHN\t70.94360487171201\t1970-01-03T03:00:00.000000000Z
+                        RXGZ\t20.56\t1970-01-03T03:00:00.000000000Z
+                        VTJW\t20.56\t1970-01-03T03:00:00.000000000Z
+                        \t57.93466326862211\t1970-01-03T06:00:00.000000000Z
                         HYRX\t97.71103146051203\t1970-01-03T06:00:00.000000000Z
                         PEHN\t81.46807944500559\t1970-01-03T06:00:00.000000000Z
-                        \t57.93466326862211\t1970-01-03T06:00:00.000000000Z
-                        VTJW\t20.56\t1970-01-03T06:00:00.000000000Z
                         RXGZ\t20.56\t1970-01-03T06:00:00.000000000Z
-                        HYRX\t12.026122412833129\t1970-01-03T09:00:00.000000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T09:00:00.000000000Z
+                        VTJW\t20.56\t1970-01-03T06:00:00.000000000Z
                         \t26.922103479744898\t1970-01-03T09:00:00.000000000Z
-                        RXGZ\t20.56\t1970-01-03T09:00:00.000000000Z
+                        HYRX\t12.026122412833129\t1970-01-03T09:00:00.000000000Z
                         PEHN\t20.56\t1970-01-03T09:00:00.000000000Z
+                        RXGZ\t20.56\t1970-01-03T09:00:00.000000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T09:00:00.000000000Z
                         \t150.48604795487125\t1970-01-03T12:00:00.000000000Z
-                        PEHN\t84.45258177211063\t1970-01-03T12:00:00.000000000Z
-                        VTJW\t20.56\t1970-01-03T12:00:00.000000000Z
-                        RXGZ\t20.56\t1970-01-03T12:00:00.000000000Z
                         HYRX\t20.56\t1970-01-03T12:00:00.000000000Z
-                        PEHN\t49.00510449885239\t1970-01-03T15:00:00.000000000Z
+                        PEHN\t84.45258177211063\t1970-01-03T12:00:00.000000000Z
+                        RXGZ\t20.56\t1970-01-03T12:00:00.000000000Z
+                        VTJW\t20.56\t1970-01-03T12:00:00.000000000Z
                         \t172.06125086724973\t1970-01-03T15:00:00.000000000Z
-                        VTJW\t20.56\t1970-01-03T15:00:00.000000000Z
-                        RXGZ\t20.56\t1970-01-03T15:00:00.000000000Z
                         HYRX\t20.56\t1970-01-03T15:00:00.000000000Z
+                        PEHN\t49.00510449885239\t1970-01-03T15:00:00.000000000Z
+                        RXGZ\t20.56\t1970-01-03T15:00:00.000000000Z
+                        VTJW\t20.56\t1970-01-03T15:00:00.000000000Z
                         \t86.08992670884706\t1970-01-03T18:00:00.000000000Z
-                        VTJW\t20.56\t1970-01-03T18:00:00.000000000Z
-                        RXGZ\t20.56\t1970-01-03T18:00:00.000000000Z
-                        PEHN\t20.56\t1970-01-03T18:00:00.000000000Z
                         HYRX\t20.56\t1970-01-03T18:00:00.000000000Z
+                        PEHN\t20.56\t1970-01-03T18:00:00.000000000Z
+                        RXGZ\t20.56\t1970-01-03T18:00:00.000000000Z
+                        VTJW\t20.56\t1970-01-03T18:00:00.000000000Z
                         """, """
                         b\tsum\tk
                         \t11.427984775756228\t1970-01-03T00:00:00.000000000Z
-                        VTJW\t42.17768841969397\t1970-01-03T00:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000000Z
-                        PEHN\t20.56\t1970-01-03T00:00:00.000000000Z
                         HYRX\t20.56\t1970-01-03T00:00:00.000000000Z
-                        UVSD\t20.56\t1970-01-03T00:00:00.000000000Z
                         KGHV\t20.56\t1970-01-03T00:00:00.000000000Z
-                        PEHN\t70.94360487171201\t1970-01-03T03:00:00.000000000Z
+                        PEHN\t20.56\t1970-01-03T00:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000000Z
+                        UVSD\t20.56\t1970-01-03T00:00:00.000000000Z
+                        VTJW\t42.17768841969397\t1970-01-03T00:00:00.000000000Z
                         \t120.87811633071126\t1970-01-03T03:00:00.000000000Z
-                        VTJW\t20.56\t1970-01-03T03:00:00.000000000Z
-                        RXGZ\t20.56\t1970-01-03T03:00:00.000000000Z
                         HYRX\t20.56\t1970-01-03T03:00:00.000000000Z
-                        UVSD\t20.56\t1970-01-03T03:00:00.000000000Z
                         KGHV\t20.56\t1970-01-03T03:00:00.000000000Z
-                        HYRX\t97.71103146051203\t1970-01-03T06:00:00.000000000Z
-                        PEHN\t81.46807944500559\t1970-01-03T06:00:00.000000000Z
+                        PEHN\t70.94360487171201\t1970-01-03T03:00:00.000000000Z
+                        RXGZ\t20.56\t1970-01-03T03:00:00.000000000Z
+                        UVSD\t20.56\t1970-01-03T03:00:00.000000000Z
+                        VTJW\t20.56\t1970-01-03T03:00:00.000000000Z
                         \t57.93466326862211\t1970-01-03T06:00:00.000000000Z
-                        VTJW\t20.56\t1970-01-03T06:00:00.000000000Z
+                        HYRX\t97.71103146051203\t1970-01-03T06:00:00.000000000Z
+                        KGHV\t20.56\t1970-01-03T06:00:00.000000000Z
+                        PEHN\t81.46807944500559\t1970-01-03T06:00:00.000000000Z
                         RXGZ\t20.56\t1970-01-03T06:00:00.000000000Z
                         UVSD\t20.56\t1970-01-03T06:00:00.000000000Z
-                        KGHV\t20.56\t1970-01-03T06:00:00.000000000Z
-                        HYRX\t12.026122412833129\t1970-01-03T09:00:00.000000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T09:00:00.000000000Z
+                        VTJW\t20.56\t1970-01-03T06:00:00.000000000Z
                         \t26.922103479744898\t1970-01-03T09:00:00.000000000Z
-                        RXGZ\t20.56\t1970-01-03T09:00:00.000000000Z
-                        PEHN\t20.56\t1970-01-03T09:00:00.000000000Z
-                        UVSD\t20.56\t1970-01-03T09:00:00.000000000Z
+                        HYRX\t12.026122412833129\t1970-01-03T09:00:00.000000000Z
                         KGHV\t20.56\t1970-01-03T09:00:00.000000000Z
+                        PEHN\t20.56\t1970-01-03T09:00:00.000000000Z
+                        RXGZ\t20.56\t1970-01-03T09:00:00.000000000Z
+                        UVSD\t20.56\t1970-01-03T09:00:00.000000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T09:00:00.000000000Z
                         \t150.48604795487125\t1970-01-03T12:00:00.000000000Z
-                        PEHN\t84.45258177211063\t1970-01-03T12:00:00.000000000Z
-                        VTJW\t20.56\t1970-01-03T12:00:00.000000000Z
-                        RXGZ\t20.56\t1970-01-03T12:00:00.000000000Z
                         HYRX\t20.56\t1970-01-03T12:00:00.000000000Z
-                        UVSD\t20.56\t1970-01-03T12:00:00.000000000Z
                         KGHV\t20.56\t1970-01-03T12:00:00.000000000Z
-                        PEHN\t49.00510449885239\t1970-01-03T15:00:00.000000000Z
+                        PEHN\t84.45258177211063\t1970-01-03T12:00:00.000000000Z
+                        RXGZ\t20.56\t1970-01-03T12:00:00.000000000Z
+                        UVSD\t20.56\t1970-01-03T12:00:00.000000000Z
+                        VTJW\t20.56\t1970-01-03T12:00:00.000000000Z
                         \t172.06125086724973\t1970-01-03T15:00:00.000000000Z
-                        VTJW\t20.56\t1970-01-03T15:00:00.000000000Z
-                        RXGZ\t20.56\t1970-01-03T15:00:00.000000000Z
                         HYRX\t20.56\t1970-01-03T15:00:00.000000000Z
-                        UVSD\t20.56\t1970-01-03T15:00:00.000000000Z
                         KGHV\t20.56\t1970-01-03T15:00:00.000000000Z
+                        PEHN\t49.00510449885239\t1970-01-03T15:00:00.000000000Z
+                        RXGZ\t20.56\t1970-01-03T15:00:00.000000000Z
+                        UVSD\t20.56\t1970-01-03T15:00:00.000000000Z
+                        VTJW\t20.56\t1970-01-03T15:00:00.000000000Z
                         \t86.08992670884706\t1970-01-03T18:00:00.000000000Z
-                        VTJW\t20.56\t1970-01-03T18:00:00.000000000Z
-                        RXGZ\t20.56\t1970-01-03T18:00:00.000000000Z
-                        PEHN\t20.56\t1970-01-03T18:00:00.000000000Z
                         HYRX\t20.56\t1970-01-03T18:00:00.000000000Z
-                        UVSD\t20.56\t1970-01-03T18:00:00.000000000Z
                         KGHV\t20.56\t1970-01-03T18:00:00.000000000Z
+                        PEHN\t20.56\t1970-01-03T18:00:00.000000000Z
+                        RXGZ\t20.56\t1970-01-03T18:00:00.000000000Z
+                        UVSD\t20.56\t1970-01-03T18:00:00.000000000Z
+                        VTJW\t20.56\t1970-01-03T18:00:00.000000000Z
                         \t20.56\t1970-01-03T21:00:00.000000000Z
-                        VTJW\t20.56\t1970-01-03T21:00:00.000000000Z
-                        RXGZ\t20.56\t1970-01-03T21:00:00.000000000Z
-                        PEHN\t20.56\t1970-01-03T21:00:00.000000000Z
                         HYRX\t20.56\t1970-01-03T21:00:00.000000000Z
-                        UVSD\t20.56\t1970-01-03T21:00:00.000000000Z
                         KGHV\t20.56\t1970-01-03T21:00:00.000000000Z
+                        PEHN\t20.56\t1970-01-03T21:00:00.000000000Z
+                        RXGZ\t20.56\t1970-01-03T21:00:00.000000000Z
+                        UVSD\t20.56\t1970-01-03T21:00:00.000000000Z
+                        VTJW\t20.56\t1970-01-03T21:00:00.000000000Z
                         \t20.56\t1970-01-04T00:00:00.000000000Z
-                        VTJW\t20.56\t1970-01-04T00:00:00.000000000Z
-                        RXGZ\t20.56\t1970-01-04T00:00:00.000000000Z
-                        PEHN\t20.56\t1970-01-04T00:00:00.000000000Z
                         HYRX\t20.56\t1970-01-04T00:00:00.000000000Z
-                        UVSD\t20.56\t1970-01-04T00:00:00.000000000Z
                         KGHV\t20.56\t1970-01-04T00:00:00.000000000Z
+                        PEHN\t20.56\t1970-01-04T00:00:00.000000000Z
+                        RXGZ\t20.56\t1970-01-04T00:00:00.000000000Z
+                        UVSD\t20.56\t1970-01-04T00:00:00.000000000Z
+                        VTJW\t20.56\t1970-01-04T00:00:00.000000000Z
                         \t54.49155021518948\t1970-01-04T03:00:00.000000000Z
-                        VTJW\t20.56\t1970-01-04T03:00:00.000000000Z
-                        RXGZ\t20.56\t1970-01-04T03:00:00.000000000Z
-                        PEHN\t20.56\t1970-01-04T03:00:00.000000000Z
                         HYRX\t20.56\t1970-01-04T03:00:00.000000000Z
-                        UVSD\t20.56\t1970-01-04T03:00:00.000000000Z
                         KGHV\t20.56\t1970-01-04T03:00:00.000000000Z
+                        PEHN\t20.56\t1970-01-04T03:00:00.000000000Z
+                        RXGZ\t20.56\t1970-01-04T03:00:00.000000000Z
+                        UVSD\t20.56\t1970-01-04T03:00:00.000000000Z
+                        VTJW\t20.56\t1970-01-04T03:00:00.000000000Z
                         \t135.835983782176\t1970-01-04T06:00:00.000000000Z
-                        UVSD\t49.42890511958454\t1970-01-04T06:00:00.000000000Z
-                        VTJW\t20.56\t1970-01-04T06:00:00.000000000Z
-                        RXGZ\t20.56\t1970-01-04T06:00:00.000000000Z
-                        PEHN\t20.56\t1970-01-04T06:00:00.000000000Z
                         HYRX\t20.56\t1970-01-04T06:00:00.000000000Z
                         KGHV\t20.56\t1970-01-04T06:00:00.000000000Z
-                        KGHV\t67.52509547112409\t1970-01-04T09:00:00.000000000Z
+                        PEHN\t20.56\t1970-01-04T06:00:00.000000000Z
+                        RXGZ\t20.56\t1970-01-04T06:00:00.000000000Z
+                        UVSD\t49.42890511958454\t1970-01-04T06:00:00.000000000Z
+                        VTJW\t20.56\t1970-01-04T06:00:00.000000000Z
                         \t20.56\t1970-01-04T09:00:00.000000000Z
-                        VTJW\t20.56\t1970-01-04T09:00:00.000000000Z
-                        RXGZ\t20.56\t1970-01-04T09:00:00.000000000Z
-                        PEHN\t20.56\t1970-01-04T09:00:00.000000000Z
                         HYRX\t20.56\t1970-01-04T09:00:00.000000000Z
+                        KGHV\t67.52509547112409\t1970-01-04T09:00:00.000000000Z
+                        PEHN\t20.56\t1970-01-04T09:00:00.000000000Z
+                        RXGZ\t20.56\t1970-01-04T09:00:00.000000000Z
                         UVSD\t20.56\t1970-01-04T09:00:00.000000000Z
+                        VTJW\t20.56\t1970-01-04T09:00:00.000000000Z
                         """);
     }
 
@@ -14684,7 +14813,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
         // EST timezone has clock go back on 7 Nov. From -4 UTC to -5 UTC
         // at 6am UTC EST time is 2am (DTS), when clock goes back 7am also becomes 2am UTC
         // hence 6am UTC is duplicate timestamp and is expected to be compounded
-        assertQuery("select b, sum(a), k from x sample by 1h fill(101.2) align to calendar time zone 'EST'")
+        assertQuery("select b, sum(a), k from x sample by 1h fill(101.2) align to calendar time zone 'EST' order by k, b")
                 .ddl("create table x as " +
                         "(" +
                         "select" +
@@ -14695,94 +14824,93 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         " long_sequence(20)" +
                         ") timestamp(k) partition by NONE")
                 .timestamp("k")
-                .noRandomAccess()
                 .returns("""
                         b\tsum\tk
                         \t11.427984775756228\t2021-11-06T22:00:00.000000000Z
-                        VTJW\t101.2\t2021-11-06T22:00:00.000000000Z
-                        RXGZ\t101.2\t2021-11-06T22:00:00.000000000Z
-                        PEHN\t101.2\t2021-11-06T22:00:00.000000000Z
                         HYRX\t101.2\t2021-11-06T22:00:00.000000000Z
-                        VTJW\t42.17768841969397\t2021-11-06T23:00:00.000000000Z
-                        RXGZ\t23.90529010846525\t2021-11-06T23:00:00.000000000Z
+                        PEHN\t101.2\t2021-11-06T22:00:00.000000000Z
+                        RXGZ\t101.2\t2021-11-06T22:00:00.000000000Z
+                        VTJW\t101.2\t2021-11-06T22:00:00.000000000Z
                         \t101.2\t2021-11-06T23:00:00.000000000Z
-                        PEHN\t101.2\t2021-11-06T23:00:00.000000000Z
                         HYRX\t101.2\t2021-11-06T23:00:00.000000000Z
-                        PEHN\t70.94360487171201\t2021-11-07T00:00:00.000000000Z
+                        PEHN\t101.2\t2021-11-06T23:00:00.000000000Z
+                        RXGZ\t23.90529010846525\t2021-11-06T23:00:00.000000000Z
+                        VTJW\t42.17768841969397\t2021-11-06T23:00:00.000000000Z
                         \t101.2\t2021-11-07T00:00:00.000000000Z
-                        VTJW\t101.2\t2021-11-07T00:00:00.000000000Z
-                        RXGZ\t101.2\t2021-11-07T00:00:00.000000000Z
                         HYRX\t101.2\t2021-11-07T00:00:00.000000000Z
+                        PEHN\t70.94360487171201\t2021-11-07T00:00:00.000000000Z
+                        RXGZ\t101.2\t2021-11-07T00:00:00.000000000Z
+                        VTJW\t101.2\t2021-11-07T00:00:00.000000000Z
                         \t87.99634725391621\t2021-11-07T01:00:00.000000000Z
-                        VTJW\t101.2\t2021-11-07T01:00:00.000000000Z
-                        RXGZ\t101.2\t2021-11-07T01:00:00.000000000Z
-                        PEHN\t101.2\t2021-11-07T01:00:00.000000000Z
                         HYRX\t101.2\t2021-11-07T01:00:00.000000000Z
+                        PEHN\t101.2\t2021-11-07T01:00:00.000000000Z
+                        RXGZ\t101.2\t2021-11-07T01:00:00.000000000Z
+                        VTJW\t101.2\t2021-11-07T01:00:00.000000000Z
                         \t32.881769076795045\t2021-11-07T02:00:00.000000000Z
-                        VTJW\t101.2\t2021-11-07T02:00:00.000000000Z
-                        RXGZ\t101.2\t2021-11-07T02:00:00.000000000Z
-                        PEHN\t101.2\t2021-11-07T02:00:00.000000000Z
                         HYRX\t101.2\t2021-11-07T02:00:00.000000000Z
-                        HYRX\t97.71103146051203\t2021-11-07T03:00:00.000000000Z
+                        PEHN\t101.2\t2021-11-07T02:00:00.000000000Z
+                        RXGZ\t101.2\t2021-11-07T02:00:00.000000000Z
+                        VTJW\t101.2\t2021-11-07T02:00:00.000000000Z
                         \t101.2\t2021-11-07T03:00:00.000000000Z
-                        VTJW\t101.2\t2021-11-07T03:00:00.000000000Z
-                        RXGZ\t101.2\t2021-11-07T03:00:00.000000000Z
+                        HYRX\t97.71103146051203\t2021-11-07T03:00:00.000000000Z
                         PEHN\t101.2\t2021-11-07T03:00:00.000000000Z
-                        PEHN\t81.46807944500559\t2021-11-07T04:00:00.000000000Z
+                        RXGZ\t101.2\t2021-11-07T03:00:00.000000000Z
+                        VTJW\t101.2\t2021-11-07T03:00:00.000000000Z
                         \t101.2\t2021-11-07T04:00:00.000000000Z
-                        VTJW\t101.2\t2021-11-07T04:00:00.000000000Z
-                        RXGZ\t101.2\t2021-11-07T04:00:00.000000000Z
                         HYRX\t101.2\t2021-11-07T04:00:00.000000000Z
+                        PEHN\t81.46807944500559\t2021-11-07T04:00:00.000000000Z
+                        RXGZ\t101.2\t2021-11-07T04:00:00.000000000Z
+                        VTJW\t101.2\t2021-11-07T04:00:00.000000000Z
                         \t57.93466326862211\t2021-11-07T05:00:00.000000000Z
                         HYRX\t12.026122412833129\t2021-11-07T05:00:00.000000000Z
-                        VTJW\t101.2\t2021-11-07T05:00:00.000000000Z
-                        RXGZ\t101.2\t2021-11-07T05:00:00.000000000Z
                         PEHN\t101.2\t2021-11-07T05:00:00.000000000Z
-                        VTJW\t48.820511018586934\t2021-11-07T06:00:00.000000000Z
+                        RXGZ\t101.2\t2021-11-07T05:00:00.000000000Z
+                        VTJW\t101.2\t2021-11-07T05:00:00.000000000Z
                         \t101.2\t2021-11-07T06:00:00.000000000Z
-                        RXGZ\t101.2\t2021-11-07T06:00:00.000000000Z
-                        PEHN\t101.2\t2021-11-07T06:00:00.000000000Z
                         HYRX\t101.2\t2021-11-07T06:00:00.000000000Z
+                        PEHN\t101.2\t2021-11-07T06:00:00.000000000Z
+                        RXGZ\t101.2\t2021-11-07T06:00:00.000000000Z
+                        VTJW\t48.820511018586934\t2021-11-07T06:00:00.000000000Z
                         \t26.922103479744898\t2021-11-07T07:00:00.000000000Z
-                        VTJW\t101.2\t2021-11-07T07:00:00.000000000Z
-                        RXGZ\t101.2\t2021-11-07T07:00:00.000000000Z
-                        PEHN\t101.2\t2021-11-07T07:00:00.000000000Z
                         HYRX\t101.2\t2021-11-07T07:00:00.000000000Z
+                        PEHN\t101.2\t2021-11-07T07:00:00.000000000Z
+                        RXGZ\t101.2\t2021-11-07T07:00:00.000000000Z
+                        VTJW\t101.2\t2021-11-07T07:00:00.000000000Z
                         \t52.98405941762054\t2021-11-07T08:00:00.000000000Z
-                        VTJW\t101.2\t2021-11-07T08:00:00.000000000Z
-                        RXGZ\t101.2\t2021-11-07T08:00:00.000000000Z
-                        PEHN\t101.2\t2021-11-07T08:00:00.000000000Z
                         HYRX\t101.2\t2021-11-07T08:00:00.000000000Z
-                        PEHN\t84.45258177211063\t2021-11-07T09:00:00.000000000Z
+                        PEHN\t101.2\t2021-11-07T08:00:00.000000000Z
+                        RXGZ\t101.2\t2021-11-07T08:00:00.000000000Z
+                        VTJW\t101.2\t2021-11-07T08:00:00.000000000Z
                         \t101.2\t2021-11-07T09:00:00.000000000Z
-                        VTJW\t101.2\t2021-11-07T09:00:00.000000000Z
-                        RXGZ\t101.2\t2021-11-07T09:00:00.000000000Z
                         HYRX\t101.2\t2021-11-07T09:00:00.000000000Z
+                        PEHN\t84.45258177211063\t2021-11-07T09:00:00.000000000Z
+                        RXGZ\t101.2\t2021-11-07T09:00:00.000000000Z
+                        VTJW\t101.2\t2021-11-07T09:00:00.000000000Z
                         \t97.5019885372507\t2021-11-07T10:00:00.000000000Z
-                        VTJW\t101.2\t2021-11-07T10:00:00.000000000Z
-                        RXGZ\t101.2\t2021-11-07T10:00:00.000000000Z
-                        PEHN\t101.2\t2021-11-07T10:00:00.000000000Z
                         HYRX\t101.2\t2021-11-07T10:00:00.000000000Z
-                        PEHN\t49.00510449885239\t2021-11-07T11:00:00.000000000Z
+                        PEHN\t101.2\t2021-11-07T10:00:00.000000000Z
+                        RXGZ\t101.2\t2021-11-07T10:00:00.000000000Z
+                        VTJW\t101.2\t2021-11-07T10:00:00.000000000Z
                         \t80.01121139739173\t2021-11-07T11:00:00.000000000Z
-                        VTJW\t101.2\t2021-11-07T11:00:00.000000000Z
-                        RXGZ\t101.2\t2021-11-07T11:00:00.000000000Z
                         HYRX\t101.2\t2021-11-07T11:00:00.000000000Z
+                        PEHN\t49.00510449885239\t2021-11-07T11:00:00.000000000Z
+                        RXGZ\t101.2\t2021-11-07T11:00:00.000000000Z
+                        VTJW\t101.2\t2021-11-07T11:00:00.000000000Z
                         \t92.050039469858\t2021-11-07T12:00:00.000000000Z
-                        VTJW\t101.2\t2021-11-07T12:00:00.000000000Z
-                        RXGZ\t101.2\t2021-11-07T12:00:00.000000000Z
-                        PEHN\t101.2\t2021-11-07T12:00:00.000000000Z
                         HYRX\t101.2\t2021-11-07T12:00:00.000000000Z
+                        PEHN\t101.2\t2021-11-07T12:00:00.000000000Z
+                        RXGZ\t101.2\t2021-11-07T12:00:00.000000000Z
+                        VTJW\t101.2\t2021-11-07T12:00:00.000000000Z
                         \t45.6344569609078\t2021-11-07T13:00:00.000000000Z
-                        VTJW\t101.2\t2021-11-07T13:00:00.000000000Z
-                        RXGZ\t101.2\t2021-11-07T13:00:00.000000000Z
-                        PEHN\t101.2\t2021-11-07T13:00:00.000000000Z
                         HYRX\t101.2\t2021-11-07T13:00:00.000000000Z
+                        PEHN\t101.2\t2021-11-07T13:00:00.000000000Z
+                        RXGZ\t101.2\t2021-11-07T13:00:00.000000000Z
+                        VTJW\t101.2\t2021-11-07T13:00:00.000000000Z
                         \t40.455469747939254\t2021-11-07T14:00:00.000000000Z
-                        VTJW\t101.2\t2021-11-07T14:00:00.000000000Z
-                        RXGZ\t101.2\t2021-11-07T14:00:00.000000000Z
-                        PEHN\t101.2\t2021-11-07T14:00:00.000000000Z
                         HYRX\t101.2\t2021-11-07T14:00:00.000000000Z
+                        PEHN\t101.2\t2021-11-07T14:00:00.000000000Z
+                        RXGZ\t101.2\t2021-11-07T14:00:00.000000000Z
+                        VTJW\t101.2\t2021-11-07T14:00:00.000000000Z
                         """);
     }
 
@@ -15648,19 +15776,18 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                             2024-01-01T03:00:00.000000000Z\t30\t300
                             """
             );
-            // The lowest INT and LONG literals are the NULL sentinels of their types, so they fill NULL.
-            assertSampleByCursorFrom(
+            // A minus sign over a numeric literal binds as INSERT binds it: -2_147_483_648 is the LONG the minus sign
+            // over 2_147_483_648 gives, which fills an INT aggregate with NULL, the INT sentinel, and a LONG aggregate
+            // with the value. A fraction truncates on an integer aggregate.
+            assertSampleByFillNegative(
+                    "SELECT ts, first(i) i, first(l) l, first(i) ti",
+                    " SAMPLE BY 1h FILL(-2_147_483_648, -2_147_483_648, -1.5)",
                     """
-                            SELECT ts, first(i) i, first(l) l FROM (SELECT * FROM t WHERE i > 0)
-                            SAMPLE BY 1h FILL(-2_147_483_648, -9_223_372_036_854_775_808)
-                            """,
-                    "fill: value\n",
-                    """
-                            ts\ti\tl
-                            2024-01-01T00:00:00.000000000Z\t10\t100
-                            2024-01-01T01:00:00.000000000Z\tnull\tnull
-                            2024-01-01T02:00:00.000000000Z\tnull\tnull
-                            2024-01-01T03:00:00.000000000Z\t30\t300
+                            ts\ti\tl\tti
+                            2024-01-01T00:00:00.000000000Z\t10\t100\t10
+                            2024-01-01T01:00:00.000000000Z\tnull\t-2147483648\t-1
+                            2024-01-01T02:00:00.000000000Z\tnull\t-2147483648\t-1
+                            2024-01-01T03:00:00.000000000Z\t30\t300\t30
                             """
             );
         });
@@ -15668,26 +15795,28 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
 
     @Test
     public void testSampleFillValueNegativeInvalid() throws Exception {
-        // The SAMPLE BY cursor accepts a minus sign only over a literal and parses the signed literal, so
-        // a value that the column type's parser rejects, such as a fraction or a value outside the int
-        // range for an INT column, or a minus sign over anything else, keeps failing at the minus sign.
-        // SHORT and BYTE get only the int range check: createPlaceHolderFunction() narrows their fill
-        // value with a plain cast, so FILL(-129) for an aggregate of type BYTE, such as first() over a
-        // BYTE column, fills 127 instead of failing.
+        // A minus sign over a numeric literal binds as INSERT binds it, so a value that the column type cannot hold,
+        // such as a value outside the int range for an INT column, fails at the minus sign with INSERT's message, and
+        // a literal no number type holds fails as it does in SELECT. A minus sign over anything else binds as an
+        // expression.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (ts TIMESTAMP_NS, i INT) TIMESTAMP(ts) PARTITION BY DAY");
             assertQuery("SELECT ts, sum(i) s FROM (SELECT * FROM t WHERE i > 0) SAMPLE BY 1h FILL(-abc)")
                     .noLeakCheck()
-                    .fails(73, "invalid fill value: -");
-            assertQuery("SELECT ts, first(i) i FROM (SELECT * FROM t WHERE i > 0) SAMPLE BY 1h FILL(-1.5)")
+                    .fails(74, "Invalid column: abc");
+            assertQuery("SELECT ts, first(i) i FROM (SELECT * FROM t WHERE i > 0) SAMPLE BY 1h FILL(-1e300)")
                     .noLeakCheck()
-                    .fails(75, "invalid fill value: -1.5");
+                    .fails(75, "inconvertible value: -1.0E300 [DOUBLE -> INT]");
             assertQuery("SELECT ts, first(i) i FROM (SELECT * FROM t WHERE i > 0) SAMPLE BY 1h FILL(-2_147_483_649)")
                     .noLeakCheck()
-                    .fails(75, "invalid fill value: -2_147_483_649");
+                    .fails(75, "inconvertible value: -2147483649 [LONG -> INT]");
+            final String lowestLong = "SELECT ts, first(i) i FROM (SELECT * FROM t WHERE i > 0) SAMPLE BY 1h FILL(-9_223_372_036_854_775_808)";
+            assertQuery(lowestLong)
+                    .noLeakCheck()
+                    .fails(lowestLong.indexOf("9_223"), "invalid constant: 9_223_372_036_854_775_808");
             assertQuery("SELECT ts, first(ts) fts FROM (SELECT * FROM t WHERE i > 0) SAMPLE BY 1h FILL(-'2019-01-01')")
                     .noLeakCheck()
-                    .fails(78, "Invalid fill value: '-'. Timestamp fill value must be in quotes.");
+                    .failsWith("inconvertible value: `2019-01-01` [STRING -> DOUBLE]");
         });
     }
 
@@ -16319,7 +16448,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM long_sequence(2) CROSS JOIN (" + cursorSql + ")")
                     .noLeakCheck()
                     .noRandomAccess()
-                    .withPlanContaining("Sample By\n", "fill: value\n")
+                    .withPlanContaining("Sample By Fill\n", "Sample By\n")
                     .returns("""
                             x\tts\tsv\tlv\tml\tls\tlvc\tpv\tmnl\tc
                             1\t2020-12-31T22:00:00.000000000Z\tnull\tnull\tnull\t\t\tnull\t7\tnull
@@ -16441,7 +16570,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         " from" +
                         " long_sequence(40)" +
                         ") timestamp(k) partition by NONE")
-                .fails(43, "Invalid column: zz");
+                .fails(43, "invalid fill value: zz");
     }
 
     @Test
@@ -16456,7 +16585,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         " from" +
                         " long_sequence(40)" +
                         ") timestamp(k) partition by NONE")
-                .fails(43, "Invalid column: zz");
+                .fails(43, "invalid fill value: zz");
     }
 
     @Test
@@ -16507,6 +16636,45 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSamplePeriodBucketBeyondLong() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (v DOUBLE, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO x VALUES (1.0, '2024-03-15T00:00:00.000000000Z'), (2.0, '2024-12-15T00:00:00.000000000Z')");
+            final String[][] strides = {
+                    {"(106_752 + 0::LONG) d", "+", "invalid sample value [value=106752]"},
+                    {"(106_752 + 0::LONG) d FILL(NULL)", "+", "invalid sample value [value=106752]"},
+                    {"(10_000_000_000 + 0L) s", "+", "invalid sample value [value=10000000000]"},
+                    {"(9_300_000_000_000_000 + 0L) U FILL(PREV)", "+", "invalid sample value [value=9300000000000000]"},
+                    {"106752d", "d", "invalid sample value [value=106752]"},
+                    {"106752d FILL(NULL)", "d", "invalid sample value [value=106752]"},
+                    {"106752d ALIGN TO FIRST OBSERVATION", "d", "invalid sample value [value=106752]"},
+                    {"2562048h FILL(0)", "h", "invalid sample value [value=2562048]"},
+                    {"15251w", "w", "invalid sample value [value=15251]"}
+            };
+            for (String[] stride : strides) {
+                final String query = "SELECT ts, sum(v) FROM x SAMPLE BY " + stride[0];
+                assertException(query, query.indexOf(stride[1], query.indexOf("SAMPLE BY")), stride[2]);
+            }
+            assertQuery("SELECT ts, sum(v) FROM x SAMPLE BY (106_751 + 0::LONG) d FILL(NULL)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tsum
+                            1970-01-01T00:00:00.000000000Z\t3.0
+                            """);
+            assertQuery("SELECT ts, sum(v) FROM x SAMPLE BY 15250w")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tsum
+                            1969-12-29T00:00:00.000000000Z\t3.0
+                            """);
+        });
+    }
+
+    @Test
     public void testSamplePeriodInvalidWithNoUnits() throws Exception {
         testSampleByPeriodFails(
                 "select sum(a), k from x sample by 300/10 align to calendar",
@@ -16540,6 +16708,40 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                 "select sum(a), k from x sample by 300/10 L".length() - 1,
                 "one letter sample by period unit expected"
         );
+    }
+
+    @Test
+    public void testSamplePeriodLongStrideFill() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (v DOUBLE, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO x VALUES
+                    (1.0, '2024-01-01T10:00:00.000000000Z'),
+                    (2.0, '2024-01-01T10:00:01.000000000Z'),
+                    (3.0, '2024-01-01T10:00:12.000000000Z')
+                    """);
+            for (String stride : new String[]{"(5 * 1_000_000_000L) n", "5s"}) {
+                assertQuery("SELECT ts, sum(v) FROM x SAMPLE BY " + stride + " FILL(NULL)")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .noRandomAccess()
+                        .returns("""
+                                ts\tsum
+                                2024-01-01T10:00:00.000000000Z\t3.0
+                                2024-01-01T10:00:05.000000000Z\tnull
+                                2024-01-01T10:00:10.000000000Z\t3.0
+                                """);
+            }
+            assertQuery("SELECT ts, sum(v) FROM x SAMPLE BY (5 * 1_000_000_000L) n")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tsum
+                            2024-01-01T10:00:00.000000000Z\t3.0
+                            2024-01-01T10:00:10.000000000Z\t3.0
+                            """);
+        });
     }
 
     @Test
@@ -17320,7 +17522,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     "SAMPLE BY 1d FROM '2021-03-01' ALIGN TO CALENDAR WITH OFFSET '+00:15';")
                     .noLeakCheck()
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .returns("""
                             min\tmax\tcount\tts
                             1\t25\t25\t2021-03-01T00:15:00.000000000Z
@@ -17491,7 +17693,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     FROM '2026-02-11T20:06:26.916' TO '2026-02-11T20:07:26.916'
                     """)
                     .noLeakCheck()
-                    .expectSize()
+                    .noRandomAccess()
                     .timestamp("value_time")
                     .returns("""
                             sum\tvalue_time
@@ -17611,7 +17813,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     SAMPLE BY 5d FROM '2018-01-01' TO '2018-01-31'
                     """)
                     .noLeakCheck()
-                    .expectSize()
+                    .noRandomAccess()
                     .timestamp("ts")
                     .returns("""
                             ts\tavg
@@ -17868,7 +18070,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     "SAMPLE BY 1h FROM '2021-10-30' ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin';")
                     .noLeakCheck()
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .returns("""
                             min\tmax\tts
                             1\t6\t2021-10-30T21:00:00.000000000Z
@@ -17905,7 +18107,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     "SAMPLE BY 1h FROM '2021-03-27' ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin';")
                     .noLeakCheck()
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .returns("""
                             min\tmax\tts
                             1\t6\t2021-03-27T21:00:00.000000000Z
@@ -18026,7 +18228,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .returns("""
                             ts\tcount\tts_divided
                             2010-01-01T00:00:00.000000000Z\t1\t1262307600000000000
@@ -18042,7 +18244,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .returns("""
                             ts\tdiff1\tdiff2
                             2010-01-01T01:00:00.000000000Z\t1\t0
@@ -18058,7 +18260,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .returns("""
                             ts\tdiff1\tdiff2
                             2010-01-01T01:00:00.000000000Z\t61\t61
@@ -18074,7 +18276,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .returns("""
                             ts\tmax\tdiff1\tdiff2
                             2010-01-01T01:00:00.000000000Z\t1\t1\t0
@@ -18090,7 +18292,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .returns("""
                             ts\tdiff
                             2010-01-01T00:00:00.000000000Z\t1
@@ -18106,7 +18308,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .returns("""
                             ts\tdiff1\tdiff2
                             2010-01-01T00:00:00.000000000Z\t1\t0
@@ -18353,8 +18555,14 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .timestamp("ts")
                 .noRandomAccess()
-                .withPlanContaining("Sample By\n", planFill)
+                .withPlanContaining(isSampleByNodeOnly(planFill) ? new String[]{"Sample By\n"} : new String[]{"Sample By\n", planFill})
                 .returns(expected);
+    }
+
+    // The fill label of the legacy Sample By node: this planner puts a fill in a Sample By Fill node over Sample By,
+    // except LINEAR, and labels a fill list by its kinds, so only the Sample By node is checked
+    private static boolean isSampleByNodeOnly(String planFill) {
+        return planFill == null || (planFill.startsWith("fill: ") && !"fill: none\n".equals(planFill));
     }
 
     // Asserts the first three and the last three rows of a statement on the SAMPLE BY cursor path, through
@@ -18604,8 +18812,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
             assertQuery(forceNoIndexQuery)
                     .noLeakCheck()
                     .timestamp("k")
-                    .supportsRandomAccess(supportsRandomAccess)
-                    .expectSize(expectSize)
+                    .noRandomAccess()
                     .returns(expected);
 
             assertQuery(query)
@@ -18621,35 +18828,71 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
         return "".equals(fill) || "none".equals(fill);
     }
 
-    private static String sampleByPushdownPlan(String fill, String align) {
-        boolean isFastPath = (fill.equals("null") || fill.equals("prev"))
-                && !"align to first observation".equals(align);
+    private static String sampleByPushdownPlan(String fill, String align, boolean hasDesignatedTimestamp) {
+        final boolean isFilled = fill.equals("null") || fill.equals("prev");
+        boolean isFastPath = isFilled && !"align to first observation".equals(align);
         boolean isNoneFill = fill.isEmpty() || "none".equals(fill);
         if (isFastPath) {
             return "Filter filter: (tstmp>=2022-12-01T00:00:00.000000000Z and 0<length(sym)*tstmp::long)\n" +
                     "    Sample By Fill\n" +
                     "      stride: '1m'\n" +
                     "      fill: " + fill + "\n" +
-                    "        Encode sort light\n" +
-                    "          keys: [tstmp]\n" +
-                    "            Async JIT Group By workers: 1\n" +
-                    "              keys: [tstmp,sym]\n" +
-                    "              keyFunctions: [timestamp_floor_utc('1m',ts)]\n" +
-                    "              values: [first(val),avg(val),last(val),max(val)]\n" +
-                    "              filter: sym='B'\n" +
-                    "                PageFrame\n" +
-                    "                    Row forward scan\n" +
-                    "                    Frame forward scan on: #TABLE#\n";
+                    (hasDesignatedTimestamp ?
+                            "      cached: true\n" +
+                            "        Async JIT Stream Group By workers: 1\n" +
+                            "          segmentKey: timestamp_floor_utc('1m',ts)\n" +
+                            "          keys: [tstmp,sym]\n" +
+                            "          keyFunctions: [timestamp_floor_utc('1m',ts)]\n" +
+                            "          values: [first(val),avg(val),last(val),max(val)]\n" +
+                            "          filter: sym='B'\n" +
+                            "            PageFrame\n" +
+                            "                Row forward scan\n" +
+                            "                Frame forward scan on: #TABLE#\n" :
+                            "        Encode sort light\n" +
+                            "          keys: [tstmp]\n" +
+                            "            Async JIT Group By workers: 1\n" +
+                            "              keys: [tstmp,sym]\n" +
+                            "              keyFunctions: [timestamp_floor_utc('1m',ts)]\n" +
+                            "              values: [first(val),avg(val),last(val),max(val)]\n" +
+                            "              filter: sym='B'\n" +
+                            "                PageFrame\n" +
+                            "                    Row forward scan\n" +
+                            "                    Frame forward scan on: #TABLE#\n");
+        }
+        if (hasDesignatedTimestamp && "linear".equals(fill) && !"align to first observation".equals(align)) {
+            return "Filter filter: (tstmp>=2022-12-01T00:00:00.000000000Z and sym='B' and 0<length(sym)*tstmp::long)\n" +
+                    "    Sample By\n" +
+                    "      fill: linear\n" +
+                    "      keys: [tstmp,sym]\n" +
+                    "        Async Stream Group By workers: 1\n" +
+                    "          segmentKey: timestamp_floor('minute',ts)\n" +
+                    "          keys: [sym,__sample_by_bucket]\n" +
+                    "          keyFunctions: [timestamp_floor('minute',ts)]\n" +
+                    "          values: [first(val),avg(val),last(val),max(val)]\n" +
+                    "            PageFrame\n" +
+                    "                Row forward scan\n" +
+                    "                Frame forward scan on: #TABLE#\n";
+        }
+        if (isFilled) {
+            return "Filter filter: (tstmp>=2022-12-01T00:00:00.000000000Z and sym='B' and 0<length(sym)*tstmp::long)\n" +
+                    "    Sample By Fill\n" +
+                    "      stride: '1m'\n" +
+                    "      fill: " + fill + "\n" +
+                    "        Sample By\n" +
+                    "          keys: [tstmp,sym]\n" +
+                    "          values: [first(val),avg(val),last(val),max(val)]\n" +
+                    "            PageFrame\n" +
+                    "                Row forward scan\n" +
+                    "                Frame forward scan on: #TABLE#\n";
         }
         return "Filter filter: (tstmp>=2022-12-01T00:00:00.000000000Z and sym='B' and 0<length(sym)*tstmp::long)\n" +
                 "    Sample By\n" +
                 (isNoneFill ? "" : "      fill: " + fill + "\n") +
                 "      keys: [tstmp,sym]\n" +
                 "      values: [first(val),avg(val),last(val),max(val)]\n" +
-                "        SelectedRecord\n" +
-                "            PageFrame\n" +
-                "                Row forward scan\n" +
-                "                Frame forward scan on: #TABLE#\n";
+                "        PageFrame\n" +
+                "            Row forward scan\n" +
+                "            Frame forward scan on: #TABLE#\n";
     }
 
     private void testSampleByFirstLastIndexedConcurrent(String query) throws Exception {
@@ -18758,9 +19001,9 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
         });
     }
 
-    private void testSampleByPushdown(String fill, String alignTo, String plan) throws Exception {
-        testSampleByPushdownWithDesignatedTs(fill, alignTo, plan);
-        testSampleByPushdownWithoutDesignatedTs(fill, alignTo, plan);
+    private void testSampleByPushdown(String fill, String alignTo) throws Exception {
+        testSampleByPushdownWithDesignatedTs(fill, alignTo, sampleByPushdownPlan(fill, alignTo, true));
+        testSampleByPushdownWithoutDesignatedTs(fill, alignTo, sampleByPushdownPlan(fill, alignTo, false));
     }
 
     private void testSampleByPushdownWithDesignatedTs(String fill, String alignTo, String plan) throws Exception {

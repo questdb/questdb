@@ -56,4 +56,16 @@ public class FuzzAddColumnOperation implements FuzzTransactionOperation {
         wApi.addColumn(newColName, newType, 256, symbolTableStatic, indexType, indexValueBlockCapacity, false, AllowAllSecurityContext.INSTANCE);
         return true;
     }
+
+    public String getNewColName() {
+        return newColName;
+    }
+
+    public int getNewType() {
+        return newType;
+    }
+
+    public boolean isSymbolTableStatic() {
+        return symbolTableStatic;
+    }
 }

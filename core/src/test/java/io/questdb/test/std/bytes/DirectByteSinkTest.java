@@ -31,6 +31,9 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.bytes.ByteSequence;
 import io.questdb.std.bytes.DirectByteSink;
 import io.questdb.std.bytes.NativeByteSink;
+import io.questdb.std.str.DirectUtf8Sink;
+import io.questdb.test.tools.LimitedMemoryTracker;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Test;
@@ -169,6 +172,170 @@ public class DirectByteSinkTest {
             Assert.assertEquals((byte) 'd', sink.byteAt(3));
             Assert.assertEquals(512, sink.allocatedCapacity());
         }
+    }
+
+    @Test
+    public void testCloseIfOversized() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final long byteMemBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_BYTE_SINK);
+            final long utf8MemBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+            try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(4096)) {
+                // Tracked DirectByteSink with initialCapacity=64 (> C++ 32-byte floor): closed no-op,
+                // below/at boundary stays open, above boundary deflates and retains memoryTracker.
+                try (DirectByteSink sink = new DirectByteSink(64, MemoryTag.NATIVE_DIRECT_BYTE_SINK, true)) {
+                    sink.setMemoryTracker(tracker);
+                    Assert.assertFalse(sink.closeIfOversized(0));
+                    Assert.assertEquals(0, tracker.getUsed());
+
+                    sink.reopen();
+                    sink.put((byte) 'a');
+                    Assert.assertEquals(64, sink.allocatedCapacity());
+                    Assert.assertEquals(64, tracker.getUsed());
+
+                    // Exact boundary and above capacity keep the sink open and contents intact.
+                    Assert.assertFalse(sink.closeIfOversized(128));
+                    Assert.assertFalse(sink.closeIfOversized(64));
+                    Assert.assertEquals(1, sink.size());
+                    Assert.assertEquals((byte) 'a', sink.byteAt(0));
+                    Assert.assertEquals(64, tracker.getUsed());
+
+                    sink.ensureCapacity(127);
+                    Assert.assertEquals(128, sink.allocatedCapacity());
+                    Assert.assertEquals(128, tracker.getUsed());
+                    Assert.assertFalse(sink.closeIfOversized(128));
+
+                    // One byte below capacity deflates the native buffer and releases tracker bytes.
+                    Assert.assertTrue(sink.closeIfOversized(127));
+                    Assert.assertEquals(0, tracker.getUsed());
+                    Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_BYTE_SINK) - byteMemBefore);
+
+                    // Calling again on an already deflated sink is a safe no-op.
+                    Assert.assertFalse(sink.closeIfOversized(0));
+
+                    // Reopening closed with minCapacity < initialCapacity respects initialCapacity (64 > 32).
+                    sink.reopen(10);
+                    Assert.assertEquals(64, sink.allocatedCapacity());
+                    Assert.assertEquals(64, tracker.getUsed());
+                    sink.close();
+                    Assert.assertEquals(0, tracker.getUsed());
+
+                    // Reopening closed past the per-query memory limit fails before native malloc and leaves sink closed.
+                    try {
+                        sink.reopen(5_000);
+                        Assert.fail("expected query memory limit exceeded");
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.isOutOfMemory());
+                        TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                    }
+                    Assert.assertEquals(0, tracker.getUsed());
+                    Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_BYTE_SINK) - byteMemBefore);
+                    Assert.assertFalse(sink.closeIfOversized(0));
+
+                    // Requesting capacity above 2 GiB throws CairoException identically under -ea and -da.
+                    try {
+                        sink.reopen((long) Integer.MAX_VALUE + 1L);
+                        Assert.fail("expected buffer overflow");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "buffer overflow");
+                    }
+                    Assert.assertEquals(0, tracker.getUsed());
+                    Assert.assertFalse(sink.closeIfOversized(0));
+
+                    // Reopening with an explicit capacity allocates that exact capacity in a single malloc
+                    // when closed, and clears/reserves when already open.
+                    sink.reopen(200);
+                    Assert.assertEquals(200, sink.allocatedCapacity());
+                    Assert.assertEquals(200, tracker.getUsed());
+                    sink.put((byte) 'z');
+                    Assert.assertEquals((byte) 'z', sink.byteAt(0));
+
+                    sink.reopen(100);
+                    Assert.assertEquals(0, sink.size());
+                    Assert.assertEquals(200, sink.allocatedCapacity());
+
+                    sink.reopen(300);
+                    Assert.assertEquals(0, sink.size());
+                    Assert.assertTrue(sink.allocatedCapacity() >= 300);
+                    Assert.assertEquals(sink.allocatedCapacity(), tracker.getUsed());
+
+                    sink.close();
+                    sink.setMemoryTracker(null);
+                }
+
+                // Untracked DirectUtf8Sink delegates cleanly through closeIfOversized() and reopen(long).
+                try (DirectUtf8Sink utf8Sink = new DirectUtf8Sink(64, false)) {
+                    Assert.assertFalse(utf8Sink.closeIfOversized(0));
+                    utf8Sink.reopen(10);
+                    Assert.assertEquals(64, utf8Sink.capacity());
+                    utf8Sink.close();
+
+                    utf8Sink.reopen(200);
+                    utf8Sink.putAscii("hello");
+                    Assert.assertEquals(200, utf8Sink.capacity());
+                    Assert.assertFalse(utf8Sink.closeIfOversized(200));
+                    Assert.assertEquals(5, utf8Sink.size());
+
+                    utf8Sink.reopen(300);
+                    Assert.assertEquals(0, utf8Sink.size());
+                    Assert.assertTrue(utf8Sink.capacity() >= 300);
+                    Assert.assertTrue(utf8Sink.closeIfOversized(64));
+                    Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - utf8MemBefore);
+                    Assert.assertFalse(utf8Sink.closeIfOversized(0));
+
+                    utf8Sink.reopen();
+                    utf8Sink.putAscii("ok");
+                    Assert.assertEquals(64, utf8Sink.capacity());
+                    Assert.assertEquals("ok", utf8Sink.toString());
+                }
+                Assert.assertEquals(0, tracker.getUsed());
+            }
+            Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_BYTE_SINK) - byteMemBefore);
+            Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - utf8MemBefore);
+        });
+    }
+
+    @Test
+    public void testMemoryTrackerTracksInflateGrowBorrowAndDeflate() {
+        final long memUsed0 = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_BYTE_SINK);
+        try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(128)) {
+            try (DirectByteSink sink = new DirectByteSink(32, MemoryTag.NATIVE_DIRECT_BYTE_SINK, true)) {
+                sink.setMemoryTracker(tracker);
+                Assert.assertEquals(0, tracker.getUsed());
+
+                sink.reopen();
+                Assert.assertEquals(32, sink.allocatedCapacity());
+                Assert.assertEquals(32, tracker.getUsed());
+
+                sink.ensureCapacity(64);
+                Assert.assertEquals(64, sink.allocatedCapacity());
+                Assert.assertEquals(64, tracker.getUsed());
+
+                // Growth beyond the 128-byte limit throws before C realloc and leaves trackedBytes intact.
+                try {
+                    sink.ensureCapacity(200);
+                    Assert.fail("expected query memory limit exceeded");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                }
+                Assert.assertEquals(64, sink.allocatedCapacity());
+                Assert.assertEquals(64, tracker.getUsed());
+
+                // Native C++ growth through borrowDirectByteSink() past the limit throws on close()
+                // without underflowing tracker.release() when the sink closes.
+                try (NativeByteSink borrowed = sink.borrowDirectByteSink()) {
+                    DirectByteSink.implBook(borrowed.ptr(), 400);
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                }
+                Assert.assertEquals(64, tracker.getUsed());
+
+                sink.close();
+                Assert.assertEquals(0, tracker.getUsed());
+                sink.setMemoryTracker(null);
+            }
+            Assert.assertEquals(0, tracker.getUsed());
+        }
+        Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_BYTE_SINK) - memUsed0);
     }
 
     @Test

@@ -116,6 +116,26 @@ public class BetweenTimestampCursorBoundaryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDesignatedTimestampBindsItsLowerBoundFirst() throws Exception {
+        // Interval analysis binds the low bound of the designated timestamp BETWEEN two sub-queries before the rest of
+        // the predicate. The bounds of any other operand bind in tree order, the high bound first.
+        assertMemoryLeak(() -> {
+            createBaseTables();
+            assertQuery("SELECT * FROM t WHERE ts BETWEEN (SELECT lo1 FROM t) AND (SELECT hi1 FROM t)").noLeakCheck().fails(41, "Invalid column: lo1");
+            assertQuery("SELECT * FROM t WHERE ts2 BETWEEN (SELECT lo1 FROM t) AND (SELECT hi1 FROM t)").noLeakCheck().fails(66, "Invalid column: hi1");
+            assertQuery("SELECT * FROM t WHERE nope BETWEEN (SELECT lo1 FROM t) AND (SELECT hi1 FROM t)").noLeakCheck().fails(22, "Invalid column: nope");
+            // a WHERE conjunct over a join reads the designated timestamp of the source it names
+            assertQuery("SELECT * FROM t a JOIN t b ON a.x = b.x WHERE a.ts BETWEEN (SELECT lo1 FROM t) AND (SELECT hi1 FROM t)").noLeakCheck().fails(67, "Invalid column: lo1");
+            assertQuery("SELECT * FROM t a JOIN t b ON a.x = b.x WHERE a.ts2 BETWEEN (SELECT lo1 FROM t) AND (SELECT hi1 FROM t)").noLeakCheck().fails(92, "Invalid column: hi1");
+            // the master WHERE of a HORIZON JOIN reads the designated timestamp of the master
+            assertQuery("SELECT a.x FROM t a HORIZON JOIN t b ON (x) LIST (0s) AS h WHERE a.ts BETWEEN (SELECT lo1 FROM t) AND (SELECT hi1 FROM t)").noLeakCheck().fails(86, "Invalid column: lo1");
+            assertQuery("SELECT a.x FROM t a HORIZON JOIN t b ON (x) LIST (0s) AS h WHERE a.ts2 BETWEEN (SELECT lo1 FROM t) AND (SELECT hi1 FROM t)").noLeakCheck().fails(111, "Invalid column: hi1");
+            // a column of the enclosing query is no timestamp of the input the sub-query filters
+            assertQuery("SELECT o.x FROM t o JOIN LATERAL (SELECT x FROM t WHERE o.ts BETWEEN (SELECT lo1 FROM t) AND (SELECT hi1 FROM t)) l").noLeakCheck().fails(101, "Invalid column: hi1");
+        });
+    }
+
+    @Test
     public void testDesignatedTimestampEmptyEndpointCollapsesInterval() throws Exception {
         // On the designated timestamp the cursor BETWEEN drives the runtime interval intrinsic, not
         // the between() function. An empty / NULL endpoint must collapse the runtime interval to the
@@ -372,6 +392,30 @@ public class BetweenTimestampCursorBoundaryTest extends AbstractCairoTest {
                     TestRuntimeConstTimestampCounterFactory.COUNTER.get()
             );
         });
+    }
+
+    @Test
+    public void testNonConstantCounterArgumentRejected() throws Exception {
+        for (String legacy : new String[]{"false", "true"}) {
+            setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, legacy);
+            assertMemoryLeak(() -> {
+                createBaseTables();
+                assertExceptionNoLeakCheck(
+                        "SELECT test_rt_const_ts_counter(ts2) FROM t",
+                        32,
+                        "argument type mismatch for function `test_rt_const_ts_counter` at #1 expected: TIMESTAMP constant, actual: TIMESTAMP"
+                );
+                bindVariableService.clear();
+                bindVariableService.setTimestamp("lo", 0);
+                assertExceptionNoLeakCheck(
+                        "SELECT x FROM t WHERE ts2 BETWEEN test_rt_const_ts_counter(:lo) AND (SELECT hi FROM b)",
+                        59,
+                        "argument type mismatch for function `test_rt_const_ts_counter` at #1 expected: TIMESTAMP constant, actual: TIMESTAMP"
+                );
+                execute("DROP TABLE t");
+                execute("DROP TABLE b");
+            });
+        }
     }
 
     @Test

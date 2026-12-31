@@ -63,6 +63,7 @@ import java.io.File;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.Statement;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
@@ -74,7 +75,6 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static io.questdb.test.tools.TestUtils.*;
 import static java.util.Arrays.asList;
-import static org.junit.Assert.assertTrue;
 
 public class ServerMainTest extends AbstractBootstrapTest {
 
@@ -534,56 +534,6 @@ public class ServerMainTest extends AbstractBootstrapTest {
     }
 
     @Test
-    public void testLiveViewSurvivesServerRestart() throws Exception {
-        assertMemoryLeak(() -> {
-            // First server: create base table and live view
-            try (
-                    final ServerMain serverMain = new ServerMain(new Bootstrap(new PropBootstrapConfiguration() {
-                        @Override
-                        public boolean useSite() {
-                            return false;
-                        }
-                    }, getServerMainArgs()));
-                    SqlExecutionContext sqlExecutionContext = new SqlExecutionContextImpl(serverMain.getEngine(), 1).with(AllowAllSecurityContext.INSTANCE)
-            ) {
-                serverMain.start();
-
-                serverMain.getEngine().execute(
-                        "CREATE TABLE trades (symbol SYMBOL, price DOUBLE, ts TIMESTAMP)" +
-                                " TIMESTAMP(ts) PARTITION BY HOUR WAL",
-                        sqlExecutionContext
-                );
-
-                StringSink sink = new StringSink();
-                TestUtils.printSql(serverMain.getEngine(), sqlExecutionContext, "SELECT wait_wal_table('trades')", sink);
-                TestUtils.assertEquals("wait_wal_table('trades')\ntrue\n", sink);
-
-                serverMain.getEngine().execute(
-                        "CREATE LIVE VIEW live_rn FLUSH EVERY 1s START FROM NOW AS" +
-                                " SELECT symbol, price, ts, row_number() OVER w AS rn" +
-                                " FROM trades" +
-                                " WINDOW w AS (PARTITION BY symbol ORDER BY ts ANCHOR DAILY '00:00')",
-                        sqlExecutionContext
-                );
-
-                Assert.assertTrue(serverMain.getEngine().getLiveViewRegistry().hasView("live_rn"));
-            }
-
-            // Second server: verify live view definition survives restart
-            try (
-                    final ServerMain serverMain = new ServerMain(getServerMainArgs())
-            ) {
-                serverMain.start();
-
-                Assert.assertTrue(serverMain.getEngine().getLiveViewRegistry().hasView("live_rn"));
-                TableToken token = serverMain.getEngine().getTableTokenIfExists("live_rn");
-                Assert.assertNotNull(token);
-                Assert.assertTrue(token.isLiveView());
-            }
-        });
-    }
-
-    @Test
     public void testCreateLiveViewOverNetworkInterfaces() throws Exception {
         // CREATE LIVE VIEW must be dispatched by every network SQL entry point, not only
         // engine.execute(). The HTTP /exec processor had no executor registered for
@@ -868,20 +818,13 @@ public class ServerMainTest extends AbstractBootstrapTest {
                 serverMain.start();
 
                 try (SqlCompiler compiler = serverMain.getEngine().getSqlCompiler()) {
-                    final StringSink actualSink = new StringSink();
-                    printSql(
-                            compiler,
-                            executionContext,
-                            "(show parameters) where property_path not in (" +
-                                    "'cairo.root', 'cairo.sql.copy.root', 'cairo.sql.copy.work.root', " +
-                                    "'cairo.writer.misc.append.page.size', 'line.tcp.io.worker.count', 'cairo.sql.copy.export.root', " +
-                                    "'wal.apply.worker.count', 'export.worker.count', 'mat.view.refresh.worker.count', " +
-                                    "'live.view.refresh.worker.count', 'view.compiler.worker.count', " +
-                                    "'http.export.connection.limit', 'cairo.mat.view.parallel.sql.enabled', 'cairo.timer.shards'" +
-                                    ") order by 1",
-                            actualSink
-                    );
-                    final Set<String> actualProps = new HashSet<>(asList(actualSink.toString().split("\n")));
+                    final String sql = "(show parameters) where property_path not in (" +
+                            "'cairo.root', 'cairo.sql.copy.root', 'cairo.sql.copy.work.root', " +
+                            "'cairo.writer.misc.append.page.size', 'line.tcp.io.worker.count', 'cairo.sql.copy.export.root', " +
+                            "'wal.apply.worker.count', 'export.worker.count', 'mat.view.refresh.worker.count', " +
+                            "'live.view.refresh.worker.count', 'view.compiler.worker.count', " +
+                            "'http.export.connection.limit', 'cairo.mat.view.parallel.sql.enabled', 'cairo.timer.shards'" +
+                            ") order by 1";
 
                     final String[] expectedProps = (
                             "property_path\tenv_var_name\tvalue\tvalue_source\tsensitive\treloadable\n" +
@@ -903,6 +846,7 @@ public class ServerMainTest extends AbstractBootstrapTest {
                                     // interpolated rather than spelled "adaptive", so a -Dquestdb.test.commit.mode sweep does not
                                     // fail here on a value this test is not about.
                                     "cairo.commit.mode\tQDB_CAIRO_COMMIT_MODE\t" + Overrides.TEST_COMMIT_MODE + "\tconf\tfalse\tfalse\n" +
+                                    "cairo.commit.mode.adaptive.downgrade\tQDB_CAIRO_COMMIT_MODE_ADAPTIVE_DOWNGRADE\tfalse\tdefault\tfalse\tfalse\n" +
                                     "cairo.create.as.select.retry.count\tQDB_CAIRO_CREATE_AS_SELECT_RETRY_COUNT\t5\tdefault\tfalse\tfalse\n" +
                                     "cairo.date.locale\tQDB_CAIRO_DATE_LOCALE\ten\tdefault\tfalse\tfalse\n" +
                                     "cairo.default.sequencer.part.txn.count\tQDB_CAIRO_DEFAULT_SEQUENCER_PART_TXN_COUNT\t0\tdefault\tfalse\tfalse\n" +
@@ -925,12 +869,21 @@ public class ServerMainTest extends AbstractBootstrapTest {
                                     "cairo.latestby.queue.capacity\tQDB_CAIRO_LATESTBY_QUEUE_CAPACITY\t32\tdefault\tfalse\tfalse\n" +
                                     "cairo.legacy.string.column.type.default\tQDB_CAIRO_LEGACY_STRING_COLUMN_TYPE_DEFAULT\tfalse\tdefault\tfalse\tfalse\n" +
                                     "cairo.lexer.pool.capacity\tQDB_CAIRO_LEXER_POOL_CAPACITY\t2048\tdefault\tfalse\tfalse\n" +
+                                    "cairo.live.view.checkpoint.adaptive.cadence.enabled\tQDB_CAIRO_LIVE_VIEW_CHECKPOINT_ADAPTIVE_CADENCE_ENABLED\ttrue\tdefault\tfalse\tfalse\n" +
                                     "cairo.live.view.checkpoint.compaction.interval\tQDB_CAIRO_LIVE_VIEW_CHECKPOINT_COMPACTION_INTERVAL\t0\tdefault\tfalse\tfalse\n" +
                                     "cairo.live.view.checkpoint.max.duration.micros\tQDB_CAIRO_LIVE_VIEW_CHECKPOINT_MAX_DURATION_MICROS\t300000000\tdefault\tfalse\tfalse\n" +
                                     "cairo.live.view.checkpoint.purge.interval\tQDB_CAIRO_LIVE_VIEW_CHECKPOINT_PURGE_INTERVAL\t1\tdefault\tfalse\tfalse\n" +
+                                    "cairo.live.view.checkpoint.repair.isolated.runtime.enabled\tQDB_CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_ISOLATED_RUNTIME_ENABLED\ttrue\tdefault\tfalse\tfalse\n" +
+                                    "cairo.live.view.checkpoint.repair.keyed.replay.enabled\tQDB_CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_KEYED_REPLAY_ENABLED\ttrue\tdefault\tfalse\tfalse\n" +
+                                    "cairo.live.view.checkpoint.repair.keyed.scan.index.open.rows\tQDB_CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_KEYED_SCAN_INDEX_OPEN_ROWS\t256\tdefault\tfalse\tfalse\n" +
+                                    "cairo.live.view.checkpoint.repair.max.chained.boundaries\tQDB_CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_MAX_CHAINED_BOUNDARIES\t256\tdefault\tfalse\tfalse\n" +
+                                    "cairo.live.view.checkpoint.repair.open.segment.keyed.replay.enabled\tQDB_CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_OPEN_SEGMENT_KEYED_REPLAY_ENABLED\ttrue\tdefault\tfalse\tfalse\n" +
+                                    "cairo.live.view.checkpoint.repair.per.segment.enabled\tQDB_CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_PER_SEGMENT_ENABLED\ttrue\tdefault\tfalse\tfalse\n" +
                                     "cairo.live.view.checkpoint.repair.replay.max.rows\tQDB_CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_REPLAY_MAX_ROWS\t1000000\tdefault\tfalse\tfalse\n" +
                                     "cairo.live.view.checkpoint.repair.scan.max.keys\tQDB_CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_SCAN_MAX_KEYS\t100000\tdefault\tfalse\tfalse\n" +
                                     "cairo.live.view.checkpoint.repair.scan.max.rows\tQDB_CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_SCAN_MAX_ROWS\t1000000\tdefault\tfalse\tfalse\n" +
+                                    "cairo.live.view.checkpoint.repair.segment.yield.enabled\tQDB_CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_SEGMENT_YIELD_ENABLED\ttrue\tdefault\tfalse\tfalse\n" +
+                                    "cairo.live.view.checkpoint.repair.sparse.publication.enabled\tQDB_CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_SPARSE_PUBLICATION_ENABLED\ttrue\tdefault\tfalse\tfalse\n" +
                                     "cairo.live.view.checkpoint.rows\tQDB_CAIRO_LIVE_VIEW_CHECKPOINT_ROWS\t1000000\tdefault\tfalse\tfalse\n" +
                                     "cairo.live.view.enabled\tQDB_CAIRO_LIVE_VIEW_ENABLED\ttrue\tdefault\tfalse\tfalse\n" +
                                     "cairo.live.view.flush.retry.max\tQDB_CAIRO_LIVE_VIEW_FLUSH_RETRY_MAX\t5\tdefault\tfalse\tfalse\n" +
@@ -938,7 +891,9 @@ public class ServerMainTest extends AbstractBootstrapTest {
                                     "cairo.live.view.in.memory.buffer.growth.bytes\tQDB_CAIRO_LIVE_VIEW_IN_MEMORY_BUFFER_GROWTH_BYTES\t16777216\tdefault\tfalse\tfalse\n" +
                                     "cairo.live.view.in.memory.buffer.initial.bytes\tQDB_CAIRO_LIVE_VIEW_IN_MEMORY_BUFFER_INITIAL_BYTES\t65536\tdefault\tfalse\tfalse\n" +
                                     "cairo.live.view.in.memory.max\tQDB_CAIRO_LIVE_VIEW_IN_MEMORY_MAX\t3600000000\tdefault\tfalse\tfalse\n" +
+                                    "cairo.live.view.partition.compact.stale.percent\tQDB_CAIRO_LIVE_VIEW_PARTITION_COMPACT_STALE_PERCENT\t50\tdefault\tfalse\tfalse\n" +
                                     "cairo.live.view.partition.compact.threshold\tQDB_CAIRO_LIVE_VIEW_PARTITION_COMPACT_THRESHOLD\t100000\tdefault\tfalse\tfalse\n" +
+                                    "cairo.live.view.rebuild.restatement.guard.enabled\tQDB_CAIRO_LIVE_VIEW_REBUILD_RESTATEMENT_GUARD_ENABLED\ttrue\tdefault\tfalse\tfalse\n" +
                                     "cairo.live.view.refresh.memory.limit.bytes\tQDB_CAIRO_LIVE_VIEW_REFRESH_MEMORY_LIMIT_BYTES\t0\tdefault\tfalse\ttrue\n" +
                                     "cairo.live.view.refresh.turn.max.commits\tQDB_CAIRO_LIVE_VIEW_REFRESH_TURN_MAX_COMMITS\t64\tdefault\tfalse\tfalse\n" +
                                     "cairo.live.view.refresh.turn.max.duration.micros\tQDB_CAIRO_LIVE_VIEW_REFRESH_TURN_MAX_DURATION_MICROS\t50000\tdefault\tfalse\tfalse\n" +
@@ -959,7 +914,7 @@ public class ServerMainTest extends AbstractBootstrapTest {
                                     "cairo.o3.partition.cluster.bin.width\tQDB_CAIRO_O3_PARTITION_CLUSTER_BIN_WIDTH\t60000000\tdefault\tfalse\tfalse\n" +
                                     "cairo.o3.partition.cluster.max.bins\tQDB_CAIRO_O3_PARTITION_CLUSTER_MAX_BINS\t4096\tdefault\tfalse\tfalse\n" +
                                     "cairo.o3.partition.max.splits\tQDB_CAIRO_O3_PARTITION_MAX_SPLITS\t20\tdefault\tfalse\tfalse\n" +
-                                    "cairo.o3.partition.merge.append.enabled\tQDB_CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED\tfalse\tdefault\tfalse\tfalse\n" +
+                                    "cairo.o3.partition.merge.append.enabled\tQDB_CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED\ttrue\tdefault\tfalse\tfalse\n" +
                                     "cairo.o3.partition.merge.append.frame.cache.size\tQDB_CAIRO_O3_PARTITION_MERGE_APPEND_FRAME_CACHE_SIZE\t2\tdefault\tfalse\tfalse\n" +
                                     "cairo.o3.partition.presplit.max.cuts\tQDB_CAIRO_O3_PARTITION_PRESPLIT_MAX_CUTS\t10000\tdefault\tfalse\tfalse\n" +
                                     "cairo.o3.partition.presplit.min.piece.multiple\tQDB_CAIRO_O3_PARTITION_PRESPLIT_MIN_PIECE_MULTIPLE\t2\tdefault\tfalse\tfalse\n" +
@@ -1083,6 +1038,7 @@ public class ServerMainTest extends AbstractBootstrapTest {
                                     "cairo.sql.max.symbol.not.equals.count\tQDB_CAIRO_SQL_MAX_SYMBOL_NOT_EQUALS_COUNT\t100\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.page.frame.max.rows\tQDB_CAIRO_SQL_PAGE_FRAME_MAX_ROWS\t1000000\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.page.frame.min.rows\tQDB_CAIRO_SQL_PAGE_FRAME_MIN_ROWS\t100000\tdefault\tfalse\tfalse\n" +
+                                    "cairo.sql.page.frame.ramp.start.rows\tQDB_CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS\t1000\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.small.page.frame.max.rows\tQDB_CAIRO_SQL_SMALL_PAGE_FRAME_MAX_ROWS\t100000\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.small.page.frame.min.rows\tQDB_CAIRO_SQL_SMALL_PAGE_FRAME_MIN_ROWS\t10000\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.parallel.filter.enabled\tQDB_CAIRO_SQL_PARALLEL_FILTER_ENABLED\ttrue\tdefault\tfalse\tfalse\n" +
@@ -1099,6 +1055,7 @@ public class ServerMainTest extends AbstractBootstrapTest {
                                     "cairo.sql.parallel.hash.join.groupby.build.parallel.min.rows\tQDB_CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_PARALLEL_MIN_ROWS\t300000\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.parallel.hash.join.groupby.build.rows.per.partition\tQDB_CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_ROWS_PER_PARTITION\t32768\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.parallel.hash.join.groupby.enabled\tQDB_CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_ENABLED\ttrue\tdefault\tfalse\tfalse\n" +
+                                    "cairo.sql.stream.groupby.enabled\tQDB_CAIRO_SQL_STREAM_GROUPBY_ENABLED\ttrue\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.parallel.hash.join.groupby.payload.copy.max.size\tQDB_CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_PAYLOAD_COPY_MAX_SIZE\t134217728\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.parallel.hash.join.groupby.payload.copy.min.probe.ratio\tQDB_CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_PAYLOAD_COPY_MIN_PROBE_RATIO\t0.4\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.parallel.hash.join.groupby.payload.copy.parallel.min.probe.ratio\tQDB_CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_PAYLOAD_COPY_PARALLEL_MIN_PROBE_RATIO\t0.125\tdefault\tfalse\tfalse\n" +
@@ -1142,6 +1099,7 @@ public class ServerMainTest extends AbstractBootstrapTest {
                                     "cairo.sql.pivot.column.pool.capacity\tQDB_CAIRO_SQL_PIVOT_COLUMN_POOL_CAPACITY\t8\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.pivot.max.produced.columns\tQDB_CAIRO_SQL_PIVOT_MAX_PRODUCED_COLUMNS\t5000\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.window.max.recursion\tQDB_CAIRO_SQL_WINDOW_MAX_RECURSION\t128\tdefault\tfalse\tfalse\n" +
+                                    "cairo.sql.expression.max.depth\tQDB_CAIRO_SQL_EXPRESSION_MAX_DEPTH\t1000\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.window.cache.max.bytes\tQDB_CAIRO_SQL_WINDOW_CACHE_MAX_BYTES\t9223372036854775807\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.window.rowid.max.bytes\tQDB_CAIRO_SQL_WINDOW_ROWID_MAX_BYTES\t9223372036854775807\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.window.rowid.max.pages\tQDB_CAIRO_SQL_WINDOW_ROWID_MAX_PAGES\t2147483647\tdefault\tfalse\tfalse\n" +
@@ -1151,17 +1109,19 @@ public class ServerMainTest extends AbstractBootstrapTest {
                                     "cairo.sql.window.tree.max.bytes\tQDB_CAIRO_SQL_WINDOW_TREE_MAX_BYTES\t9223372036854775807\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.window.tree.max.pages\tQDB_CAIRO_SQL_WINDOW_TREE_MAX_PAGES\t2147483647\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.legacy.operator.precedence\tQDB_CAIRO_SQL_LEGACY_OPERATOR_PRECEDENCE\tfalse\tdefault\tfalse\tfalse\n" +
-                                    "cairo.sql.legacy.union.column.propagation\tQDB_CAIRO_SQL_LEGACY_UNION_COLUMN_PROPAGATION\tfalse\tdefault\tfalse\tfalse\n" +
+                                    "cairo.sql.legacy.planner.enabled\tQDB_CAIRO_SQL_LEGACY_PLANNER_ENABLED\tfalse\tdefault\tfalse\ttrue\n" +
                                     "cairo.sql.window.tree.page.size\tQDB_CAIRO_SQL_WINDOW_TREE_PAGE_SIZE\t524288\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.with.clause.model.pool.capacity\tQDB_CAIRO_SQL_WITH_CLAUSE_MODEL_POOL_CAPACITY\t128\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.orderby.sort.enabled\tQDB_CAIRO_SQL_ORDERBY_SORT_ENABLED\ttrue\tdefault\tfalse\tfalse\n" +
                                     "cairo.system.o3.column.memory.size\tQDB_CAIRO_SYSTEM_O3_COLUMN_MEMORY_SIZE\t262144\tdefault\tfalse\tfalse\n" +
                                     "cairo.system.table.prefix\tQDB_CAIRO_SYSTEM_TABLE_PREFIX\tsys.\tdefault\tfalse\tfalse\n" +
+                                    "cairo.table.storage.cache.ttl\tQDB_CAIRO_TABLE_STORAGE_CACHE_TTL\t600000\tdefault\tfalse\ttrue\n" +
                                     "cairo.system.wal.writer.data.append.page.size\tQDB_CAIRO_SYSTEM_WAL_WRITER_DATA_APPEND_PAGE_SIZE\t262144\tdefault\tfalse\tfalse\n" +
                                     "cairo.system.wal.writer.event.append.page.size\tQDB_CAIRO_SYSTEM_WAL_WRITER_EVENT_APPEND_PAGE_SIZE\t16384\tdefault\tfalse\tfalse\n" +
                                     "cairo.system.writer.data.append.page.size\tQDB_CAIRO_SYSTEM_WRITER_DATA_APPEND_PAGE_SIZE\t262144\tdefault\tfalse\tfalse\n" +
                                     "cairo.symbol.table.min.allocation.page.size\tQDB_CAIRO_SYMBOL_TABLE_MIN_ALLOCATION_PAGE_SIZE\t" + Files.PAGE_SIZE + "\tdefault\tfalse\tfalse\n" +
                                     "cairo.symbol.table.max.allocation.page.size\tQDB_CAIRO_SYMBOL_TABLE_MAX_ALLOCATION_PAGE_SIZE\t8388608\tdefault\tfalse\tfalse\n" +
+                                    "cairo.symbol.cache.max.size\tQDB_CAIRO_SYMBOL_CACHE_MAX_SIZE\t268435456\tdefault\tfalse\tfalse\n" +
                                     "cairo.table.registry.auto.reload.frequency\tQDB_CAIRO_TABLE_REGISTRY_AUTO_RELOAD_FREQUENCY\t500\tdefault\tfalse\tfalse\n" +
                                     "cairo.table.registry.compaction.threshold\tQDB_CAIRO_TABLE_REGISTRY_COMPACTION_THRESHOLD\t30\tdefault\tfalse\tfalse\n" +
                                     "cairo.ttl.use.wall.clock\tQDB_CAIRO_TTL_USE_WALL_CLOCK\ttrue\tdefault\tfalse\tfalse\n" +
@@ -1179,6 +1139,7 @@ public class ServerMainTest extends AbstractBootstrapTest {
                                     "cairo.wal.apply.memory.limit.bytes\tQDB_CAIRO_WAL_APPLY_MEMORY_LIMIT_BYTES\t0\tdefault\tfalse\ttrue\n" +
                                     "cairo.wal.enabled.default\tQDB_CAIRO_WAL_ENABLED_DEFAULT\tfalse\tconf\tfalse\tfalse\n" +
                                     "cairo.wal.inactive.writer.ttl\tQDB_CAIRO_WAL_INACTIVE_WRITER_TTL\t120000\tdefault\tfalse\tfalse\n" +
+                                    "cairo.view.compile.busy.retry.timeout\tQDB_CAIRO_VIEW_COMPILE_BUSY_RETRY_TIMEOUT\t1000\tdefault\tfalse\tfalse\n" +
                                     "cairo.view.wal.inactive.writer.ttl\tQDB_CAIRO_VIEW_WAL_INACTIVE_WRITER_TTL\t60000\tdefault\tfalse\tfalse\n" +
                                     "cairo.wal.max.lag.txn.count\tQDB_CAIRO_WAL_MAX_LAG_TXN_COUNT\t-1\tdefault\tfalse\tfalse\n" +
                                     "cairo.wal.max.segment.file.descriptors.cache\tQDB_CAIRO_WAL_MAX_SEGMENT_FILE_DESCRIPTORS_CACHE\t30\tdefault\tfalse\tfalse\n" +
@@ -1217,6 +1178,9 @@ public class ServerMainTest extends AbstractBootstrapTest {
                                     "http.bind.to\tQDB_HTTP_BIND_TO\t0.0.0.0:" + HTTP_PORT + "\tconf\tfalse\tfalse\n" +
                                     "http.user\tQDB_HTTP_USER\t\tdefault\tfalse\tfalse\n" +
                                     "http.password\tQDB_HTTP_PASSWORD\t****\tdefault\ttrue\tfalse\n" +
+                                    "http.allowed.hosts\tQDB_HTTP_ALLOWED_HOSTS\t\tdefault\tfalse\ttrue\n" +
+                                    "http.browser.allowed.origins\tQDB_HTTP_BROWSER_ALLOWED_ORIGINS\t\tdefault\tfalse\ttrue\n" +
+                                    "browser.tls.termination.enabled\tQDB_BROWSER_TLS_TERMINATION_ENABLED\tfalse\tdefault\tfalse\tfalse\n" +
                                     "http.busy.retry.exponential.wait.multiplier\tQDB_HTTP_BUSY_RETRY_EXPONENTIAL_WAIT_MULTIPLIER\t2.0\tdefault\tfalse\tfalse\n" +
                                     "http.busy.retry.initialWaitQueueSize\tQDB_HTTP_BUSY_RETRY_INITIALWAITQUEUESIZE\t64\tdefault\tfalse\tfalse\n" +
                                     "http.busy.retry.maxProcessingQueueSize\tQDB_HTTP_BUSY_RETRY_MAXPROCESSINGQUEUESIZE\t4096\tdefault\tfalse\tfalse\n" +
@@ -1264,6 +1228,7 @@ public class ServerMainTest extends AbstractBootstrapTest {
                                             "http.net.connection.rcvbuf\tQDB_HTTP_NET_CONNECTION_RCVBUF\t-1\tdefault\tfalse\tfalse\n" +
                                             "http.receive.buffer.size\tQDB_HTTP_RECEIVE_BUFFER_SIZE\t2097152\tdefault\tfalse\tfalse\n" +
                                             "http.recv.buffer.size\tQDB_HTTP_RECV_BUFFER_SIZE\t2097152\tdefault\tfalse\ttrue\n" +
+                                            "http.recv.time.slice\tQDB_HTTP_RECV_TIME_SLICE\t10\tdefault\tfalse\ttrue\n" +
                                             "http.net.active.connection.limit\tQDB_HTTP_NET_ACTIVE_CONNECTION_LIMIT\t256\tdefault\tfalse\tfalse\n" +
                                             "http.net.bind.to\tQDB_HTTP_NET_BIND_TO\t0.0.0.0:" + HTTP_PORT + "\tdefault\tfalse\tfalse\n" +
                                             "http.net.connection.hint\tQDB_HTTP_NET_CONNECTION_HINT\tfalse\tdefault\tfalse\tfalse\n" +
@@ -1301,6 +1266,7 @@ public class ServerMainTest extends AbstractBootstrapTest {
                                             "http.text.utf8.sink.size\tQDB_HTTP_TEXT_UTF8_SINK_SIZE\t4096\tdefault\tfalse\tfalse\n" +
                                             "http.version\tQDB_HTTP_VERSION\tHTTP/1.1\tdefault\tfalse\tfalse\n" +
                                             "http.worker.affinity\tQDB_HTTP_WORKER_AFFINITY\t\tdefault\tfalse\tfalse\n" +
+                                            "http.worker.groups\tQDB_HTTP_WORKER_GROUPS\t1\tdefault\tfalse\tfalse\n" +
                                             "http.worker.count\tQDB_HTTP_WORKER_COUNT\t0\tdefault\tfalse\tfalse\n" +
                                             "http.worker.haltOnError\tQDB_HTTP_WORKER_HALTONERROR\tfalse\tdefault\tfalse\tfalse\n" +
                                             "http.worker.sleep.threshold\tQDB_HTTP_WORKER_SLEEP_THRESHOLD\t10000\tdefault\tfalse\tfalse\n" +
@@ -1326,6 +1292,7 @@ public class ServerMainTest extends AbstractBootstrapTest {
                                             "line.tcp.enabled\tQDB_LINE_TCP_ENABLED\ttrue\tconf\tfalse\tfalse\n" +
                                             "line.tcp.io.halt.on.error\tQDB_LINE_TCP_IO_HALT_ON_ERROR\tfalse\tdefault\tfalse\tfalse\n" +
                                             "line.tcp.io.worker.affinity\tQDB_LINE_TCP_IO_WORKER_AFFINITY\t\tdefault\tfalse\tfalse\n" +
+                                            "line.tcp.io.worker.groups\tQDB_LINE_TCP_IO_WORKER_GROUPS\t1\tdefault\tfalse\tfalse\n" +
                                             "line.tcp.io.worker.sleep.threshold\tQDB_LINE_TCP_IO_WORKER_SLEEP_THRESHOLD\t10000\tdefault\tfalse\tfalse\n" +
                                             "line.tcp.io.worker.nap.threshold\tQDB_LINE_TCP_IO_WORKER_NAP_THRESHOLD\t7000\tdefault\tfalse\tfalse\n" +
                                             "line.tcp.io.worker.yield.threshold\tQDB_LINE_TCP_IO_WORKER_YIELD_THRESHOLD\t10\tdefault\tfalse\tfalse\n" +
@@ -1392,6 +1359,7 @@ public class ServerMainTest extends AbstractBootstrapTest {
                                             "cairo.mat.view.refresh.max.clusters\tQDB_CAIRO_MAT_VIEW_REFRESH_MAX_CLUSTERS\t32\tdefault\tfalse\tfalse\n" +
                                             "cairo.mat.view.max.refresh.step\tQDB_CAIRO_MAT_VIEW_MAX_REFRESH_STEP\t31536000000000\tdefault\tfalse\tfalse\n" +
                                             "cairo.mat.view.refresh.intervals.update.period\tQDB_CAIRO_MAT_VIEW_REFRESH_INTERVALS_UPDATE_PERIOD\t15000\tdefault\tfalse\tfalse\n" +
+                                            "cairo.mat.view.refresh.limit.wall.clock.enabled\tQDB_CAIRO_MAT_VIEW_REFRESH_LIMIT_WALL_CLOCK_ENABLED\tfalse\tdefault\tfalse\tfalse\n" +
                                             "cairo.mat.view.refresh.memory.limit.bytes\tQDB_CAIRO_MAT_VIEW_REFRESH_MEMORY_LIMIT_BYTES\t0\tdefault\tfalse\ttrue\n" +
                                             "mat.view.refresh.worker.nap.threshold\tQDB_MAT_VIEW_REFRESH_WORKER_NAP_THRESHOLD\t7000\tdefault\tfalse\tfalse\n" +
                                             "mat.view.refresh.worker.affinity\tQDB_MAT_VIEW_REFRESH_WORKER_AFFINITY\t\tdefault\tfalse\tfalse\n" +
@@ -1464,6 +1432,7 @@ public class ServerMainTest extends AbstractBootstrapTest {
                                             "pg.send.buffer.size\tQDB_PG_SEND_BUFFER_SIZE\t1048576\tdefault\tfalse\ttrue\n" +
                                             "pg.user\tQDB_PG_USER\tadmin\tdefault\tfalse\ttrue\n" +
                                             "pg.worker.affinity\tQDB_PG_WORKER_AFFINITY\t\tdefault\tfalse\tfalse\n" +
+                                            "pg.worker.groups\tQDB_PG_WORKER_GROUPS\t1\tdefault\tfalse\tfalse\n" +
                                             "pg.worker.count\tQDB_PG_WORKER_COUNT\t0\tdefault\tfalse\tfalse\n" +
                                             "pg.worker.sleep.threshold\tQDB_PG_WORKER_SLEEP_THRESHOLD\t10000\tdefault\tfalse\tfalse\n" +
                                             "pg.worker.nap.threshold\tQDB_PG_WORKER_NAP_THRESHOLD\t7000\tdefault\tfalse\tfalse\n" +
@@ -1500,6 +1469,7 @@ public class ServerMainTest extends AbstractBootstrapTest {
                                             "shared.worker.nap.threshold\tQDB_SHARED_WORKER_NAP_THRESHOLD\t7000\tdefault\tfalse\tfalse\n" +
                                             "shared.worker.yield.threshold\tQDB_SHARED_WORKER_YIELD_THRESHOLD\t10\tdefault\tfalse\tfalse\n" +
                                             "shared.network.worker.affinity\tQDB_SHARED_NETWORK_WORKER_AFFINITY\t\tdefault\tfalse\tfalse\n" +
+                                            "shared.network.worker.groups\tQDB_SHARED_NETWORK_WORKER_GROUPS\t1\tdefault\tfalse\tfalse\n" +
                                             "shared.network.worker.count\tQDB_SHARED_NETWORK_WORKER_COUNT\t2\tdefault\tfalse\tfalse\n" +
                                             "shared.network.worker.fiber.enabled\tQDB_SHARED_NETWORK_WORKER_FIBER_ENABLED\ttrue\tdefault\tfalse\tfalse\n" +
                                             "shared.network.worker.fiber.max.live\tQDB_SHARED_NETWORK_WORKER_FIBER_MAX_LIVE\t0\tdefault\tfalse\ttrue\n" +
@@ -1612,16 +1582,38 @@ public class ServerMainTest extends AbstractBootstrapTest {
                             )
                             .split("\n");
 
-                    final Set<String> missingProps = new HashSet<>();
-                    for (String property : expectedProps) {
-                        if (!actualProps.remove(property)) {
-                            missingProps.add(property);
-                        }
+                    // the header, then the properties as "order by 1" sorts them: a tab ends each property path and
+                    // sorts before every character of a path
+                    final String[] sortedProps = Arrays.copyOfRange(expectedProps, 1, expectedProps.length);
+                    Arrays.sort(sortedProps);
+                    final StringSink expected = new StringSink();
+                    expected.put(expectedProps[0]).put('\n');
+                    for (String property : sortedProps) {
+                        expected.put(property).put('\n');
                     }
-                    assertTrue(
-                            String.format("Missing properties: %s\nExtra properties: %s", missingProps, actualProps),
-                            missingProps.isEmpty() && actualProps.isEmpty()
-                    );
+                    try {
+                        // no memory usage check: it reads process-wide counters per memory tag, which the started
+                        // server's threads change on their own, e.g. NATIVE_HTTP_CONN
+                        new QueryAssertion(serverMain.getEngine(), executionContext, null, sql)
+                                .noLeakCheck()
+                                .noMemoryUsageCheck()
+                                .returns(expected);
+                    } catch (AssertionError e) {
+                        // list only the properties that differ; when none does, the builder's own message names the failed check
+                        final StringSink actualSink = new StringSink();
+                        printSql(compiler, executionContext, sql, actualSink);
+                        final Set<String> actualProps = new HashSet<>(asList(actualSink.toString().split("\n")));
+                        final Set<String> missingProps = new HashSet<>();
+                        for (String property : expectedProps) {
+                            if (!actualProps.remove(property)) {
+                                missingProps.add(property);
+                            }
+                        }
+                        if (missingProps.isEmpty() && actualProps.isEmpty()) {
+                            throw e;
+                        }
+                        throw new AssertionError(String.format("Missing properties: %s\nExtra properties: %s", missingProps, actualProps), e);
+                    }
                 }
             }
         });

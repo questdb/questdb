@@ -36,6 +36,9 @@ import org.jetbrains.annotations.Nullable;
  * Where a native partition's page frames begin and end.
  */
 final class NativeFrameBoundaries {
+    // Caps the worker divisor during frame ramp-up so high-core servers (W > 16) do not emit
+    // hundreds of tiny frames while keeping Wave 1 bounded (<= ~44K rows at dispatch.limit=32).
+    static final int MAX_RAMP_WORKER_DIVISOR = 16;
     private final LongList columnTops = new LongList();
     // Exclusive high row of each frame, in order. A frame's low row is the previous entry, or 0.
     private final LongList frameHis = new LongList();
@@ -55,7 +58,8 @@ final class NativeFrameBoundaries {
             final long frameCount = Math.max((partitionHi - partitionLo) / rowsPerFrame, 1);
             rowsPerFrame += (lastFrameSize + frameCount - 1) / frameCount;
         }
-        return rowsPerFrame;
+        // Tail balancing must respect the cap: batched GROUP BY packs frame-relative row indexes.
+        return Math.min(pageFrameMaxRows, rowsPerFrame);
     }
 
     public long getQuick(int index) {
@@ -151,7 +155,8 @@ final class NativeFrameBoundaries {
     /**
      * Reads each column's top - the first row where it has data, with the rows before it NULL - from column version
      * metadata. {@code absentColumnTop} is the top to invent for a column the partition does not hold at all; it has
-     * to be the one the open path invents, see {@link #of}.
+     * to be the one the open path invents, see {@link #of}. A column the frame cursor pads without a reader column,
+     * mapped to a negative index, has no top: no frame of the open path ends at it.
      */
     private void populateColumnTops(
             TableReader tableReader,
@@ -167,6 +172,10 @@ final class NativeFrameBoundaries {
         columnTops.clear();
         for (int i = 0; i < columnCount; i++) {
             final int readerColumnIndex = columnIndexes.getQuick(i);
+            if (readerColumnIndex < 0) {
+                columnTops.add(0);
+                continue;
+            }
             final int writerIndex = readerMetadata.getWriterIndex(readerColumnIndex);
             final int recordIndex = columnVersionReader.getRecordIndex(partitionTimestamp, writerIndex);
             if (recordIndex > -1) {

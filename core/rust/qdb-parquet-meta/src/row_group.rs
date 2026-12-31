@@ -28,7 +28,10 @@ use crate::column_chunk::ColumnChunkRaw;
 use crate::error::ParquetMetaErrorKind;
 use crate::error::ParquetMetaResult;
 use crate::parquet_meta_err;
-use crate::types::{BLOCK_ALIGNMENT, COLUMN_CHUNK_SIZE};
+use crate::types::{
+    BlockAlignedOffset, BLOCK_ALIGNMENT, COLUMN_CHUNK_SIZE, DEDUP_SORT_VERSION_UNSET,
+    MAX_DEDUP_SORT_KEY_BYTES,
+};
 
 // ── RowGroupBlockReader (zero-copy) ────────────────────────────────────
 
@@ -116,6 +119,27 @@ impl<'a> RowGroupBlockReader<'a> {
 
 // ── RowGroupBlockBuilder ───────────────────────────────────────────────
 
+/// One row group's dedup sort claim, as the `_pm` footer stores it: see
+/// [`RowGroupBlockBuilder::set_dedup_sort`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RowGroupDedupSort {
+    /// The dedup version whose keys sort the row group's rows within each designated
+    /// timestamp; `DEDUP_SORT_VERSION_UNSET` makes no claim.
+    pub version: i64,
+    /// The dedup keys of the first and the last row, in `qdb_core::dedup_key` encoding:
+    /// the non-timestamp keys of `version` in column id order. `None` when unknown, or
+    /// when the timestamp is the only key.
+    pub keys: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+impl RowGroupDedupSort {
+    /// No claim.
+    pub const UNSET: Self = Self {
+        version: DEDUP_SORT_VERSION_UNSET,
+        keys: None,
+    };
+}
+
 /// Builds a row group block into a `Vec<u8>`.
 #[derive(Debug)]
 pub struct RowGroupBlockBuilder {
@@ -126,6 +150,13 @@ pub struct RowGroupBlockBuilder {
     bloom_filters: Vec<(usize, usize)>,
     /// (col_index, parquet_offset, parquet_length) for external bloom filters.
     external_bloom_filters: Vec<(usize, u64, u64)>,
+    /// Footer-side per-row-group entry, not part of the block bytes; see
+    /// `DEDUP_SORT_SCRATCHPAD_CODE` entry in the scratchpad section.
+    dedup_sort_version: i64,
+    /// Dedup keys of the first and the last row, written once into the block's
+    /// out-of-line tail and referenced from the footer by a shifted offset;
+    /// empty when unknown or above `MAX_DEDUP_SORT_KEY_BYTES`.
+    dedup_sort_keys: (Vec<u8>, Vec<u8>),
 }
 
 impl RowGroupBlockBuilder {
@@ -137,11 +168,66 @@ impl RowGroupBlockBuilder {
             out_of_line: Vec::new(),
             bloom_filters: Vec::new(),
             external_bloom_filters: Vec::new(),
+            dedup_sort_version: DEDUP_SORT_VERSION_UNSET,
+            dedup_sort_keys: (Vec::new(), Vec::new()),
         }
     }
 
     pub fn num_rows(&self) -> u64 {
         self.num_rows
+    }
+
+    /// The dedup version whose keys sort this row group's rows within each designated
+    /// timestamp; `DEDUP_SORT_VERSION_UNSET` makes no claim.
+    pub fn dedup_sort_version(&self) -> i64 {
+        self.dedup_sort_version
+    }
+
+    pub fn set_dedup_sort_version(&mut self, version: i64) -> &mut Self {
+        self.dedup_sort_version = version;
+        self
+    }
+
+    /// The dedup keys of the first and the last row, in the order of the dedup sort
+    /// version; empty when unknown.
+    pub fn dedup_sort_keys(&self) -> &(Vec<u8>, Vec<u8>) {
+        &self.dedup_sort_keys
+    }
+
+    /// Records the dedup sort version, with the keys of the first and the last row when
+    /// the claim has them and each fits within [`MAX_DEDUP_SORT_KEY_BYTES`].
+    pub fn set_dedup_sort(&mut self, sort: &RowGroupDedupSort) -> &mut Self {
+        self.dedup_sort_version = sort.version;
+        match &sort.keys {
+            Some((first, last))
+                if !first.is_empty()
+                    && !last.is_empty()
+                    && first.len() <= MAX_DEDUP_SORT_KEY_BYTES
+                    && last.len() <= MAX_DEDUP_SORT_KEY_BYTES =>
+            {
+                self.dedup_sort_keys = (first.clone(), last.clone());
+            }
+            _ => {
+                self.dedup_sort_keys = (Vec::new(), Vec::new());
+            }
+        }
+        self
+    }
+
+    /// Records the dedup keys of the first and the last row. They mean something only
+    /// with a dedup sort version; keys that are empty or exceed [`MAX_DEDUP_SORT_KEY_BYTES`]
+    /// are omitted.
+    pub fn set_dedup_sort_keys(&mut self, first: Vec<u8>, last: Vec<u8>) -> &mut Self {
+        if !first.is_empty()
+            && !last.is_empty()
+            && first.len() <= MAX_DEDUP_SORT_KEY_BYTES
+            && last.len() <= MAX_DEDUP_SORT_KEY_BYTES
+        {
+            self.dedup_sort_keys = (first, last);
+        } else {
+            self.dedup_sort_keys = (Vec::new(), Vec::new());
+        }
+        self
     }
 
     pub fn column_chunk_raw(&self, index: usize) -> &ColumnChunkRaw {
@@ -168,6 +254,22 @@ impl RowGroupBlockBuilder {
             )
         })?;
         *slot = chunk;
+        Ok(self)
+    }
+
+    /// Flags every value of the column chunk as ASCII, see [`ChunkFlags`]. Call it after
+    /// [`Self::set_column_chunk`], which replaces the whole chunk.
+    pub fn set_column_chunk_ascii(&mut self, index: usize) -> ParquetMetaResult<&mut Self> {
+        let len = self.chunks.len();
+        let chunk = self.chunks.get_mut(index).ok_or_else(|| {
+            parquet_meta_err!(
+                ParquetMetaErrorKind::InvalidValue,
+                "column chunk index {} out of range [0, {})",
+                index,
+                len
+            )
+        })?;
+        chunk.flags = chunk.flags().with_ascii().0;
         Ok(self)
     }
 
@@ -295,11 +397,51 @@ impl RowGroupBlockBuilder {
     /// Writes the row group block to `buf`, padding to 8-byte alignment.
     /// Returns the byte offset within `buf` where this block starts.
     pub fn write_to(&self, buf: &mut Vec<u8>) -> usize {
-        // Pad to 8-byte alignment before writing the block.
-        let padding = (BLOCK_ALIGNMENT - (buf.len() % BLOCK_ALIGNMENT)) % BLOCK_ALIGNMENT;
+        self.write_body_at(buf, 0) as usize
+    }
+
+    /// Writes the row group block to `buf` at file base `base_offset`, padding to
+    /// 8-byte alignment, and when `include_dedup_sort_keys` is true and this block
+    /// carries a dedup sort version and boundary keys, appends those keys once as an
+    /// 8-byte-aligned `[u32 first_len][u32 last_len][first][last]` entry after the
+    /// out-of-line region.
+    ///
+    /// Returns `(abs_block_offset, dedup_sort_key_offset_shifted)` where `0` means no
+    /// boundary keys were written.
+    pub(crate) fn write_block_at(
+        &self,
+        buf: &mut Vec<u8>,
+        base_offset: usize,
+    ) -> ParquetMetaResult<(u64, u32)> {
+        let block_offset = self.write_body_at(buf, base_offset);
+        let (first, last) = &self.dedup_sort_keys;
+        if self.dedup_sort_version == DEDUP_SORT_VERSION_UNSET
+            || first.is_empty()
+            || last.is_empty()
+        {
+            return Ok((block_offset, 0));
+        }
+
+        let abs_len = base_offset + buf.len();
+        let padding = (BLOCK_ALIGNMENT - (abs_len % BLOCK_ALIGNMENT)) % BLOCK_ALIGNMENT;
         buf.extend(std::iter::repeat_n(0u8, padding));
 
-        let block_start = buf.len();
+        let key_abs_offset = (base_offset + buf.len()) as u64;
+        let shifted = BlockAlignedOffset::from_byte_offset(key_abs_offset)?.0;
+        buf.extend_from_slice(&(first.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(last.len() as u32).to_le_bytes());
+        buf.extend_from_slice(first);
+        buf.extend_from_slice(last);
+
+        Ok((block_offset, shifted))
+    }
+
+    fn write_body_at(&self, buf: &mut Vec<u8>, base_offset: usize) -> u64 {
+        let abs_len = base_offset + buf.len();
+        let padding = (BLOCK_ALIGNMENT - (abs_len % BLOCK_ALIGNMENT)) % BLOCK_ALIGNMENT;
+        buf.extend(std::iter::repeat_n(0u8, padding));
+
+        let block_start = (base_offset + buf.len()) as u64;
 
         // NUM_ROWS.
         buf.extend_from_slice(&self.num_rows.to_le_bytes());
@@ -470,9 +612,9 @@ mod tests {
         let block_start = builder.write_to(&mut buf);
 
         let reader = RowGroupBlockReader::new(&buf[block_start..], 2).unwrap();
-        // _reserved field stays zero on both columns.
-        assert_eq!(reader.column_chunk(0).unwrap()._reserved, 0);
-        assert_eq!(reader.column_chunk(1).unwrap()._reserved, 0);
+        // the flags field stays zero on both columns.
+        assert_eq!(reader.column_chunk(0).unwrap().flags, 0);
+        assert_eq!(reader.column_chunk(1).unwrap().flags, 0);
 
         // Read [i32 len][bitset] from the OOL region at the recorded offset.
         let ool_start = block_start + 8 + 2 * COLUMN_CHUNK_SIZE;
@@ -549,9 +691,9 @@ mod tests {
         let block_start = builder.write_to(&mut buf);
 
         let reader = RowGroupBlockReader::new(&buf[block_start..], 3).unwrap();
-        // _reserved stays zero on all columns.
+        // the flags field stays zero on all columns.
         for i in 0..3 {
-            assert_eq!(reader.column_chunk(i).unwrap()._reserved, 0);
+            assert_eq!(reader.column_chunk(i).unwrap().flags, 0);
         }
 
         // Verify OOL bitsets via builder entries.
@@ -583,5 +725,30 @@ mod tests {
             .set_column_chunk(0, ColumnChunkRaw::zeroed())
             .unwrap();
         assert!(builder.add_bloom_filter(1, &[0u8; 32]).is_err());
+    }
+
+    #[test]
+    fn set_column_chunk_ascii_flags_one_chunk() {
+        let mut builder = RowGroupBlockBuilder::new(2);
+        builder.set_column_chunk_ascii(1).unwrap();
+        assert!(!builder.column_chunk_raw(0).flags().is_ascii());
+        assert!(builder.column_chunk_raw(1).flags().is_ascii());
+
+        let mut buf = Vec::new();
+        builder.write_to(&mut buf);
+        let reader = RowGroupBlockReader::new(&buf, 2).unwrap();
+        assert!(!reader.column_chunk(0).unwrap().flags().is_ascii());
+        assert!(reader.column_chunk(1).unwrap().flags().is_ascii());
+    }
+
+    #[test]
+    fn set_column_chunk_ascii_rejects_out_of_range_index() {
+        let mut builder = RowGroupBlockBuilder::new(2);
+        let err = builder.set_column_chunk_ascii(2).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("column chunk index 2 out of range [0, 2)"),
+            "{err}"
+        );
     }
 }

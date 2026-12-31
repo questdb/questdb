@@ -99,12 +99,35 @@ public class ParquetColumnTopReadTest extends AbstractCairoTest {
                 Assert.assertTrue(RowGroupBuffers.isTopRow(topRows, 1, 99));
                 Assert.assertFalse(RowGroupBuffers.isTopRow(topRows, 1, 100));
 
-                // the decode returns the rows of the pages it reads, the buffer holds the window
-                decoder.decodeRowGroup(buffers, columns, 8, 50, 100);
+                Assert.assertEquals(50, decoder.decodeRowGroup(buffers, columns, 8, 50, 100));
                 Assert.assertEquals(50, buffers.getChunkDataSize(0));
                 Assert.assertEquals(50, buffers.getChunkLeadingTopRows(0));
             }
         });
+    }
+
+    @Test
+    public void testConvertToNativeAfterLazyAlterKeepsLaterColumnTops() throws Exception {
+        // The lazy ALTER reads the top of the second folder as NULL, which CONVERT TO NATIVE must keep.
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+        for (String[] conversion : new String[][]{{"BYTE", "DOUBLE"}, {"SHORT", "VARCHAR"}, {"BOOLEAN", "STRING"}, {"SHORT", "DECIMAL(18,3)"}}) {
+            final String sourceType = conversion[0];
+            final String targetType = conversion[1];
+            assertMemoryLeak(() -> {
+                createSplitTwins(sourceType, "BOOLEAN".equals(sourceType) ? "true" : "7");
+                convertToParquet();
+                twins("ALTER TABLE %s ALTER COLUMN b TYPE " + targetType);
+                execute("ALTER TABLE pt CONVERT PARTITION TO NATIVE LIST '" + DAY + "'");
+                drainWalQueue();
+                assertNotSuspended();
+                assertTwins(sourceType + " -> " + targetType + ", native");
+                assertQuery("SELECT count() FROM pt WHERE b IS NULL AND ts < '2024-01-02'")
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n201\n");
+                dropTwins();
+            });
+        }
     }
 
     @Test

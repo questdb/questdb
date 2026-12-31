@@ -25,7 +25,7 @@
 package io.questdb.griffin.engine.groupby;
 
 import io.questdb.cairo.ColumnType;
-import io.questdb.cairo.NanosTimestampDriver;
+import io.questdb.std.Numbers;
 import io.questdb.std.datetime.CommonUtils;
 import io.questdb.std.datetime.nanotime.Nanos;
 import io.questdb.std.str.CharSink;
@@ -57,11 +57,7 @@ public class YearTimestampNanosSampler implements TimestampSampler {
 
     @Override
     public long nextTimestamp(long timestamp) {
-        try {
-            return addYears(timestamp, stepYears);
-        } catch (ArithmeticException e) {
-            return Long.MAX_VALUE;
-        }
+        return addYears(timestamp, stepYears);
     }
 
     @Override
@@ -80,17 +76,7 @@ public class YearTimestampNanosSampler implements TimestampSampler {
 
     @Override
     public long round(long value) {
-        // Returns the last bucket start at or before the value. A negative offset moves bucket starts into the
-        // previous year, so use the year of the value shifted by the offset; max() keeps the value as is when the
-        // shift overflows near Long.MAX_VALUE. The candidate bucket in that year starts after the value when the
-        // value lies earlier in its year than the grid's month, day and time. In that case, the bucket one stride
-        // back is the answer: setStart() keeps the time of day under a day, and setOffset() uses offsets far
-        // shorter than a year.
-        final int y = Nanos.getYear(dayMod < 0 ? Math.max(value, value - dayMod) : value);
-        final int bucketYear = stepYears == 1 ? y : anchorYear + Math.floorDiv(y - anchorYear, stepYears) * stepYears;
-        final long bucketStart = bucketStart(bucketYear);
-        // compare via subtraction, which stays correct when bucketStart overflows near Long.MAX_VALUE
-        return value - bucketStart < 0 ? bucketStart(bucketYear - stepYears) : bucketStart;
+        return bucketStart(bucketYear(value));
     }
 
     @Override
@@ -122,22 +108,46 @@ public class YearTimestampNanosSampler implements TimestampSampler {
     }
 
     private long addYears(long timestamp, int numYears) {
+        if (timestamp == Numbers.LONG_NULL) {
+            // steps from the NULL bucket, which starts below the smallest timestamp
+            return bucketStart(bucketYear(Long.MIN_VALUE + 1) + numYears);
+        }
         if (numYears == 0) {
             return timestamp;
         }
         // the calendar year of a bucket start that a negative offset moved into the previous year
-        final int y = Nanos.getYear(timestamp - Math.min(dayMod, 0));
-        final int newYear = Math.min(y + numYears, NanosTimestampDriver.MAX_NANO_YEAR + 1);
-        final boolean leap = CommonUtils.isLeapYear(newYear);
-        int month = startMonth > 0 ? startMonth : 1;
-        int day = startDay > 0 ? startDay : 1;
-        day = Math.min(CommonUtils.getDaysPerMonth(month, leap), day);
-        return Nanos.toNanos(newYear, month, day) + dayMod;
+        final int y = Nanos.getYear(dayMod < 0 ? Math.max(timestamp, timestamp - dayMod) : timestamp);
+        return bucketStart((long) y + numYears);
     }
 
-    // Returns the bucket start in the given year. A start day past the end of the month is clamped to its
-    // last day, as in addYears().
-    private long bucketStart(int year) {
-        return Nanos.toNanos(year, CommonUtils.isLeapYear(year), startMonth > 0 ? startMonth : 1, startDay > 0 ? startDay : 1) + dayMod;
+    // Returns the bucket start in the given year: NULL below the smallest timestamp and the largest timestamp above it.
+    private long bucketStart(long year) {
+        final int y = Math.clamp(year, Integer.MIN_VALUE, Integer.MAX_VALUE);
+        final boolean leap = CommonUtils.isLeapYear(y);
+        return Nanos.atYearPosition(y, leap, bucketPosition(leap));
+    }
+
+    private long bucketYear(long value) {
+        // Returns the year of the last bucket start at or before the value. A negative offset moves bucket starts into
+        // the previous year, so use the year of the value shifted by the offset; max() keeps the value as is when the
+        // shift overflows near Long.MAX_VALUE. The candidate bucket in that year starts after the value when the value
+        // lies earlier in its year than the grid's month, day and time. In that case, the bucket one stride back is the
+        // answer: setStart() keeps the time of day under a day, and setOffset() uses offsets far shorter than a year.
+        final int y = Nanos.getYear(dayMod < 0 ? Math.max(value, value - dayMod) : value);
+        final long bucketYear = stepYears == 1 ? y : anchorYear + Math.floorDiv((long) y - anchorYear, stepYears) * stepYears;
+        if (bucketYear == y) {
+            // compare positions in the year, which stay exact where the bucket start passes a bound of a LONG
+            final boolean isLeap = CommonUtils.isLeapYear(y);
+            return bucketPosition(isLeap) > Nanos.yearPosition(value, y, isLeap) ? bucketYear - stepYears : bucketYear;
+        }
+        return bucketStart(bucketYear) > value ? bucketYear - stepYears : bucketYear;
+    }
+
+    // Returns the position of the bucket start from the start of its year. A start day past the end of the month is
+    // clamped to its last day.
+    private long bucketPosition(boolean leap) {
+        final int month = startMonth > 0 ? startMonth : 1;
+        final int day = startDay > 0 ? Math.min(startDay, CommonUtils.getDaysPerMonth(month, leap)) : 1;
+        return Nanos.monthOfYearNanos(month, leap) + (day - 1) * Nanos.DAY_NANOS + dayMod;
     }
 }

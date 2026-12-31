@@ -30,6 +30,7 @@ import io.questdb.mp.continuation.FiberRuntime;
 import io.questdb.mp.continuation.FiberRuntimeState;
 import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.std.CarrierLocal;
+import io.questdb.std.CpuTopology;
 import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
@@ -46,8 +47,14 @@ public class Worker extends Thread {
     private static final CarrierLocal<Worker> CURRENT = new CarrierLocal<>();
     private static final String UNKNOWN_JOB_NAME = "<unknown>";
     private final int affinity;
+    // the CPUs the worker may run on, or null to use affinity
+    private final @Nullable int[] cpus;
+    // cpus as ranges, for the log
+    private final @Nullable String cpusText;
     private final String criticalErrorLine;
     private final FiberRuntime.OwnerContext fiberOwnerContext;
+    // the worker's index in its fiber runtime and wake controller, which serve only its group
+    private final int fiberOwnerIndex;
     private final FiberRuntime fiberRuntime;
     private final SOCountDownLatch haltLatch;
     private final boolean haltOnError;
@@ -58,6 +65,8 @@ public class Worker extends Thread {
     private final AtomicReference<WorkerLifecycle> lifecycle = new AtomicReference<>(WorkerLifecycle.BORN);
     private final Log log;
     private final Metrics metrics;
+    // Where a nap advice moves the idle ticker: the nap phase, or nowhere when the Worker has none.
+    private final long napAdviceTicker;
     private final long napThreshold;
     private final OnHaltAction onHaltAction;
     private final String poolName;
@@ -90,6 +99,7 @@ public class Worker extends Thread {
                 poolName,
                 workerId,
                 affinity,
+                null,
                 jobs,
                 haltLatch,
                 onHaltAction,
@@ -110,6 +120,7 @@ public class Worker extends Thread {
             String poolName,
             int workerId,
             int affinity,
+            @Nullable int[] cpus,
             ObjHashSet<? extends Job> jobs,
             SOCountDownLatch haltLatch,
             @Nullable OnHaltAction onHaltAction,
@@ -128,13 +139,14 @@ public class Worker extends Thread {
         if ((fiberRuntime == null) != (fiberOwnerContext == null)) {
             throw new IllegalArgumentException("Fiber runtime and owner context must be installed together");
         }
-        if (fiberOwnerContext != null
-                && (!fiberOwnerContext.isOwnedBy(fiberRuntime)
-                || fiberOwnerContext.getWorkerId() != workerId)) {
+        if (fiberOwnerContext != null && !fiberOwnerContext.isOwnedBy(fiberRuntime)) {
             throw new IllegalArgumentException("Fiber owner context does not match the Worker runtime");
         }
         if ((fiberOwnerContext == null) != (wakeController == null)) {
             throw new IllegalArgumentException("Fiber owner context and wake controller must be installed together");
+        }
+        if (cpus != null && affinity > NO_THREAD_AFFINITY) {
+            throw new IllegalArgumentException("Worker affinity and CPU set cannot be combined");
         }
         setName(poolName + '_' + workerId);
         this.poolName = poolName;
@@ -151,6 +163,8 @@ public class Worker extends Thread {
             }
         };
         this.affinity = affinity;
+        this.cpus = cpus;
+        this.cpusText = cpus != null ? CpuTopology.formatCpuList(cpus) : null;
         this.jobs = jobs;
         this.jobNames = new ObjList<>(jobs.size());
         for (int i = 0, n = jobs.size(); i < n; i++) {
@@ -169,12 +183,14 @@ public class Worker extends Thread {
         this.criticalErrorLine = "0000-00-00T00:00:00.000000Z C Unhandled exception in worker " + getName();
         this.yieldThreshold = yieldThreshold;
         this.napThreshold = napThreshold;
+        this.napAdviceTicker = napThreshold < sleepThreshold ? napThreshold : 0;
         this.sleepThreshold = sleepThreshold;
         this.sleepMs = sleepMs;
         this.sleepNanos = TimeUnit.MILLISECONDS.toNanos(sleepMs);
         this.metrics = metrics;
         this.fiberRuntime = fiberRuntime;
         this.fiberOwnerContext = fiberOwnerContext;
+        this.fiberOwnerIndex = fiberOwnerContext != null ? fiberOwnerContext.getWorkerId() : workerId;
         this.wakeController = wakeController;
         this.log = log;
     }
@@ -198,7 +214,7 @@ public class Worker extends Thread {
     public void halt() {
         lifecycle.set(WorkerLifecycle.HALTED);
         if (wakeController != null) {
-            wakeController.wakeOne(workerId);
+            wakeController.wakeOne(fiberOwnerIndex);
         }
     }
 
@@ -219,7 +235,15 @@ public class Worker extends Thread {
                 }
 
                 final String workerName = getName();
-                if (affinity > NO_THREAD_AFFINITY) {
+                if (cpus != null) {
+                    if (Os.setCurrentThreadCpus(cpus) == 0) {
+                        if (log != null) {
+                            log.info().$("affinity set [cpus=").$(cpusText).$(", name=").$(workerName).I$();
+                        }
+                    } else if (log != null) {
+                        log.error().$("could not set affinity [cpus=").$(cpusText).$(", name=").$(workerName).I$();
+                    }
+                } else if (affinity > NO_THREAD_AFFINITY) {
                     if (Os.setCurrentThreadAffinity(affinity) == 0) {
                         if (log != null) {
                             log.info().$("affinity set [cpu=").$(affinity).$(", name=").$(workerName).I$();
@@ -251,7 +275,7 @@ public class Worker extends Thread {
             lifecycle.set(WorkerLifecycle.HALTED);
             carrierScope = null;
             if (wakeController != null) {
-                wakeController.unregisterReady(workerId);
+                wakeController.unregisterReady(fiberOwnerIndex);
             }
             if (isFiberOwnerActive) {
                 try {
@@ -335,18 +359,19 @@ public class Worker extends Thread {
                 break;
             }
 
+            final long busyTicker = takeBusyTicker();
             if (isRunAsap) {
-                ticker = 0;
+                ticker = busyTicker;
                 continue;
             }
             ticker++;
             if (ticker > sleepThreshold) {
                 if (parkFiberHost(sleepNanos, isInterruptedAtLoopStart)) {
-                    ticker = 0;
+                    ticker = takeBusyTicker();
                 }
             } else if (ticker > napThreshold) {
                 if (parkFiberHost(1_000_000L, isInterruptedAtLoopStart)) {
-                    ticker = 0;
+                    ticker = takeBusyTicker();
                 }
             } else if (ticker > yieldThreshold) {
                 Os.pause();
@@ -391,9 +416,15 @@ public class Worker extends Thread {
             int jobIndex = jobStartIndex;
             for (int i = 0; i < n; i++) {
                 final Job job = jobs.get(jobIndex);
+                // A nap advice from an earlier Job outlives only Jobs that find no work.
+                final boolean isNapAdvised = suspensionScope != null && SuspensionScope.takeCarrierNapAdvice(suspensionScope);
                 Unsafe.loadFence();
                 try {
-                    isRunAsap |= job.run(workerContext);
+                    if (job.run(workerContext)) {
+                        isRunAsap = true;
+                    } else if (isNapAdvised) {
+                        SuspensionScope.adviseCarrierNap();
+                    }
                 } catch (Throwable e) {
                     if (!haltOnError && metrics.isEnabled()) {
                         try {
@@ -459,6 +490,13 @@ public class Worker extends Thread {
         }
     }
 
+    // The idle ticker after this Worker did some work. A Fiber that it unmounted may wait a while for its next grant, such
+    // as for its CPU budget to refill. The Worker then naps as soon as it runs out of work instead of spinning through the
+    // idle phase.
+    private long takeBusyTicker() {
+        return SuspensionScope.takeCarrierNapAdvice(carrierScope) ? napAdviceTicker : 0;
+    }
+
     long getJobStartNanos() {
         return jobStartNanos.get();
     }
@@ -471,7 +509,7 @@ public class Worker extends Thread {
             }
             if (lifecycle.compareAndSet(state, WorkerLifecycle.HALTING)) {
                 if (wakeController != null) {
-                    wakeController.wakeOne(workerId);
+                    wakeController.wakeOne(fiberOwnerIndex);
                 }
                 return;
             }
@@ -497,7 +535,7 @@ public class Worker extends Thread {
             LockSupport.parkNanos(this, 1L);
         }
 
-        if (!wakeController.registerReady(workerId)) {
+        if (!wakeController.registerReady(fiberOwnerIndex)) {
             return false;
         }
         try {
@@ -508,16 +546,16 @@ public class Worker extends Thread {
                 // A Worker that found work is no longer an idle wake target. Clear the bit before
                 // mounting: a continuation may run for an arbitrary time, during which a publisher
                 // must be able to claim a genuinely parked sibling instead.
-                wakeController.unregisterReady(workerId);
+                wakeController.unregisterReady(fiberOwnerIndex);
                 return fiberRuntime.drainOneBeforePark(fiberOwnerContext);
             }
-            if (!isFiberParkAllowed() || !wakeController.isReady(workerId)) {
+            if (!isFiberParkAllowed() || !wakeController.isReady(fiberOwnerIndex)) {
                 return false;
             }
             LockSupport.parkNanos(this, nanos);
             return false;
         } finally {
-            wakeController.unregisterReady(workerId);
+            wakeController.unregisterReady(fiberOwnerIndex);
         }
     }
 

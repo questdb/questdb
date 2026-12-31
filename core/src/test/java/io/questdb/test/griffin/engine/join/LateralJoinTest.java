@@ -24,23 +24,308 @@
 
 package io.questdb.test.griffin.engine.join;
 
+import io.questdb.ParanoiaState;
 import io.questdb.PropertyKey;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.SqlJitMode;
+import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
-import io.questdb.griffin.SqlOptimiser;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.functions.test.TestFaultFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestTimestampCounterFactory;
-import io.questdb.griffin.model.QueryColumn;
-import io.questdb.griffin.model.QueryModel;
-import io.questdb.griffin.model.QueryModelWrapper;
+import io.questdb.std.Chars;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Rnd;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.BindVarTuple;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Ignore;
 import org.junit.Test;
 
+import java.util.Arrays;
+
 public class LateralJoinTest extends AbstractCairoTest {
+
+    // over the tables of createCorrelatedRightJoinTables(), the trade that refund 100 matches for
+    // o.k = 1 on t.x = r.k AND r.k = o.k
+    private static final String TRADE_10 = "1\t10\t100\n";
+    // over the tables of createCorrelatedRightJoinTables(), the refunds that a RIGHT join on
+    // t.x = r.k AND r.k = o.k, or after a join with xs on o.k, NULL-extends per outer row
+    private static final String UNMATCHED_REFUNDS = """
+            1\tnull\t101
+            2\tnull\t100
+            2\tnull\t101
+            """;
+    // TRADE_10 and UNMATCHED_REFUNDS, in the order of ORDER BY 1, 2, 3
+    private static final String TRADE_10_AND_UNMATCHED_REFUNDS = """
+            1\tnull\t101
+            1\t10\t100
+            2\tnull\t100
+            2\tnull\t101
+            """;
+
+    @Test
+    public void testBodyConjunctsKeepTheirOrderAfterDecorrelation() throws Exception {
+        // s.v > m.y keeps the cast from reading 'abc', the text of s row 10, which m rows 1 and 3 join by k:
+        // the later conjunct reads m.k, which the key equality maps to s.k, but must not run before the
+        // earlier one, which reads m.y and joins after the body. Only m row 2 and s row 11 pass both.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m (id INT, k INT, y DOUBLE)");
+            execute("CREATE TABLE s (id INT, k INT, v DOUBLE, txt VARCHAR)");
+            execute("INSERT INTO m VALUES (1, 1, 10.0), (2, 2, 3.0), (3, 1, NULL)");
+            execute("INSERT INTO s VALUES (10, 1, 1.0, 'abc'), (11, 2, 5.0, '3.50')");
+            assertQuery("SELECT m.id mid, x.id sid FROM m JOIN LATERAL (SELECT s.id FROM s WHERE s.k = m.k AND s.v > m.y AND s.txt::DECIMAL(10,2) + m.k > 0) x")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("mid\tsid\n2\t11\n");
+            assertQuery("SELECT m.id mid, x.id sid FROM m LEFT JOIN LATERAL (SELECT s.id FROM s WHERE s.k = m.k AND s.v > m.y AND s.txt::DECIMAL(10,2) + m.k > 0) x ORDER BY mid")
+                    .noLeakCheck()
+                    .returns("mid\tsid\n1\tnull\n2\t11\n3\tnull\n");
+            assertQuery("SELECT m.id mid, x.id sid FROM m JOIN LATERAL (SELECT s.id FROM s WHERE s.k = m.k AND s.txt::DECIMAL(10,2) + m.k > 0 AND s.v > m.y) x")
+                    .noLeakCheck()
+                    .failsWith("inconvertible value: `abc` [VARCHAR -> DECIMAL(10,2)]");
+        });
+    }
+
+    @Test
+    public void testConstantTextComparesAsLiteralWrittenInPlace() throws Exception {
+        // A constant text column of a LEFT LATERAL subquery that decorrelation substitutes into the ON condition reads,
+        // compared with a DATE, TIMESTAMP or TIMESTAMP_NS, as the same text written there as a literal, text finer than
+        // the column included: the comparison rounds it as it reads it rather than truncating it to the column's
+        // precision.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (d DATE, t2 TIMESTAMP, tn TIMESTAMP_NS, v INT)");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('2024-01-02T00:00:00.000Z', '2024-01-02T00:00:00.000000Z', '2024-01-02T00:00:00.000000000Z', 1),
+                        ('2024-01-02T00:00:00.001Z', '2024-01-02T00:00:00.000001Z', '2024-01-02T00:00:00.000000001Z', 2),
+                        (NULL, NULL, NULL, 3)
+                    """);
+            // text between the first two rows of each column, text at the second row, and coarser text
+            final String[][] texts = {
+                    {"d", "2024-01-02T00:00:00.0005Z", "2024-01-02T00:00:00.0015Z"},
+                    {"d", "2024-01-02T00:00:00.000500001Z", "2024-01-02T00:00:00.001Z"},
+                    {"t2", "2024-01-02T00:00:00.0000005Z", "2024-01-02T00:00:00.0000015Z"},
+                    {"tn", "2024-01-02T00:00:00.000000001Z", "2024-01-02T00:00:00.000000002Z"},
+                    {"d", "2024-01", "2024-02"},
+                    {"tn", "2024-01-02T00:00:00.000001Z", "2024-01-03"}
+            };
+            final String[] predicates = {
+                    "t.# < y.s", "t.# <= y.s", "t.# > y.s", "t.# >= y.s", "t.# != y.s", "y.s < t.#", "y.s >= t.#",
+                    "t.# BETWEEN y.s AND y.e", "t.# BETWEEN y.e AND y.s", "t.# NOT BETWEEN y.s AND y.e", "t.# IN (y.s, y.e)"
+            };
+            final String[] queries = {
+                    "SELECT t.v, y.c FROM t LEFT JOIN LATERAL (SELECT :s s, :e e, count() c FROM t t2 WHERE t2.v = t.v) y ON # ORDER BY t.v",
+                    "SELECT t.v, y.c FROM t LEFT JOIN LATERAL (SELECT :s s, :e e, max(t2.v) c FROM t t2 WHERE t2.v = t.v) y ON # ORDER BY t.v",
+                    "SELECT t.v, y.c FROM t LEFT JOIN LATERAL (SELECT :s s, :e e, count() c FROM t t2 WHERE t2.v = t.v) y ON # WHERE y.c IS NOT NULL ORDER BY t.v"
+            };
+            final int jitMode = sqlExecutionContext.getJitMode();
+            try {
+                for (int jit : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                    sqlExecutionContext.setJitMode(jit);
+                    for (String[] text : texts) {
+                        final String start = "'" + text[1] + "'";
+                        final String end = "'" + text[2] + "'";
+                        for (String predicate : predicates) {
+                            final String condition = predicate.replace("#", text[0]);
+                            for (String query : queries) {
+                                final String lateral = query.replace("#", condition).replace(":s", start).replace(":e", end);
+                                final String literal = query.replace("#", condition.replace("y.s", start).replace("y.e", end))
+                                        .replace(":s s, :e e, ", "");
+                                printSql(literal);
+                                assertQuery(lateral).noLeakCheck().sizeMayVary().returns(sink.toString());
+                            }
+                        }
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(jitMode);
+            }
+            // the row half a millisecond before the text, which a truncated reading of the text misses
+            assertQuery("SELECT t.v, y.c FROM t LEFT JOIN LATERAL (SELECT '2024-01-02T00:00:00.0005Z' s, count() c FROM t t2 WHERE t2.v = t.v) y "
+                    + "ON t.d < y.s ORDER BY t.v")
+                    .noLeakCheck()
+                    .returns("""
+                            v\tc
+                            1\t1
+                            2\tnull
+                            3\tnull
+                            """);
+        });
+    }
+
+    @Test
+    public void testConstantSubstitutedIntoCallThatComparesNothing() throws Exception {
+        // Decorrelation substitutes the value a LEFT LATERAL subquery selects into a call of the ON condition that
+        // compares no text, which then reads only constants, or a bind variable: the call is constant, or runtime
+        // constant, as the function built from it reports under plan paranoia, and keeps the rows the same call over
+        // the value written in place keeps.
+        final boolean isParanoia = ParanoiaState.PLAN_PARANOIA_MODE;
+        ParanoiaState.PLAN_PARANOIA_MODE = true;
+        try {
+            assertMemoryLeak(() -> {
+                execute("CREATE TABLE t (t2 TIMESTAMP, s STRING, v INT)");
+                execute("""
+                        INSERT INTO t VALUES
+                            ('2024-01-02T00:00:00.000000Z', '2024-01-02T00:00:00.000001Z', 1),
+                            ('2024-01-02T00:00:00.000002Z', 'x', 2),
+                            (NULL, NULL, 3)
+                        """);
+                final String[] conditions = {
+                        "t.t2 < dateadd('s', 0, #)", "t.t2 < #::TIMESTAMP", "t.v < length(#) - 26", "t.s = concat(#, '')",
+                        "t.t2 < dateadd('s', 0, #) AND t.v < length(#)", "length(#) > 26", "# IN ('x', 'y')"
+                };
+                final String lateral = "SELECT t.v, y.c FROM t LEFT JOIN LATERAL (SELECT ~ x, count() c FROM t t2 WHERE t2.v = t.v) y ON # ORDER BY t.v";
+                final String inPlace = "SELECT t.v, y.c FROM t LEFT JOIN LATERAL (SELECT count() c FROM t t2 WHERE t2.v = t.v) y ON # ORDER BY t.v";
+                bindVariableService.clear();
+                bindVariableService.setStr("b", "2024-01-02T00:00:00.000001Z");
+                for (String value : new String[]{"'2024-01-02T00:00:00.000001Z'", ":b"}) {
+                    for (String condition : conditions) {
+                        printSql(inPlace.replace("#", condition.replace("#", value)));
+                        assertQuery(lateral.replace("~", value).replace("#", condition.replace("#", "y.x")))
+                                .noLeakCheck()
+                                .returns(sink.toString());
+                    }
+                }
+                assertQuery(lateral.replace("~", "'2024-01-02T00:00:00.000001Z'").replace("#", "t.t2 < dateadd('s', 0, y.x)"))
+                        .noLeakCheck()
+                        .returns("""
+                                v\tc
+                                1\t1
+                                2\tnull
+                                3\tnull
+                                """);
+                // a SYMBOL IN holds its bind variables outside its arguments
+                bindVariableService.setStr("p", "x");
+                bindVariableService.setStr("q", "y");
+                for (String key : new String[]{"'x'::SYMBOL", ":p::SYMBOL", ":q::SYMBOL"}) {
+                    printSql("SELECT t.v, y.c FROM t LEFT JOIN LATERAL (SELECT count() c FROM t t2 WHERE t2.v = t.v) y ON " + key
+                            + " IN ('z', :p) AND t.v < 3 ORDER BY t.v");
+                    assertQuery("SELECT t.v, y.c FROM t LEFT JOIN LATERAL (SELECT " + key + " x, count() c FROM t t2 WHERE t2.v = t.v) y "
+                            + "ON y.x IN ('z', :p) AND t.v < 3 ORDER BY t.v")
+                            .noLeakCheck()
+                            .returns(sink.toString());
+                }
+            });
+        } finally {
+            ParanoiaState.PLAN_PARANOIA_MODE = isParanoia;
+        }
+    }
+
+    @Test
+    public void testCrossJoinLateralBooleanPredicateErrors() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, flag BOOLEAN)");
+            execute("CREATE TABLE t (v INT)");
+            String sql = "SELECT o.id FROM o CROSS JOIN LATERAL (SELECT v FROM t WHERE %s) d";
+            String invalidAlias = sql.formatted("missing.flag");
+            assertException(invalidAlias, invalidAlias.indexOf("missing.flag"), "Invalid table name or alias");
+            String invalidColumn = sql.formatted("missing");
+            assertException(invalidColumn, invalidColumn.indexOf("missing"), "Invalid column: missing");
+            String localColumn = sql.formatted("t.v");
+            assertException(localColumn, localColumn.lastIndexOf("t.v"), "boolean expression expected");
+            String qualifiedOuterColumn = sql.formatted("o.id");
+            assertException(qualifiedOuterColumn, qualifiedOuterColumn.lastIndexOf("o.id"), "boolean expression expected");
+            String outerColumn = sql.formatted("id");
+            assertException(outerColumn, outerColumn.lastIndexOf("id"), "boolean expression expected");
+        });
+    }
+
+    @Test
+    public void testCrossJoinLateralBooleanPredicateLocalShadow() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, flag BOOLEAN)");
+            execute("INSERT INTO o VALUES (1, true), (2, false)");
+            execute("CREATE TABLE t (v INT, flag BOOLEAN)");
+            execute("INSERT INTO t VALUES (10, false), (20, true)");
+            ObjList<String> predicates = new ObjList<>("flag", "t.flag");
+            for (int i = 0; i < predicates.size(); i++) {
+                assertQuery("SELECT o.id, d.v FROM o CROSS JOIN LATERAL (SELECT v FROM t WHERE "
+                        + predicates.getQuick(i) + ") d ORDER BY o.id, d.v")
+                        .noLeakCheck()
+                        .returns("""
+                                id\tv
+                                1\t20
+                                2\t20
+                                """);
+            }
+            execute("CREATE TABLE numbers (v INT, flag INT)");
+            String sql = "SELECT o.id FROM o CROSS JOIN LATERAL (SELECT v FROM numbers WHERE flag) d";
+            assertException(sql, sql.indexOf("flag"), "boolean expression expected");
+        });
+    }
+
+    @Test
+    public void testCrossJoinLateralOuterBooleanPredicate() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, flag BOOLEAN)");
+            execute("INSERT INTO o VALUES (1, true), (2, false)");
+            execute("CREATE TABLE t (v INT)");
+            execute("INSERT INTO t VALUES (10), (20)");
+            ObjList<String> predicates = new ObjList<>("o.flag = true", "o.flag", "flag", "(o.flag)");
+            for (int i = 0; i < predicates.size(); i++) {
+                assertQuery("SELECT o.id, d.val FROM o CROSS JOIN LATERAL (SELECT v AS val FROM t WHERE "
+                        + predicates.getQuick(i) + ") d ORDER BY o.id, d.val")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\tval
+                                1\t10
+                                1\t20
+                                """);
+            }
+            assertQuery("SELECT o.id, d.val FROM o CROSS JOIN LATERAL (SELECT v AS val FROM t WHERE NOT o.flag) d ORDER BY o.id, d.val")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tval
+                            2\t10
+                            2\t20
+                            """);
+            assertQuery("SELECT o.id, d.val FROM o LEFT JOIN LATERAL (SELECT v AS val FROM t WHERE o.flag) d ON true ORDER BY o.id, d.val")
+                    .noLeakCheck()
+                    .returns("""
+                            id\tval
+                            1\t10
+                            1\t20
+                            2\tnull
+                            """);
+        });
+    }
+
+    @Test
+    public void testCorrelatedGroupingSetsRejectedInSelectListAndNestedBlock() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE u (a INT, w LONG)");
+            execute("CREATE TABLE t (a INT, b INT)");
+            final String selected = "SELECT * FROM u CROSS JOIN LATERAL (SELECT b, u.w w2, count() c FROM t GROUP BY ROLLUP(b)) l";
+            assertException(selected, selected.indexOf("GROUP BY"), "correlated GROUPING SETS are not supported with LATERAL");
+            final String nested = "SELECT * FROM u CROSS JOIN LATERAL (SELECT b, count() c FROM (SELECT b FROM t WHERE t.a = u.a) GROUP BY ROLLUP(b)) l";
+            assertException(nested, nested.indexOf("GROUP BY"), "correlated GROUPING SETS are not supported with LATERAL");
+        });
+    }
+
+    @Test
+    public void testGroupingSetsOverOwnLateralAreNotCorrelated() throws Exception {
+        // The lateral reads the FROM of the block that groups it, so nothing outside the block is read.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE u (a INT, w LONG)");
+            execute("INSERT INTO u VALUES (1, 100), (2, 200)");
+            execute("CREATE TABLE t (a INT)");
+            execute("INSERT INTO t VALUES (1), (1), (2)");
+            assertQuery("SELECT t.a, sum(l.w) s FROM t JOIN LATERAL (SELECT max(w) w FROM u WHERE u.a = t.a) l ON true GROUP BY ROLLUP(t.a) ORDER BY t.a")
+                    .expectSize()
+                    .returns("""
+                            a\ts
+                            null\t400
+                            1\t200
+                            2\t200
+                            """);
+        });
+    }
 
     @Test
     public void testCorrelatedGroupingSetsRejectedAndGroupByStillWorks() throws Exception {
@@ -172,9 +457,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testCrossJoinLateral() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            createOrders("(1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-01T01:00:00.000000Z')");
             execute("CREATE TABLE trades (id INT, order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("INSERT INTO orders VALUES (1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-01T01:00:00.000000Z')");
             execute("""
                     INSERT INTO trades VALUES
                     (1, 1, 10.0, '2024-01-01T00:10:00.000000Z'),
@@ -213,6 +497,84 @@ public class LateralJoinTest extends AbstractCairoTest {
                 "k\tm\n1\t20\n2\t30\n",
                 "k\tm\n"
         ));
+    }
+
+    @Test
+    public void testCrossLateralScalarCountWrapperNegatedFilterKeepsPlan() throws Exception {
+        assertMemoryLeak(() -> {
+            createT0("(1), (2)");
+            createT2("(1), (1)");
+            assertQuery("""
+                    SELECT t0.a, l1.cnt
+                    FROM t0
+                    CROSS JOIN LATERAL (
+                        SELECT cnt
+                        FROM (SELECT count(*) AS cnt FROM t2 WHERE t2.x = t0.a) counted
+                        WHERE NOT (cnt < 1)
+                    ) l1
+                    ORDER BY t0.a
+                    """)
+                    .noLeakCheck()
+                    .withPlan("""
+                            Encode sort
+                              keys: [a]
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: l1.__qdb_outer_ref__0_a=t0.a
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t0
+                                        Hash
+                                            SelectedRecord
+                                                Filter filter: not (cnt<1)
+                                                    GroupBy vectorized: true workers: 1
+                                                      keys: [x]
+                                                      values: [count(*)]
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: t2
+                            """)
+                    .returns("""
+                            a\tcnt
+                            1\t2
+                            """);
+            assertQuery("""
+                    SELECT t0.a, l1.cnt
+                    FROM t0
+                    CROSS JOIN LATERAL (
+                        SELECT cnt
+                        FROM (SELECT count(*) AS cnt FROM t2 WHERE t2.x = t0.a) counted
+                        WHERE NOT (cnt < 0)
+                    ) l1
+                    ORDER BY t0.a
+                    """)
+                    .noLeakCheck()
+                    .withPlan("""
+                            Encode sort
+                              keys: [a]
+                                VirtualRecord
+                                  functions: [t0.a,coalesce(l1.cnt,0L)]
+                                    Hash Left Outer Join Light
+                                      condition: l1.__qdb_outer_ref__0_a=t0.a
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t0
+                                        Hash
+                                            SelectedRecord
+                                                Filter filter: not (cnt<0)
+                                                    GroupBy vectorized: true workers: 1
+                                                      keys: [x]
+                                                      values: [count(*)]
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: t2
+                            """)
+                    .returns("""
+                            a\tcnt
+                            1\t2
+                            2\t0
+                            """);
+        });
     }
 
     @Test
@@ -393,6 +755,367 @@ public class LateralJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testEliminateOuterRefLiftSelectAliasMatchesWindowSpelling() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, sym SYMBOL, a INT, b INT)");
+            execute("INSERT INTO o VALUES (1, 'x', 100, 1000), (2, 'y', 200, 2000), (3, 'z', 300, 3000)");
+            execute("CREATE TABLE t (sym SYMBOL, v INT)");
+            execute("INSERT INTO t VALUES ('x', 1), ('x', 2), ('y', 3)");
+
+            final String expected = """
+                    id\tv\ta\tc
+                    1\t1\t101\t111
+                    1\t2\t101\t111
+                    2\t3\t201\t211
+                    """;
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, a + 1 AS a, a + 10 AS c FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.v")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expected);
+            assertQuery("""
+                    SELECT o.id, l.v, l.a, l.c
+                    FROM o, LATERAL (SELECT v, a + 1 AS a, a + 10 AS c, row_number() OVER (ORDER BY v) rn FROM t WHERE t.sym = o.sym) l
+                    ORDER BY o.id, l.v
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expected);
+            assertQuery("""
+                    SELECT o.id, l.v, l.a, l.c
+                    FROM o, LATERAL (SELECT v, a + 1 AS a, a + 10 AS c, row_number() OVER (ORDER BY v) rn FROM t WHERE t.sym = o.sym ORDER BY c) l
+                    ORDER BY o.id, l.v
+                    """)
+                    .noLeakCheck()
+                    .returns(expected);
+
+            final String expectedLeft = """
+                    id\tv\ta\tc
+                    1\t1\t101\t111
+                    1\t2\t101\t111
+                    2\t3\t201\t211
+                    3\tnull\tnull\tnull
+                    """;
+            assertQuery("SELECT o.id, l.* FROM o LEFT JOIN LATERAL (SELECT v, a + 1 AS a, a + 10 AS c FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.v")
+                    .noLeakCheck()
+                    .returns(expectedLeft);
+            assertQuery("""
+                    SELECT o.id, l.v, l.a, l.c
+                    FROM o LEFT JOIN LATERAL (SELECT v, a + 1 AS a, a + 10 AS c, row_number() OVER (ORDER BY v) rn FROM t WHERE t.sym = o.sym) l
+                    ORDER BY o.id, l.v
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedLeft);
+
+            final String expectedCast = """
+                    id\tv\ta\tc
+                    1\t1\t100\t110
+                    1\t2\t100\t110
+                    2\t3\t200\t210
+                    """;
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, a::LONG AS a, a + 10 AS c FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.v")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedCast);
+            assertQuery("""
+                    SELECT o.id, l.v, l.a, l.c
+                    FROM o, LATERAL (SELECT v, a::LONG AS a, a + 10 AS c, row_number() OVER (ORDER BY v) rn FROM t WHERE t.sym = o.sym) l
+                    ORDER BY o.id, l.v
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedCast);
+
+            final String expectedChain = """
+                    id\tv\ta\tb\tc
+                    1\t1\t101\t102\t103
+                    1\t2\t101\t102\t103
+                    2\t3\t201\t202\t203
+                    """;
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, a + 1 AS a, a + 1 AS b, b + 1 AS c FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.v")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedChain);
+            assertQuery("""
+                    SELECT o.id, l.v, l.a, l.b, l.c
+                    FROM o, LATERAL (SELECT v, a + 1 AS a, a + 1 AS b, b + 1 AS c, row_number() OVER (ORDER BY v) rn FROM t WHERE t.sym = o.sym) l
+                    ORDER BY o.id, l.v
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedChain);
+
+            final String expectedSameColumn = """
+                    id\tv\tc\tb
+                    1\t1\t1001\t1000
+                    1\t2\t1001\t1000
+                    2\t3\t2001\t2000
+                    """;
+            // no .expectSize(): the body reads only o.b besides t, so t joins o directly in a Hash Join Light, which reports no size
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, b + 1 AS c, b FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.v")
+                    .noLeakCheck()
+                    .returns(expectedSameColumn);
+            assertQuery("""
+                    SELECT o.id, l.v, l.c, l.b
+                    FROM o, LATERAL (SELECT v, b + 1 AS c, b, row_number() OVER (ORDER BY v) rn FROM t WHERE t.sym = o.sym) l
+                    ORDER BY o.id, l.v
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedSameColumn);
+        });
+    }
+
+    @Test
+    public void testEliminateOuterRefLiftSelectAliasReadBySibling() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, sym SYMBOL, a INT, b INT)");
+            execute("INSERT INTO o VALUES (1, 'x', 100, 1000), (2, 'y', 200, 2000), (3, 'z', 300, 3000)");
+            execute("CREATE TABLE t (sym SYMBOL, v INT)");
+            execute("INSERT INTO t VALUES ('x', 1), ('x', 2), ('y', 3)");
+
+            final String expected = """
+                    id\tv\ta\tc
+                    1\t1\t101\t111
+                    1\t2\t101\t111
+                    2\t3\t201\t211
+                    """;
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, a + 1 AS a, a + 10 AS c FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.v")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expected);
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, o.a + 1 AS a, o.a + 11 AS c FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.v")
+                    .noLeakCheck()
+                    .returns(expected);
+            assertQuery("SELECT o.id, l.* FROM o CROSS JOIN LATERAL (SELECT v, a + 1 AS a, a + 10 AS c FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.v")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expected);
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, a + 1 AS a, a + 10 AS c FROM t WHERE t.sym = o.sym ORDER BY c) l ORDER BY o.id, l.v")
+                    .noLeakCheck()
+                    .returns(expected);
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, b + 0 AS x, x + 0 AS y FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.v")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tv\tx\ty
+                            1\t1\t1000\t1000
+                            1\t2\t1000\t1000
+                            2\t3\t2000\t2000
+                            """);
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, a + 1 AS a FROM t WHERE t.sym = o.sym AND a > 150) l ORDER BY o.id, l.v")
+                    .noLeakCheck()
+                    .returns("""
+                            id\tv\ta
+                            2\t3\t201
+                            """);
+        });
+    }
+
+    @Test
+    public void testEliminateOuterRefLiftSelectAliasSwapFails() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, sym SYMBOL, a INT, b INT)");
+            execute("INSERT INTO o VALUES (1, 'x', 100, 1000), (2, 'y', 200, 2000), (3, 'z', 300, 3000)");
+            execute("CREATE TABLE t (sym SYMBOL, v INT)");
+            execute("INSERT INTO t VALUES ('x', 1), ('x', 2), ('y', 3)");
+
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, b AS a, a AS b FROM t WHERE t.sym = o.sym) l")
+                    .fails(44, "Invalid column: b");
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, b AS a, a AS b, row_number() OVER (ORDER BY v) rn FROM t WHERE t.sym = o.sym) l")
+                    .fails(44, "Invalid column: b");
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, b + 0 AS a, a + 0 AS b FROM t WHERE t.sym = o.sym) l")
+                    .fails(44, "Invalid column: b");
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, b + 0 AS a, a + 0 AS b, row_number() OVER (ORDER BY v) rn FROM t WHERE t.sym = o.sym) l")
+                    .fails(44, "Invalid column: b");
+            assertQuery("SELECT o.id, l.* FROM o LEFT JOIN LATERAL (SELECT v, b AS a, a AS b FROM t WHERE t.sym = o.sym) l")
+                    .fails(53, "Invalid column: b");
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT * FROM (SELECT v, b AS a, a AS b FROM t WHERE t.sym = o.sym) WHERE b > 1500) l")
+                    .fails(59, "Invalid column: b");
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, b + 1 AS c, v * 2 AS b FROM t WHERE t.sym = o.sym) l")
+                    .fails(44, "Invalid column: b");
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, b + 1 AS c, v AS b FROM t WHERE t.sym = o.sym) l")
+                    .fails(44, "Invalid column: b");
+            // no .expectSize(): the body reads only o.b besides t, so t joins o directly in a Hash Join Light, which reports no size
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, b + 1 AS c, o.b AS b FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.v")
+                    .noLeakCheck()
+                    .returns("""
+                            id\tv\tc\tb
+                            1\t1\t1001\t1000
+                            1\t2\t1001\t1000
+                            2\t3\t2001\t2000
+                            """);
+        });
+    }
+
+    @Test
+    public void testEliminateOuterRefLiftSelectPlainAliasReadBySibling() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, sym SYMBOL, a INT, b INT)");
+            execute("INSERT INTO o VALUES (1, 'x', 100, 1000), (2, 'y', 200, 2000), (3, 'z', 300, 3000)");
+            execute("CREATE TABLE t (sym SYMBOL, v INT)");
+            execute("INSERT INTO t VALUES ('x', 1), ('x', 2), ('y', 3)");
+
+            final String expected = """
+                    id\tv\tx\ty
+                    1\t1\t1000\t1000
+                    1\t2\t1000\t1000
+                    2\t3\t2000\t2000
+                    """;
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, b AS x, x AS y FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.v")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expected);
+            // no .expectSize(): the body reads only o.b besides t, so t joins o directly in a Hash Join Light, which reports no size
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, b AS x, b AS y FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.v")
+                    .noLeakCheck()
+                    .returns(expected);
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, b::LONG AS x, x AS y FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.v")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expected);
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, b AS x, x AS y, y AS z FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.v")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tv\tx\ty\tz
+                            1\t1\t1000\t1000\t1000
+                            1\t2\t1000\t1000\t1000
+                            2\t3\t2000\t2000\t2000
+                            """);
+            assertQuery("SELECT o.id, l.* FROM o LEFT JOIN LATERAL (SELECT v, b AS x, x AS y FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.v")
+                    .noLeakCheck()
+                    .returns("""
+                            id\tv\tx\ty
+                            1\t1\t1000\t1000
+                            1\t2\t1000\t1000
+                            2\t3\t2000\t2000
+                            3\tnull\tnull\tnull
+                            """);
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT * FROM (SELECT v, b AS x, x AS y FROM t WHERE t.sym = o.sym) WHERE y > 1500) l ORDER BY o.id, l.v")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tv\tx\ty
+                            2\t3\t2000\t2000
+                            """);
+            assertQuery("""
+                    SELECT o.id, l.*, m.w
+                    FROM o, LATERAL (SELECT v, b AS x, x AS y FROM t WHERE t.sym = o.sym) l, LATERAL (SELECT l.y + v AS w FROM t WHERE t.v = l.v) m
+                    ORDER BY o.id, l.v
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tv\tx\ty\tw
+                            1\t1\t1000\t1000\t1001
+                            1\t2\t1000\t1000\t1002
+                            2\t3\t2000\t2000\t2003
+                            """);
+        });
+    }
+
+    @Test
+    public void testEliminateOuterRefLiftedColumnReadInBody() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, sym SYMBOL, a INT, b INT)");
+            execute("INSERT INTO o VALUES (1, 'x', 100, 1000), (2, 'y', 200, 2000), (3, 'z', 300, 3000)");
+            execute("CREATE TABLE t (sym SYMBOL, v INT)");
+            execute("INSERT INTO t VALUES ('x', 1), ('x', 2), ('y', 3)");
+            execute("CREATE TABLE u (v INT, a INT)");
+            execute("INSERT INTO u VALUES (1, 150), (2, 250)");
+
+            final String expected = """
+                    id\tv\tx
+                    1\t1\t101
+                    1\t2\t102
+                    2\t3\t203
+                    """;
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, a + v AS x FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.v")
+                    .noLeakCheck()
+                    .returns(expected);
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, a + v AS x FROM t WHERE t.sym = o.sym ORDER BY x DESC) l ORDER BY o.id, l.v")
+                    .noLeakCheck()
+                    .returns(expected);
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT * FROM (SELECT v, a + v AS x FROM t WHERE t.sym = o.sym) WHERE x > 150) l ORDER BY o.id, l.v")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tv\tx
+                            2\t3\t203
+                            """);
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT a + v AS x, count() n FROM t WHERE t.sym = o.sym GROUP BY x) l ORDER BY o.id, l.x")
+                    .noLeakCheck()
+                    .returns("""
+                            id\tx\tn
+                            1\t101\t1
+                            1\t102\t1
+                            2\t203\t1
+                            """);
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, v * 2 AS x, x + a AS y FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.v")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tv\tx\ty
+                            1\t1\t2\t102
+                            1\t2\t4\t104
+                            2\t3\t6\t206
+                            """);
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, b AS x, x + a AS y FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.v")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tv\tx\ty
+                            1\t1\t1000\t1100
+                            1\t2\t1000\t1100
+                            2\t3\t2000\t2200
+                            """);
+
+            final String expectedChained = """
+                    id\tx\tw
+                    1\t101\t102
+                    1\t102\t104
+                    2\t203\t206
+                    """;
+            assertQuery("""
+                    SELECT o.id, l.x, m.w
+                    FROM o, LATERAL (SELECT v, a + v AS x FROM t WHERE t.sym = o.sym) l, LATERAL (SELECT l.x + v AS w FROM t WHERE t.v = l.v) m
+                    ORDER BY o.id, l.x
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedChained);
+            assertQuery("""
+                    SELECT o.id, l.x, l.x + l.v AS w
+                    FROM o, LATERAL (SELECT v, a + v AS x FROM t WHERE t.sym = o.sym) l
+                    ORDER BY o.id, l.x
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedChained);
+            assertQuery("""
+                    SELECT o.id, l.x, m.w
+                    FROM o LEFT JOIN LATERAL (SELECT v, a + v AS x FROM t WHERE t.sym = o.sym) l LEFT JOIN LATERAL (SELECT l.x + v AS w FROM t WHERE t.v = l.v) m
+                    ORDER BY o.id, l.x
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tx\tw
+                            1\t101\t102
+                            1\t102\t104
+                            2\t203\t206
+                            3\tnull\tnull
+                            """);
+            assertQuery("""
+                    SELECT o.id, l.x, m.v
+                    FROM o, LATERAL (SELECT v, a + v AS x FROM t WHERE t.sym = o.sym) l, LATERAL (SELECT v FROM u WHERE u.a < l.x) m
+                    ORDER BY o.id, l.x, m.v
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tx\tv
+                            2\t203\t1
+                            """);
+        });
+    }
+
+    @Test
     public void testEliminateOuterRefNoExtraColumns() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t1 (a INT, b INT, threshold INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -472,20 +1195,6 @@ public class LateralJoinTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testGeneratedColumnWildcardMetadataLifecycle() {
-        QueryColumn column = new QueryColumn().of("generated", null);
-        Assert.assertFalse(column.isGenerated());
-
-        column.setGenerated(true);
-        column.of("renamed", null);
-        Assert.assertTrue(column.isGenerated());
-
-        column.clear();
-        Assert.assertFalse(column.isGenerated());
-        Assert.assertTrue(column.isIncludeIntoWildcard());
-    }
-
-    @Test
     public void testInnerLateralPlainScalarAggregateRuntimeLimitDropsRows() throws Exception {
         assertMemoryLeak(() -> assertPlainScalarAggregateRuntimeLimit(
                 """
@@ -507,10 +1216,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testInnerLateralScalarAggregateJoinBranchOnRejectsRow() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1), (2)");
+            createT0("(1), (2)");
+            createT1("(1), (2)");
             execute("CREATE TABLE t2 (x INT, v INT)");
             execute("INSERT INTO t2 VALUES (1, 10)");
 
@@ -541,12 +1248,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testInnerLateralScalarCountDistinctJoinBranchOnRejectsRowNonPerSide() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1), (2)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1)");
+            createT0("(1), (2)");
+            createT1("(1), (2)");
+            createT2("(1)");
 
             assertQuery("""
                     SELECT t0.a, l1.k, l1.v
@@ -575,12 +1279,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testInnerLateralScalarCountDistinctJoinBranchOnRejectsRowPerSide() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1), (2)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1)");
+            createT0("(1), (2)");
+            createT1("(1), (2)");
+            createT2("(1)");
 
             assertQuery("""
                     SELECT t0.a, l1.k, l1.v
@@ -609,12 +1310,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testInnerLateralScalarCountJoinBranchOnRejectsRowKeepsBareCount() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1), (2)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1)");
+            createT0("(1), (2)");
+            createT1("(1), (2)");
+            createT2("(1)");
 
             assertQuery("""
                     SELECT t0.a, l1.k, l1.v
@@ -635,7 +1333,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                     .returns("""
                             a\tk\tv
                             1\t1\t1
-                            2\t2\t0
+                            2\tnull\tnull
                             """);
 
             assertQuery("""
@@ -660,7 +1358,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                     .returns("""
                             a\tk\tv
                             1\t1\t1
-                            2\t2\t0
+                            2\tnull\tnull
                             """);
 
             assertQuery("""
@@ -682,8 +1380,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             a\tk\tv
                             1\t1\t1
                             1\t2\t1
-                            2\t1\t0
-                            2\t2\t0
+                            2\tnull\tnull
                             """);
         });
     }
@@ -691,12 +1388,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testInnerLateralScalarCountJoinBranchOnRejectsRowNonPerSide() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1), (2)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1)");
+            createT0("(1), (2)");
+            createT1("(1), (2)");
+            createT2("(1)");
 
             assertQuery("""
                     SELECT t0.a, l1.k, l1.v
@@ -725,12 +1419,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testInnerLateralScalarCountJoinBranchOnRejectsRowPerSide() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1), (2)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1)");
+            createT0("(1), (2)");
+            createT1("(1), (2)");
+            createT2("(1)");
 
             assertQuery("""
                     SELECT t0.a, l1.k, l1.v
@@ -759,12 +1450,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testInnerLateralScalarCountJoinBranchTrivialOnDoesNotRetainFilter() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1), (2)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1)");
+            createT0("(1), (2)");
+            createT1("(1), (2)");
+            createT2("(1)");
 
             assertQuery("""
                     SELECT t0.a, l1.k, l1.v
@@ -784,7 +1472,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining(
                             "Hash Left Outer Join Light",
-                            "condition: l2.__qdb_outer_ref__1_a=t1.k"
+                            "condition: __qdb_outer_ref__0_a=__qdb_outer_ref__0_a"
                     )
                     .withPlanNotContaining("filter: true")
                     .returns("""
@@ -810,7 +1498,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining(
                             "Hash Left Outer Join Light",
-                            "condition: l2.__qdb_outer_ref__2_a=__qdb_count_driver__1.__qdb_count_driver__1_a"
+                            "condition: __qdb_outer_ref__0_a=__qdb_outer_ref__0_a"
                     )
                     .withPlanNotContaining("filter: true")
                     .returns("""
@@ -824,10 +1512,176 @@ public class LateralJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testInnerLateralScalarAggregateConstantTrueOnKeepsEmptyRow() throws Exception {
+        assertMemoryLeak(() -> {
+            createT1("(1), (2)");
+            execute("CREATE TABLE t2 (k INT, v INT)");
+            execute("INSERT INTO t2 VALUES (1, 10), (1, 20)");
+
+            final String expected = """
+                    k\ts
+                    1\t30
+                    2\tnull
+                    """;
+            assertQuery("SELECT t1.k, l.s FROM t1 JOIN LATERAL (SELECT sum(v) AS s FROM t2 WHERE t2.k = t1.k) l ON 1 = 1 ORDER BY t1.k")
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Left Outer Join Light")
+                    .returns(expected);
+            assertQuery("SELECT t1.k, l.s FROM t1 JOIN LATERAL (SELECT sum(v) AS s FROM t2 WHERE t2.k = t1.k) l ON true ORDER BY t1.k")
+                    .noLeakCheck()
+                    .returns(expected);
+        });
+    }
+
+    @Test
+    public void testInnerLateralSameTypeCastOfOuterColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (k LONG)");
+            execute("INSERT INTO o VALUES (1), (2), (3)");
+            assertQuery("SELECT o.k, x.c FROM o CROSS JOIN LATERAL (SELECT CAST(o.k AS LONG) c FROM long_sequence(2)) x ORDER BY o.k")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tc
+                            1\t1
+                            1\t1
+                            2\t2
+                            2\t2
+                            3\t3
+                            3\t3
+                            """);
+        });
+    }
+
+    @Test
+    public void testInnerLateralScalarPivotKeepsEmptyRow() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE orders (id INT)");
+            execute("INSERT INTO orders VALUES (1), (2)");
+            execute("CREATE TABLE trades (order_id INT, side SYMBOL, qty DOUBLE)");
+            execute("INSERT INTO trades VALUES (1, 'buy', 10.0), (1, 'sell', 20.0)");
+
+            assertQuery("SELECT * FROM (SELECT side, sum(qty) AS total FROM trades WHERE order_id = 2 GROUP BY side) PIVOT (sum(total) FOR side IN ('buy', 'sell'))")
+                    .expectSize()
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            buy\tsell
+                            null\tnull
+                            """);
+            assertQuery("""
+                    SELECT o.id, t.buy, t.sell
+                    FROM orders o
+                    JOIN LATERAL (
+                        SELECT * FROM (
+                            SELECT side, sum(qty) AS total
+                            FROM trades
+                            WHERE order_id = o.id
+                            GROUP BY side
+                        ) PIVOT (sum(total) FOR side IN ('buy', 'sell'))
+                    ) t
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tbuy\tsell
+                            1\t10.0\t20.0
+                            2\tnull\tnull
+                            """);
+        });
+    }
+
+    // An ON condition reading the scalar body applies to the values the body takes over no rows (0 for a count,
+    // NULL for a sum, which equals a NULL outer value) unless it drops that row, when the join stays INNER.
+    @Test
+    public void testInnerLateralScalarCountOnReadsRestoredValues() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t1 (k INT, n LONG, i INT, x LONG)");
+            execute("""
+                    INSERT INTO t1 VALUES
+                    (1, 2, 2, 21), (1, 0, 0, NULL), (2, 1, 1, 20), (3, 0, 0, NULL), (3, 1, 1, 1), (NULL, 1, 1, NULL), (4, 0, 0, 5)
+                    """);
+            execute("CREATE TABLE t2 (k INT, v LONG)");
+            execute("INSERT INTO t2 VALUES (1, 10), (1, 11), (2, 20), (NULL, 7), (0, 1)");
+
+            final String matchingCounts = """
+                    k\tn\tc
+                    null\t1\t1
+                    1\t2\t2
+                    2\t1\t1
+                    3\t0\t0
+                    4\t0\t0
+                    """;
+            assertQuery("SELECT t1.k, t1.n, l.c FROM t1 JOIN LATERAL (SELECT count() c FROM t2 WHERE t2.k = t1.k) l ON l.c = t1.n ORDER BY t1.k, t1.n")
+                    .noLeakCheck()
+                    .returns(matchingCounts);
+            assertQuery("SELECT t1.k, t1.i n, l.c FROM t1 JOIN LATERAL (SELECT count() c FROM t2 WHERE t2.k = t1.k) l ON l.c = t1.i::LONG ORDER BY t1.k, t1.i")
+                    .noLeakCheck()
+                    .returns(matchingCounts);
+            assertQuery("SELECT t1.k, t1.n, l.c FROM t1 JOIN LATERAL (SELECT count() c FROM t2 WHERE t2.k = t1.k) l ON l.c = t1.n AND t1.n < 2 ORDER BY t1.k, t1.n")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tn\tc
+                            null\t1\t1
+                            2\t1\t1
+                            3\t0\t0
+                            4\t0\t0
+                            """);
+            assertQuery("SELECT t1.k, t1.n, l.c FROM t1 LEFT JOIN LATERAL (SELECT count() c FROM t2 WHERE t2.k = t1.k) l ON l.c = t1.n ORDER BY t1.k, t1.n")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tn\tc
+                            null\t1\t1
+                            1\t0\tnull
+                            1\t2\t2
+                            2\t1\t1
+                            3\t0\t0
+                            3\t1\tnull
+                            4\t0\t0
+                            """);
+            assertQuery("SELECT t1.k, t1.x, l.s FROM t1 JOIN LATERAL (SELECT sum(v) s FROM t2 WHERE t2.k = t1.k) l ON l.s = t1.x ORDER BY t1.k, t1.x")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tx\ts
+                            1\t21\t21
+                            2\t20\t20
+                            3\tnull\tnull
+                            """);
+            assertQuery("SELECT t1.k, t1.n, l.c FROM t1 JOIN LATERAL (SELECT count() c FROM t2 WHERE t2.k = t1.k) l ON l.c > 0")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            SelectedRecord
+                                Hash Join Light
+                                  condition: l.__qdb_outer_ref__0_k=t1.k
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: t1
+                                    Hash
+                                        SelectedRecord
+                                            Filter filter: 0<c
+                                                GroupBy vectorized: true workers: 1
+                                                  keys: [k]
+                                                  values: [count(*)]
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: t2
+                            """);
+            assertQuery("SELECT t1.k, t1.n, l.c FROM t1 JOIN LATERAL (SELECT count() c FROM t2 WHERE t2.k = t1.k) l ON l.c > 0 ORDER BY t1.k, t1.n")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tn\tc
+                            null\t1\t1
+                            1\t0\t2
+                            1\t2\t2
+                            2\t1\t1
+                            """);
+        });
+    }
+
+    @Test
     public void testInnerLateralScalarCountOnRejectsRow() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1), (2)");
+            createT1("(1), (2)");
             execute("CREATE TABLE t2 (k INT)");
             execute("INSERT INTO t2 VALUES (1), (1)");
 
@@ -852,8 +1706,7 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testInnerLateralScalarCountRuntimeLimitDropsRows() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1), (2)");
+            createT1("(1), (2)");
             execute("CREATE TABLE t2 (k INT)");
             execute("INSERT INTO t2 VALUES (1), (1)");
 
@@ -921,6 +1774,856 @@ public class LateralJoinTest extends AbstractCairoTest {
                             a\tcnt
                             1\t2
                             """);
+        });
+    }
+
+    @Test
+    public void testLateralAggregateOverWindowCountZeroOnEmpty() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT)");
+            execute("INSERT INTO o VALUES (1, 1), (2, 2), (3, 3)");
+            execute("CREATE TABLE t (oid INT, k INT, g INT, x DOUBLE)");
+            execute("INSERT INTO t VALUES (1, 1, 1, 10.0), (1, 1, 2, 20.0), (2, 2, 1, 30.0)");
+            execute("CREATE TABLE u (z INT)");
+            execute("INSERT INTO u VALUES (1)");
+
+            final String expectedZeroOnEmpty = """
+                    id\tc
+                    1\t2
+                    2\t1
+                    3\t0
+                    """;
+
+            // Bare count(avg(x) OVER ()) must emit 0 (not NULL) for unmatched outer rows
+            assertQuery("""
+                    SELECT o.id, l.c
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT o.k, count(avg(x) OVER ()) AS c FROM t WHERE k = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Left Outer Join Light")
+                    .returns(expectedZeroOnEmpty);
+
+            assertQuery("""
+                    SELECT o.id, l.c
+                    FROM o
+                    LEFT JOIN LATERAL (
+                        SELECT o.k, count(avg(x) OVER ()) AS c FROM t WHERE k = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedZeroOnEmpty);
+
+            assertQuery("""
+                    SELECT o.id, l.c
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT o.k, count(avg(x) OVER () + 1.0) AS c FROM t WHERE k = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedZeroOnEmpty);
+
+            assertQuery("""
+                    SELECT o.id, l.c
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT c FROM (
+                            SELECT o.k, count(avg(x) OVER ()) AS c FROM t WHERE k = o.k
+                        ) sub
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedZeroOnEmpty);
+
+            assertQuery("""
+                    SELECT o.id, l.c
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT * FROM (
+                            SELECT o.k, count(avg(x) OVER ()) AS c FROM t WHERE k = o.k
+                        ) sub
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedZeroOnEmpty);
+
+            assertQuery("""
+                    SELECT o.id, l.c
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT c FROM (
+                            SELECT o.k, count(avg(x) OVER ()) AS c FROM t WHERE k = o.k
+                        ) sub
+                        GROUP BY c
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedZeroOnEmpty);
+
+            // Outer max() wrapping count() OVER () returns NULL (not 0) on empty input and
+            // must not be classified as a zero-on-empty aggregate under an unprovable bind LIMIT
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT o.k, max(count(x) OVER ()) AS m FROM t WHERE k = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Left Outer Join Light")
+                    .returns("""
+                            id\tm
+                            1\t2
+                            2\t1
+                            3\tnull
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT o.k, max(count(x) OVER () + 1L) AS m FROM t WHERE k = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tm
+                            1\t3
+                            2\t2
+                            3\tnull
+                            """);
+
+            bindVariableService.clear();
+            bindVariableService.setLong(0, 0);
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT o.k, max(count(x) OVER ()) AS m FROM t WHERE k = o.k LIMIT $1
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Filter filter: __lateral_limit($0::long,9223372036854775807L)>=1")
+                    .returns("id\tm\n");
+
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT o.k, max(CASE WHEN x > 0 THEN count(x) OVER () ELSE 0L END) AS m
+                        FROM t
+                        WHERE k = o.k
+                        LIMIT $1
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Filter filter: __lateral_limit($0::long,9223372036854775807L)>=1")
+                    .returns("id\tm\n");
+            bindVariableService.setLong(0, 1);
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT o.k, max(count(x) OVER ()) AS m FROM t WHERE k = o.k LIMIT $1
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tm
+                            1\t2
+                            2\t1
+                            3\tnull
+                            """);
+            bindVariableService.clear();
+
+            // Variadic CASE containing a real count(*) stays zero-on-empty, while CASE containing
+            // count(x) OVER () inside max() stays plain NULL-on-empty
+            assertQuery("""
+                    SELECT o.id, l.c
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT o.k, CASE WHEN o.k > 0 THEN count(*) ELSE -1L END AS c
+                        FROM t
+                        WHERE k = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Left Outer Join Light")
+                    .returns(expectedZeroOnEmpty);
+
+            // Variadic CASE and scalar sub-query inside scalar aggregate-over-window projection
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT o.k, max(CASE WHEN x > 0 THEN avg(x) OVER () ELSE 0.0 END) AS m
+                        FROM t
+                        WHERE k = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Left Outer Join Light")
+                    .returns("""
+                            id\tm
+                            1\t15.0
+                            2\t30.0
+                            3\tnull
+                            """);
+
+            // Scalar sub-query containing count(*) inside a non-aggregate LATERAL projection must not
+            // make findGroupByFuncPosition() classify the enclosing layer as an aggregate
+            assertQuery("""
+                    SELECT o.id, l.flag
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT o.k, CASE WHEN (SELECT count(*) FROM u) > 0 THEN 1 ELSE 0 END AS flag
+                        FROM t
+                        WHERE k = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("Left Outer Join")
+                    .returns("""
+                            id\tflag
+                            1\t1
+                            1\t1
+                            2\t1
+                            """);
+
+            // Plain and wrapped window functions must not be classified as aggregates or scalar counts
+            assertQuery("""
+                    SELECT o.id, l.c
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT k, count(*) OVER () AS c FROM t WHERE k = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("Left Outer Join")
+                    .returns("""
+                            id\tc
+                            1\t2
+                            1\t2
+                            2\t1
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, l.c
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT * FROM (
+                            SELECT k, count(*) OVER () AS c FROM t WHERE k = o.k
+                        ) sub
+                        WHERE c = 0
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("Left Outer Join")
+                    .returns("id\tc\n");
+
+            assertQuery("""
+                    SELECT o.id, l.v
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT k, (sum(x) OVER ()) + 1.0 AS v FROM t WHERE k = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("Left Outer Join")
+                    .returns("""
+                            id\tv
+                            1\t31.0
+                            1\t31.0
+                            2\t31.0
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, l.v
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT k, (count(*) OVER ()) + 1L AS v FROM t WHERE k = o.k LIMIT 1
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("Left Outer Join")
+                    .expectSize()
+                    .returns("""
+                            id\tv
+                            1\t3
+                            2\t2
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralAggregateOverWindowLimit() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT)");
+            execute("INSERT INTO o VALUES (1, 1), (2, 2), (3, 3)");
+            execute("CREATE TABLE t (oid INT, k INT, g INT, x DOUBLE)");
+            execute("INSERT INTO t VALUES (1, 1, 1, 10.0), (1, 1, 2, 20.0), (2, 2, 1, 30.0)");
+
+            // compensateLimit() must wrap the aggregate layer instead of injecting __lateral_rn onto it
+            assertQuery("""
+                    SELECT o.id, l.oid, l.v
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT oid, max(avg(x) OVER ()) AS v FROM t WHERE oid = o.id LIMIT 1
+                    ) l
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\toid\tv
+                            1\t1\t15.0
+                            2\t2\t30.0
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, l.oid, l.v
+                    FROM o
+                    LEFT JOIN LATERAL (
+                        SELECT oid, max(avg(x) OVER ()) AS v FROM t WHERE oid = o.id LIMIT 1
+                    ) l
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\toid\tv
+                            1\t1\t15.0
+                            2\t2\t30.0
+                            3\tnull\tnull
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, l.v
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT o.id AS oid, max(avg(x) OVER ()) AS v FROM t WHERE oid = o.id LIMIT 1
+                    ) l
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tv
+                            1\t15.0
+                            2\t30.0
+                            3\tnull
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT o.k, max(count(x) OVER ()) AS m FROM t WHERE k = o.k LIMIT 1
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tm
+                            1\t2
+                            2\t1
+                            3\tnull
+                            """);
+
+            // Invalid aggregate-over-window combined with arithmetic must still report the optimiser's
+            // exact error rather than a spurious LIMIT window-in-aggregation error
+            String wrappedSql = "SELECT o.id, l.m FROM o JOIN LATERAL (SELECT o.k, 1 + max(avg(x) OVER ()) AS m FROM t WHERE k = o.k) l";
+            assertException(
+                    wrappedSql,
+                    wrappedSql.indexOf("max"),
+                    "Aggregate over window function cannot be combined with other terms. Use a sub-query."
+            );
+
+            String wrappedLimitSql = "SELECT o.id, l.m FROM o JOIN LATERAL (SELECT o.k, 1 + max(avg(x) OVER ()) AS m FROM t WHERE k = o.k LIMIT 1) l";
+            assertException(
+                    wrappedLimitSql,
+                    wrappedLimitSql.indexOf("max"),
+                    "Aggregate over window function cannot be combined with other terms. Use a sub-query."
+            );
+
+            String mixedSql = "SELECT o.id, l.m FROM o JOIN LATERAL (SELECT o.k, avg(x) - avg(x) OVER () AS m FROM t WHERE k = o.k) l";
+            assertException(
+                    mixedSql,
+                    mixedSql.lastIndexOf("avg"),
+                    "Window function is not allowed in context of aggregation. Use sub-query."
+            );
+        });
+    }
+
+    @Test
+    public void testLateralAggregateOverWindowScalarUnmatchedRows() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT)");
+            execute("INSERT INTO o VALUES (1, 1), (2, 2), (3, 3)");
+            execute("CREATE TABLE t (oid INT, k INT, g INT, x DOUBLE)");
+            execute("INSERT INTO t VALUES (1, 1, 1, 10.0), (1, 1, 2, 20.0), (2, 2, 1, 30.0)");
+
+            final String expectedWithNull = """
+                    id\tm
+                    1\t15.0
+                    2\t30.0
+                    3\tnull
+                    """;
+
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT o.k, max(avg(x) OVER ()) AS m FROM t WHERE k = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Left Outer Join Light")
+                    .returns(expectedWithNull);
+
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT o.k, max(avg(x) OVER ()) AS m FROM t WHERE k = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Left Outer Join Light")
+                    .returns(expectedWithNull);
+
+            // LEFT JOIN LATERAL projecting o.k must preserve o.k = 3 on the empty-input aggregate row
+            assertQuery("""
+                    SELECT o.id, l.k, l.m
+                    FROM o
+                    LEFT JOIN LATERAL (
+                        SELECT o.k, max(avg(x) OVER ()) AS m FROM t WHERE k = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tk\tm
+                            1\t1\t15.0
+                            2\t2\t30.0
+                            3\t3\tnull
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT o.id AS oid, max(avg(x) OVER ()) AS m FROM t WHERE oid = o.id
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedWithNull);
+
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT o.k, max(avg(x) OVER (PARTITION BY g)) AS m FROM t WHERE k = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tm
+                            1\t20.0
+                            2\t30.0
+                            3\tnull
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT o.k, max(abs(avg(x) OVER ())) AS m FROM t WHERE k = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedWithNull);
+
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT o.k, max(avg(x) OVER () + 1.0) AS m FROM t WHERE k = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tm
+                            1\t16.0
+                            2\t31.0
+                            3\tnull
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, l.s
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT o.k, sum(row_number() OVER (ORDER BY x)) AS s FROM t WHERE k = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\ts
+                            1\t3
+                            2\t1
+                            3\tnull
+                            """);
+
+            // Projecting inner column k adds an implicit grouping key, so unmatched row 3 has 0 rows
+            assertQuery("""
+                    SELECT o.id, l.k, l.m
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT k, max(avg(x) OVER ()) AS m FROM t WHERE k = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("Left Outer Join")
+                    .returns("""
+                            id\tk\tm
+                            1\t1\t15.0
+                            2\t2\t30.0
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralAggregateOverWindowSetOperations() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT)");
+            execute("INSERT INTO o VALUES (1, 1), (2, 2), (3, 3)");
+            execute("CREATE TABLE t (oid INT, k INT, g INT, x DOUBLE)");
+            execute("INSERT INTO t VALUES (1, 1, 1, 10.0), (1, 1, 2, 20.0), (2, 2, 1, 30.0)");
+            execute("CREATE TABLE u (z INT)");
+            execute("INSERT INTO u VALUES (1)");
+
+            final String expectedUnion = """
+                    id\tm
+                    1\t15.0
+                    1\t99.0
+                    2\t30.0
+                    2\t99.0
+                    3\tnull
+                    3\t99.0
+                    """;
+            final String expectedCountUnion = """
+                    id\tc
+                    1\t2
+                    1\t99
+                    2\t1
+                    2\t99
+                    3\t0
+                    3\t99
+                    """;
+            final String expectedIntersect = """
+                    id\tm
+                    3\tnull
+                    """;
+            final String expectedExcept = """
+                    id\tm
+                    1\tnull
+                    2\tnull
+                    """;
+
+            // Outer set-op combining 1-level CROSS JOIN LATERAL
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    CROSS JOIN LATERAL (SELECT o.k, max(avg(x) OVER ()) AS m FROM t WHERE k = o.k) l
+                    UNION ALL
+                    SELECT o.id, 99.0 AS m FROM o
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedUnion);
+
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    CROSS JOIN LATERAL (SELECT o.k, max(avg(x) OVER ()) AS m FROM t WHERE k = o.k) l
+                    UNION
+                    SELECT o.id, 99.0 AS m FROM o
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedUnion);
+
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    CROSS JOIN LATERAL (SELECT o.k, max(avg(x) OVER ()) AS m FROM t WHERE k = o.k) l
+                    INTERSECT
+                    SELECT o.id, CAST(NULL AS DOUBLE) AS m FROM o
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedIntersect);
+
+            assertQuery("""
+                    SELECT o.id, CAST(NULL AS DOUBLE) AS m FROM o
+                    EXCEPT
+                    SELECT o.id, l.m
+                    FROM o
+                    CROSS JOIN LATERAL (SELECT o.k, max(avg(x) OVER ()) AS m FROM t WHERE k = o.k) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedExcept);
+
+            // Direct 1-level LATERAL set-op branches (both NULL-on-empty and 0-on-empty, including
+            // aliased pass-through from a nested subquery)
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT o.k, m FROM (
+                            SELECT o.k, max(avg(x) OVER ()) AS m FROM t WHERE k = o.k
+                        ) sub
+                        UNION ALL
+                        SELECT o.k, 99.0 AS m FROM u
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedUnion);
+
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT o.k, max(avg(x) OVER ()) AS m FROM t WHERE k = o.k
+                        UNION ALL
+                        SELECT o.k, 99.0 AS m FROM u
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedUnion);
+
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT o.k, max(avg(x) OVER ()) AS m FROM t WHERE k = o.k
+                        INTERSECT
+                        SELECT o.k, CAST(NULL AS DOUBLE) AS m FROM u
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedIntersect);
+
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT o.k, CAST(NULL AS DOUBLE) AS m FROM u
+                        EXCEPT
+                        SELECT o.k, max(avg(x) OVER ()) AS m FROM t WHERE k = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedExcept);
+
+            assertQuery("""
+                    SELECT o.id, l.c
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT o.k, count(avg(x) OVER ()) AS c FROM t WHERE k = o.k
+                        UNION ALL
+                        SELECT o.k, 99L AS c FROM u
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedCountUnion);
+
+            // 1-level LATERAL set-op with CROSS JOIN correlated subquery branch
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT s.m FROM u CROSS JOIN (SELECT o.k, max(avg(x) OVER ()) AS m FROM t WHERE k = o.k) s
+                        UNION ALL
+                        SELECT 99.0 AS m FROM u
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedUnion);
+
+            assertQuery("""
+                    SELECT o.id, l.c
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT s.c FROM u CROSS JOIN (SELECT o.k, count(avg(x) OVER ()) AS c FROM t WHERE k = o.k) s
+                        UNION ALL
+                        SELECT 99L AS c FROM u
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedCountUnion);
+
+            // 2-level nested LATERAL set-ops (UNION ALL, UNION, INTERSECT, EXCEPT)
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT l2.m FROM u CROSS JOIN LATERAL (SELECT o.k, max(avg(x) OVER ()) AS m FROM t WHERE k = o.k) l2
+                        UNION ALL
+                        SELECT 99.0 AS m FROM u
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedUnion);
+
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT l2.m FROM u CROSS JOIN LATERAL (SELECT o.k, max(avg(x) OVER ()) AS m FROM t WHERE k = o.k) l2
+                        UNION
+                        SELECT 99.0 AS m FROM u
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedUnion);
+
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT l2.m FROM u CROSS JOIN LATERAL (SELECT o.k, max(avg(x) OVER ()) AS m FROM t WHERE k = o.k) l2
+                        INTERSECT
+                        SELECT CAST(NULL AS DOUBLE) AS m FROM u
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedIntersect);
+
+            assertQuery("""
+                    SELECT o.id, l.m
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT CAST(NULL AS DOUBLE) AS m FROM u
+                        EXCEPT
+                        SELECT l2.m FROM u CROSS JOIN LATERAL (SELECT o.k, max(avg(x) OVER ()) AS m FROM t WHERE k = o.k) l2
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedExcept);
+
+            assertQuery("""
+                    SELECT o.id, l.c
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT l2.c FROM u CROSS JOIN LATERAL (SELECT o.k, count(avg(x) OVER ()) AS c FROM t WHERE k = o.k) l2
+                        UNION ALL
+                        SELECT 99L AS c FROM u
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedCountUnion);
+
+            // A layer over the scalar aggregate: a filter, a computed column
+            String whereNullSql = "SELECT o.id, l.m FROM o CROSS JOIN LATERAL ("
+                    + "SELECT * FROM (SELECT o.k, max(avg(x) OVER ()) AS m FROM t WHERE k = o.k) sub WHERE m IS NULL "
+                    + "UNION ALL SELECT o.k, 99.0 AS m FROM u) l";
+            assertQuery(whereNullSql + " ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tm
+                            1\t99.0
+                            2\t99.0
+                            3\tnull
+                            3\t99.0
+                            """);
+
+            String countPlusOneSql = "SELECT o.id, l.c2 FROM o CROSS JOIN LATERAL ("
+                    + "SELECT c + 1 AS c2 FROM (SELECT o.k, count(avg(x) OVER ()) AS c FROM t WHERE k = o.k) sub "
+                    + "UNION ALL SELECT 99L AS c2 FROM u) l";
+            assertQuery(countPlusOneSql + " ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc2
+                            1\t3
+                            1\t99
+                            2\t2
+                            2\t99
+                            3\t1
+                            3\t99
+                            """);
+
+            // The same restrictions as outside a LATERAL sub-query
+            final String windowMsg = "Window function is not allowed in context of aggregation. Use sub-query.";
+
+            String wrappedAggSql = "SELECT o.id, l.m FROM o CROSS JOIN LATERAL ("
+                    + "SELECT o.k, 1 + max(avg(x) OVER ()) AS m FROM t WHERE k = o.k "
+                    + "UNION ALL SELECT o.k, 99.0 AS m FROM u) l";
+            assertException(wrappedAggSql, wrappedAggSql.indexOf("max"), "Aggregate over window function cannot be combined with other terms. Use a sub-query.");
+
+            String caseAggSql = "SELECT o.id, l.m FROM o CROSS JOIN LATERAL ("
+                    + "SELECT o.k, CASE WHEN o.k > 0 THEN avg(x) OVER () ELSE max(avg(x) OVER ()) END AS m FROM t WHERE k = o.k "
+                    + "UNION ALL SELECT o.k, 99.0 AS m FROM u) l";
+            assertException(caseAggSql, caseAggSql.indexOf("avg"), windowMsg);
+
+            String wrappedLagSql = "SELECT o.id, l.c FROM o CROSS JOIN LATERAL ("
+                    + "SELECT count(*) AS c, 1 + lag(x) OVER () AS w FROM t WHERE k = o.k "
+                    + "UNION ALL SELECT 1L AS c, 1.0 AS w FROM u) l";
+            assertException(wrappedLagSql, wrappedLagSql.indexOf("lag"), windowMsg);
         });
     }
 
@@ -1203,12 +2906,10 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLateralChainLimitPerSideShapePerOuterRow() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1), (2), (3)");
+            createT1("(1), (2), (3)");
             execute("CREATE TABLE t0 (k INT, x INT)");
             execute("INSERT INTO t0 VALUES (1, 10), (1, 11), (1, 12), (2, 20)");
-            execute("CREATE TABLE t3 (k INT)");
-            execute("INSERT INTO t3 VALUES (1), (2), (3)");
+            createT3("(1), (2), (3)");
 
             // a global LIMIT 2 would keep two rows TOTAL; per outer row it keeps
             // two rows for k=1, one for k=2, and LEFT preserves k=3
@@ -1240,59 +2941,3378 @@ public class LateralJoinTest extends AbstractCairoTest {
         });
     }
 
-    // Chain LIMITs on the per-side-eligible shape follow the general-path
-    // contracts: provably negative values and outer-column references over a
-    // scalar count are rejected, for LEFT and INNER laterals alike.
+    // The correlated WHERE conjunct p.k = o.k reads the slave of the ASOF join. With the
+    // non-equality t.v <= o.v and the aggregate, the rewriter keeps the outer-ref join, which it
+    // inserts before the ASOF join and whose ON holds p.k = o.k. That conjunct is not a forward
+    // reference: it must filter after the ASOF join.
     @Test
-    public void testLateralChainLimitPerSideShapeRejections() throws Exception {
+    public void testLateralCorrelatedEqualityOnAsOfJoinSlaveWithAggregate() throws Exception {
+        assertMemoryLeak(() -> {
+            createOuterRefJoinSlaveTables();
+            assertQuery("SELECT o.ok, s.c FROM o JOIN LATERAL (SELECT count(*) c FROM t ASOF JOIN p ON (id) WHERE p.k = o.k AND t.v <= o.v) s ORDER BY 1")
+                    .noLeakCheck()
+                    .returns("""
+                            ok\tc
+                            1\t1
+                            2\t1
+                            3\t0
+                            """);
+        });
+    }
+
+    // Same as testLateralCorrelatedEqualityOnAsOfJoinSlaveWithAggregate, for a LEFT join slave.
+    @Test
+    public void testLateralCorrelatedEqualityOnLeftJoinSlaveWithAggregate() throws Exception {
+        assertMemoryLeak(() -> {
+            createOuterRefJoinSlaveTables();
+            assertQuery("SELECT o.ok, s.c FROM o JOIN LATERAL (SELECT count(*) c FROM t LEFT JOIN p ON t.id = p.id WHERE p.k = o.k AND t.v <= o.v) s ORDER BY 1")
+                    .noLeakCheck()
+                    .returns("""
+                            ok\tc
+                            1\t1
+                            2\t1
+                            3\t1
+                            """);
+        });
+    }
+
+    // Same as testLateralCorrelatedEqualityOnAsOfJoinSlaveWithAggregate, for an LT join slave.
+    @Test
+    public void testLateralCorrelatedEqualityOnLtJoinSlaveWithAggregate() throws Exception {
+        assertMemoryLeak(() -> {
+            createOuterRefJoinSlaveTables();
+            assertQuery("SELECT o.ok, s.c FROM o JOIN LATERAL (SELECT count(*) c FROM t LT JOIN p ON (id) WHERE p.k = o.k AND t.v <= o.v) s ORDER BY 1")
+                    .noLeakCheck()
+                    .returns("""
+                            ok\tc
+                            1\t1
+                            2\t1
+                            3\t0
+                            """);
+        });
+    }
+
+    // The ON clause of the FULL join reads the outer row, and both sides of the join keep the rows
+    // it does not match. Per outer row, o.k = 1 matches trade 10 with refund 100 and keeps refund
+    // 101 unmatched, and o.k = 2 keeps trade 10 and refunds 100 and 101 unmatched.
+    @Test
+    public void testLateralCorrelatedFullJoinOn() throws Exception {
+        assertMemoryLeak(() -> {
+            createCorrelatedRightJoinTables();
+            assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t FULL JOIN refunds r ON r.k = o.k AND t.x = r.k AND t.id > 0) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            id\ttid\trid
+                            1\tnull\t101
+                            1\t10\t100
+                            2\tnull\t100
+                            2\tnull\t101
+                            2\t10\tnull
+                            """);
+        });
+    }
+
+    // WHERE a.id > 0 drops the rows in which the FULL join NULL-extends a. Per outer row, a 10 matches
+    // b 20 for o.k = 1, and a 11 matches b 21 for o.k = 2. The other a row stays with a NULL bid, and
+    // the b row that matches no a row has a NULL aid, which the filter drops.
+    @Test
+    public void testLateralCorrelatedFullJoinOnWithMasterFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT, x INT)");
+            execute("CREATE TABLE a (id INT, k INT, x INT)");
+            execute("CREATE TABLE b (id INT, k INT, x INT)");
+            execute("INSERT INTO o VALUES (1, 1, 1), (2, 2, 2)");
+            execute("INSERT INTO a VALUES (10, 1, 1), (11, 2, 2)");
+            execute("INSERT INTO b VALUES (20, 1, 1), (21, 2, 3)");
+            for (String on : new String[]{"a.x = b.k AND b.k = o.k", "b.k = o.k AND a.x = b.k"}) {
+                final String body = "SELECT a.id aid, b.id bid FROM a FULL JOIN b ON " + on + " WHERE a.id > 0";
+                assertQuery("SELECT o.id, l.aid, l.bid FROM o JOIN LATERAL (" + body + ") l ORDER BY 1, 2, 3")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\taid\tbid
+                                1\t10\t20
+                                1\t11\tnull
+                                2\t10\tnull
+                                2\t11\t21
+                                """);
+                assertQuery("SELECT o.id, l.aid, l.bid FROM o JOIN LATERAL (" + body + " AND b.id > 0) l ORDER BY 1, 2, 3")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\taid\tbid
+                                1\t10\t20
+                                2\t11\t21
+                                """);
+            }
+        });
+    }
+
+    // Per outer row, the FULL join emits the b rows of s that match no a row with a NULL a.x, and
+    // WHERE a.x = o.x keeps them only for a NULL o.x: 2 null 22. Each b row carries the outer row of
+    // its own copy of s, so the b rows of o.x = 1 do not reach the NULL o.x. For o.x = 1, a 10
+    // matches b 21.
+    @Test
+    public void testLateralCorrelatedFullJoinSubQueryWhereKey() throws Exception {
+        assertMemoryLeak(() -> {
+            createNullOuterKeyTables();
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, s.id sid FROM a FULL JOIN (SELECT id, k, x FROM b WHERE x = o.x) s ON a.x = s.k WHERE a.x = o.x) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            id\taid\tsid
+                            1\t10\t21
+                            2\tnull\t22
+                            """);
+        });
+    }
+
+    // A FULL join to the correlated sub-query, keyed on a TIMESTAMP_NS or string column against an
+    // outer column of another type, with a condition next to the WHERE key that reads the outer
+    // column. Per outer row, a row 10 matches b row 20 for o row 1 and has a y below o.ts + 1 or
+    // o.s. The rows that the FULL join NULL-extends have a NULL a.ts or a.s, which equals the outer
+    // column of o row 3 only, and NULL < NULL is false, so WHERE drops them.
+    @Test
+    public void testLateralCorrelatedFullJoinSubQueryWhereKeyRetypedKey() throws Exception {
+        assertMemoryLeak(() -> {
+            final String rows = """
+                    id\taid\tsid
+                    1\t10\t20
+                    """;
+            createRetypedKeyTables();
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, s.id sid FROM a FULL JOIN (SELECT id, k, ts FROM b WHERE ts = o.ts) s ON a.ts = s.k WHERE a.ts = o.ts AND a.y < o.ts + 1) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns(rows);
+            execute("DROP TABLE o");
+            execute("DROP TABLE a");
+            execute("DROP TABLE b");
+
+            createRetypedStringKeyTables("VARCHAR", "SYMBOL");
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, s.id sid FROM a FULL JOIN (SELECT id, k, s FROM b WHERE s = o.s) s ON a.s = s.k WHERE a.s = o.s AND a.y < o.s) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns(rows);
+        });
+    }
+
+    // WHERE a.id > 0 drops the rows in which the FULL join NULL-extends a, per outer row too, so
+    // the decorrelated query is exact. The FULL join emits a coalesced outer-ref tag column so the
+    // lateral join stays a hash join with known size.
+    @Test
+    public void testLateralCorrelatedFullJoinSubQueryWhereKeyWithMasterFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            createNullOuterKeyTables();
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, s.id sid FROM a FULL JOIN (SELECT id, k, x FROM b WHERE x = o.x) s ON a.x = s.k WHERE a.x = o.x AND a.id > 0) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\taid\tsid
+                            1\t10\t21
+                            """);
+        });
+    }
+
+    // The correlated ON of the INNER join before the FULL join joins trade 10 only for o.k = 1, and
+    // the FULL join keeps the refunds it does not match per outer row: refund 101 for o.k = 1, and
+    // both refunds for o.k = 2.
+    @Test
+    public void testLateralCorrelatedInnerOnBeforeFullJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            createCorrelatedRightJoinTables();
+            assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t JOIN xs x ON x.k = o.k FULL JOIN refunds r ON r.k = t.x) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            id\ttid\trid
+                            1\tnull\t101
+                            1\t10\t100
+                            2\tnull\t100
+                            2\tnull\t101
+                            """);
+        });
+    }
+
+    // IN with non-NULL values drops the rows in which the FULL join NULL-extends trades, per outer
+    // row too, so losing the unmatched refunds changes nothing. Trade 12 matches no refund and
+    // stays, with a NULL rid, for both outer rows that join xs.
+    @Test
+    public void testLateralCorrelatedInnerOnBeforeFullJoinWithInFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            createNullableCorrelatedRightJoinTables();
+            assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t JOIN xs x ON x.k = o.k FULL JOIN refunds r ON r.k = t.x WHERE t.id IN (10, 12)) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ttid\trid
+                            1\t10\t100
+                            1\t12\tnull
+                            3\t10\t100
+                            3\t12\tnull
+                            """);
+        });
+    }
+
+    // The sub-query picks trade 20, the only one with id > 10. xs matches order 1 only, so per
+    // outer row trades 10 and 20 join refunds 100 and 101 for order 1, and t.id >= 20 keeps
+    // trade 20 with refund 101. The RIGHT or FULL join NULL-extends both refunds for order 2,
+    // and the filter drops them.
+    @Test
+    public void testLateralCorrelatedInnerOnBeforeOuterJoinWithScalarSubQueryWhereFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            createCorrelatedRightJoinTables();
+            execute("INSERT INTO trades VALUES (20, 2, 2::timestamp)");
+            for (String join : new String[]{"RIGHT", "FULL"}) {
+                assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t JOIN xs x ON x.k = o.k " + join + " JOIN refunds r ON r.k = t.x WHERE t.id >= (SELECT id FROM trades WHERE id > 10 LIMIT 1)) l ORDER BY 1, 2, 3")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\ttid\trid
+                                1\t20\t101
+                                """);
+            }
+        });
+    }
+
+    // In the rows that the RIGHT join NULL-extends, the INT id that the sub-query passes through holds
+    // NULL, which IN (10, 15) drops, and the computed SHORT id holds 0, which IN (0, 10) keeps.
+    @Test
+    public void testLateralCorrelatedInnerOnBeforeRightJoinSubQueryWithInFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            createNullableCorrelatedRightJoinTables();
+            assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM (SELECT id, x FROM trades) t JOIN xs x ON x.k = o.k RIGHT JOIN refunds r ON r.k = t.x WHERE t.id IN (10, 15)) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ttid\trid
+                            1\t10\t100
+                            1\t15\t102
+                            3\t10\t100
+                            3\t15\t102
+                            """);
+            // the SHORT id of trade NULL is 0 too
+            assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM (SELECT id::short id, x FROM trades) t JOIN xs x ON x.k = o.k RIGHT JOIN refunds r ON r.k = t.x WHERE t.id IN (0, 10)) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            id\ttid\trid
+                            1\t0\t100
+                            1\t0\t101
+                            1\t10\t100
+                            2\t0\t100
+                            2\t0\t101
+                            2\t0\t102
+                            3\t0\t100
+                            3\t0\t101
+                            3\t10\t100
+                            """);
+        });
+    }
+
+    // BETWEEN is false for a NULL value, so it drops the refunds that match no trade, per outer row
+    // too. NOT BETWEEN keeps them, and trade NULL, which refund 100 matches for o.k = 1 and NULL.
+    @Test
+    public void testLateralCorrelatedInnerOnBeforeRightJoinWithBetweenFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            createNullableCorrelatedRightJoinTables();
+            assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t JOIN xs x ON x.k = o.k RIGHT JOIN refunds r ON r.k = t.x WHERE t.id BETWEEN 11 AND 15) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ttid\trid
+                            1\t15\t102
+                            3\t15\t102
+                            """);
+            assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t JOIN xs x ON x.k = o.k RIGHT JOIN refunds r ON r.k = t.x WHERE t.id NOT BETWEEN 11 AND 15) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            id\ttid\trid
+                            1\tnull\t100
+                            1\tnull\t101
+                            1\t10\t100
+                            2\tnull\t100
+                            2\tnull\t101
+                            2\tnull\t102
+                            3\tnull\t100
+                            3\tnull\t101
+                            3\t10\t100
+                            """);
+        });
+    }
+
+    // WHERE t.id = $1 drops the refunds that match no trade per outer row while $1 is not NULL, as a
+    // NULL t.id does not equal it: for $1 = 10, order 1 returns 10 100. For a NULL $1, = keeps those
+    // refunds. The query compiles once for all three executions.
+    @Test
+    public void testLateralCorrelatedInnerOnBeforeRightJoinWithBindVariableEquality() throws Exception {
+        assertMemoryLeak(() -> {
+            createCorrelatedRightJoinTables();
+            final String sql = "SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t JOIN xs x ON x.k = o.k RIGHT JOIN refunds r ON r.k = t.x WHERE t.id = $1) l ORDER BY 1, 2, 3";
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .expectSize()
+                    .assertBinds(nullValueBindCases(10, UNMATCHED_REFUNDS));
+        });
+    }
+
+    // Against a bind variable, = drops the refunds that match no trade from a computed INT column
+    // while the value is not NULL, and keeps them while it is NULL. A computed SHORT column holds 0 in
+    // those refunds, so = keeps them while the value is 0.
+    @Test
+    public void testLateralCorrelatedInnerOnBeforeRightJoinWithComputedColumnBindVariable() throws Exception {
+        assertMemoryLeak(() -> {
+            createCorrelatedRightJoinTables();
+            final String sql = "SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM (SELECT id + 0 id, x FROM trades) t JOIN xs x ON x.k = o.k RIGHT JOIN refunds r ON r.k = t.x WHERE t.id = $1) l ORDER BY 1, 2, 3";
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .expectSize()
+                    .assertBinds(nullValueBindCases(10, UNMATCHED_REFUNDS));
+            bindVariableService.clear();
+            bindVariableService.setShort(0, (short) 10);
+            final ObjList<BindVarTuple> shortCases = new ObjList<>();
+            shortCases.add(BindVarTuple.ok("value", "id\ttid\trid\n" + TRADE_10, bindVariableService -> bindVariableService.setShort(0, (short) 10)));
+            shortCases.add(BindVarTuple.ok("zero", """
+                    id\ttid\trid
+                    1\t0\t101
+                    2\t0\t100
+                    2\t0\t101
+                    """, bindVariableService -> bindVariableService.setShort(0, (short) 0)));
+            shortCases.add(BindVarTuple.ok("value again", "id\ttid\trid\n" + TRADE_10, bindVariableService -> bindVariableService.setShort(0, (short) 10)));
+            assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM (SELECT id::short id, x FROM trades) t JOIN xs x ON x.k = o.k RIGHT JOIN refunds r ON r.k = t.x WHERE t.id = $1) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .assertBinds(shortCases);
+            bindVariableService.clear();
+        });
+    }
+
+    // The computed INT t.id is NULL in the rows that the RIGHT join NULL-extends, so per outer row
+    // WHERE t.id > o.k drops them, as it does on a table column, and for the NULL o.k of order 3 it
+    // holds for no row at all. Trade 10 matches refund 100 for o.k = 1. The plan runs t.id > o.k in
+    // a filter after the lateral join, which does not know its size.
+    @Test
+    public void testLateralCorrelatedInnerOnBeforeRightJoinWithComputedColumnCorrelatedFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            createCorrelatedRightJoinTables();
+            execute("INSERT INTO orders VALUES (3, NULL, 3::timestamp)");
+            assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM (SELECT id + 0 id, x FROM trades) t JOIN xs x ON x.k = o.k RIGHT JOIN refunds r ON t.x = r.k WHERE t.id > o.k) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ttid\trid
+                            1\t10\t100
+                            """);
+        });
+    }
+
+    // A sub-query column that the sub-query computes, that a set operation may widen or that a join
+    // may take from any of its tables. Per outer row, the RIGHT or FULL join NULL-extends trades for
+    // refund 101 of order 1 and for both refunds of order 2, which xs does not match: NULL in i, d
+    // and v, false in f and 0 in s. A filter that drops those rows returns 1 10 100, and one that
+    // keeps them returns them, with trade 10 when it holds for it too.
+    @Test
+    public void testLateralCorrelatedInnerOnBeforeRightJoinWithComputedColumnFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE orders (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("CREATE TABLE trades (id INT, x INT, s SHORT, f BOOLEAN, i INT, d DOUBLE, v VARCHAR, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("CREATE TABLE refunds (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("CREATE TABLE xs (k INT, v INT)");
+            execute("INSERT INTO orders VALUES (1, 1, 1::timestamp), (2, 2, 2::timestamp)");
+            execute("INSERT INTO trades VALUES (10, 1, 10, true, 10, 10.0, 'abc', 1::timestamp)");
+            execute("INSERT INTO refunds VALUES (100, 1, 1::timestamp), (101, 2, 2::timestamp)");
+            execute("INSERT INTO xs VALUES (1, 100)");
+            final String[] tables = {
+                    "(SELECT id, x, s::short s, f::boolean f, i + 0 i, d * 1 d, concat(v, '') v FROM trades)",
+                    "(SELECT id, x, s, f, i, d, v FROM trades UNION ALL SELECT id, x, s, f, i, d, v FROM trades WHERE id < 0)",
+                    "(SELECT tr.id, tr.x, tr.s, tr.f, tr.i, tr.d, tr.v FROM trades tr CROSS JOIN long_sequence(1) u)"
+            };
+            for (String table : tables) {
+                for (String join : new String[]{"RIGHT", "FULL"}) {
+                    final String body = "SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM " + table + " t JOIN xs x ON x.k = o.k " + join + " JOIN refunds r ON t.x = r.k WHERE ";
+                    for (String filter : new String[]{"t.s != 0", "t.f = true", "t.i IS NOT NULL", "t.d > 0.5", "t.v = 'abc'", "t.i > x.v - 1000"}) {
+                        assertQuery(body + filter + ") l ORDER BY 1, 2, 3")
+                                .noLeakCheck()
+                                .expectSize()
+                                .returns("""
+                                        id\ttid\trid
+                                        1\t10\t100
+                                        """);
+                    }
+                    final String[][] cases = {
+                            {"t.s = 0", UNMATCHED_REFUNDS},
+                            {"t.s IS NOT NULL", TRADE_10_AND_UNMATCHED_REFUNDS},
+                            {"t.f = false", UNMATCHED_REFUNDS},
+                            {"t.i IS NULL", UNMATCHED_REFUNDS},
+                            {"t.d != 0.5", TRADE_10_AND_UNMATCHED_REFUNDS},
+                            {"t.v != 'a'", TRADE_10_AND_UNMATCHED_REFUNDS},
+                            // NULL - 1000 is NULL, and 0 > NULL is false
+                            {"t.s > x.v - 1000", TRADE_10}
+                    };
+                    for (String[] c : cases) {
+                        assertQuery(body + c[0] + ") l ORDER BY 1, 2, 3")
+                                .noLeakCheck()
+                                .sizeMayVary()
+                                .returns("id\ttid\trid\n" + c[1]);
+                    }
+                }
+            }
+        });
+    }
+
+    // Per outer row, IN with non-NULL values drops the refunds that match no trade. The NULL k of
+    // order 3 matches the NULL key of xs, and the NULL x of trade 15 matches refund 102. As = matches
+    // NULL to NULL, IN with a NULL value keeps the refunds that match no trade, and trade NULL, which
+    // refund 100 matches for o.k = 1 and NULL. NOT IN keeps the refunds that match no trade too.
+    @Test
+    public void testLateralCorrelatedInnerOnBeforeRightJoinWithInFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            createNullableCorrelatedRightJoinTables();
+            assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t JOIN xs x ON x.k = o.k RIGHT JOIN refunds r ON r.k = t.x WHERE t.id IN (10, 15)) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ttid\trid
+                            1\t10\t100
+                            1\t15\t102
+                            3\t10\t100
+                            3\t15\t102
+                            """);
+            final String[][] cases = {
+                    {
+                            "t.id IN (NULL, 10)",
+                            """
+                                    id\ttid\trid
+                                    1\tnull\t100
+                                    1\tnull\t101
+                                    1\t10\t100
+                                    2\tnull\t100
+                                    2\tnull\t101
+                                    2\tnull\t102
+                                    3\tnull\t100
+                                    3\tnull\t101
+                                    3\t10\t100
+                                    """
+                    },
+                    {
+                            "t.id NOT IN (10, 15)",
+                            """
+                                    id\ttid\trid
+                                    1\tnull\t100
+                                    1\tnull\t101
+                                    2\tnull\t100
+                                    2\tnull\t101
+                                    2\tnull\t102
+                                    3\tnull\t100
+                                    3\tnull\t101
+                                    """
+                    }
+            };
+            for (String[] c : cases) {
+                final String sql = "SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t JOIN xs x ON x.k = o.k RIGHT JOIN refunds r ON r.k = t.x WHERE " + c[0] + ") l ORDER BY 1, 2, 3";
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .sizeMayVary()
+                        .returns(c[1]);
+            }
+        });
+    }
+
+    // The ON clause of the RIGHT or FULL join reads the outer row through refunds only. Per outer
+    // row, the refund with the outer key matches every trade, refund 102 for the NULL key of order 3,
+    // as = matches NULL to NULL, and t.id > 0 drops trade NULL and the unmatched refunds. Without the
+    // filter, both joins keep the unmatched refunds, refund 103 for every outer row, and as every
+    // trade finds a refund, the FULL join returns the rows of the RIGHT join.
+    @Test
+    public void testLateralCorrelatedOuterJoinOnOnlyOuterKey() throws Exception {
+        assertMemoryLeak(() -> {
+            createNullableCorrelatedRightJoinTables();
+            execute("INSERT INTO refunds VALUES (103, 5, 4::timestamp)");
+            for (String join : new String[]{"RIGHT", "FULL"}) {
+                final String body = "SELECT t.id tid, r.id rid FROM trades t " + join + " JOIN refunds r ON r.k = o.k";
+                assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (" + body + " WHERE t.id > 0) l ORDER BY 1, 2, 3")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\ttid\trid
+                                1\t10\t100
+                                1\t12\t100
+                                1\t15\t100
+                                2\t10\t101
+                                2\t12\t101
+                                2\t15\t101
+                                3\t10\t102
+                                3\t12\t102
+                                3\t15\t102
+                                """);
+                assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (" + body + ") l ORDER BY 1, 2, 3")
+                        .noLeakCheck()
+                        .sizeMayVary()
+                        .returns("""
+                                id\ttid\trid
+                                1\tnull\t100
+                                1\tnull\t101
+                                1\tnull\t102
+                                1\tnull\t103
+                                1\t10\t100
+                                1\t12\t100
+                                1\t15\t100
+                                2\tnull\t100
+                                2\tnull\t101
+                                2\tnull\t102
+                                2\tnull\t103
+                                2\t10\t101
+                                2\t12\t101
+                                2\t15\t101
+                                3\tnull\t100
+                                3\tnull\t101
+                                3\tnull\t102
+                                3\tnull\t103
+                                3\t10\t102
+                                3\t12\t102
+                                3\t15\t102
+                                """);
+            }
+        });
+    }
+
+    // Every table written before a RIGHT or FULL join runs before it, also when the outer-ref join of
+    // a LATERAL sub-query precedes the join, whatever else the level joins: a non-equi condition on
+    // trades, a LEFT join that reads trades after it, a RIGHT or INNER join after it, and a CROSS join
+    // before it. xs holds the keys of refunds 100 and 102 only. The data is that of
+    // testLateralCorrelatedOuterJoinOnOnlyOuterKey().
+    @Test
+    public void testLateralCorrelatedOuterJoinRunsAfterItsPrefix() throws Exception {
+        assertMemoryLeak(() -> {
+            createNullableCorrelatedRightJoinTables();
+            execute("INSERT INTO refunds VALUES (103, 5, 4::timestamp)");
+            final String everyRefund = """
+                    id\ttid\trid
+                    1\t10\t100
+                    1\t12\t100
+                    1\t15\t100
+                    2\t10\t101
+                    2\t12\t101
+                    2\t15\t101
+                    3\t10\t102
+                    3\t12\t102
+                    3\t15\t102
+                    """;
+            final String refundsInXs = """
+                    id\ttid\trid
+                    1\t10\t100
+                    1\t12\t100
+                    1\t15\t100
+                    3\t10\t102
+                    3\t12\t102
+                    3\t15\t102
+                    """;
+            final String[][] cases = {
+                    {"trades t FULL JOIN refunds r ON r.k = o.k AND r.id > t.id WHERE t.id > 0", everyRefund},
+                    {"trades t RIGHT JOIN refunds r ON r.k = o.k LEFT JOIN refunds r2 ON r2.k = t.x AND r2.k = r.k WHERE t.id > 0", everyRefund},
+                    {"trades t RIGHT JOIN refunds r ON r.k = o.k RIGHT JOIN xs x ON x.k = r.k WHERE t.id > 0 AND r.id > 0", refundsInXs},
+                    {"trades t RIGHT JOIN refunds r ON r.k = o.k JOIN xs x ON x.k = r.k WHERE t.id > 0", refundsInXs},
+                    {"trades t CROSS JOIN xs x RIGHT JOIN refunds r ON r.k = o.k WHERE t.id = 10 AND x.v = 200", """
+                            id\ttid\trid
+                            1\t10\t100
+                            2\t10\t101
+                            3\t10\t102
+                            """},
+            };
+            for (String[] c : cases) {
+                assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM " + c[0] + ") l ORDER BY 1, 2, 3")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns(c[1]);
+            }
+        });
+    }
+
+    // s holds b row 20, which matches no a row. Per outer row, the first two queries return 1 null 20,
+    // and the third, whose filter drops that row, returns 1 10 null and 1 11 null, as the ON clause of
+    // the FULL join, which reads the second outer column o.k, matches no a row with s.
+    @Test
+    public void testLateralCorrelatedOuterJoinToCorrelatedSubQuery() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT, x INT)");
+            execute("CREATE TABLE a (id INT, k INT, x INT)");
+            execute("CREATE TABLE b (id INT, k INT, x INT)");
+            execute("INSERT INTO o VALUES (1, 5, 1)");
+            execute("INSERT INTO a VALUES (10, 9, 9), (11, 8, 8)");
+            execute("INSERT INTO b VALUES (20, 2, 1)");
+            final String[] bodies = {
+                    "a FULL JOIN (SELECT id, k, x FROM b WHERE x = o.x) s ON a.k = s.x WHERE s.k < o.k",
+                    "a RIGHT JOIN (SELECT id, k, x FROM b WHERE x = o.x) s ON a.k = s.x WHERE s.k < o.k",
+                    // the ON clause reads o.k, and WHERE drops the rows that the join NULL-extends on a
+                    "a FULL JOIN (SELECT id, k, x FROM b WHERE x = o.x) s ON a.k = s.x AND s.k < o.k WHERE a.id > 0",
+            };
+            final String unmatchedB = """
+                    id\taid\tsid
+                    1\tnull\t20
+                    """;
+            final String[] rows = {
+                    unmatchedB,
+                    unmatchedB,
+                    """
+                            id\taid\tsid
+                            1\t10\tnull
+                            1\t11\tnull
+                            """
+            };
+            for (int i = 0; i < bodies.length; i++) {
+                assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, s.id sid FROM " + bodies[i] + ") l ORDER BY 1, 2, 3")
+                        .noLeakCheck()
+                        .sizeMayVary()
+                        .returns(rows[i]);
+            }
+        });
+    }
+
+    // Per outer row, count(*) counts both refunds: 2 for each order.
+    @Test
+    public void testLateralCorrelatedRightJoinOnCount() throws Exception {
+        assertMemoryLeak(() -> {
+            createCorrelatedRightJoinTables();
+            assertQuery("SELECT o.id, l.c FROM orders o JOIN LATERAL (SELECT count(*) c FROM trades t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k) l ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            id\tc
+                            1\t2
+                            2\t2
+                            """);
+        });
+    }
+
+    // Per outer row, the RIGHT JOIN keeps both refunds: 1 10 100, 1 null 101, 2 null 100 and
+    // 2 null 101. The unmatched ones carry the outer row of their own copy of the refunds.
+    @Test
+    public void testLateralCorrelatedRightJoinOn() throws Exception {
+        assertMemoryLeak(() -> {
+            createCorrelatedRightJoinTables();
+            assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            id\ttid\trid
+                            1\tnull\t101
+                            1\t10\t100
+                            2\tnull\t100
+                            2\tnull\t101
+                            """);
+        });
+    }
+
+    // WHERE t.id IS NULL keeps exactly the refunds that the RIGHT join NULL-extends per outer row.
+    @Test
+    public void testLateralCorrelatedRightJoinOnIsNullFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            createCorrelatedRightJoinTables();
+            assertQuery("SELECT o.id, l.rid FROM orders o JOIN LATERAL (SELECT r.id rid FROM trades t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE t.id IS NULL) l ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            id\trid
+                            1\t101
+                            2\t100
+                            2\t101
+                            """);
+        });
+    }
+
+    // WHERE t.x = o.k keeps, per outer row, the refund that trade 10 matches for o.k = 1, and drops
+    // the refunds that the RIGHT join NULL-extends, as their NULL t.x equals no o.k.
+    @Test
+    public void testLateralCorrelatedRightJoinOnWhereKey() throws Exception {
+        assertMemoryLeak(() -> {
+            createCorrelatedRightJoinTables();
+            assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE t.x = o.k) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            id\ttid\trid
+                            1\t10\t100
+                            """);
+        });
+    }
+
+    // t.id > 0 drops the refunds that match no trade for every value of $1, so the plan joins trades
+    // with an INNER join, which runs both conjuncts in the scan of trades, and the query runs for a
+    // NULL $1 too: t.id >= NULL then holds only for a NULL t.id, which t.id > 0 drops, so no row
+    // remains.
+    @Test
+    public void testLateralCorrelatedRightJoinOnWithBindVariableAndMasterFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            createCorrelatedRightJoinTables();
+            final String sql = "SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE t.id >= $1 AND t.id > 0) l ORDER BY 1, 2, 3";
+            final ObjList<BindVarTuple> cases = new ObjList<>();
+            cases.add(BindVarTuple.ok("non-NULL value", "id\ttid\trid\n1\t10\t100\n", bindVariableService -> bindVariableService.setInt(0, 5)));
+            cases.add(BindVarTuple.ok("NULL value", "id\ttid\trid\n", bindVariableService -> bindVariableService.setInt(0, Numbers.INT_NULL)));
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .expectSize()
+                    .assertBinds(cases);
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 5);
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("filter: (id>=$0::int and 0<id)");
+        });
+    }
+
+    // NULL >= NULL is true, so WHERE t.id >= $1 drops the refunds that match no trade per outer row
+    // only while $1 is not NULL: for $1 = 5, order 1 returns 10 100. For a NULL $1, it keeps 1 null
+    // 101, 2 null 100 and 2 null 101. The query compiles once for all three executions, so its plan
+    // keeps the RIGHT join and filters after it. A cast of NULL keeps them in every execution. < and
+    // > are false for a NULL t.id whatever $1 holds, so they drop those refunds for every value.
+    @Test
+    public void testLateralCorrelatedRightJoinOnWithBindVariableFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            createCorrelatedRightJoinTables();
+            // the filter, the value of $1 that drops the refunds, and the filter as the plan prints it
+            for (String[] filter : new String[][]{{"t.id >= $1", "5", "t.id>=$0::int"}, {"$1 <= t.id", "5", "t.id>=$0::int"}, {"t.id <= $1", "15", "$0::int>=t.id"}}) {
+                final String sql = "SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE " + filter[0] + ") l ORDER BY 1, 2, 3";
+                final int value = Integer.parseInt(filter[1]);
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .expectSize()
+                        .assertBinds(nullValueBindCases(value, UNMATCHED_REFUNDS));
+                bindVariableService.clear();
+                bindVariableService.setInt(0, value);
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .assertsPlanContaining("Filter filter: " + filter[2], "Hash Right Outer Join");
+            }
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 5);
+            for (String filter : new String[]{"t.id >= NULL::int", "t.id <= CAST(NULL AS INT)"}) {
+                assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE " + filter + ") l ORDER BY 1, 2, 3")
+                        .noLeakCheck()
+                        .sizeMayVary()
+                        .returns("id\ttid\trid\n" + UNMATCHED_REFUNDS);
+            }
+            final String gtSql = "SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE t.id > $1) l ORDER BY 1, 2, 3";
+            assertQuery(gtSql)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ttid\trid
+                            1\t10\t100
+                            """);
+            bindVariableService.setInt(0, Numbers.INT_NULL);
+            assertQuery(gtSql)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ttid\trid
+                            """);
+        });
+    }
+
+    // WHERE t.ts <= systimestamp() reads the clock in every row, and t.id >= $1 keeps the refunds that
+    // match no trade for a NULL $1: for $1 = 5, order 1 returns 10 100. For a NULL $1, t.id >= NULL
+    // holds for the refunds that match no trade, and t.ts <= systimestamp() drops them, as their t.ts
+    // is NULL and the clock never is, so no row remains. That conjunct drops every row the RIGHT join
+    // NULL-extends, so the plan runs it as an INNER join and runs both conjuncts in the scan of trades.
+    @Test
+    public void testLateralCorrelatedRightJoinOnWithBindVariableAfterRowVaryingFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            createTypedCorrelatedRightJoinTables();
+            final String sql = "SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE t.ts <= systimestamp() AND t.id >= $1) l ORDER BY 1, 2, 3";
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .expectSize()
+                    .assertBinds(nullValueBindCases(5, ""));
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 5);
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("Hash Join Light", "Async JIT Filter workers: 1", "filter: (systimestamp()>=ts and id>=$0::int)")
+                    .withPlanNotContaining("Outer Join")
+                    .returns("id\ttid\trid\n1\t10\t100\n");
+        });
+    }
+
+    // A row-varying operand, such as one over systimestamp(), is NULL here: with a NULL $1, dateadd()
+    // returns NULL. NULL = NULL and NULL >= NULL are true, so each filter below keeps the refunds
+    // that match no trade per outer row: 1 null 101, 2 null 100 and 2 null 101. So does a filter on a
+    // computed sub-query column.
+    @Test
+    public void testLateralCorrelatedRightJoinOnWithRowVaryingNullFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            createTypedCorrelatedRightJoinTables();
+            bindVariableService.clear();
+            bindVariableService.setInt(0, Numbers.INT_NULL);
+            final String[][] cases = {
+                    {"trades", "t.ts <= dateadd('h', $1, systimestamp())"},
+                    {"trades", "t.id = CASE WHEN systimestamp() > 0::timestamp THEN NULL::int END"},
+                    {"(SELECT id + 0 id, x, ts FROM trades)", "t.id >= CASE WHEN systimestamp() > 0::timestamp THEN NULL::int END"}
+            };
+            for (String[] c : cases) {
+                assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM " + c[0] + " t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE " + c[1] + ") l ORDER BY 1, 2, 3")
+                        .noLeakCheck()
+                        .sizeMayVary()
+                        .returns("id\ttid\trid\n" + UNMATCHED_REFUNDS);
+            }
+            bindVariableService.clear();
+        });
+    }
+
+    // A text bind variable converts to the type of the column it is compared with: '0.0.0.0' is the
+    // NULL of an IPv4 column, and 'NaN' that of a DOUBLE column. Against such a NULL, WHERE keeps the
+    // refunds that match no trade per outer row, as it does for a NULL text compared with a SYMBOL
+    // column. A value that converts to no NULL drops them: order 1 returns 10 100. The compiled query
+    // returns the rows of each value in turn, as its plan keeps the RIGHT join and filters after it.
+    @Test
+    public void testLateralCorrelatedRightJoinOnWithTextBindVariableFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            createTypedCorrelatedRightJoinTables();
+            final String[][] cases = {
+                    {"trades", "t.ip >= $1", "1.1.1.1", "0.0.0.0"},
+                    {"trades", "t.ip = $1", "1.1.1.1", "0.0.0.0"},
+                    {"trades", "t.d >= $1", "5", "NaN"},
+                    {"(SELECT id, x, d + 0 d, ts FROM trades)", "t.d >= $1", "5", "NaN"},
+                    {"trades", "t.sym = $1", "abc", null}
+            };
+            for (String[] c : cases) {
+                final String sql = "SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM " + c[0] + " t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE " + c[1] + ") l ORDER BY 1, 2, 3";
+                final String value = c[2];
+                final String nullText = c[3];
+                final ObjList<BindVarTuple> binds = new ObjList<>();
+                binds.add(BindVarTuple.ok("non-NULL value", "id\ttid\trid\n" + TRADE_10, bindVariableService -> bindVariableService.setStr(0, value)));
+                binds.add(BindVarTuple.ok("NULL text", "id\ttid\trid\n" + UNMATCHED_REFUNDS, bindVariableService -> bindVariableService.setStr(0, nullText)));
+                binds.add(BindVarTuple.ok("non-NULL value again", "id\ttid\trid\n" + TRADE_10, bindVariableService -> bindVariableService.setStr(0, value)));
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .expectSize()
+                        .assertBinds(binds);
+            }
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "1.1.1.1");
+            final String ipSql = "SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE t.ip >= $1) l ORDER BY 1, 2, 3";
+            assertQuery(ipSql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Filter filter: t.ip>=$0::string", "Hash Right Outer Join");
+        });
+    }
+
+    // 5::int, abs(-5) and abs(-10) are not NULL, so they drop the refunds that match no trade: the plan
+    // joins trades with an INNER join, which runs the filter in the scan of trades.
+    @Test
+    public void testLateralCorrelatedRightJoinOnWithConstantExpressionFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            createCorrelatedRightJoinTables();
+            // the filter, and the plan fragments that show where it runs
+            final String[][] cases = {
+                    {"t.id >= 5::int", "filter: id>=5"},
+                    {"t.id >= abs(-5)", "filter: id>=5"},
+                    {"t.id = abs(-10)", "filter: id=10"}
+            };
+            for (String[] c : cases) {
+                final String sql = "SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE " + c[0] + ") l ORDER BY 1, 2, 3";
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .expectSize()
+                        .withPlanContaining(c[1], "Hash Join Light")
+                        .withPlanNotContaining("Right Outer Join")
+                        .returns("""
+                                id\ttid\trid
+                                1\t10\t100
+                                """);
+            }
+        });
+    }
+
+    // Per outer row, WHERE t.id > o.k drops the unmatched refunds, as t.id is NULL in them, so the
+    // rewriter plans the RIGHT join as an INNER join, which joins no copy of refunds per outer key: r.k = o.k
+    // keys the body by r.k, and t.id > o.k reads r.k in its place.
+    // For the NULL o.k of order 3, t.id > o.k holds for no row at all: refund 101 must not reach
+    // order 3, as = matches a NULL outer-ref key to the NULL o.k.
+    @Test
+    public void testLateralCorrelatedRightJoinOnWithCorrelatedMasterFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            createCorrelatedRightJoinTables();
+            execute("INSERT INTO orders VALUES (3, NULL, 3::timestamp)");
+            assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE t.id > o.k) l ORDER BY o.id")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanOf("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE t.id > o.k) l ORDER BY o.id")
+                    .returns("""
+                            id\ttid\trid
+                            1\t10\t100
+                            """);
+        });
+    }
+
+    // WHERE t.id > 0 drops the unmatched refunds per outer row too, so losing them changes nothing.
+    @Test
+    public void testLateralCorrelatedRightJoinOnWithMasterFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            createCorrelatedRightJoinTables();
+            assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE t.id > 0) l ORDER BY o.id")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ttid\trid
+                            1\t10\t100
+                            """);
+        });
+    }
+
+    // t.x > 0 in the later INNER join drops the unmatched refunds per outer row too, although
+    // = matches their NULL t.x to the NULL key of xs.
+    @Test
+    public void testLateralCorrelatedRightJoinOnWithMasterFilterInInnerJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            createCorrelatedRightJoinTables();
+            execute("INSERT INTO xs VALUES (NULL, 200)");
+            assertQuery("SELECT o.id, l.tid, l.rid, l.v FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid, x.v FROM trades t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k JOIN xs x ON x.k = t.x AND t.x > 0) l ORDER BY o.id")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ttid\trid\tv
+                            1\t10\t100\t100
+                            """);
+        });
+    }
+
+    // The INNER join keyed on t.x does not drop the unmatched refunds: = matches their NULL t.x
+    // to the NULL key of xs. Per outer row, o.k = 1 returns 1 10 100 100 and 1 null 101 200, and
+    // o.k = 2 returns 2 null 100 200 and 2 null 101 200.
+    @Test
+    public void testLateralCorrelatedRightJoinOnWithMasterKeyedJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            createCorrelatedRightJoinTables();
+            execute("INSERT INTO xs VALUES (NULL, 200)");
+            assertQuery("SELECT o.id, l.tid, l.rid, l.v FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid, x.v FROM trades t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k JOIN xs x ON x.k = t.x) l ORDER BY 1, 2, 3, 4")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            id\ttid\trid\tv
+                            1\tnull\t101\t200
+                            1\t10\t100\t100
+                            2\tnull\t100\t200
+                            2\tnull\t101\t200
+                            """);
+        });
+    }
+
+    // NaN is the NULL of a DOUBLE column, and so are the strings 'NaN' and 'Infinity' that a DOUBLE
+    // column reads, and '0.0.0.0' is the NULL of an IPv4 column. = and <= against them keep the
+    // refunds that match no trade per outer row: WHERE t.d = NaN returns 1 null 101, 2 null 100 and
+    // 2 null 101. IN with them keeps trade 10 too when it lists its value. != against them is IS NOT
+    // NULL, which drops those refunds, and so does IN with non-NULL values on a SYMBOL column.
+    @Test
+    public void testLateralCorrelatedRightJoinOnWithNullConstantFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            createTypedCorrelatedRightJoinTables();
+            final String[][] cases = {
+                    {"t.d = NaN", UNMATCHED_REFUNDS},
+                    {"t.d <= NaN", UNMATCHED_REFUNDS},
+                    {"t.d IN (NaN, 10.0)", TRADE_10_AND_UNMATCHED_REFUNDS},
+                    {"t.ip = '0.0.0.0'", UNMATCHED_REFUNDS},
+                    {"t.ip IN ('0.0.0.0', '1.1.1.1')", TRADE_10_AND_UNMATCHED_REFUNDS},
+                    {"t.d = 'NaN'", UNMATCHED_REFUNDS},
+                    {"'NaN' = t.d", UNMATCHED_REFUNDS},
+                    {"t.d >= 'NaN'", UNMATCHED_REFUNDS},
+                    {"t.d IN ('NaN', 10.0)", TRADE_10_AND_UNMATCHED_REFUNDS},
+                    {"t.d = 'Infinity'", UNMATCHED_REFUNDS},
+                    {"t.d >= NULL::double", UNMATCHED_REFUNDS},
+                    {"t.sym IN (NULL, 'abc')", TRADE_10_AND_UNMATCHED_REFUNDS}
+            };
+            for (String[] c : cases) {
+                assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE " + c[0] + ") l ORDER BY 1, 2, 3")
+                        .noLeakCheck()
+                        .sizeMayVary()
+                        .returns("id\ttid\trid\n" + c[1]);
+            }
+            for (String filter : new String[]{"t.d != NaN", "t.ip != '0.0.0.0'", "t.d != 'NaN'", "t.d = 10.0", "t.sym IN ('abc', 'xyz')"}) {
+                assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE " + filter + ") l ORDER BY 1, 2, 3")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\ttid\trid
+                                1\t10\t100
+                                """);
+            }
+        });
+    }
+
+    // NULL >= NULL is true, so per outer row WHERE t.id >= o.k keeps both unmatched refunds for
+    // the NULL o.k of order 3: 3 null 100 and 3 null 101. For o.k = 1 it keeps trade 10, and for
+    // o.k = 2 nothing.
+    @Test
+    public void testLateralCorrelatedRightJoinOnWithNullableMasterFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            createCorrelatedRightJoinTables();
+            execute("INSERT INTO orders VALUES (3, NULL, 3::timestamp)");
+            assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE t.id >= o.k) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            id\ttid\trid
+                            1\t10\t100
+                            3\tnull\t100
+                            3\tnull\t101
+                            """);
+        });
+    }
+
+    // The scalar sub-query runs when the query runs. max(id) over no row is NULL, and NULL >= NULL is
+    // true, so WHERE keeps the refunds that match no trade per outer row. min(id) is 10, which drops
+    // them.
+    @Test
+    public void testLateralCorrelatedRightJoinOnWithScalarSubQueryFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            createCorrelatedRightJoinTables();
+            assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE t.id >= (SELECT max(id) FROM trades WHERE id > 1000)) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("id\ttid\trid\n" + UNMATCHED_REFUNDS);
+            assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE t.id >= (SELECT min(id) FROM trades)) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ttid\trid
+                            1\t10\t100
+                            """);
+        });
+    }
+
+    // NULL >= NULL is true, so the plan keeps the RIGHT join, and the filter after it runs the scalar
+    // sub-query.
+    @Test
+    public void testLateralCorrelatedRightJoinOnWithScalarSubQueryFilterPlan() throws Exception {
+        assertMemoryLeak(() -> {
+            createCorrelatedRightJoinTables();
+            assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE t.id >= (SELECT min(id) FROM trades)) l")
+                    .noLeakCheck()
+                    .assertsPlanContaining("""
+                                            Filter filter: t.id [thread-safe] >= cursor\s
+                                                Async Group By workers: 1
+                                                  vectorized: true
+                                                  values: [min(id)]
+                                                  filter: null
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: trades
+                                                Hash Right Outer Join
+                            """);
+        });
+    }
+
+    // A sub-query that is NULL in some executions only: each execution returns the rows of the value
+    // that the sub-query takes in that execution, see assertScalarSubQueryFilterOfEitherValue().
+    @Test
+    public void testLateralCorrelatedRightJoinOnWithScalarSubQueryFilterRandomNull() throws Exception {
+        assertMemoryLeak(() -> {
+            createCorrelatedRightJoinTables();
+            assertScalarSubQueryFilterOfEitherValue("t.id >= (SELECT CASE WHEN rnd_int(0, 1, 0) = 0 THEN NULL::int ELSE 0 END FROM long_sequence(1))");
+            assertScalarSubQueryFilterOfEitherValue("t.ts >= (SELECT CASE WHEN rnd_int(0, 1, 0) = 0 THEN NULL::timestamp ELSE 0::timestamp END FROM long_sequence(1))");
+        });
+    }
+
+    // LATEST ON keeps the last quote of each k: 20 for b and 10 for a. Per outer row, t.id = 20
+    // keeps trade 20 with refund 101 for order 2, and t.id = 10 keeps trade 10 with refund 100
+    // for order 1. Without LATEST ON, the sub-query would read every quote of b, or 5 as the
+    // smallest one.
+    @Test
+    public void testLateralCorrelatedRightJoinOnWithScalarSubQueryLatestByFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            createCorrelatedRightJoinTables();
+            execute("INSERT INTO trades VALUES (20, 2, 2::timestamp)");
+            execute("CREATE TABLE quotes (id INT, k SYMBOL, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("INSERT INTO quotes VALUES (5, 'b', 1::timestamp), (20, 'b', 2::timestamp), (7, 'a', 3::timestamp), (10, 'a', 4::timestamp)");
+            assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE t.id = (SELECT id FROM quotes WHERE k = 'b' LATEST ON ts PARTITION BY k)) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ttid\trid
+                            2\t20\t101
+                            """);
+            assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE t.id = (SELECT min(id) FROM (SELECT id FROM quotes LATEST ON ts PARTITION BY k))) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ttid\trid
+                            1\t10\t100
+                            """);
+        });
+    }
+
+    // The sub-query picks trade 20, the only one with id > 10. Per outer row, t.id = 20 and
+    // t.id >= 20 keep trade 20 with refund 101 for order 2. The filter must read the value that the
+    // sub-query returns with its WHERE, not trade 10, its first row without it.
+    @Test
+    public void testLateralCorrelatedRightJoinOnWithScalarSubQueryWhereFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            createCorrelatedRightJoinTables();
+            execute("INSERT INTO trades VALUES (20, 2, 2::timestamp)");
+            for (String operator : new String[]{"=", ">="}) {
+                assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE t.id " + operator + " (SELECT id FROM trades WHERE id > 10 LIMIT 1)) l ORDER BY 1, 2, 3")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\ttid\trid
+                                2\t20\t101
+                                """);
+            }
+        });
+    }
+
+    // The latest trade with x = 1 is trade 10, which refund 100 matches for order 1 only. Trade
+    // 20, the latest of all trades, is the value of the sub-query without its WHERE.
+    @Test
+    public void testLateralCorrelatedRightJoinOnWithScalarSubQueryWhereFilterLatestValue() throws Exception {
+        assertMemoryLeak(() -> {
+            createCorrelatedRightJoinTables();
+            execute("INSERT INTO trades VALUES (20, 2, 2::timestamp)");
+            assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE t.id = (SELECT id FROM trades WHERE x = 1 ORDER BY ts DESC LIMIT 1)) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ttid\trid
+                            1\t10\t100
+                            """);
+        });
+    }
+
+    // min(id) over the trades with x >= 2 is 20, with the WHERE in a sub-query under the
+    // aggregate. Per outer row, trade 20 matches refund 101 for order 2 only.
+    @Test
+    public void testLateralCorrelatedRightJoinOnWithScalarSubQueryWhereFilterNestedLimit() throws Exception {
+        assertMemoryLeak(() -> {
+            createCorrelatedRightJoinTables();
+            execute("INSERT INTO trades VALUES (20, 2, 2::timestamp)");
+            assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE t.id = (SELECT min(id) FROM (SELECT id FROM trades WHERE x >= 2 LIMIT 5))) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ttid\trid
+                            2\t20\t101
+                            """);
+        });
+    }
+
+    // Refund 101, the only one with id > 100, has k = 2, so the sub-query picks trade 20, which
+    // matches refund 101 for order 2 only. The inner sub-query has a WHERE of its own.
+    @Test
+    public void testLateralCorrelatedRightJoinOnWithScalarSubQueryWhereFilterNestedSubQuery() throws Exception {
+        assertMemoryLeak(() -> {
+            createCorrelatedRightJoinTables();
+            execute("INSERT INTO trades VALUES (20, 2, 2::timestamp)");
+            assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE t.id = (SELECT id FROM trades WHERE x = (SELECT k FROM refunds WHERE id > 100 LIMIT 1) LIMIT 1)) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ttid\trid
+                            2\t20\t101
+                            """);
+        });
+    }
+
+    // Only trade 20 has id > 10, so the sub-query returns one row without a LIMIT, and trade 20
+    // matches refund 101 for order 2 only.
+    @Test
+    public void testLateralCorrelatedRightJoinOnWithScalarSubQueryWhereFilterNoLimit() throws Exception {
+        assertMemoryLeak(() -> {
+            createCorrelatedRightJoinTables();
+            execute("INSERT INTO trades VALUES (20, 2, 2::timestamp)");
+            assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE t.id = (SELECT id FROM trades WHERE id > 10)) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ttid\trid
+                            2\t20\t101
+                            """);
+        });
+    }
+
+    // No trade has id > 1000, so the sub-query is NULL, and NULL >= NULL keeps the refunds that match
+    // no trade per outer row: refund 101 for o.k = 1, and refund 100 for o.k = 2, where trade 20
+    // matches refund 101. Trade 10, the value of the sub-query without its WHERE, must not count.
+    @Test
+    public void testLateralCorrelatedRightJoinOnWithScalarSubQueryWhereFilterNull() throws Exception {
+        assertMemoryLeak(() -> {
+            createCorrelatedRightJoinTables();
+            execute("INSERT INTO trades VALUES (20, 2, 2::timestamp)");
+            assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE t.id >= (SELECT id FROM trades WHERE id > 1000 LIMIT 1)) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            id\ttid\trid
+                            1\tnull\t101
+                            2\tnull\t100
+                            """);
+        });
+    }
+
+    // The filter after the RIGHT join, which the plan keeps, shows the sub-query with its WHERE and
+    // LIMIT, and names the column that the WHERE reads: x is the second column of trades.
+    @Test
+    public void testLateralCorrelatedRightJoinOnWithScalarSubQueryWhereFilterPlan() throws Exception {
+        assertMemoryLeak(() -> {
+            createCorrelatedRightJoinTables();
+            assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE t.id = (SELECT id FROM trades WHERE x > 1 LIMIT 1)) l")
+                    .noLeakCheck()
+                    .assertsPlanContaining("""
+                                            Filter filter: t.id [thread-safe] = cursor\s
+                                                SelectedRecord
+                                                    Async JIT Filter workers: 1
+                                                      limit: 1
+                                                      filter: 1<x
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: trades
+                                                Hash Right Outer Join
+                            """);
+        });
+    }
+
+    // A sub-query column that passes a table column through has its type, under the same name or
+    // another, so WHERE t.v IS NOT NULL on the INT id drops the refunds that match no trade, per
+    // outer row too. A computed SHORT column holds 0 in those refunds, which IS NOT NULL keeps,
+    // while t.v > 5 is false for both NULL and 0.
+    @Test
+    public void testLateralCorrelatedRightJoinOnWithSubQueryColumnFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            createCorrelatedRightJoinTables();
+            for (String table : new String[]{"(SELECT x, id AS v FROM trades)", "(SELECT * FROM (SELECT x, id v FROM trades))"}) {
+                assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.v tid, r.id rid FROM " + table + " t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE t.v IS NOT NULL) l ORDER BY 1, 2, 3")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\ttid\trid
+                                1\t10\t100
+                                """);
+            }
+            assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.v tid, r.id rid FROM (SELECT x, id::short v FROM trades) t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE t.v IS NOT NULL) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            id\ttid\trid
+                            1\t0\t101
+                            1\t10\t100
+                            2\t0\t100
+                            2\t0\t101
+                            """);
+            assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.v tid, r.id rid FROM (SELECT x, id::short v FROM trades) t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE t.v > 5) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ttid\trid
+                            1\t10\t100
+                            """);
+        });
+    }
+
+    // A sub-query that passes the SHORT, BYTE and BOOLEAN columns of trades through holds 0 or false
+    // in them for the refunds that match no trade, as the table does. Per outer row, a filter that
+    // holds for 0 or false keeps those refunds: WHERE t.s < 11 returns 1 10 100, 1 null 101,
+    // 2 null 100 and 2 null 101. A filter that is false for 0 or false keeps trade 10 only.
+    @Test
+    public void testLateralCorrelatedRightJoinOnWithSubQueryTypeWithoutNullFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            createTypedCorrelatedRightJoinTables();
+            final String[][] cases = {
+                    {"t.s < 11", TRADE_10_AND_UNMATCHED_REFUNDS},
+                    {"t.s >= 0", TRADE_10_AND_UNMATCHED_REFUNDS},
+                    {"t.s = 0", UNMATCHED_REFUNDS},
+                    {"t.s IS NOT NULL", TRADE_10_AND_UNMATCHED_REFUNDS},
+                    {"t.b <= 10", TRADE_10_AND_UNMATCHED_REFUNDS},
+                    {"t.f = false", UNMATCHED_REFUNDS},
+                    {"t.f IS NOT NULL", TRADE_10_AND_UNMATCHED_REFUNDS}
+            };
+            for (String table : new String[]{"(SELECT id, x, s, b, f FROM trades)", "(SELECT * FROM trades)", "(SELECT * FROM (SELECT id, x, s, b, f FROM trades))"}) {
+                for (String[] c : cases) {
+                    assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM " + table + " t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE " + c[0] + ") l ORDER BY 1, 2, 3")
+                            .noLeakCheck()
+                            .sizeMayVary()
+                            .returns("id\ttid\trid\n" + c[1]);
+                }
+                for (String filter : new String[]{"t.s > 5", "t.b >= 1", "t.f = true"}) {
+                    assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM " + table + " t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE " + filter + ") l ORDER BY 1, 2, 3")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
+                                    id\ttid\trid
+                                    1\t10\t100
+                                    """);
+                }
+            }
+        });
+    }
+
+    // Each filter reads the value of its own scalar sub-query. The two sub-queries have the same
+    // function class, min(id) is 20 and min(k) is 1, so a filter that read the value of the other one
+    // would drop every row or keep 1 10 100. Two filters in one body, and two bodies with one filter
+    // each, tell the sub-queries apart.
+    @Test
+    public void testLateralCorrelatedRightJoinOnWithTwoScalarSubQueryFilters() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE orders (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("CREATE TABLE trades (id INT, x INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("CREATE TABLE refunds (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("INSERT INTO orders VALUES (1, 1, 1::timestamp), (2, 2, 2::timestamp), (3, 3, 3::timestamp)");
+            execute("INSERT INTO trades VALUES (10, 1, 1::timestamp), (20, 2, 2::timestamp), (30, 3, 3::timestamp)");
+            execute("INSERT INTO refunds VALUES (100, 1, 1::timestamp), (101, 2, 2::timestamp), (102, 3, 3::timestamp)");
+            final String tradeGuard = "t.id >= (SELECT min(id) FROM trades WHERE x >= 2)";
+            final String refundGuard = "t.x >= (SELECT min(k) FROM refunds)";
+            final String[][] guardOrders = {{tradeGuard, refundGuard}, {refundGuard, tradeGuard}};
+            for (String[] guards : guardOrders) {
+                assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE " + guards[0] + " AND " + guards[1] + ") l ORDER BY 1, 2, 3")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\ttid\trid
+                                2\t20\t101
+                                3\t30\t102
+                                """);
+            }
+            for (String[] guards : guardOrders) {
+                assertQuery("SELECT o.id, l1.tid, l1.rid, l2.tid, l2.rid FROM orders o"
+                        + " JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE " + guards[0] + ") l1"
+                        + " JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE " + guards[1] + ") l2"
+                        + " ORDER BY 1, 2, 3")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\ttid\trid\ttid1\trid1
+                                2\t20\t101\t20\t101
+                                3\t30\t102\t30\t102
+                                """);
+            }
+        });
+    }
+
+    // BOOLEAN, BYTE and SHORT have no NULL, so the refunds that match no trade hold false or 0 in
+    // those columns of trades. Per outer row, a filter that holds for false or 0 keeps them: WHERE
+    // t.s < 11 returns 1 10 100, 1 null 101, 2 null 100 and 2 null 101, and WHERE t.s = 0 all but
+    // trade 10. A filter that is false for false or 0, such as t.s > 5, keeps trade 10 only.
+    @Test
+    public void testLateralCorrelatedRightJoinOnWithTypeWithoutNullFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            createTypedCorrelatedRightJoinTables();
+            final String[][] cases = {
+                    {"t.s < 11", TRADE_10_AND_UNMATCHED_REFUNDS},
+                    {"t.s >= 0", TRADE_10_AND_UNMATCHED_REFUNDS},
+                    {"t.s = 0", UNMATCHED_REFUNDS},
+                    {"t.s IS NOT NULL", TRADE_10_AND_UNMATCHED_REFUNDS},
+                    {"t.s IN (0, 10)", TRADE_10_AND_UNMATCHED_REFUNDS},
+                    {"t.b <= 10", TRADE_10_AND_UNMATCHED_REFUNDS},
+                    {"t.b IN (0, 10)", TRADE_10_AND_UNMATCHED_REFUNDS},
+                    {"t.f = false", UNMATCHED_REFUNDS},
+                    {"t.f IS NOT NULL", TRADE_10_AND_UNMATCHED_REFUNDS},
+                    {"t.s > r.id - 200", TRADE_10_AND_UNMATCHED_REFUNDS}
+            };
+            for (String[] c : cases) {
+                assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE " + c[0] + ") l ORDER BY 1, 2, 3")
+                        .noLeakCheck()
+                        .sizeMayVary()
+                        .returns("id\ttid\trid\n" + c[1]);
+            }
+            for (String filter : new String[]{"t.s > 5", "5 < t.s", "t.s != 0", "t.s IN (5, 10)", "t.b >= 1", "t.b IN (10)", "t.f = true"}) {
+                assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE " + filter + ") l ORDER BY 1, 2, 3")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\ttid\trid
+                                1\t10\t100
+                                """);
+            }
+        });
+    }
+
+    // Per outer row: for o.x = 1, a matches b row 21 and WHERE a.x = 1 drops unmatched row 20.
+    // For a NULL o.x, a matches row 23 and WHERE drops the pair, as a.x is 1, while unmatched
+    // row 22 has a NULL a.x and stays. The rewrite keys the rows by a.x, which the RIGHT join
+    // NULL-extends, so the equality between that key and the outer key that s carries runs in
+    // WHERE, after the join, rather than in its ON clause.
+    @Test
+    public void testLateralCorrelatedRightJoinSubQueryWhereKey() throws Exception {
+        assertMemoryLeak(() -> {
+            createNullOuterKeyTables();
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, s.id sid FROM a RIGHT JOIN (SELECT id, k, x FROM b WHERE x = o.x) s ON a.x = s.k WHERE a.x = o.x) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("Filter filter: a.x=s.__qdb_outer_ref__0_x", "Hash Right Outer Join")
+                    .returns("""
+                            id\taid\tsid
+                            1\t10\t21
+                            2\tnull\t22
+                            """);
+        });
+    }
+
+    // testLateralCorrelatedRightJoinSubQueryWhereKey() with s.id > o.x, which drops unmatched row 22
+    // of the NULL o.x, as a comparison with NULL is false. The rewrite removes the outer-ref join and
+    // keeps the comparison on o.x, after the lateral join. The RIGHT join makes that join a full-fat
+    // hash join, which hashes the body, so the comparison runs for each row of the join.
+    @Test
+    public void testLateralCorrelatedRightJoinSubQueryWhereKeyAndComparison() throws Exception {
+        assertMemoryLeak(() -> {
+            createNullOuterKeyTables();
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, s.id sid FROM a RIGHT JOIN (SELECT id, k, x FROM b WHERE x = o.x) s ON a.x = s.k WHERE a.x = o.x AND s.id > o.x) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .withPlanContaining("filter: x<id", "Hash Join", "Filter filter: a.x=s.__qdb_outer_ref__0_x", "Hash Right Outer Join Light")
+                    .expectSize()
+                    .returns("""
+                            id\taid\tsid
+                            1\t10\t21
+                            """);
+        });
+    }
+
+    // Per outer row, count(*) counts a rows 0 and 10 with b row 21 for o.x = 1, nothing for a NULL
+    // o.x, and a row 11 with b row 24 for o.x = 3.
+    @Test
+    public void testLateralCorrelatedRightJoinSubQueryWhereKeyAndComparisonCount() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyAndComparisonTables();
+            assertQuery("SELECT o.id, l.n FROM o JOIN LATERAL (SELECT count(*) n FROM a RIGHT JOIN (SELECT id, k, x FROM b WHERE x = o.x) s ON a.x = s.k WHERE a.x = o.x AND s.id > o.x) l ORDER BY 1")
+                    .noLeakCheck()
+                    .returns("""
+                            id\tn
+                            1\t2
+                            2\t0
+                            3\t1
+                            """);
+        });
+    }
+
+    // c row 100 matches b row 21; no c row matches b row 24.
+    @Test
+    public void testLateralCorrelatedRightJoinSubQueryWhereKeyAndComparisonLaterInnerJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyAndComparisonTables();
+            assertQuery("SELECT o.id, l.aid, l.sid, l.cid FROM o JOIN LATERAL (SELECT a.id aid, s.id sid, c.id cid FROM a RIGHT JOIN (SELECT id, k, x FROM b WHERE x = o.x) s ON a.x = s.k JOIN c ON c.sid = s.id WHERE a.x = o.x AND s.id > o.x) l ORDER BY 1, 2, 3, 4")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\taid\tsid\tcid
+                            1\t0\t21\t100
+                            1\t10\t21\t100
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralCorrelatedRightJoinSubQueryWhereKeyAndComparisonLeftLateral() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyAndComparisonTables();
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o LEFT JOIN LATERAL (SELECT a.id aid, s.id sid FROM a RIGHT JOIN (SELECT id, k, x FROM b WHERE x = o.x) s ON a.x = s.k WHERE a.x = o.x AND s.id > o.x) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .returns("""
+                            id\taid\tsid
+                            1\t0\t21
+                            1\t10\t21
+                            2\tnull\tnull
+                            3\t11\t24
+                            """);
+        });
+    }
+
+    // The reference runs the body once per outer row, with its o.x as a constant.
+    @Test
+    public void testLateralCorrelatedRightJoinSubQueryWhereKeyAndComparisonMatchesPerOuterRow() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyAndComparisonTables();
+            assertSqlCursors(
+                    """
+                            SELECT * FROM (
+                                SELECT 1 id, a.id aid, s.id sid FROM a RIGHT JOIN (SELECT id, k, x FROM b WHERE x = 1) s ON a.x = s.k WHERE a.x = 1 AND s.id > 1
+                                UNION ALL
+                                SELECT 2 id, a.id aid, s.id sid FROM a RIGHT JOIN (SELECT id, k, x FROM b WHERE x = NULL) s ON a.x = s.k WHERE a.x = NULL AND s.id > NULL
+                                UNION ALL
+                                SELECT 3 id, a.id aid, s.id sid FROM a RIGHT JOIN (SELECT id, k, x FROM b WHERE x = 3) s ON a.x = s.k WHERE a.x = 3 AND s.id > 3
+                            ) ORDER BY 1, 2, 3""",
+                    "SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, s.id sid FROM a RIGHT JOIN (SELECT id, k, x FROM b WHERE x = o.x) s ON a.x = s.k WHERE a.x = o.x AND s.id > o.x) l ORDER BY 1, 2, 3"
+            );
+        });
+    }
+
+    @Test
+    public void testLateralCorrelatedRightJoinSubQueryWhereKeyAndComparisonMoreRows() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyAndComparisonTables();
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, s.id sid FROM a RIGHT JOIN (SELECT id, k, x FROM b WHERE x = o.x) s ON a.x = s.k WHERE a.x = o.x AND s.id > o.x) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\taid\tsid
+                            1\t0\t21
+                            1\t10\t21
+                            3\t11\t24
+                            """);
+        });
+    }
+
+    // Per outer row, ORDER BY s.id, a.id LIMIT 1 keeps the first of a rows 0 and 10 with b row 21
+    // for o.x = 1, and a row 11 with b row 24 for o.x = 3.
+    @Test
+    public void testLateralCorrelatedRightJoinSubQueryWhereKeyAndComparisonOrderByLimit() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyAndComparisonTables();
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, s.id sid FROM a RIGHT JOIN (SELECT id, k, x FROM b WHERE x = o.x) s ON a.x = s.k WHERE a.x = o.x AND s.id > o.x ORDER BY s.id, a.id LIMIT 1) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .returns("""
+                            id\taid\tsid
+                            1\t0\t21
+                            3\t11\t24
+                            """);
+        });
+    }
+
+    // a.id > o.x drops a row 0 for o.x = 1.
+    @Test
+    public void testLateralCorrelatedRightJoinSubQueryWhereKeyAndMasterComparison() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyAndComparisonTables();
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, s.id sid FROM a RIGHT JOIN (SELECT id, k, x FROM b WHERE x = o.x) s ON a.x = s.k WHERE a.x = o.x AND a.id > o.x) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\taid\tsid
+                            1\t10\t21
+                            3\t11\t24
+                            """);
+        });
+    }
+
+    // o.x > 1 keeps the rows of o.x = 3 only.
+    @Test
+    public void testLateralCorrelatedRightJoinSubQueryWhereKeyAndOuterOnlyCondition() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyAndComparisonTables();
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, s.id sid FROM a RIGHT JOIN (SELECT id, k, x FROM b WHERE x = o.x) s ON a.x = s.k WHERE a.x = o.x AND o.x > 1) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\taid\tsid
+                            3\t11\t24
+                            """);
+        });
+    }
+
+    // Per outer row, count(*) counts 1 for o.x = 1 and for a NULL o.x, and 0 for o.x = 3, whose s
+    // is empty.
+    @Test
+    public void testLateralCorrelatedRightJoinSubQueryWhereKeyCount() throws Exception {
+        assertMemoryLeak(() -> {
+            createNullOuterKeyTables();
+            assertQuery("SELECT o.id, l.c FROM o JOIN LATERAL (SELECT count(*) c FROM a RIGHT JOIN (SELECT id, k, x FROM b WHERE x = o.x) s ON a.x = s.k WHERE a.x = o.x) l ORDER BY 1")
+                    .noLeakCheck()
+                    .returns("""
+                            id\tc
+                            1\t1
+                            2\t1
+                            3\t0
+                            """);
+        });
+    }
+
+    // CROSS JOIN c repeats each row of testLateralCorrelatedRightJoinSubQueryWhereKey() for the four c rows.
+    @Test
+    public void testLateralCorrelatedRightJoinSubQueryWhereKeyLaterCrossJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            createNullOuterKeyAndLaterJoinTables();
+            assertQuery("SELECT o.id, l.aid, l.sid, l.cid FROM o JOIN LATERAL (SELECT a.id aid, s.id sid, c.id cid FROM a RIGHT JOIN (SELECT id, k, x FROM b WHERE x = o.x) s ON a.x = s.k CROSS JOIN c WHERE a.x = o.x) l ORDER BY 1, 2, 3, 4")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\taid\tsid\tcid
+                            1\t10\t21\t100
+                            1\t10\t21\t101
+                            1\t10\t21\t102
+                            1\t10\t21\t103
+                            2\tnull\t22\t100
+                            2\tnull\t22\t101
+                            2\tnull\t22\t102
+                            2\tnull\t22\t103
+                            """);
+        });
+    }
+
+    // A later FULL join NULL-extends the rows of the RIGHT join with s. Per outer row, it keeps the c
+    // rows that match no s row, c rows 100 and 102 for the NULL o.x, whose a.x is NULL, as WHERE
+    // a.x = o.x keeps them for the NULL o.x only.
+    @Test
+    public void testLateralCorrelatedRightJoinSubQueryWhereKeyLaterFullJoin() throws Exception {
+        assertRightJoinSubQueryWhereKeyLaterJoin("FULL JOIN c ON c.sid = s.id", """
+                id\taid\tsid\tcid
+                1\t10\t21\t100
+                2\tnull\tnull\t100
+                2\tnull\tnull\t102
+                2\tnull\t22\t101
+                """);
+    }
+
+    // The rewrite moves the equality between a.x and the outer key that s carries into WHERE, after
+    // the RIGHT join, and the INNER join with c then keeps the c row of each b row that WHERE keeps.
+    @Test
+    public void testLateralCorrelatedRightJoinSubQueryWhereKeyLaterInnerJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            createNullOuterKeyAndLaterJoinTables();
+            assertQuery("SELECT o.id, l.aid, l.sid, l.cid FROM o JOIN LATERAL (SELECT a.id aid, s.id sid, c.id cid FROM a RIGHT JOIN (SELECT id, k, x FROM b WHERE x = o.x) s ON a.x = s.k JOIN c ON c.sid = s.id WHERE a.x = o.x) l ORDER BY 1, 2, 3, 4")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("Filter filter: a.x=s.__qdb_outer_ref__0_x", "Hash Right Outer Join")
+                    .returns("""
+                            id\taid\tsid\tcid
+                            1\t10\t21\t100
+                            2\tnull\t22\t101
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralCorrelatedRightJoinSubQueryWhereKeyLaterInnerJoinCount() throws Exception {
+        assertMemoryLeak(() -> {
+            createNullOuterKeyAndLaterJoinTables();
+            assertQuery("SELECT o.id, l.n FROM o JOIN LATERAL (SELECT count(*) n FROM a RIGHT JOIN (SELECT id, k, x FROM b WHERE x = o.x) s ON a.x = s.k JOIN c ON c.sid = s.id WHERE a.x = o.x) l ORDER BY 1")
+                    .noLeakCheck()
+                    .returns("""
+                            id\tn
+                            1\t1
+                            2\t1
+                            3\t0
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralCorrelatedRightJoinSubQueryWhereKeyLaterInnerJoinLeftLateral() throws Exception {
+        assertMemoryLeak(() -> {
+            createNullOuterKeyAndLaterJoinTables();
+            assertQuery("SELECT o.id, l.aid, l.sid, l.cid FROM o LEFT JOIN LATERAL (SELECT a.id aid, s.id sid, c.id cid FROM a RIGHT JOIN (SELECT id, k, x FROM b WHERE x = o.x) s ON a.x = s.k JOIN c ON c.sid = s.id WHERE a.x = o.x) l ORDER BY 1, 2, 3, 4")
+                    .noLeakCheck()
+                    .returns("""
+                            id\taid\tsid\tcid
+                            1\t10\t21\t100
+                            2\tnull\t22\t101
+                            3\tnull\tnull\tnull
+                            """);
+        });
+    }
+
+    // The reference runs the body once per outer row, with its o.x as a constant.
+    @Test
+    public void testLateralCorrelatedRightJoinSubQueryWhereKeyLaterInnerJoinMatchesPerOuterRow() throws Exception {
+        assertMemoryLeak(() -> {
+            createNullOuterKeyAndLaterJoinTables();
+            assertSqlCursors(
+                    """
+                            SELECT * FROM (
+                                SELECT 1 id, a.id aid, s.id sid, c.id cid FROM a RIGHT JOIN (SELECT id, k, x FROM b WHERE x = 1) s ON a.x = s.k JOIN c ON c.sid = s.id WHERE a.x = 1
+                                UNION ALL
+                                SELECT 2 id, a.id aid, s.id sid, c.id cid FROM a RIGHT JOIN (SELECT id, k, x FROM b WHERE x = NULL) s ON a.x = s.k JOIN c ON c.sid = s.id WHERE a.x = NULL
+                                UNION ALL
+                                SELECT 3 id, a.id aid, s.id sid, c.id cid FROM a RIGHT JOIN (SELECT id, k, x FROM b WHERE x = 3) s ON a.x = s.k JOIN c ON c.sid = s.id WHERE a.x = 3
+                            ) ORDER BY 1, 2, 3, 4""",
+                    "SELECT o.id, l.aid, l.sid, l.cid FROM o JOIN LATERAL (SELECT a.id aid, s.id sid, c.id cid FROM a RIGHT JOIN (SELECT id, k, x FROM b WHERE x = o.x) s ON a.x = s.k JOIN c ON c.sid = s.id WHERE a.x = o.x) l ORDER BY 1, 2, 3, 4"
+            );
+        });
+    }
+
+    // The RIGHT join with c2 is not the next join after the RIGHT join with s, and it still NULL-extends
+    // the rows of that join: per outer row, c2 rows 100 and 102 match no s row for the NULL o.x, and
+    // WHERE a.x = o.x keeps them, with NULL in every column but those of c2.
+    @Test
+    public void testLateralCorrelatedRightJoinSubQueryWhereKeyLaterInnerJoinThenRightJoin() throws Exception {
+        assertRightJoinSubQueryWhereKeyLaterJoin("JOIN c ON c.sid = s.id RIGHT JOIN c c2 ON c2.sid = s.id", """
+                id\taid\tsid\tcid
+                1\t10\t21\t100
+                2\tnull\tnull\tnull
+                2\tnull\tnull\tnull
+                2\tnull\t22\t101
+                """);
+    }
+
+    // No c row has sid = s.id + 100, so the LEFT join keeps each row with a NULL cid.
+    @Test
+    public void testLateralCorrelatedRightJoinSubQueryWhereKeyLaterLeftJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            createNullOuterKeyAndLaterJoinTables();
+            assertQuery("SELECT o.id, l.aid, l.sid, l.cid FROM o JOIN LATERAL (SELECT a.id aid, s.id sid, c.id cid FROM a RIGHT JOIN (SELECT id, k, x FROM b WHERE x = o.x) s ON a.x = s.k LEFT JOIN c ON c.sid = s.id + 100 WHERE a.x = o.x) l ORDER BY 1, 2, 3, 4")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\taid\tsid\tcid
+                            1\t10\t21\tnull
+                            2\tnull\t22\tnull
+                            """);
+        });
+    }
+
+    // A later RIGHT join NULL-extends the rows of the RIGHT join with s. Per outer row, it keeps the c
+    // rows that match no s row, which WHERE a.x = o.x keeps for the NULL o.x only, as in
+    // testLateralCorrelatedRightJoinSubQueryWhereKeyLaterFullJoin().
+    @Test
+    public void testLateralCorrelatedRightJoinSubQueryWhereKeyLaterRightJoin() throws Exception {
+        assertRightJoinSubQueryWhereKeyLaterJoin("RIGHT JOIN c ON c.sid = s.id", """
+                id\taid\tsid\tcid
+                1\t10\t21\t100
+                2\tnull\tnull\t100
+                2\tnull\tnull\t102
+                2\tnull\t22\t101
+                """);
+    }
+
+    @Test
+    public void testLateralCorrelatedRightJoinSubQueryWhereKeyLaterSpliceJoinFails() throws Exception {
+        assertRightJoinSubQueryWhereKeyLaterSpliceJoinFails();
+    }
+
+    @Test
+    public void testLateralCorrelatedRightJoinSubQueryWhereKeyLeftLateral() throws Exception {
+        assertMemoryLeak(() -> {
+            createNullOuterKeyTables();
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o LEFT JOIN LATERAL (SELECT a.id aid, s.id sid FROM a RIGHT JOIN (SELECT id, k, x FROM b WHERE x = o.x) s ON a.x = s.k WHERE a.x = o.x) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .returns("""
+                            id\taid\tsid
+                            1\t10\t21
+                            2\tnull\t22
+                            3\tnull\tnull
+                            """);
+        });
+    }
+
+    // The rewrite keys the rows by s.k, which the RIGHT join preserves. The equality between s.k
+    // and the outer key that s carries must still filter them: b row 23 belongs to the NULL o.x
+    // only, although its k is 1.
+    @Test
+    public void testLateralCorrelatedRightJoinSubQueryWhereKeyOnSlave() throws Exception {
+        assertMemoryLeak(() -> {
+            createNullOuterKeyTables();
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, s.id sid FROM a RIGHT JOIN (SELECT id, k, x FROM b WHERE x = o.x) s ON a.x = s.k WHERE s.k = o.x) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\taid\tsid
+                            1\t10\t21
+                            """);
+        });
+    }
+
+    // o.ts is TIMESTAMP and a.ts TIMESTAMP_NS, and a condition next to the WHERE key reads o.ts. See
+    // createRetypedKeyTables() for the rows of s and a per outer row. a.y < o.ts + 1 (2us for o row 1)
+    // keeps a row 10 of a rows 10 and 12, and drops a row 11 of o row 2 (7us against 6us); the NULL
+    // o.ts of o row 3 makes it false. a.y > o.ts + 1 keeps a row 12 for o row 1 and a row 11 for o
+    // row 2. With the key on s.k, b row 20 joins a row 10, and b row 25 joins a row 14, which
+    // a.y < o.ts + 1 keeps but s.k = o.ts drops. No b row that the RIGHT join NULL-extends passes
+    // a condition that compares a NULL a.y.
+    @Test
+    public void testLateralCorrelatedRightJoinSubQueryWhereKeyRetypedKey() throws Exception {
+        assertMemoryLeak(() -> {
+            createRetypedKeyTables();
+            final String rightJoin = "FROM a RIGHT JOIN (SELECT id, k, ts FROM b WHERE ts = o.ts) s ON a.ts = s.k";
+            final String[][] cases = {
+                    {
+                            "SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, s.id sid " + rightJoin + " WHERE a.ts = o.ts AND a.y < o.ts + 1) l ORDER BY 1, 2, 3",
+                            "id\taid\tsid\n1\t10\t20\n"
+                    },
+                    {
+                            "SELECT o.id, l.aid, l.sid FROM o LEFT JOIN LATERAL (SELECT a.id aid, s.id sid " + rightJoin + " WHERE a.ts = o.ts AND a.y < o.ts + 1) l ORDER BY 1, 2, 3",
+                            "id\taid\tsid\n1\t10\t20\n2\tnull\tnull\n3\tnull\tnull\n"
+                    },
+                    {
+                            "SELECT o.id, l.n FROM o JOIN LATERAL (SELECT count(*) n " + rightJoin + " WHERE a.ts = o.ts AND a.y < o.ts + 1) l ORDER BY 1",
+                            "id\tn\n1\t1\n2\t0\n3\t0\n"
+                    },
+                    {
+                            "SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, s.id sid " + rightJoin + " WHERE a.ts = o.ts AND a.y > o.ts + 1) l ORDER BY 1, 2, 3",
+                            "id\taid\tsid\n1\t12\t20\n2\t11\t23\n"
+                    },
+                    {
+                            "SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, s.id sid " + rightJoin + " WHERE s.k = o.ts AND a.y < o.ts + 1) l ORDER BY 1, 2, 3",
+                            "id\taid\tsid\n1\t10\t20\n"
+                    },
+            };
+            for (String[] c : cases) {
+                assertQuery(c[0])
+                        .noLeakCheck()
+                        .sizeMayVary()
+                        .returns(c[1]);
+            }
+        });
+    }
+
+    // testLateralCorrelatedRightJoinSubQueryWhereKeyRetypedKey() with the types swapped: o.ts is
+    // TIMESTAMP_NS and a.ts TIMESTAMP, so o.ts + 1 adds a nanosecond. Per outer row, s holds b rows
+    // 20 and 21 for o row 1 (1us), b row 23 for o row 2 (5us), and b rows 22 and 24 for the NULL
+    // o.ts of o row 3. b row 20 joins a rows 10 and 12, of which only a row 10 (1us) is below
+    // 1.000001us; a row 11 (6us) of o row 2 is not below 5.000001us.
+    @Test
+    public void testLateralCorrelatedRightJoinSubQueryWhereKeyRetypedKeyWidened() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, ts TIMESTAMP_NS)");
+            execute("CREATE TABLE a (id INT, ts TIMESTAMP, y TIMESTAMP)");
+            execute("CREATE TABLE b (id INT, k TIMESTAMP, ts TIMESTAMP_NS)");
+            execute("INSERT INTO o VALUES (1, '2024-01-01T00:00:00.000001000Z'), (2, '2024-01-01T00:00:00.000005000Z'), (3, NULL)");
+            execute("""
+                    INSERT INTO a VALUES
+                    (10, '2024-01-01T00:00:00.000001Z', '2024-01-01T00:00:00.000001Z'),
+                    (11, '2024-01-01T00:00:00.000005Z', '2024-01-01T00:00:00.000006Z'),
+                    (12, '2024-01-01T00:00:00.000001Z', '2024-01-01T00:00:00.000002Z'),
+                    (13, NULL, NULL)
+                    """);
+            execute("""
+                    INSERT INTO b VALUES
+                    (20, '2024-01-01T00:00:00.000001Z', '2024-01-01T00:00:00.000001000Z'),
+                    (21, '2024-01-01T00:00:00.000009Z', '2024-01-01T00:00:00.000001000Z'),
+                    (22, NULL, NULL),
+                    (23, '2024-01-01T00:00:00.000005Z', '2024-01-01T00:00:00.000005000Z'),
+                    (24, '2024-01-01T00:00:00.000007Z', NULL)
+                    """);
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, s.id sid FROM a RIGHT JOIN (SELECT id, k, ts FROM b WHERE ts = o.ts) s ON a.ts = s.k WHERE a.ts = o.ts AND a.y < o.ts + 1) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\taid\tsid
+                            1\t10\t20
+                            """);
+        });
+    }
+
+    // Each ordered pair of SYMBOL, VARCHAR and STRING as the outer and the inner key type, with a
+    // condition next to the WHERE key that reads o.s. Per outer row, s holds b rows 20 and 21 for
+    // 'b', b row 23 for 'e', and b rows 22 and 24 for the NULL o.s, as = matches NULL to NULL. b row
+    // 20 joins a rows 10 and 12, of which only a row 10 has a.y < 'b'; a row 11 of 'e' has a.y 'z',
+    // and a.y < NULL is false. DuckDB, with IS NOT DISTINCT FROM for =, returns 1 10 20, the rows of
+    // the same-typed key.
+    @Test
+    public void testLateralCorrelatedRightJoinSubQueryWhereKeyRetypedStringKey() throws Exception {
+        assertMemoryLeak(() -> {
+            final String[][] pairs = {
+                    {"VARCHAR", "SYMBOL"},
+                    {"SYMBOL", "VARCHAR"},
+                    {"STRING", "SYMBOL"},
+                    {"SYMBOL", "STRING"},
+                    {"VARCHAR", "STRING"},
+                    {"STRING", "VARCHAR"},
+            };
+            final String body = "(SELECT a.id aid, s.id sid FROM a RIGHT JOIN (SELECT id, k, s FROM b WHERE s = o.s) s ON a.s = s.k WHERE a.s = o.s AND a.y < o.s) l ORDER BY 1, 2, 3";
+            for (String[] pair : pairs) {
+                createRetypedStringKeyTables(pair[0], pair[1]);
+                assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL " + body)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\taid\tsid
+                                1\t10\t20
+                                """);
+                assertQuery("SELECT o.id, l.aid, l.sid FROM o LEFT JOIN LATERAL " + body)
+                        .noLeakCheck()
+                        .returns("""
+                                id\taid\tsid
+                                1\t10\t20
+                                2\tnull\tnull
+                                3\tnull\tnull
+                                """);
+                execute("DROP TABLE o");
+                execute("DROP TABLE a");
+                execute("DROP TABLE b");
+            }
+        });
+    }
+
+    // a matches no b row by id, so per outer row every b row of s is unmatched and has a NULL
+    // a.x, which WHERE a.x = o.x keeps only for a NULL o.x: rows 22 and 23, but not rows 20 and
+    // 21 of o.x = 1.
+    @Test
+    public void testLateralCorrelatedRightJoinSubQueryWhereKeyUnmatched() throws Exception {
+        assertMemoryLeak(() -> {
+            createNullOuterKeyTables();
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, s.id sid FROM a RIGHT JOIN (SELECT id, k, x FROM b WHERE x = o.x) s ON a.id = s.id WHERE a.x = o.x) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\taid\tsid
+                            2\tnull\t22
+                            2\tnull\t23
+                            """);
+        });
+    }
+
+    // A correlated FROM sub-query that a RIGHT or FULL join follows, written with a wildcard: bare, next to
+    // a computed column, over another wildcard sub-query and qualified, and with a correlation that is no
+    // equality, a LIMIT and DISTINCT, under a body that reads its columns, its wildcard or a bare wildcard.
+    // Per outer row, t2 holds the t rows whose oid equals o.id, or does not exceed it, and the RIGHT join
+    // NULL-extends each u row that matches no t2 row; the FULL join adds the t row of o.id 3, which matches
+    // no u row. DuckDB returns the rows of each body; it does not decorrelate the FULL join, whose rows it
+    // returns for the body run once per outer row.
+    @Test
+    public void testLateralCorrelatedWildcardSubQueryBeforeRightJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT)");
+            execute("CREATE TABLE t (oid INT, v INT)");
+            execute("CREATE TABLE u (k INT, w INT)");
+            execute("INSERT INTO o VALUES (1), (2), (3)");
+            execute("INSERT INTO t VALUES (1, 10), (2, 20), (2, 21), (3, 30)");
+            execute("INSERT INTO u VALUES (1, 100), (2, 200), (4, 400)");
+            final String equalityRows = """
+                    id\ttoid\ttv\tuk
+                    1\tnull\tnull\t2
+                    1\tnull\tnull\t4
+                    1\t1\t10\t1
+                    2\tnull\tnull\t1
+                    2\tnull\tnull\t4
+                    2\t2\t20\t2
+                    2\t2\t21\t2
+                    3\tnull\tnull\t1
+                    3\tnull\tnull\t2
+                    3\tnull\tnull\t4
+                    """;
+            final String[][] cases = {
+                    {"SELECT t2.oid toid, t2.v tv, u.k uk FROM (SELECT * FROM t WHERE t.oid = o.id) t2 RIGHT JOIN u ON t2.oid = u.k", equalityRows},
+                    {
+                            "SELECT t2.oid toid, t2.vv tv, u.k uk FROM (SELECT *, v + 1 vv FROM t WHERE t.oid = o.id) t2 RIGHT JOIN u ON t2.oid = u.k",
+                            """
+                                    id\ttoid\ttv\tuk
+                                    1\tnull\tnull\t2
+                                    1\tnull\tnull\t4
+                                    1\t1\t11\t1
+                                    2\tnull\tnull\t1
+                                    2\tnull\tnull\t4
+                                    2\t2\t21\t2
+                                    2\t2\t22\t2
+                                    3\tnull\tnull\t1
+                                    3\tnull\tnull\t2
+                                    3\tnull\tnull\t4
+                                    """
+                    },
+                    {"SELECT t2.oid toid, t2.v tv, u.k uk FROM (SELECT * FROM (SELECT * FROM t WHERE t.oid = o.id) s) t2 RIGHT JOIN u ON t2.oid = u.k", equalityRows},
+                    {"SELECT t2.oid toid, t2.v tv, u.k uk FROM (SELECT t.* FROM t WHERE t.oid = o.id) t2 RIGHT JOIN u ON t2.oid = u.k", equalityRows},
+                    {
+                            "SELECT t2.oid toid, t2.v tv, u.k uk FROM (SELECT * FROM t WHERE t.oid <= o.id) t2 RIGHT JOIN u ON t2.oid = u.k",
+                            """
+                                    id\ttoid\ttv\tuk
+                                    1\tnull\tnull\t2
+                                    1\tnull\tnull\t4
+                                    1\t1\t10\t1
+                                    2\tnull\tnull\t4
+                                    2\t1\t10\t1
+                                    2\t2\t20\t2
+                                    2\t2\t21\t2
+                                    3\tnull\tnull\t4
+                                    3\t1\t10\t1
+                                    3\t2\t20\t2
+                                    3\t2\t21\t2
+                                    """
+                    },
+                    {
+                            "SELECT t2.oid toid, t2.v tv, u.k uk FROM (SELECT * FROM t WHERE t.oid = o.id ORDER BY v DESC LIMIT 1) t2 RIGHT JOIN u ON t2.oid = u.k",
+                            """
+                                    id\ttoid\ttv\tuk
+                                    1\tnull\tnull\t2
+                                    1\tnull\tnull\t4
+                                    1\t1\t10\t1
+                                    2\tnull\tnull\t1
+                                    2\tnull\tnull\t4
+                                    2\t2\t21\t2
+                                    3\tnull\tnull\t1
+                                    3\tnull\tnull\t2
+                                    3\tnull\tnull\t4
+                                    """
+                    },
+                    {"SELECT t2.oid toid, t2.v tv, u.k uk FROM (SELECT DISTINCT * FROM t WHERE t.oid = o.id) t2 RIGHT JOIN u ON t2.oid = u.k", equalityRows},
+                    {
+                            "SELECT t2.*, u.k uk FROM (SELECT * FROM t WHERE t.oid = o.id) t2 RIGHT JOIN u ON t2.oid = u.k",
+                            equalityRows.replace("id\ttoid\ttv\tuk", "id\toid\tv\tuk")
+                    },
+                    {
+                            "SELECT * FROM (SELECT * FROM t WHERE t.oid = o.id) t2 RIGHT JOIN u ON t2.oid = u.k",
+                            """
+                                    id\toid\tv\tk\tw
+                                    1\tnull\tnull\t2\t200
+                                    1\tnull\tnull\t4\t400
+                                    1\t1\t10\t1\t100
+                                    2\tnull\tnull\t1\t100
+                                    2\tnull\tnull\t4\t400
+                                    2\t2\t20\t2\t200
+                                    2\t2\t21\t2\t200
+                                    3\tnull\tnull\t1\t100
+                                    3\tnull\tnull\t2\t200
+                                    3\tnull\tnull\t4\t400
+                                    """
+                    },
+                    {
+                            "SELECT t2.oid toid, t2.v tv, u.k uk FROM (SELECT * FROM t WHERE t.oid = o.id) t2 FULL JOIN u ON t2.oid = u.k",
+                            equalityRows + "3\t3\t30\tnull\n"
+                    },
+            };
+            for (String[] c : cases) {
+                final int columnCount = c[1].substring(0, c[1].indexOf('\n')).split("\t").length;
+                final StringBuilder orderBy = new StringBuilder(" ORDER BY 1");
+                for (int i = 2; i <= columnCount; i++) {
+                    orderBy.append(", ").append(i);
+                }
+                assertQuery("SELECT o.id, l.* FROM o JOIN LATERAL (" + c[0] + ") l" + orderBy)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns(c[1]);
+            }
+        });
+    }
+
+    // The query writes q.id = p.id in q's ON, before the RIGHT join of p: a forward reference
+    // with no defined meaning. Inside a LATERAL body it must fail as it does outside one.
+    @Test
+    public void testLateralInnerOnForwardReferenceToRightJoinSlaveFails() throws Exception {
+        assertMemoryLeak(() -> {
+            createOuterRefJoinSlaveTables();
+            assertException(
+                    "SELECT o.ok, s.c FROM o JOIN LATERAL (SELECT count(*) c FROM t JOIN q ON q.id = p.id RIGHT JOIN p ON t.id = p.id WHERE t.v <= o.v) s ORDER BY 1",
+                    80,
+                    "join condition references a table joined later [column=p.id]"
+            );
+        });
+    }
+
+    // Chain LIMITs on the per-side-eligible shape follow the general-path contracts:
+    // a negative constant LIMIT and an outer-column LIMIT over a scalar count apply per
+    // outer row, for LEFT and INNER laterals alike.
+    @Test
+    public void testLateralChainLimitPerSideShape() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t1 (k INT, n INT)");
             execute("INSERT INTO t1 VALUES (1, 1), (2, 1), (3, 1)");
             execute("CREATE TABLE t2 (k INT)");
             execute("INSERT INTO t2 VALUES (1), (1), (2)");
-            execute("CREATE TABLE t3 (k INT)");
-            execute("INSERT INTO t3 VALUES (1), (2), (3)");
+            createT3("(1), (2), (3)");
 
-            String negativeLeft = "SELECT t1.k, l.c FROM t1 LEFT JOIN LATERAL "
-                    + "(SELECT count() c FROM t2 "
-                    + " JOIN (SELECT k FROM t3 WHERE t3.k = t1.k) s ON s.k = t2.k "
-                    + " LIMIT -1) l ON true";
-            assertException(negativeLeft, negativeLeft.indexOf("-1"),
-                    "negative LIMIT is not supported in a correlated lateral sub-query");
-
-            String negativeInner = "SELECT t1.k, l.x FROM t1 JOIN LATERAL "
-                    + "(SELECT t2.k x FROM t2 "
-                    + " JOIN (SELECT k FROM t3 WHERE t3.k = t1.k) s ON s.k = t2.k "
-                    + " LIMIT -1) l ON true";
-            assertException(negativeInner, negativeInner.indexOf("-1"),
-                    "negative LIMIT is not supported in a correlated lateral sub-query");
-
-            String outerColumn = "SELECT t1.k, l.c FROM t1 LEFT JOIN LATERAL "
-                    + "(SELECT count() c FROM t2 "
-                    + " JOIN (SELECT k FROM t3 WHERE t3.k = t1.k) s ON s.k = t2.k "
-                    + " LIMIT t1.n) l ON true";
-            assertException(outerColumn, outerColumn.indexOf("t1.n"),
-                    "LIMIT referencing an outer column is not supported over a scalar count");
+            final String counts = """
+                    k\tc
+                    1\t2
+                    2\t1
+                    3\t0
+                    """;
+            assertQuery("""
+                    SELECT t1.k, l.c FROM t1 LEFT JOIN LATERAL (
+                        SELECT count() c FROM t2
+                        JOIN (SELECT k FROM t3 WHERE t3.k = t1.k) s ON s.k = t2.k
+                        LIMIT -1
+                    ) l ON true ORDER BY t1.k
+                    """)
+                    .noLeakCheck()
+                    .returns(counts);
+            assertQuery("""
+                    SELECT t1.k, l.x FROM t1 JOIN LATERAL (
+                        SELECT t2.k x FROM t2
+                        JOIN (SELECT k FROM t3 WHERE t3.k = t1.k) s ON s.k = t2.k
+                        LIMIT -1
+                    ) l ON true ORDER BY t1.k
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            k\tx
+                            1\t1
+                            2\t2
+                            """);
+            assertQuery("""
+                    SELECT t1.k, l.c FROM t1 LEFT JOIN LATERAL (
+                        SELECT count() c FROM t2
+                        JOIN (SELECT k FROM t3 WHERE t3.k = t1.k) s ON s.k = t2.k
+                        LIMIT t1.n
+                    ) l ON true ORDER BY t1.k
+                    """)
+                    .noLeakCheck()
+                    .returns(counts);
         });
     }
 
-    // Exercises the model-replacement flag transfer directly via a @TestOnly accessor.
-    // The same regression is also covered black-box by the LATERAL-count assertQuery
-    // tests; this pins the unit-level contract of replaceAndTransferDependents.
+    // The LIMIT reads o.k through the inner key it equals, also for the t2 rows with k = 0 that no outer row has,
+    // where o.k - 1 would be negative; the step rejects a negative LIMIT per outer row only.
     @Test
-    public void testLateralCountModelReplacementLifecycle() {
-        QueryModel oldModel = QueryModel.FACTORY.newInstance();
-        QueryModel newModel = QueryModel.FACTORY.newInstance();
-        oldModel.setLateralCountCoalesceRequired(true);
-        QueryColumn template = new QueryColumn().of("cnt", null);
-        oldModel.addLateralCountTemplate(template);
+    public void testLateralExceptIntersectOverDifferentOuterColumnTypes() throws Exception {
+        assertMemoryLeak(() -> {
+            createSetOperationTables();
+            final String equality = """
+                    SELECT id, s FROM ol o, LATERAL (
+                        SELECT s FROM a WHERE a.x = o.k
+                        %s
+                        SELECT s FROM b WHERE b.y = o.id
+                    ) ORDER BY id, s
+                    """;
+            assertQuery(equality.formatted("EXCEPT"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ts
+                            2\tq
+                            3\tr
+                            """);
+            assertQuery(equality.formatted("INTERSECT ALL"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ts
+                            1\tp
+                            1\tp
+                            3\tp
+                            3\tq
+                            """);
+            assertQuery(equality.formatted("UNION"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ts
+                            1\tp
+                            2\tq
+                            2\tr
+                            3\tp
+                            3\tq
+                            3\tr
+                            """);
+            final String nonEquality = """
+                    SELECT id, s, x FROM ol o, LATERAL (
+                        SELECT s, x FROM a WHERE a.x <= o.k
+                        %s
+                        SELECT s, y::INT FROM b WHERE b.y <= o.id
+                    ) ORDER BY id, s, x
+                    """;
+            assertQuery(nonEquality.formatted("EXCEPT ALL"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ts\tx
+                            2\tq\t2
+                            3\tq\t2
+                            3\tr\t3
+                            """);
+            assertQuery(nonEquality.formatted("INTERSECT"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ts\tx
+                            1\tp\t1
+                            2\tp\t1
+                            3\tp\t1
+                            3\tp\t3
+                            3\tq\t3
+                            """);
+            assertQuery(nonEquality.formatted("UNION ALL"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ts\tx
+                            1\tp\t1
+                            1\tp\t1
+                            1\tp\t1
+                            2\tp\t1
+                            2\tp\t1
+                            2\tp\t1
+                            2\tq\t2
+                            2\tr\t2
+                            3\tp\t1
+                            3\tp\t1
+                            3\tp\t1
+                            3\tp\t3
+                            3\tp\t3
+                            3\tq\t2
+                            3\tq\t3
+                            3\tq\t3
+                            3\tr\t2
+                            3\tr\t3
+                            4\tp\t1
+                            4\tp\t3
+                            4\tq\t3
+                            4\tr\t2
+                            """);
+        });
+    }
 
-        Assert.assertSame(newModel, SqlOptimiser.replaceAndTransferDependentsForTesting(oldModel, newModel));
-        Assert.assertTrue(newModel.isLateralCountCoalesceRequired());
-        Assert.assertFalse(oldModel.isLateralCountCoalesceRequired());
-        Assert.assertEquals(1, newModel.getLateralCountTemplates().size());
-        Assert.assertSame(template, newModel.getLateralCountTemplates().getQuick(0));
-        Assert.assertEquals(0, oldModel.getLateralCountTemplates().size());
+    @Test
+    public void testLateralExceptIntersectOverDifferentOuterColumns() throws Exception {
+        assertMemoryLeak(() -> {
+            createSetOperationTables();
+            final String differentColumns = """
+                    SELECT id, s FROM o, LATERAL (
+                        SELECT s FROM a WHERE a.x = o.k
+                        %s
+                        SELECT s FROM b WHERE b.y = o.id
+                    ) ORDER BY id, s
+                    """;
+            assertQuery(differentColumns.formatted("EXCEPT"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ts
+                            2\tq
+                            3\tr
+                            """);
+            assertQuery(differentColumns.formatted("EXCEPT ALL"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ts
+                            2\tq
+                            3\tr
+                            """);
+            assertQuery(differentColumns.formatted("INTERSECT"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ts
+                            1\tp
+                            3\tp
+                            3\tq
+                            """);
+            assertQuery(differentColumns.formatted("INTERSECT ALL"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ts
+                            1\tp
+                            1\tp
+                            3\tp
+                            3\tq
+                            """);
+            assertQuery(differentColumns.formatted("UNION"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ts
+                            1\tp
+                            2\tq
+                            2\tr
+                            3\tp
+                            3\tq
+                            3\tr
+                            """);
+            assertQuery(differentColumns.formatted("UNION ALL"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ts
+                            1\tp
+                            1\tp
+                            1\tp
+                            2\tq
+                            2\tr
+                            3\tp
+                            3\tp
+                            3\tq
+                            3\tq
+                            3\tr
+                            """);
+            final String nonEquality = """
+                    SELECT id, s FROM o, LATERAL (
+                        SELECT s FROM a WHERE a.x <= o.k
+                        %s
+                        SELECT s FROM b WHERE b.y <= o.id
+                    ) ORDER BY id, s
+                    """;
+            assertQuery(nonEquality.formatted("EXCEPT"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ts
+                            2\tq
+                            """);
+            assertQuery(nonEquality.formatted("EXCEPT ALL"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ts
+                            2\tq
+                            """);
+            assertQuery(nonEquality.formatted("INTERSECT"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ts
+                            1\tp
+                            2\tp
+                            3\tp
+                            3\tq
+                            3\tr
+                            """);
+            assertQuery(nonEquality.formatted("INTERSECT ALL"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ts
+                            1\tp
+                            1\tp
+                            2\tp
+                            2\tp
+                            3\tp
+                            3\tp
+                            3\tp
+                            3\tq
+                            3\tq
+                            3\tr
+                            """);
+            final String mixed = """
+                    SELECT id, s FROM o, LATERAL (
+                        SELECT s FROM a WHERE a.x = o.k
+                        %s
+                        SELECT s FROM b WHERE b.y >= o.id
+                    ) ORDER BY id, s
+                    """;
+            assertQuery(mixed.formatted("EXCEPT"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ts
+                            3\tr
+                            """);
+            assertQuery(mixed.formatted("INTERSECT"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ts
+                            1\tp
+                            2\tq
+                            3\tp
+                            3\tq
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralExceptIntersectOverThreeBranches() throws Exception {
+        assertMemoryLeak(() -> {
+            createSetOperationTables();
+            final String correlated = """
+                    SELECT id, s FROM ol o, LATERAL (
+                        SELECT s FROM a WHERE a.x = o.k
+                        %1$s
+                        SELECT s FROM b WHERE b.y = o.id
+                        %1$s
+                        SELECT s FROM c WHERE c.z <= o.k
+                    ) ORDER BY id, s
+                    """;
+            assertQuery(correlated.formatted("EXCEPT"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ts
+                            2\tq
+                            """);
+            assertQuery(correlated.formatted("EXCEPT ALL"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ts
+                            2\tq
+                            """);
+            assertQuery(correlated.formatted("INTERSECT"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ts
+                            3\tp
+                            3\tq
+                            """);
+            assertQuery(correlated.formatted("INTERSECT ALL"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ts
+                            3\tp
+                            3\tq
+                            """);
+            final String middleUncorrelated = """
+                    SELECT id, s FROM o, LATERAL (
+                        SELECT s FROM a WHERE a.x <= o.k
+                        %1$s
+                        SELECT s FROM b
+                        %1$s
+                        SELECT s FROM c WHERE c.z = o.id
+                    ) ORDER BY id, s
+                    """;
+            assertQuery(middleUncorrelated.formatted("INTERSECT"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ts
+                            2\tp
+                            3\tq
+                            """);
+            assertQuery(middleUncorrelated.formatted("INTERSECT ALL"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ts
+                            2\tp
+                            2\tp
+                            3\tq
+                            3\tq
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralExceptIntersectWithUncorrelatedBranch() throws Exception {
+        assertMemoryLeak(() -> {
+            createSetOperationTables();
+            final String leftUncorrelated = """
+                    SELECT id, s FROM o, LATERAL (
+                        SELECT s FROM a
+                        %s
+                        SELECT s FROM b WHERE b.y = o.id
+                    ) ORDER BY id, s
+                    """;
+            assertQuery(leftUncorrelated.formatted("EXCEPT"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ts
+                            1\tq
+                            1\tr
+                            2\tp
+                            2\tq
+                            3\tr
+                            4\tp
+                            4\tq
+                            4\tr
+                            """);
+            assertQuery(leftUncorrelated.formatted("EXCEPT ALL"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ts
+                            1\tq
+                            1\tq
+                            1\tr
+                            2\tp
+                            2\tp
+                            2\tp
+                            2\tq
+                            2\tq
+                            3\tr
+                            4\tp
+                            4\tp
+                            4\tp
+                            4\tq
+                            4\tq
+                            4\tr
+                            """);
+            assertQuery(leftUncorrelated.formatted("INTERSECT"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ts
+                            1\tp
+                            2\tr
+                            3\tp
+                            3\tq
+                            """);
+            assertQuery(leftUncorrelated.formatted("UNION"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ts
+                            1\tp
+                            1\tq
+                            1\tr
+                            2\tp
+                            2\tq
+                            2\tr
+                            3\tp
+                            3\tq
+                            3\tr
+                            4\tp
+                            4\tq
+                            4\tr
+                            """);
+            final String rightUncorrelated = """
+                    SELECT id, s FROM o, LATERAL (
+                        SELECT s FROM a WHERE a.x = o.k
+                        %s
+                        SELECT s FROM b
+                    ) ORDER BY id, s
+                    """;
+            assertQuery(rightUncorrelated.formatted("EXCEPT"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ts
+                            """);
+            assertQuery(rightUncorrelated.formatted("INTERSECT ALL"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ts
+                            1\tp
+                            1\tp
+                            2\tq
+                            3\tp
+                            3\tq
+                            3\tr
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralIntersectDomainReadByJoinedBlock() throws Exception {
+        assertMemoryLeak(() -> {
+            createSetOperationTables();
+            final String joined = """
+                    SELECT id, s FROM o, LATERAL (
+                        SELECT t.s FROM (
+                            SELECT s FROM a WHERE a.x <= o.k
+                            %s
+                            SELECT s FROM b WHERE b.y <= o.id
+                        ) t
+                        JOIN (SELECT s s2 FROM c WHERE c.z <= o.id) u ON u.s2 = t.s
+                    ) ORDER BY id, s
+                    """;
+            assertQuery(joined.formatted("INTERSECT"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ts
+                            2\tp
+                            3\tp
+                            3\tq
+                            3\tr
+                            """);
+            assertQuery(joined.formatted("INTERSECT ALL"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ts
+                            2\tp
+                            2\tp
+                            3\tp
+                            3\tp
+                            3\tp
+                            3\tq
+                            3\tq
+                            3\tr
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralSetOperationJoinsJointDomain() throws Exception {
+        assertMemoryLeak(() -> {
+            createSetOperationTables();
+            assertQuery("""
+                    SELECT id, s FROM o, LATERAL (
+                        SELECT s FROM a WHERE a.x = o.k
+                        EXCEPT
+                        SELECT s FROM b WHERE b.y = o.id
+                    ) ORDER BY id, s
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlan("""
+                            Encode sort
+                              keys: [id, s]
+                                SelectedRecord
+                                    Hash Join
+                                      condition: _xQdbA1.__qdb_outer_ref__0_k=o.k and _xQdbA1.__qdb_outer_ref__0_id=o.id
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: o
+                                        Hash
+                                            Except
+                                                SelectedRecord
+                                                    Hash Join Light
+                                                      condition: __qdb_outer_ref__0_k=x
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: a
+                                                        Hash
+                                                            Async Group By workers: 1
+                                                              keys: [__qdb_outer_ref__0_k,__qdb_outer_ref__0_id]
+                                                              filter: null
+                                                                PageFrame
+                                                                    Row forward scan
+                                                                    Frame forward scan on: o
+                                                Hash
+                                                    SelectedRecord
+                                                        Hash Join Light
+                                                          condition: __qdb_outer_ref__0_id=y
+                                                            PageFrame
+                                                                Row forward scan
+                                                                Frame forward scan on: b
+                                                            Hash
+                                                                SelectedRecord
+                                                                    (Shared)
+                                                                        Async Group By workers: 1
+                                                                          keys: [__qdb_outer_ref__0_k,__qdb_outer_ref__0_id]
+                                                                          filter: null
+                                                                            PageFrame
+                                                                                Row forward scan
+                                                                                Frame forward scan on: o
+                            """)
+                    .returns("""
+                            id\ts
+                            2\tq
+                            3\tr
+                            """);
+            assertQuery("""
+                    SELECT id, s FROM o, LATERAL (
+                        SELECT s FROM a WHERE a.x <= o.k
+                        UNION ALL
+                        SELECT s FROM b WHERE b.y <= o.id
+                    ) ORDER BY id, s
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlan("""
+                            Encode sort
+                              keys: [id, s]
+                                SelectedRecord
+                                    Hash Join
+                                      condition: _xQdbA1.__qdb_outer_ref__0_k=o.k and _xQdbA1.__qdb_outer_ref__0_id=o.id
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: o
+                                        Hash
+                                            UnionSymbolCast
+                                              functions: [s::symbol,__qdb_outer_ref__0_k,__qdb_outer_ref__0_id]
+                                                Union All
+                                                    SelectedRecord
+                                                        Hash Join Light
+                                                          condition: __qdb_outer_ref__0_k=__qdb_outer_ref__0_k
+                                                            SelectedRecord
+                                                                Filter filter: __qdb_outer_ref__0.__qdb_outer_ref__0_k>=x
+                                                                    Cross Join
+                                                                        PageFrame
+                                                                            Row forward scan
+                                                                            Frame forward scan on: a
+                                                                        GroupBy vectorized: true workers: 1
+                                                                          keys: [k]
+                                                                          values: [count(*)]
+                                                                            PageFrame
+                                                                                Row forward scan
+                                                                                Frame forward scan on: o
+                                                            Hash
+                                                                Async Group By workers: 1
+                                                                  keys: [__qdb_outer_ref__0_id,__qdb_outer_ref__0_k]
+                                                                  filter: null
+                                                                    PageFrame
+                                                                        Row forward scan
+                                                                        Frame forward scan on: o
+                                                    SelectedRecord
+                                                        Hash Join Light
+                                                          condition: __qdb_outer_ref__0_id=__qdb_outer_ref__0_id
+                                                            SelectedRecord
+                                                                Filter filter: __qdb_outer_ref__0_2.__qdb_outer_ref__0_id>=y
+                                                                    Cross Join
+                                                                        PageFrame
+                                                                            Row forward scan
+                                                                            Frame forward scan on: b
+                                                                        GroupBy vectorized: true workers: 1
+                                                                          keys: [id]
+                                                                          values: [count(*)]
+                                                                            PageFrame
+                                                                                Row forward scan
+                                                                                Frame forward scan on: o
+                                                            Hash
+                                                                SelectedRecord
+                                                                    (Shared)
+                                                                        Async Group By workers: 1
+                                                                          keys: [__qdb_outer_ref__0_id,__qdb_outer_ref__0_k]
+                                                                          filter: null
+                                                                            PageFrame
+                                                                                Row forward scan
+                                                                                Frame forward scan on: o
+                            """)
+                    .returns("""
+                            id\ts
+                            1\tp
+                            1\tp
+                            1\tp
+                            2\tp
+                            2\tp
+                            2\tp
+                            2\tq
+                            2\tr
+                            3\tp
+                            3\tp
+                            3\tp
+                            3\tp
+                            3\tp
+                            3\tq
+                            3\tq
+                            3\tq
+                            3\tr
+                            3\tr
+                            4\tp
+                            4\tp
+                            4\tq
+                            4\tr
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralSetOperationCountBranchesNonEquality() throws Exception {
+        assertMemoryLeak(() -> {
+            createCountSetOperationTables();
+            final String nonEquality = """
+                    SELECT o.id, c FROM o, LATERAL (
+                        SELECT count() c FROM a WHERE a.x > o.k
+                        %s
+                        SELECT count() c FROM b WHERE b.y < o.id
+                    ) ORDER BY o.id, c
+                    """;
+            assertQuery(nonEquality.formatted("UNION ALL"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc
+                            1\t0
+                            1\t2
+                            2\t1
+                            2\t1
+                            3\t0
+                            3\t1
+                            4\t0
+                            4\t3
+                            5\t0
+                            5\t4
+                            """);
+            assertQuery(nonEquality.formatted("UNION"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc
+                            1\t0
+                            1\t2
+                            2\t1
+                            3\t0
+                            3\t1
+                            4\t0
+                            4\t3
+                            5\t0
+                            5\t4
+                            """);
+            assertQuery(nonEquality.formatted("EXCEPT"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc
+                            1\t2
+                            3\t0
+                            4\t0
+                            5\t0
+                            """);
+            assertQuery(nonEquality.formatted("EXCEPT ALL"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc
+                            1\t2
+                            3\t0
+                            4\t0
+                            5\t0
+                            """);
+            assertQuery(nonEquality.formatted("INTERSECT"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc
+                            2\t1
+                            """);
+            assertQuery(nonEquality.formatted("INTERSECT ALL"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc
+                            2\t1
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralSetOperationCountBranchesNullComparisons() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT)");
+            execute("INSERT INTO o VALUES (1, 1), (NULL, 2), (3, NULL), (2, 3), (NULL, NULL), (4, 0)");
+            execute("CREATE TABLE a (s SYMBOL, x INT)");
+            execute("INSERT INTO a VALUES ('p', 1), ('q', NULL), ('r', 3), ('p', 2)");
+            execute("CREATE TABLE b (s SYMBOL, y INT)");
+            execute("INSERT INTO b VALUES ('p', 1), ('q', NULL), ('r', 2), ('q', 3)");
+            final String nullComparisons = """
+                    SELECT o.id, o.k, c FROM o, LATERAL (
+                        SELECT count() c FROM a WHERE a.x <= o.k
+                        %s
+                        SELECT count() c FROM b WHERE b.y >= o.id
+                    ) ORDER BY o.id, o.k, c
+                    """;
+            assertQuery(nullComparisons.formatted("UNION ALL"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tk\tc
+                            null\tnull\t1
+                            null\tnull\t1
+                            null\t2\t1
+                            null\t2\t2
+                            1\t1\t1
+                            1\t1\t3
+                            2\t3\t2
+                            2\t3\t3
+                            3\tnull\t1
+                            3\tnull\t1
+                            4\t0\t0
+                            4\t0\t0
+                            """);
+            assertQuery(nullComparisons.formatted("INTERSECT"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tk\tc
+                            null\tnull\t1
+                            3\tnull\t1
+                            4\t0\t0
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralSetOperationCountBranchesOverDifferentOuterColumns() throws Exception {
+        assertMemoryLeak(() -> {
+            createCountSetOperationTables();
+            final String differentColumns = """
+                    SELECT o.id, c FROM o, LATERAL (
+                        SELECT count() c FROM a WHERE a.x = o.k
+                        %s
+                        SELECT count() c FROM b WHERE b.y = o.id
+                    ) ORDER BY o.id, c
+                    """;
+            assertQuery(differentColumns.formatted("UNION ALL"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlan("""
+                            Encode sort
+                              keys: [id, c]
+                                SelectedRecord
+                                    Hash Join
+                                      condition: _xQdbA1.__qdb_outer_ref__0_k=o.k and _xQdbA1.__qdb_outer_ref__0_id=o.id
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: o
+                                        Hash
+                                            Union All
+                                                VirtualRecord
+                                                  functions: [coalesce(c,0L),__qdb_outer_ref__0.__qdb_outer_ref__0_k,__qdb_outer_ref__0.__qdb_outer_ref__0_id]
+                                                    Hash Left Outer Join Light
+                                                      condition: __qdb_outer_ref__0_k=__qdb_outer_ref__0_k
+                                                        Async Group By workers: 1
+                                                          keys: [__qdb_outer_ref__0_k,__qdb_outer_ref__0_id]
+                                                          filter: null
+                                                            PageFrame
+                                                                Row forward scan
+                                                                Frame forward scan on: o
+                                                        Hash
+                                                            SelectedRecord
+                                                                GroupBy vectorized: true workers: 1
+                                                                  keys: [x]
+                                                                  values: [count(*)]
+                                                                    PageFrame
+                                                                        Row forward scan
+                                                                        Frame forward scan on: a
+                                                SelectedRecord
+                                                    VirtualRecord
+                                                      functions: [coalesce(c,0L),__qdb_outer_ref__0_1.__qdb_outer_ref__0_id,__qdb_outer_ref__0_1.__qdb_outer_ref__0_k]
+                                                        Hash Left Outer Join Light
+                                                          condition: __qdb_outer_ref__0_id=__qdb_outer_ref__0_id
+                                                            SelectedRecord
+                                                                (Shared)
+                                                                    Async Group By workers: 1
+                                                                      keys: [__qdb_outer_ref__0_k,__qdb_outer_ref__0_id]
+                                                                      filter: null
+                                                                        PageFrame
+                                                                            Row forward scan
+                                                                            Frame forward scan on: o
+                                                            Hash
+                                                                SelectedRecord
+                                                                    GroupBy vectorized: true workers: 1
+                                                                      keys: [y]
+                                                                      values: [count(*)]
+                                                                        PageFrame
+                                                                            Row forward scan
+                                                                            Frame forward scan on: b
+                            """)
+                    .returns("""
+                            id\tc
+                            1\t1
+                            1\t2
+                            2\t0
+                            2\t1
+                            3\t1
+                            3\t2
+                            4\t0
+                            4\t1
+                            5\t0
+                            5\t0
+                            """);
+            assertQuery(differentColumns.formatted("UNION"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc
+                            1\t1
+                            1\t2
+                            2\t0
+                            2\t1
+                            3\t1
+                            3\t2
+                            4\t0
+                            4\t1
+                            5\t0
+                            """);
+            assertQuery(differentColumns.formatted("EXCEPT"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc
+                            1\t2
+                            2\t1
+                            3\t1
+                            4\t0
+                            """);
+            assertQuery(differentColumns.formatted("EXCEPT ALL"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc
+                            1\t2
+                            2\t1
+                            3\t1
+                            4\t0
+                            """);
+            assertQuery(differentColumns.formatted("INTERSECT"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc
+                            5\t0
+                            """);
+            assertQuery(differentColumns.formatted("INTERSECT ALL"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc
+                            5\t0
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralSetOperationCountBranchesOverSameOuterColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            createCountSetOperationTables();
+            final String sameColumn = """
+                    SELECT o.id, c FROM o, LATERAL (
+                        SELECT count() c FROM a WHERE a.x = o.k
+                        %s
+                        SELECT count() c FROM b WHERE b.y = o.k
+                    ) ORDER BY o.id, c
+                    """;
+            assertQuery(sameColumn.formatted("UNION ALL"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc
+                            1\t0
+                            1\t2
+                            2\t1
+                            2\t1
+                            3\t0
+                            3\t1
+                            4\t0
+                            4\t0
+                            5\t0
+                            5\t0
+                            """);
+            assertQuery(sameColumn.formatted("UNION"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc
+                            1\t0
+                            1\t2
+                            2\t1
+                            3\t0
+                            3\t1
+                            4\t0
+                            5\t0
+                            """);
+            assertQuery(sameColumn.formatted("EXCEPT"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc
+                            1\t2
+                            3\t1
+                            """);
+            assertQuery(sameColumn.formatted("EXCEPT ALL"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc
+                            1\t2
+                            3\t1
+                            """);
+            assertQuery(sameColumn.formatted("INTERSECT"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc
+                            2\t1
+                            4\t0
+                            5\t0
+                            """);
+            assertQuery(sameColumn.formatted("INTERSECT ALL"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc
+                            2\t1
+                            4\t0
+                            5\t0
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralSetOperationCountBranchesUnderConsumers() throws Exception {
+        assertMemoryLeak(() -> {
+            createCountSetOperationTables();
+            assertQuery("""
+                    SELECT o.id, c FROM o CROSS JOIN LATERAL (
+                        SELECT count() c FROM a WHERE a.x = o.k
+                        UNION ALL
+                        SELECT count() c FROM b WHERE b.y = o.id
+                        UNION ALL
+                        SELECT count() c FROM b WHERE b.y = o.k
+                    ) ORDER BY o.id, c
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc
+                            1\t0
+                            1\t1
+                            1\t2
+                            2\t0
+                            2\t1
+                            2\t1
+                            3\t0
+                            3\t1
+                            3\t2
+                            4\t0
+                            4\t0
+                            4\t1
+                            5\t0
+                            5\t0
+                            5\t0
+                            """);
+            assertQuery("""
+                    SELECT o.id, d FROM o CROSS JOIN LATERAL (
+                        SELECT c * 10 d FROM (
+                            SELECT count() c FROM a WHERE a.x = o.k
+                            UNION ALL
+                            SELECT count() c FROM b WHERE b.y = o.id
+                        )
+                    ) ORDER BY o.id, d
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\td
+                            1\t10
+                            1\t20
+                            2\t0
+                            2\t10
+                            3\t10
+                            3\t20
+                            4\t0
+                            4\t10
+                            5\t0
+                            5\t0
+                            """);
+            assertQuery("""
+                    SELECT o.id, c FROM o CROSS JOIN LATERAL (
+                        SELECT count() c FROM a WHERE a.x = o.k
+                        UNION ALL
+                        SELECT count() c FROM b WHERE b.y = o.id
+                    ) l WHERE c = 0 ORDER BY o.id, c
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc
+                            2\t0
+                            4\t0
+                            5\t0
+                            5\t0
+                            """);
+            assertQuery("""
+                    SELECT o.id, c FROM o CROSS JOIN LATERAL (
+                        (SELECT count() c FROM a WHERE a.x = o.k LIMIT 1)
+                        UNION ALL
+                        SELECT count() c FROM b WHERE b.y = o.id
+                    ) ORDER BY o.id, c
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc
+                            1\t1
+                            1\t2
+                            2\t0
+                            2\t1
+                            3\t1
+                            3\t2
+                            4\t0
+                            4\t1
+                            5\t0
+                            5\t0
+                            """);
+            assertQuery("""
+                    SELECT o.id, c FROM o CROSS JOIN LATERAL (
+                        SELECT count() c FROM a WHERE a.x = o.k AND a.v = o.id
+                        UNION ALL
+                        SELECT count() c FROM b WHERE b.y = o.id
+                    ) ORDER BY o.id, c
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc
+                            1\t1
+                            1\t1
+                            2\t0
+                            2\t0
+                            3\t0
+                            3\t2
+                            4\t0
+                            4\t1
+                            5\t0
+                            5\t0
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralSetOperationEmptyInputAggregateBranches() throws Exception {
+        assertMemoryLeak(() -> {
+            createCountSetOperationTables();
+            assertQuery("""
+                    SELECT o.id, c FROM o, LATERAL (
+                        SELECT count(v) c FROM a WHERE a.x = o.k
+                        UNION ALL
+                        SELECT sum(w) c FROM b WHERE b.y = o.id
+                    ) ORDER BY o.id, c
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc
+                            1\t1
+                            1\t7
+                            2\tnull
+                            2\t1
+                            3\t0
+                            3\t17
+                            4\t0
+                            4\t3
+                            5\tnull
+                            5\t0
+                            """);
+            assertQuery("""
+                    SELECT o.id, c FROM o, LATERAL (
+                        SELECT min(v) c FROM a WHERE a.x = o.k
+                        UNION ALL
+                        SELECT count() + 1 c FROM b WHERE b.y = o.id
+                    ) ORDER BY o.id, c
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc
+                            1\t1
+                            1\t2
+                            2\t1
+                            2\t5
+                            3\tnull
+                            3\t3
+                            4\tnull
+                            4\t2
+                            5\tnull
+                            5\t1
+                            """);
+            assertQuery("""
+                    SELECT o.id, c FROM o, LATERAL (
+                        SELECT coalesce(sum(v), -1) c FROM a WHERE a.x = o.k
+                        UNION
+                        SELECT count(w) c FROM b WHERE b.y = o.id
+                    ) ORDER BY o.id, c
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc
+                            1\t1
+                            2\t0
+                            2\t5
+                            3\t-1
+                            3\t2
+                            4\t-1
+                            4\t1
+                            5\t-1
+                            5\t0
+                            """);
+            assertQuery("""
+                    SELECT o.id, c, n FROM o, LATERAL (
+                        SELECT count() c, min(v) n FROM a WHERE a.x = o.k
+                        UNION ALL
+                        SELECT count() c, sum(w) n FROM b WHERE b.y = o.id
+                    ) ORDER BY o.id, c, n
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc\tn
+                            1\t1\t7
+                            1\t2\t1
+                            2\t0\tnull
+                            2\t1\t5
+                            3\t1\tnull
+                            3\t2\t17
+                            4\t0\tnull
+                            4\t1\t3
+                            5\t0\tnull
+                            5\t0\tnull
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralSetOperationMixedCountAndRowBranches() throws Exception {
+        assertMemoryLeak(() -> {
+            createCountSetOperationTables();
+            final String rowsAndCount = """
+                    SELECT o.id, c FROM o, LATERAL (
+                        SELECT w - 3 c FROM b WHERE b.y = o.id
+                        %s
+                        SELECT count() c FROM a WHERE a.x = o.k
+                    ) ORDER BY o.id, c
+                    """;
+            assertQuery(rowsAndCount.formatted("UNION ALL"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc
+                            1\t2
+                            1\t4
+                            2\t1
+                            3\t1
+                            3\t5
+                            3\t6
+                            4\t0
+                            4\t0
+                            5\t0
+                            """);
+            assertQuery(rowsAndCount.formatted("UNION"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc
+                            1\t2
+                            1\t4
+                            2\t1
+                            3\t1
+                            3\t5
+                            3\t6
+                            4\t0
+                            5\t0
+                            """);
+            assertQuery(rowsAndCount.formatted("EXCEPT"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc
+                            1\t4
+                            3\t5
+                            3\t6
+                            """);
+            assertQuery(rowsAndCount.formatted("INTERSECT"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc
+                            4\t0
+                            """);
+            assertQuery("""
+                    SELECT o.id, c FROM o, LATERAL (
+                        SELECT count() c FROM a WHERE a.x = o.k
+                        UNION ALL
+                        SELECT w c FROM b WHERE b.y = o.id
+                    ) ORDER BY o.id, c
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc
+                            1\t2
+                            1\t7
+                            2\t1
+                            3\t1
+                            3\t8
+                            3\t9
+                            4\t0
+                            4\t3
+                            5\t0
+                            """);
+            assertQuery("""
+                    SELECT o.id, c FROM o, LATERAL (
+                        SELECT count() c FROM a WHERE a.x = o.k
+                        UNION ALL
+                        SELECT 42 c FROM long_sequence(1)
+                    ) ORDER BY o.id, c
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc
+                            1\t2
+                            1\t42
+                            2\t1
+                            2\t42
+                            3\t1
+                            3\t42
+                            4\t0
+                            4\t42
+                            5\t0
+                            5\t42
+                            """);
+            assertQuery("""
+                    SELECT o.id, c FROM o, LATERAL (
+                        SELECT count() c FROM a WHERE a.x = o.k GROUP BY a.v
+                        UNION ALL
+                        SELECT count() c FROM b WHERE b.y = o.id
+                    ) ORDER BY o.id, c
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc
+                            1\t1
+                            1\t1
+                            1\t1
+                            2\t0
+                            2\t1
+                            3\t1
+                            3\t2
+                            4\t1
+                            5\t0
+                            """);
+        });
     }
 
     @Test
@@ -1325,9 +6345,8 @@ public class LateralJoinTest extends AbstractCairoTest {
 
     @Test
     public void testLateralLatestOnSampleByFillNoneLeavesRowsUnfilled() throws Exception {
-        // FILL(NONE) under the same LATEST ON fallback: the group-by output carries the
-        // bucket node, so the ownership check passes, and the NONE token then skips the
-        // fill as it does outside LATERAL. No gap row, no fill node.
+        // FILL(NONE) under the same LATEST ON ranking: SampleByBinder plans no fill for
+        // NONE, as outside LATERAL. No gap row, no fill node.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE o (id INT, start_ts TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO o VALUES (1, '2023-12-31T00:00:00Z', '2024-01-01T00:00:00Z')");
@@ -1353,10 +6372,9 @@ public class LateralJoinTest extends AbstractCairoTest {
 
     @Test
     public void testLateralLatestOnSampleByFillNullKeepsGapRows() throws Exception {
-        // LATEST ON with a non-equality correlation takes LateralJoinRewriter's row_number
-        // fallback, which inserts a filter model and a window model between the SAMPLE BY
-        // select and the table model that holds the fill. The group-by must still own the
-        // fill, otherwise every gap row disappears.
+        // LATEST ON with a non-equality correlation becomes a per-outer-row row_number
+        // ranking (CorrelatedChainRewriter), a window and a filter below the SAMPLE BY.
+        // The fill SampleByBinder planned above the aggregate must keep every gap row.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE o (id INT, start_ts TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO o VALUES (1, '2023-12-31T00:00:00Z', '2024-01-01T00:00:00Z')");
@@ -1412,10 +6430,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLateralLatestOnSampleByFillUnderOuterGroupBy() throws Exception {
         // An outer GROUP BY over the lateral join must still see the inner gap row
-        // (3 rows for id 1, not 2). The fill-holding model sits under join model x, so
-        // generateFill's nested-model walk from the outer group-by never reaches it;
-        // this test pins that the fill survives under an outer aggregate. The outer
-        // GROUP BY ownership shapes are pinned by the SampleByFill*Test classes.
+        // (3 rows for id 1, not 2): the fill belongs to the lateral body's query block
+        // and survives under an outer aggregate. The SampleByFill*Test classes pin the
+        // outer GROUP BY shapes.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE o (id INT, start_ts TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO o VALUES (1, '2023-12-31T00:00:00Z', '2024-01-01T00:00:00Z')");
@@ -1508,28 +6525,327 @@ public class LateralJoinTest extends AbstractCairoTest {
         });
     }
 
-    // QuestDB's negative LIMIT means "last |N| rows", which compensateLimit cannot
-    // express (it emits `__lateral_rn <= limit`, a contradiction for N < 0). It used
-    // to silently empty the lateral body; it must now be rejected.
+    // The ON clause of the RIGHT join reads both outer queries. Per order 1 and ps row, t.s != 0 drops
+    // the refund that matches no trade, and WHERE t.x = o.k drops it too, as its NULL t.x equals no
+    // o.k. A computed column behaves as the column that it passes through: t.s holds 0 in the rows
+    // that the join NULL-extends, so t.s = 0 holds there but t.x = o.k does not, and trade 10 has
+    // s = 10, so no row remains, also after a later INNER join.
     @Test
-    public void testLateralNegativeLimitRejected() throws Exception {
+    public void testLateralNestedCorrelatedRightJoinWithComputedColumnFilter() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1), (2), (3)");
+            execute("CREATE TABLE orders (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("CREATE TABLE ps (id INT, k INT)");
+            execute("CREATE TABLE trades (id INT, x INT, s SHORT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("CREATE TABLE refunds (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("CREATE TABLE xs (k INT, v INT)");
+            execute("INSERT INTO orders VALUES (1, 1, 1::timestamp), (2, 2, 2::timestamp)");
+            execute("INSERT INTO ps VALUES (10, 1), (11, 2)");
+            execute("INSERT INTO trades VALUES (10, 1, 10, 1::timestamp)");
+            execute("INSERT INTO refunds VALUES (100, 1, 1::timestamp), (101, 2, 2::timestamp)");
+            execute("INSERT INTO xs VALUES (1, 100)");
+            for (String table : new String[]{"(SELECT id, x, s, id i FROM trades)", "(SELECT id, x, s::short s, id + 0 i FROM trades)"}) {
+                final String body = "SELECT o.id, l.pid, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT p.id pid, m.tid, m.rid FROM ps p JOIN LATERAL (SELECT t.id tid, r.id rid FROM "
+                        + table + " t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k AND r.id > p.id ";
+                assertQuery(body + "WHERE t.x = o.k AND t.s != 0) m) l ORDER BY 1, 2, 3, 4")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\tpid\ttid\trid
+                                1\t10\t10\t100
+                                1\t11\t10\t100
+                                """);
+                for (String tail : new String[]{"WHERE t.x = o.k AND t.s = 0", "JOIN xs y ON y.k = r.k AND t.i IS NOT NULL WHERE t.x = o.k AND t.s = 0"}) {
+                    assertQuery(body + tail + ") m) l ORDER BY 1, 2, 3, 4")
+                            .noLeakCheck()
+                            .sizeMayVary()
+                            .returns("id\tpid\ttid\trid\n");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testLateralLimitDescendingBindVariableBoundsMatchOracle() throws Exception {
+        assertMemoryLeak(() -> {
+            createLimitOracleTables();
+            final String secondAndThird = """
+                    k\tv
+                    null\t8
+                    1\t11
+                    1\t12
+                    2\t21
+                    """;
+            final String firstThree = """
+                    k\tv
+                    null\t7
+                    null\t8
+                    1\t10
+                    1\t11
+                    1\t12
+                    2\t20
+                    2\t21
+                    3\t30
+                    """;
+            final ObjList<BindVarTuple> cases = new ObjList<>();
+            cases.add(limitBounds("descending bounds", secondAndThird, 3, 1));
+            cases.add(limitBounds("ascending bounds", secondAndThird, 1, 3));
+            cases.add(limitBounds("equal bounds", "k\tv\n", 2, 2));
+            cases.add(limitBounds("descending bounds down to zero", firstThree, 3, 0));
+            cases.add(limitBounds("NULL first bound", firstThree, Numbers.LONG_NULL, 3));
+            cases.add(limitBounds("NULL second bound", "k\tv\n", 3, Numbers.LONG_NULL));
+            cases.add(limitBounds("NULL bounds", "k\tv\n", Numbers.LONG_NULL, Numbers.LONG_NULL));
+            cases.add(limitBounds("descending bounds again", secondAndThird, 3, 1));
+            assertLateralBodyMatchesOracle("SELECT v FROM t2 WHERE t2.k = t1.k ORDER BY v LIMIT :lo, :hi", cases);
+
+            final ObjList<BindVarTuple> constantFirstCases = new ObjList<>();
+            constantFirstCases.add(limitBounds("second bound below the first", secondAndThird, 0, 1));
+            constantFirstCases.add(limitBounds("second bound above the first", "k\tv\n1\t13\n", 0, 5));
+            constantFirstCases.add(limitBounds("NULL second bound", "k\tv\n", 0, Numbers.LONG_NULL));
+            assertLateralBodyMatchesOracle("SELECT v FROM t2 WHERE t2.k = t1.k ORDER BY v LIMIT 3, :hi", constantFirstCases);
+
+            bindVariableService.setLong("lo", 3);
+            bindVariableService.setLong("hi", 1);
+            assertQuery("SELECT t1.k, l.v FROM t1 JOIN LATERAL (SELECT v FROM t2 WHERE t2.k = t1.k ORDER BY v LIMIT :lo, :hi) l ON true")
+                    .noLeakCheck()
+                    .assertsPlanContaining("Filter filter: (least[LONG]([coalesce(:lo::long,0L),:hi::long])<__lateral_rn"
+                            + " and greatest[LONG]([coalesce(:lo::long,0L),:hi::long])>=__lateral_rn)");
+        });
+    }
+
+    @Test
+    public void testLateralLimitDescendingConstantBoundsMatchOracle() throws Exception {
+        assertMemoryLeak(() -> {
+            createLimitOracleTables();
+            final String secondAndThird = """
+                    k\tv
+                    null\t8
+                    1\t11
+                    1\t12
+                    2\t21
+                    """;
+            assertLateralLimitMatchesOracle("ORDER BY v LIMIT 3, 1", secondAndThird);
+            assertLateralLimitMatchesOracle("ORDER BY v LIMIT 1, 3", secondAndThird);
+            assertLateralLimitMatchesOracle("ORDER BY v LIMIT 2, 2", "k\tv\n");
+            assertLateralLimitMatchesOracle("ORDER BY v LIMIT 3, 0", """
+                    k\tv
+                    null\t7
+                    null\t8
+                    1\t10
+                    1\t11
+                    1\t12
+                    2\t20
+                    2\t21
+                    3\t30
+                    """);
+            assertQuery("SELECT t1.k, l.v FROM t1 JOIN LATERAL (SELECT v FROM t2 WHERE t2.k = t1.k ORDER BY v LIMIT 3, 1) l ON true")
+                    .noLeakCheck()
+                    .assertsPlanContaining("Filter filter: (1L<__lateral_rn and 3L>=__lateral_rn)");
+        });
+    }
+
+    @Test
+    public void testLateralLimitDescendingOuterColumnBoundsMatchOracle() throws Exception {
+        assertMemoryLeak(() -> {
+            createLimitOracleTables();
+            assertLateralBodyMatchesOracle("SELECT v FROM t2 WHERE t2.k = t1.k ORDER BY v LIMIT t1.k + 1, 1", """
+                    k\tv
+                    null\t7
+                    1\t11
+                    2\t21
+                    """);
+            assertLateralBodyMatchesOracle("SELECT v FROM t2 WHERE t2.k = t1.k ORDER BY v LIMIT 3, t1.k - 1", """
+                    k\tv
+                    1\t10
+                    1\t11
+                    1\t12
+                    2\t21
+                    """);
+            assertLateralBodyMatchesOracle("SELECT count() v FROM t2 WHERE t2.k = t1.k LIMIT 1, t1.k - 1", """
+                    k\tv
+                    1\t4
+                    """);
+        });
+    }
+
+    @Test
+    public void testLateralLimitDescendingScalarBoundsMatchOracle() throws Exception {
+        assertMemoryLeak(() -> {
+            createLimitOracleTables();
+            final String counts = """
+                    k\tv
+                    null\t2
+                    1\t4
+                    2\t2
+                    3\t1
+                    4\t0
+                    """;
+            final String maxima = """
+                    k\tv
+                    null\t8
+                    1\t13
+                    2\t21
+                    3\t30
+                    4\tnull
+                    """;
+            assertLateralScalarBodyMatchesOracle("SELECT count() v FROM t2 WHERE t2.k = t1.k LIMIT 1, 0", counts);
+            assertLateralScalarBodyMatchesOracle("SELECT max(v) v FROM t2 WHERE t2.k = t1.k LIMIT 1, 0", maxima);
+            assertLateralScalarBodyMatchesOracle("SELECT c * 2 v FROM (SELECT count() c FROM t2 WHERE t2.k = t1.k LIMIT 1, 0)", """
+                    k\tv
+                    null\t4
+                    1\t8
+                    2\t4
+                    3\t2
+                    4\t0
+                    """);
+            assertLateralScalarBodyMatchesOracle("SELECT count() v FROM t2 WHERE t2.k = t1.k LIMIT 3, 1", "k\tv\n");
+            assertLateralScalarBodyMatchesOracle("SELECT count() v FROM t2 WHERE t2.k = t1.k LIMIT 2, 2", "k\tv\n");
+            assertLateralScalarBodyMatchesOracle("SELECT count() v FROM t2 WHERE t2.k = t1.k LIMIT 1, 3", "k\tv\n");
+
+            final ObjList<BindVarTuple> cases = new ObjList<>();
+            cases.add(limitBounds("descending bounds down to zero", counts, 1, 0));
+            cases.add(limitBounds("descending bounds", "k\tv\n", 3, 1));
+            cases.add(limitBounds("ascending bounds", counts, 0, 1));
+            cases.add(limitBounds("NULL second bound", "k\tv\n", 1, Numbers.LONG_NULL));
+            cases.add(limitBounds("NULL bounds", "k\tv\n", Numbers.LONG_NULL, Numbers.LONG_NULL));
+            cases.add(limitBounds("descending bounds down to zero again", counts, 3, 0));
+            assertLateralBodyMatchesOracle("SELECT count() v FROM t2 WHERE t2.k = t1.k LIMIT :lo, :hi", cases);
+
+            final ObjList<BindVarTuple> lateralCases = new ObjList<>();
+            lateralCases.add(limitBounds("NULL first bound reads 0", counts, Numbers.LONG_NULL, 1));
+            lateralCases.add(limitBounds("NULL first bound reads 0 up to 0", "k\tv\n", Numbers.LONG_NULL, 0));
+            lateralCases.add(BindVarTuple.fails("negative second bound", "negative LIMIT is not supported in a correlated lateral sub-query [limit=-1]",
+                    bindVariableService -> {
+                        bindVariableService.setLong("lo", 1);
+                        bindVariableService.setLong("hi", -1);
+                    }));
+            lateralCases.add(BindVarTuple.fails("negative first bound", "negative LIMIT is not supported in a correlated lateral sub-query [limit=-1]",
+                    bindVariableService -> {
+                        bindVariableService.setLong("lo", -1);
+                        bindVariableService.setLong("hi", 0);
+                    }));
+            assertQuery(lateralBodyQuery("SELECT count() v FROM t2 WHERE t2.k = t1.k LIMIT :lo, :hi")).noLeakCheck().assertBinds(lateralCases);
+        });
+    }
+
+    @Test
+    public void testLateralLimitNullFirstBoundMatchesOracle() throws Exception {
+        assertMemoryLeak(() -> {
+            createLimitOracleTables();
+            final String firstThree = """
+                    k\tv
+                    null\t7
+                    null\t8
+                    1\t10
+                    1\t11
+                    1\t13
+                    2\t20
+                    2\t21
+                    3\t30
+                    """;
+            bindVariableService.setLong("lo", Numbers.LONG_NULL);
+            bindVariableService.setLong("hi", 3);
+            for (String limit : new String[]{"LIMIT NULL::LONG, 3", "LIMIT :lo, :hi"}) {
+                final String body = "SELECT v FROM t2 WHERE t2.k = t1.k " + limit;
+                assertQuery(lateralBodyQuery(body)).noLeakCheck().expectSize().returns(firstThree);
+                assertQuery(lateralBodyOracle(body)).noLeakCheck().sizeMayVary().returns(firstThree);
+            }
+        });
+    }
+
+    @Test
+    public void testLateralLimitNullSecondBoundMatchesOracle() throws Exception {
+        assertMemoryLeak(() -> {
+            createLimitOracleTables();
+            assertLateralLimitMatchesOracle("ORDER BY v LIMIT -2, NULL::LONG", """
+                    k\tv
+                    1\t10
+                    1\t11
+                    """);
+            assertLateralLimitMatchesOracle("ORDER BY v LIMIT 3, NULL::LONG", "k\tv\n");
+            assertLateralScalarBodyMatchesOracle("SELECT count() v FROM t2 WHERE t2.k = t1.k LIMIT -1, NULL::LONG", "k\tv\n");
+        });
+    }
+
+    @Test
+    public void testLateralLimitOuterColumnCheckedPerOuterRow() throws Exception {
+        assertMemoryLeak(() -> {
+            createT1("(1), (2), (3), (NULL), (4)");
+            execute("CREATE TABLE t2 (k INT, v INT)");
+            execute("INSERT INTO t2 VALUES (1, 10), (1, 11), (2, 20), (2, 21), (3, 30), (0, 1), (0, 2), (NULL, 7)");
+
+            final String cross = "SELECT t1.k, l.v FROM t1 CROSS JOIN LATERAL (SELECT v FROM t2 WHERE t2.k = t1.k ORDER BY v LIMIT t1.k - 1) l ORDER BY t1.k, l.v";
+            final String left = "SELECT t1.k, l.v FROM t1 LEFT JOIN LATERAL (SELECT v FROM t2 WHERE t2.k = t1.k ORDER BY v LIMIT t1.k - 1) l ON true ORDER BY t1.k, l.v";
+            assertQuery(cross)
+                    .noLeakCheck()
+                    .returns("""
+                            k\tv
+                            null\t7
+                            2\t20
+                            3\t30
+                            """);
+            assertQuery(left)
+                    .noLeakCheck()
+                    .returns("""
+                            k\tv
+                            null\t7
+                            1\tnull
+                            2\t20
+                            3\t30
+                            4\tnull
+                            """);
+            assertQuery("SELECT t1.k, l.v FROM t1 CROSS JOIN LATERAL (SELECT v FROM t2 WHERE t2.k = t1.k ORDER BY v LIMIT t1.k - 1) l")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            SelectedRecord
+                                Hash Join Light
+                                  condition: l.__qdb_outer_ref__0_k=t1.k
+                                    Async Filter workers: 1
+                                      filter: __lateral_limit(k-1,0L)>=0
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t1
+                                    Hash
+                                        SelectedRecord
+                                            Filter filter: coalesce(k-1,9223372036854775807L)>=__lateral_rn
+                                                CachedWindowLight
+                                                  orderedFunctions: [[v] => [row_number() over (partition by [k])]]
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: t2
+                            """);
+
+            execute("INSERT INTO t1 VALUES (0)");
+            assertQuery(cross).noLeakCheck().failsWith("negative LIMIT is not supported in a correlated lateral sub-query [limit=-1]");
+            assertQuery(left).noLeakCheck().failsWith("negative LIMIT is not supported in a correlated lateral sub-query [limit=-1]");
+        });
+    }
+
+    // A negative LIMIT keeps the last rows of each outer row's body; over a scalar count
+    // it keeps the single row. An uncorrelated body and a non-lateral LIMIT apply it as is.
+    @Test
+    public void testLateralNegativeLimit() throws Exception {
+        assertMemoryLeak(() -> {
+            createT1("(1), (2), (3)");
             execute("CREATE TABLE t2 (k INT)");
             execute("INSERT INTO t2 VALUES (1), (1), (2)");
 
-            // scalar-count body
-            assertException("SELECT t1.k, l.c FROM t1 LEFT JOIN LATERAL "
-                            + "(SELECT count() c FROM t2 WHERE t2.k = t1.k LIMIT -1) l ON true",
-                    93, "negative LIMIT is not supported in a correlated lateral sub-query");
-            // plain row body - same defect, no count involved
-            assertException("SELECT t1.k, l.x FROM t1 LEFT JOIN LATERAL "
-                            + "(SELECT t2.k x FROM t2 WHERE t2.k = t1.k LIMIT -1) l ON true",
-                    90, "negative LIMIT is not supported in a correlated lateral sub-query");
-            // an UNCORRELATED body is not decorrelated, so negative LIMIT still works
-            assertQuery("SELECT t1.k, l.x FROM t1 LEFT JOIN LATERAL "
-                    + "(SELECT t2.k x FROM t2 LIMIT -1) l ON true ORDER BY t1.k")
+            assertQuery("SELECT t1.k, l.c FROM t1 LEFT JOIN LATERAL (SELECT count() c FROM t2 WHERE t2.k = t1.k LIMIT -1) l ON true ORDER BY t1.k")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tc
+                            1\t2
+                            2\t1
+                            3\t0
+                            """);
+            assertQuery("SELECT t1.k, l.x FROM t1 LEFT JOIN LATERAL (SELECT t2.k x FROM t2 WHERE t2.k = t1.k LIMIT -1) l ON true ORDER BY t1.k")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tx
+                            1\t1
+                            2\t2
+                            3\tnull
+                            """);
+            assertQuery("SELECT t1.k, l.x FROM t1 LEFT JOIN LATERAL (SELECT t2.k x FROM t2 LIMIT -1) l ON true ORDER BY t1.k")
                     .noLeakCheck()
                     .returns("""
                             k\tx
@@ -1537,11 +6853,1364 @@ public class LateralJoinTest extends AbstractCairoTest {
                             2\t2
                             3\t2
                             """);
-            // a non-lateral negative LIMIT is untouched
             assertQuery("SELECT k FROM t2 LIMIT -1").noLeakCheck().expectSize().returns("""
                     k
                     2
                     """);
+        });
+    }
+
+    // Every case keeps, per outer row, the rows the same body keeps for the outer value as a
+    // literal; the outer key 4 has no inner rows and the NULL key matches the NULL inner rows.
+    @Test
+    public void testLateralNegativeLimitMatchesOracle() throws Exception {
+        assertMemoryLeak(() -> {
+            createT1("(1), (2), (3), (NULL), (4)");
+            execute("CREATE TABLE t2 (k INT, v INT)");
+            execute("""
+                    INSERT INTO t2 VALUES
+                    (1, 10), (1, 13), (1, 11), (1, 12), (2, 21), (2, 20), (3, 30), (NULL, 7), (NULL, 8)
+                    """);
+
+            assertQuery("SELECT t1.k, l.v FROM t1 JOIN LATERAL (SELECT v FROM t2 WHERE t2.k = t1.k ORDER BY v LIMIT -2) l ON true")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            SelectedRecord
+                                Hash Join Light
+                                  condition: l.__qdb_outer_ref__0_k=t1.k
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: t1
+                                    Hash
+                                        SelectedRecord
+                                            Filter filter: -2L<__lateral_rn-__lateral_count
+                                                CachedWindowLight
+                                                  orderedFunctions: [[v] => [row_number() over (partition by [k])]]
+                                                  unorderedFunctions: [count(*) over (partition by [k])]
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: t2
+                            """);
+            assertLateralLimitMatchesOracle("ORDER BY v LIMIT -2", """
+                    k\tv
+                    null\t7
+                    null\t8
+                    1\t12
+                    1\t13
+                    2\t20
+                    2\t21
+                    3\t30
+                    """);
+            final String lastButOne = """
+                    k\tv
+                    null\t7
+                    1\t11
+                    1\t12
+                    2\t20
+                    """;
+            assertLateralLimitMatchesOracle("ORDER BY v LIMIT -3, -1", lastButOne);
+            assertLateralLimitMatchesOracle("ORDER BY v LIMIT -1, -3", lastButOne);
+            final String innerRows = """
+                    k\tv
+                    1\t11
+                    1\t12
+                    """;
+            assertLateralLimitMatchesOracle("ORDER BY v LIMIT 1, -1", innerRows);
+            assertLateralLimitMatchesOracle("ORDER BY v LIMIT -0", "k\tv\n");
+            assertLateralLimitMatchesOracle("ORDER BY v LIMIT -100", """
+                    k\tv
+                    null\t7
+                    null\t8
+                    1\t10
+                    1\t11
+                    1\t12
+                    1\t13
+                    2\t20
+                    2\t21
+                    3\t30
+                    """);
+            assertLateralLimitMatchesOracle("LIMIT -2", """
+                    k\tv
+                    null\t7
+                    null\t8
+                    1\t11
+                    1\t12
+                    2\t20
+                    2\t21
+                    3\t30
+                    """);
+
+            bindVariableService.setLong("lo", 1);
+            assertQuery("SELECT t1.k, l.v FROM t1 JOIN LATERAL (SELECT v FROM t2 WHERE t2.k = t1.k ORDER BY v LIMIT :lo, -1) l ON true ORDER BY t1.k, l.v")
+                    .noLeakCheck()
+                    .returns(innerRows);
+            assertQuery("SELECT t1.k, l.v FROM t1 LEFT JOIN LATERAL (SELECT v FROM t2 WHERE t2.k = t1.k ORDER BY v LIMIT -3, -1) l ON true ORDER BY t1.k, l.v")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tv
+                            null\t7
+                            1\t11
+                            1\t12
+                            2\t20
+                            3\tnull
+                            4\tnull
+                            """);
+            assertQuery("SELECT t1.k, l.v FROM t1 LEFT JOIN LATERAL (SELECT v FROM t2 WHERE t2.k = t1.k LIMIT -2) l ON true ORDER BY t1.k, l.v")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tv
+                            null\t7
+                            null\t8
+                            1\t11
+                            1\t12
+                            2\t20
+                            2\t21
+                            3\t30
+                            4\tnull
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralNegativeLimitRejected() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t1 (k INT, n INT)");
+            execute("INSERT INTO t1 VALUES (1, 0)");
+            execute("CREATE TABLE t2 (k INT)");
+            execute("INSERT INTO t2 VALUES (1)");
+
+            final String negativePositive = "SELECT t1.k, l.x FROM t1 JOIN LATERAL (SELECT k x FROM t2 WHERE t2.k = t1.k LIMIT -1, 2) l ON true";
+            assertException(negativePositive, negativePositive.indexOf("-1"), "LIMIT <negative>, <positive> is not allowed");
+            final String countNegativePositive = "SELECT t1.k, l.c FROM t1 LEFT JOIN LATERAL (SELECT count() c FROM t2 WHERE t2.k = t1.k LIMIT -1, 2) l ON true";
+            assertException(countNegativePositive, countNegativePositive.indexOf("-1"), "LIMIT <negative>, <positive> is not allowed");
+            final String nonConstantUpper = "SELECT t1.k, l.x FROM t1 JOIN LATERAL (SELECT k x FROM t2 WHERE t2.k = t1.k LIMIT -2, t1.n) l ON true";
+            assertException(nonConstantUpper, nonConstantUpper.indexOf("t1.n"),
+                    "negative LIMIT with a non-constant upper bound is not supported in a correlated lateral sub-query");
+        });
+    }
+
+    // test_fault() in the projection makes the plan throw on close. The plan still closes the scalar
+    // sub-query of the filter after the RIGHT join, and close() reports the failure.
+    @Test
+    public void testLateralCloseFailureClosesFilterSubQuery() throws Exception {
+        node1.setProperty(PropertyKey.DEV_MODE_ENABLED, true);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE orders (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("CREATE TABLE trades (id INT, x INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("CREATE TABLE refunds (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            final String sql = """
+                    SELECT l.tid, test_fault() f
+                    FROM orders o
+                    JOIN LATERAL (
+                        SELECT t.id tid
+                        FROM trades t
+                        RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k
+                        WHERE t.id >= (SELECT min(id) FROM trades)
+                    ) l
+                    """;
+            TestFaultFunctionFactory.armCloseFailures();
+            try {
+                final RecordCursorFactory factory = select(sql);
+                try {
+                    factory.close();
+                    Assert.fail("injected close failure expected");
+                } catch (RuntimeException e) {
+                    Assert.assertSame(TestFaultFunctionFactory.closeFailure(0), e);
+                }
+            } finally {
+                TestFaultFunctionFactory.disarm();
+            }
+        });
+    }
+
+    // The filter of one LATERAL body holds a test_fault() that throws on close, and the filter of
+    // the other one fails to compile. The code generator still frees the plan and the first filter,
+    // and reports the compile failure instead of the close failure.
+    @Test
+    public void testLateralCompileFailureFreesPlan() throws Exception {
+        node1.setProperty(PropertyKey.DEV_MODE_ENABLED, true);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE orders (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("CREATE TABLE trades (id INT, x INT, y INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("CREATE TABLE refunds (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            // each filter keeps its RIGHT join, and holds a test_fault() of its own
+            final String sql = """
+                    SELECT l1.tid, l2.tid
+                    FROM orders o
+                    JOIN LATERAL (
+                        SELECT t.id tid
+                        FROM trades t
+                        RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k
+                        WHERE t.id >= (SELECT CASE WHEN test_fault() THEN 0 END FROM long_sequence(1))
+                    ) l1
+                    JOIN LATERAL (
+                        SELECT t.id tid
+                        FROM trades t
+                        RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k
+                        WHERE t.y >= (SELECT CASE WHEN test_fault() THEN 1 END FROM long_sequence(1))
+                    ) l2
+                    """;
+            TestFaultFunctionFactory.armCloseFailures();
+            // the first filter creates test_fault() instance 0, and the second one fails to create 1
+            TestFaultFunctionFactory.armToFailAfterCompiles(1);
+            try {
+                select(sql).close();
+                Assert.fail("injected compile failure expected");
+            } catch (SqlException e) {
+                Assert.assertSame(TestFaultFunctionFactory.lastCompileFailure(), e);
+                // the close failure of instance 0 shows that the first filter was built
+                Assert.assertTrue(Arrays.asList(e.getSuppressed()).contains(TestFaultFunctionFactory.closeFailure(0)));
+                Assert.assertEquals(TestFaultFunctionFactory.created(), TestFaultFunctionFactory.closeCalls());
+            } finally {
+                TestFaultFunctionFactory.disarm();
+            }
+        });
+    }
+
+    @Test
+    public void testLateralPass3LowerLayerPreservedWhenSafe() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE outer_t (id INT, k INT, v INT)");
+            execute("INSERT INTO outer_t VALUES (1, 10, 50), (2, 20, 60), (3, 99, 10)");
+            execute("CREATE TABLE a (ak INT, av INT)");
+            execute("INSERT INTO a VALUES (10, 50), (10, 99), (20, 60), (40, 50)");
+            execute("CREATE TABLE b (k INT, v INT)");
+            execute("INSERT INTO b VALUES (10, 60), (10, 50), (10, 40), (20, 70), (20, 60), (30, 80)");
+
+            // Correlated expression at branchTop (above an uncorrelated inner subquery) reads no domain of outer values
+            assertQuery("""
+                    SELECT o.id, lat.z
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT y + o.v AS z
+                        FROM (
+                            SELECT b.v AS y, b.k FROM b WHERE b.k = o.k
+                        ) s
+                        WHERE y > 50
+                    ) lat
+                    ORDER BY o.id, lat.z
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            id\tz
+                            1\t110
+                            2\t120
+                            2\t130
+                            """);
+
+            // Qualified wildcard b.* without lower-layer correlated SELECT reads no domain of outer values
+            assertQuery("""
+                    SELECT o.id, lat.v
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT v
+                        FROM (
+                            SELECT b.*
+                            FROM b
+                            WHERE b.k = o.k
+                        ) inner_sub
+                        WHERE v = o.v
+                    ) lat
+                    ORDER BY o.id, lat.v
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            id\tv
+                            1\t50
+                            2\t60
+                            """);
+
+            // Computed alias in upper WHERE without lower-layer correlated SELECT reads no domain of outer values
+            assertQuery("""
+                    SELECT o.id, lat.k
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT k
+                        FROM (
+                            SELECT b.v + 10 AS y, b.k FROM b WHERE b.k = o.k
+                        ) s
+                        WHERE y = o.v
+                    ) lat
+                    ORDER BY o.id, lat.k
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            id\tk
+                            1\t10
+                            """);
+
+            // y > 55 over the derived table reduces its correlated FULL join to a RIGHT one, so the body crosses the
+            // distinct o.v into b alone, and the lateral join hashes on both outer keys with no post-join filter.
+            assertQuery("""
+                    SELECT o.id, lat.av, lat.y
+                    FROM outer_t o
+                    LEFT JOIN LATERAL (
+                        SELECT av, y
+                        FROM (
+                            SELECT a.av, b.v AS y, b.k
+                            FROM a
+                            FULL OUTER JOIN b ON a.ak = b.k AND a.av = o.v
+                            WHERE b.k = o.k
+                        ) inner_sub
+                        WHERE y > 55
+                    ) lat ON true
+                    ORDER BY o.id, lat.av, lat.y
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("condition: lat.__qdb_outer_ref__0_k=o.k and lat.__qdb_outer_ref__0_v=o.v", "filter: true", "Hash Right Outer Join")
+                    .withPlanNotContaining("Nested Loop")
+                    .returns("""
+                            id\tav\ty
+                            1\t50\t60
+                            2\t60\t60
+                            2\t60\t70
+                            3\tnull\tnull
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralPass3LowerLayerProjectionAndOrderByKept() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE outer_t (id INT, k INT, v INT)");
+            execute("INSERT INTO outer_t VALUES (1, 10, 50), (2, 20, 60), (3, 99, 10)");
+            execute("CREATE TABLE a (ak INT, av INT)");
+            execute("INSERT INTO a VALUES (10, 50), (10, 99), (20, 60), (40, 50)");
+            execute("CREATE TABLE b (k INT, v INT)");
+            execute("INSERT INTO b VALUES (10, 60), (10, 50), (10, 40), (20, 70), (20, 60), (30, 80)");
+
+            // Correlated FULL OUTER JOIN ON + correlated inner SELECT inside 2-layer subquery (CROSS and LEFT)
+            assertQuery("""
+                    SELECT o.id, lat.y
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT y
+                        FROM (
+                            SELECT b.v + o.v AS y, b.k
+                            FROM a
+                            FULL OUTER JOIN b ON a.ak = b.k AND a.av = o.v
+                            WHERE a.av IS NOT NULL AND b.k = o.k
+                        ) inner_sub
+                        WHERE y > 100
+                    ) lat
+                    ORDER BY o.id, lat.y
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ty
+                            1\t110
+                            2\t120
+                            2\t130
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, lat.y
+                    FROM outer_t o
+                    LEFT JOIN LATERAL (
+                        SELECT y
+                        FROM (
+                            SELECT b.v + o.v AS y, b.k
+                            FROM a
+                            FULL OUTER JOIN b ON a.ak = b.k AND a.av = o.v
+                            WHERE a.av IS NOT NULL AND b.k = o.k
+                        ) inner_sub
+                        WHERE y > 100
+                    ) lat ON true
+                    ORDER BY o.id, lat.y
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\ty
+                            1\t110
+                            2\t120
+                            2\t130
+                            3\tnull
+                            """);
+
+            // Inner qualified wildcard (b.* and subquery s1.*), bare *, and shadowed alias + correlated inner SELECT
+            assertQuery("""
+                    SELECT o.id, lat.y
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT y
+                        FROM (
+                            SELECT b.*, b.v + o.v AS y
+                            FROM b
+                            WHERE b.k = o.k
+                        ) inner_sub
+                        WHERE v = o.v
+                    ) lat
+                    ORDER BY o.id, lat.y
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ty
+                            1\t100
+                            2\t120
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, lat.y
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT y
+                        FROM (
+                            SELECT s1.*, s1.v + o.v AS y
+                            FROM (SELECT k, v FROM b) s1
+                            WHERE s1.k = o.k
+                        ) inner_sub
+                        WHERE v = o.v
+                    ) lat
+                    ORDER BY o.id, lat.y
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ty
+                            1\t100
+                            2\t120
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, lat.y
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT y
+                        FROM (
+                            SELECT *, b.v + o.v AS y
+                            FROM b
+                            WHERE b.k = o.k
+                        ) inner_sub
+                        WHERE v = o.v
+                    ) lat
+                    ORDER BY o.id, lat.y
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ty
+                            1\t100
+                            2\t120
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, lat.y
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT y
+                        FROM (
+                            SELECT b.v + 10 AS v, b.*, b.v + o.v AS y
+                            FROM b
+                            WHERE b.k = o.k
+                        ) inner_sub
+                        WHERE v = o.v
+                    ) lat
+                    ORDER BY o.id, lat.y
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ty
+                            1\t90
+                            """);
+
+            // Plain 2-layer and 3-layer nested subqueries with correlated inner/middle SELECT and computed upper WHERE
+            assertQuery("""
+                    SELECT o.id, lat.y
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT y
+                        FROM (
+                            SELECT b.v + o.v AS y, b.k
+                            FROM b
+                            WHERE b.k = o.k
+                        ) inner_sub
+                        WHERE y > 100
+                    ) lat
+                    ORDER BY o.id, lat.y
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ty
+                            1\t110
+                            2\t120
+                            2\t130
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, lat.y
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT y
+                        FROM (
+                            SELECT b.v + 0 AS bv, b.v + o.v AS y
+                            FROM b
+                            WHERE b.k = o.k
+                        ) inner_sub
+                        WHERE bv = o.v
+                    ) lat
+                    ORDER BY o.id, lat.y
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ty
+                            1\t100
+                            2\t120
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, lat.z
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT z
+                        FROM (
+                            SELECT y + o.v AS z
+                            FROM (
+                                SELECT b.v AS y, b.k
+                                FROM b
+                                WHERE b.k = o.k
+                            ) s1
+                        ) s2
+                        WHERE z > 100
+                    ) lat
+                    ORDER BY o.id, lat.z
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tz
+                            1\t110
+                            2\t120
+                            2\t130
+                            """);
+
+            // Bare non-generated outer ref in inner subquery must not be dropped (neither Invalid column nor missing from SELECT *)
+            assertQuery("""
+                    SELECT o.id, lat.y
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT y
+                        FROM (
+                            SELECT o.v AS y, b.k
+                            FROM b
+                            WHERE b.k = o.k
+                        ) s
+                        WHERE y > 10
+                    ) lat
+                    ORDER BY o.id, lat.y
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ty
+                            1\t50
+                            1\t50
+                            1\t50
+                            2\t60
+                            2\t60
+                            """);
+
+            // no .expectSize(): the body joins o in a Hash Join Light, which reports no size
+            assertQuery("""
+                    SELECT o.id, lat.*
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT *
+                        FROM (
+                            SELECT o.v AS kept_v, b.k
+                            FROM b
+                            WHERE b.k = o.k
+                        ) s
+                    ) lat
+                    ORDER BY o.id, lat.k
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tkept_v\tk
+                            1\t50\t10
+                            1\t50\t10
+                            1\t50\t10
+                            2\t60\t20
+                            2\t60\t20
+                            """);
+
+            // Direct ORDER BY on unmapped outer ref under SELECT *
+            assertQuery("""
+                    SELECT o.id, lat.v
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT * FROM b WHERE b.k = o.k ORDER BY o.v
+                    ) lat
+                    ORDER BY o.id, lat.v
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tv
+                            1\t40
+                            1\t50
+                            1\t60
+                            2\t60
+                            2\t70
+                            """);
+
+            // Nested LATERAL referencing outer columns from both levels inside 2-layer inner subquery
+            assertQuery("""
+                    SELECT o1.id, l1.id2, l1.y
+                    FROM outer_t o1
+                    CROSS JOIN LATERAL (
+                        SELECT o2.id AS id2, l2.y
+                        FROM outer_t o2
+                        CROSS JOIN LATERAL (
+                            SELECT y
+                            FROM (
+                                SELECT b.v + o1.v + o2.v AS y, b.k
+                                FROM b
+                                WHERE b.k = o2.k
+                            ) s
+                            WHERE y > 150
+                        ) l2
+                        WHERE o2.k = o1.k
+                    ) l1
+                    ORDER BY o1.id, l1.id2, l1.y
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tid2\ty
+                            1\t1\t160
+                            2\t2\t180
+                            2\t2\t190
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralPass3OrderByConflictKeepsOuterRefJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE outer_t (id INT, val INT, a INT, b INT)");
+            execute("INSERT INTO outer_t VALUES (1, 10, 100, 1000), (2, 20, 200, 2000), (3, 30, 300, 3000)");
+            execute("CREATE TABLE inner_t (id INT, val INT, a INT, b INT)");
+            execute("INSERT INTO inner_t VALUES (1, 1, 5, 50), (1, 2, 3, 70), (2, 3, 9, 10), (2, 4, 1, 90), (3, 5, 4, 40)");
+            execute("CREATE TABLE inner_num (id INT, \"3\" INT)");
+            execute("INSERT INTO inner_num VALUES (1, 10), (1, 20), (2, 30)");
+
+            // Positional ORDER BY ordinal after lifting multiple outer-ref projections (L > E + C)
+            assertQuery("""
+                    SELECT o.id, lat.x, lat.y
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT t.id, o.val + 1 AS x, o.val + 2 AS y
+                        FROM inner_t t
+                        WHERE t.id = o.id
+                        ORDER BY 3 DESC
+                    ) lat
+                    ORDER BY o.id, lat.x, lat.y
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("keys: [y desc]")
+                    .returns("""
+                            id\tx\ty
+                            1\t11\t12
+                            1\t11\t12
+                            2\t21\t22
+                            2\t21\t22
+                            3\t31\t32
+                            """);
+
+            // Positional ORDER BY pointing to an inner column past lifted outer-ref columns
+            assertQuery("""
+                    SELECT o.id, lat.x, lat.y, lat.a
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT t.id, o.a AS x, o.b AS y, t.a
+                        FROM inner_t t
+                        WHERE t.id = o.id
+                        ORDER BY 4
+                    ) lat
+                    ORDER BY o.id, lat.a
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("keys: [a]")
+                    .returns("""
+                            id\tx\ty\ta
+                            1\t100\t1000\t3
+                            1\t100\t1000\t5
+                            2\t200\t2000\t1
+                            2\t200\t2000\t9
+                            3\t300\t3000\t4
+                            """);
+
+            // INNER JOIN LATERAL with positional ORDER BY
+            assertQuery("""
+                    SELECT o.id, lat.x, lat.y
+                    FROM outer_t o
+                    INNER JOIN LATERAL (
+                        SELECT t.id, o.val + 1 AS x, o.val + 2 AS y
+                        FROM inner_t t
+                        WHERE t.id = o.id
+                        ORDER BY 3 DESC
+                    ) lat ON true
+                    ORDER BY o.id, lat.x, lat.y
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("keys: [y desc]")
+                    .returns("""
+                            id\tx\ty
+                            1\t11\t12
+                            1\t11\t12
+                            2\t21\t22
+                            2\t21\t22
+                            3\t31\t32
+                            """);
+
+            // Unqualified inner join key with positional ORDER BY
+            assertQuery("""
+                    SELECT o.id, lat.x, lat.y
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT id, o.val + 1 AS x, o.val + 2 AS y
+                        FROM inner_t t
+                        WHERE id = o.id
+                        ORDER BY 3 DESC
+                    ) lat
+                    ORDER BY o.id, lat.x, lat.y
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("keys: [y desc]")
+                    .returns("""
+                            id\tx\ty
+                            1\t11\t12
+                            1\t11\t12
+                            2\t21\t22
+                            2\t21\t22
+                            3\t31\t32
+                            """);
+
+            // Single lifted projection (L = 1 <= E + C) must not silently shift ordinal 3 from t.a onto t.b
+            String expectedFirst = """
+                    id\tfa
+                    1\t3
+                    2\t1
+                    3\t4
+                    """;
+            assertQuery("""
+                    SELECT o.id, first(lat.a) fa
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT o.val + 1 AS x, t.id, t.a, t.b
+                        FROM inner_t t
+                        WHERE t.id = o.id
+                        ORDER BY t.a DESC
+                    ) lat
+                    GROUP BY o.id
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("keys: [a desc]")
+                    .returns(expectedFirst);
+            assertQuery("""
+                    SELECT o.id, first(lat.a) fa
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT o.val + 1 AS x, t.id, t.a, t.b
+                        FROM inner_t t
+                        WHERE t.id = o.id
+                        ORDER BY 3 DESC
+                    ) lat
+                    GROUP BY o.id
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("keys: [a desc]")
+                    .returns(expectedFirst);
+
+            // Qualified wildcard t.* plus lifted outer-ref columns with positional ORDER BY
+            assertQuery("""
+                    SELECT o.id, lat.x, lat.y
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT t.*, o.val + 1 AS x, o.val + 2 AS y
+                        FROM inner_t t
+                        WHERE t.id = o.id
+                        ORDER BY 6 DESC
+                    ) lat
+                    ORDER BY o.id, lat.x, lat.y
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("keys: [y desc]")
+                    .returns("""
+                            id\tx\ty
+                            1\t11\t12
+                            1\t11\t12
+                            2\t21\t22
+                            2\t21\t22
+                            3\t31\t32
+                            """);
+
+            // Multi-layer lateral body with positional ORDER BY on the outer (branchTop) layer
+            assertQuery("""
+                    SELECT o.id, lat.x, lat.y, lat.z
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT s.id, o.val + 1 AS x, o.val + 2 AS y, o.val + 3 AS z
+                        FROM (SELECT t.id FROM inner_t t WHERE t.id = o.id) s
+                        ORDER BY 4 DESC
+                    ) lat
+                    ORDER BY o.id, lat.x
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("keys: [z desc]")
+                    .returns("""
+                            id\tx\ty\tz
+                            1\t11\t12\t13
+                            1\t11\t12\t13
+                            2\t21\t22\t23
+                            2\t21\t22\t23
+                            3\t31\t32\t33
+                            """);
+
+            // Named ORDER BY on a mapped outer-ref projection (lifted because another column is unmapped)
+            assertQuery("""
+                    SELECT o.id, lat.x, lat.y
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT t.id, o.val + 1 AS x, o.id + 2 AS y
+                        FROM inner_t t
+                        WHERE t.id = o.id
+                        ORDER BY y DESC
+                    ) lat
+                    ORDER BY o.id, lat.x, lat.y
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("keys: [y desc]")
+                    .returns("""
+                            id\tx\ty
+                            1\t11\t3
+                            1\t11\t3
+                            2\t21\t4
+                            2\t21\t4
+                            3\t31\t5
+                            """);
+
+            // Expression ORDER BY matching a mapped outer-ref projection (rewritten to alias y by moveOrderByFunctionsIntoOuterSelect)
+            assertQuery("""
+                    SELECT o.id, lat.x, lat.y
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT t.id, o.val + 1 AS x, o.id + 2 AS y
+                        FROM inner_t t
+                        WHERE t.id = o.id
+                        ORDER BY o.id + 2 DESC
+                    ) lat
+                    ORDER BY o.id, lat.x, lat.y
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("keys: [y desc]")
+                    .returns("""
+                            id\tx\ty
+                            1\t11\t3
+                            1\t11\t3
+                            2\t21\t4
+                            2\t21\t4
+                            3\t31\t5
+                            """);
+
+            // Named ORDER BY on a mapped outer-ref alias shadowing inner_t.a must sort by the alias, not inner_t.a
+            assertQuery("""
+                    SELECT o.id, lat.x, lat.a
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT t.id, o.val + 1 AS x, o.id + 2 AS a
+                        FROM inner_t t
+                        WHERE t.id = o.id
+                        ORDER BY a DESC
+                    ) lat
+                    ORDER BY o.id, lat.a
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("functions: [id+2,id]", "keys: [a desc]")
+                    .returns("""
+                            id\tx\ta
+                            1\t11\t3
+                            1\t11\t3
+                            2\t21\t4
+                            2\t21\t4
+                            3\t31\t5
+                            """);
+
+            // A quoted "3" names the column 3, not the third column of the select list
+            assertQuery("""
+                    SELECT o.id, lat.x, lat.y
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT t.id, o.val + 1 AS x, o.val + 2 AS y, t."3"
+                        FROM inner_num t
+                        WHERE t.id = o.id
+                        ORDER BY "3" DESC
+                    ) lat
+                    ORDER BY o.id, lat.x, lat.y
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("keys: [3 desc]")
+                    .returns("""
+                            id\tx\ty
+                            1\t11\t12
+                            1\t11\t12
+                            2\t21\t22
+                            """);
+
+            // Nested LATERAL where inner lateral body lifts outer-ref projections and has positional ORDER BY
+            assertQuery("""
+                    SELECT o1.id, l1.x, l1.y
+                    FROM outer_t o1
+                    CROSS JOIN LATERAL (
+                        SELECT l2.x, l2.y
+                        FROM outer_t o2
+                        CROSS JOIN LATERAL (
+                            SELECT t.id, o1.val + 1 AS x, o2.val + 2 AS y
+                            FROM inner_t t
+                            WHERE t.id = o2.id
+                            ORDER BY 3 DESC
+                        ) l2
+                        WHERE o2.id = o1.id
+                    ) l1
+                    ORDER BY o1.id, l1.x, l1.y
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("keys: [y desc]")
+                    .returns("""
+                            id\tx\ty
+                            1\t11\t12
+                            1\t11\t12
+                            2\t21\t22
+                            2\t21\t22
+                            3\t31\t32
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralPass3OrderByPlan() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE outer_t (id INT, val INT, a INT, b INT)");
+            execute("INSERT INTO outer_t VALUES (1, 10, 100, 1000), (2, 20, 200, 2000), (3, 30, 300, 3000)");
+            execute("CREATE TABLE inner_t (id INT, val INT, a INT, b INT)");
+            execute("INSERT INTO inner_t VALUES (1, 1, 5, 50), (1, 2, 3, 70), (2, 3, 9, 10), (2, 4, 1, 90), (3, 5, 4, 40)");
+
+            // 1. Positional ORDER BY with liftable outer-ref projections keeps __qdb_outer_ref__0 and sorts by [y desc]
+            assertQuery("""
+                    SELECT o.id, lat.x, lat.y
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT t.id, o.val + 1 AS x, o.val + 2 AS y
+                        FROM inner_t t
+                        WHERE t.id = o.id
+                        ORDER BY 3 DESC
+                    ) lat
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlan("""
+                            VirtualRecord
+                              functions: [o.id,o.val+1,lat.y]
+                                Hash Join Light
+                                  condition: lat.__qdb_outer_ref__0_id=o.id and lat.__qdb_outer_ref__0_val=o.val
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: outer_t
+                                    Hash
+                                        Encode sort
+                                          keys: [y desc]
+                                            VirtualRecord
+                                              functions: [__qdb_outer_ref__0.__qdb_outer_ref__0_val+2,id,__qdb_outer_ref__0.__qdb_outer_ref__0_val]
+                                                Hash Join Light
+                                                  condition: __qdb_outer_ref__0_id=id
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: inner_t
+                                                    Hash
+                                                        Async Group By workers: 1
+                                                          keys: [__qdb_outer_ref__0_val,__qdb_outer_ref__0_id]
+                                                          filter: null
+                                                            PageFrame
+                                                                Row forward scan
+                                                                Frame forward scan on: outer_t
+                            """)
+                    // lat cannot tell its size and holds 5 rows, no more than 8 times the 3 rows of outer_t, so the join
+                    // hashes lat and reads outer_t in its order
+                    .returns("""
+                            id\tx\ty
+                            1\t11\t12
+                            1\t11\t12
+                            2\t21\t22
+                            2\t21\t22
+                            3\t31\t32
+                            """);
+
+            // 2. Named ORDER BY on o.id + 2, which reads t.id for o.id: the body sorts by [y desc] and reads no domain of outer values
+            assertQuery("""
+                    SELECT o.id, lat.x, lat.y
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT t.id, o.val + 1 AS x, o.id + 2 AS y
+                        FROM inner_t t
+                        WHERE t.id = o.id
+                        ORDER BY y DESC
+                    ) lat
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlan("""
+                            VirtualRecord
+                              functions: [o.id,o.val+1,lat.y]
+                                Hash Join Light
+                                  condition: lat.__qdb_outer_ref__0_id=o.id
+                                    Encode sort light
+                                      keys: [y desc]
+                                        VirtualRecord
+                                          functions: [id+2,id]
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: inner_t
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: outer_t
+                            """)
+                    .returns("""
+                            id\tx\ty
+                            3\t31\t5
+                            2\t21\t4
+                            2\t21\t4
+                            1\t11\t3
+                            1\t11\t3
+                            """);
+
+            // 3. L == 0 (!isAllEqualities via unmapped WHERE only) with positional ORDER BY keeps single-join Pass 3 plan
+            assertQuery("""
+                    SELECT o.id, lat.id, lat.a
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT t.id, t.a
+                        FROM inner_t t
+                        WHERE t.id = o.id AND t.b > o.val
+                        ORDER BY 2 DESC
+                    ) lat
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlan("""
+                            SelectedRecord
+                                Filter filter: o.val<lat.b
+                                    Hash Join Light
+                                      condition: lat.__qdb_outer_ref__0_id=o.id
+                                        SelectedRecord
+                                            Encode sort light
+                                              keys: [a desc]
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: inner_t
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: outer_t
+                            """)
+                    .returns("""
+                            id\tid1\ta
+                            1\t1\t5
+                            3\t3\t4
+                            1\t1\t3
+                            2\t2\t1
+                            """);
+
+            // 4. isAllEqualities with residual predicate and positional ORDER BY keeps single-join Pass 3 plan
+            assertQuery("""
+                    SELECT o.id, lat.id, lat.a
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT t.id, t.a
+                        FROM inner_t t
+                        WHERE t.id = o.id AND t.b > o.id
+                        ORDER BY 2 DESC
+                    ) lat
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlan("""
+                            SelectedRecord
+                                Hash Join Light
+                                  condition: lat.__qdb_outer_ref__0_id=o.id
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: outer_t
+                                    Hash
+                                        SelectedRecord
+                                            Encode sort light
+                                              keys: [a desc]
+                                                SelectedRecord
+                                                    Async JIT Filter workers: 1
+                                                      filter: id<b
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: inner_t
+                            """)
+                    // lat cannot tell its size and holds 5 rows, no more than 8 times the 3 rows of outer_t, so the join
+                    // hashes lat and reads outer_t in its order, and the rows of a key come newest first
+                    .returns("""
+                            id\tid1\ta
+                            1\t1\t3
+                            1\t1\t5
+                            2\t2\t1
+                            2\t2\t9
+                            3\t3\t4
+                            """);
+
+            // 5. Inner sub-query positional ORDER BY below branchTop keeps single-join Pass 3 plan
+            assertQuery("""
+                    SELECT o.id, lat.x, lat.y
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT s.id, o.val + 1 AS x, o.val + 2 AS y
+                        FROM (
+                            SELECT t.id, t.a
+                            FROM inner_t t
+                            WHERE t.id = o.id
+                            ORDER BY 2 DESC
+                        ) s
+                    ) lat
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlan("""
+                            VirtualRecord
+                              functions: [o.id,o.val+1,o.val+2]
+                                Hash Join Light
+                                  condition: lat.__qdb_outer_ref__0_id=o.id
+                                    SelectedRecord
+                                        Encode sort light
+                                          keys: [a desc]
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: inner_t
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: outer_t
+                            """)
+                    .returns("""
+                            id\tx\ty
+                            2\t21\t22
+                            1\t11\t12
+                            3\t31\t32
+                            1\t11\t12
+                            2\t21\t22
+                            """);
+
+            // 6. Named non-lifted ORDER BY with liftable outer-ref projection keeps single-join Pass 3 plan
+            assertQuery("""
+                    SELECT o.id, lat.x, lat.a
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT t.id, o.val + 1 AS x, t.a
+                        FROM inner_t t
+                        WHERE t.id = o.id
+                        ORDER BY t.a DESC
+                    ) lat
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlan("""
+                            VirtualRecord
+                              functions: [o.id,o.val+1,lat.a]
+                                Hash Join Light
+                                  condition: lat.__qdb_outer_ref__0_id=o.id
+                                    Encode sort light
+                                      keys: [a desc]
+                                        SelectedRecord
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: inner_t
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: outer_t
+                            """)
+                    .returns("""
+                            id\tx\ta
+                            2\t21\t9
+                            1\t11\t5
+                            3\t31\t4
+                            1\t11\t3
+                            2\t21\t1
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralPass3OrderByPreservedWhenSafe() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE outer_t (id INT, val INT, a INT, b INT)");
+            execute("INSERT INTO outer_t VALUES (1, 10, 100, 1000), (2, 20, 200, 2000), (3, 30, 300, 3000)");
+            execute("CREATE TABLE inner_t (id INT, val INT, a INT, b INT)");
+            execute("INSERT INTO inner_t VALUES (1, 1, 5, 50), (1, 2, 3, 70), (2, 3, 9, 10), (2, 4, 1, 90), (3, 5, 4, 40)");
+            execute("CREATE TABLE inner_mixed (id INT, \"3abc\" INT)");
+            execute("INSERT INTO inner_mixed VALUES (1, 50), (1, 10), (2, 30)");
+
+            // L == 0 with SELECT * and positional ORDER BY reads no domain of outer values
+            assertQuery("""
+                    SELECT o.id, lat.a
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT *
+                        FROM inner_t t
+                        WHERE t.id = o.id AND t.b > o.val
+                        ORDER BY 3 DESC
+                    ) lat
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .withPlanContaining("keys: [a desc]")
+                    .returns("""
+                            id\ta
+                            1\t5
+                            3\t4
+                            1\t3
+                            2\t1
+                            """);
+
+            // L == 0 with multi-layer subquery and positional ORDER BY reads no domain of outer values
+            assertQuery("""
+                    SELECT o.id, lat.a
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT s.id, s.a
+                        FROM (SELECT t.id, t.a, t.b FROM inner_t t WHERE t.id = o.id AND t.b > o.val) s
+                        ORDER BY 2 DESC
+                    ) lat
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .withPlanContaining("keys: [a desc]")
+                    .returns("""
+                            id\ta
+                            1\t5
+                            3\t4
+                            1\t3
+                            2\t1
+                            """);
+
+            // Bare non-lifted column alias in ORDER BY alongside lifted outer-ref column reads no domain of outer values
+            assertQuery("""
+                    SELECT o.id, lat.x, lat.a
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT t.id, o.val + 1 AS x, t.a
+                        FROM inner_t t
+                        WHERE t.id = o.id
+                        ORDER BY a DESC
+                    ) lat
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .withPlanContaining("keys: [a desc]")
+                    .returns("""
+                            id\tx\ta
+                            2\t21\t9
+                            1\t11\t5
+                            3\t31\t4
+                            1\t11\t3
+                            2\t21\t1
+                            """);
+
+            // Leading-digit non-numeric column name ("3abc") is not treated as an ordinal and reads no domain of outer values
+            assertQuery("""
+                    SELECT o.id, lat.x, lat."3abc"
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT t.id, o.val + 1 AS x, t."3abc"
+                        FROM inner_mixed t
+                        WHERE t.id = o.id
+                        ORDER BY "3abc" DESC
+                    ) lat
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .withPlanContaining("keys: [3abc desc]")
+                    .returns("""
+                            id\tx\t3abc
+                            1\t11\t10
+                            1\t11\t50
+                            2\t21\t30
+                            """);
+        });
+    }
+
+    // The single row of a scalar count over N = 1 rows: LIMIT -1 keeps it, with 0 where
+    // nothing matches, and LIMIT -2, -1 drops it. The step guard folds to a constant and
+    // the body ranks nothing.
+    @Test
+    public void testLateralNegativeLimitScalarCount() throws Exception {
+        assertMemoryLeak(() -> {
+            createT1("(1), (2), (3)");
+            execute("CREATE TABLE t2 (k INT)");
+            execute("INSERT INTO t2 VALUES (1), (1), (2)");
+
+            final String counts = """
+                    k\tc
+                    1\t2
+                    2\t1
+                    3\t0
+                    """;
+            assertQuery("SELECT t1.k, l.c FROM t1 CROSS JOIN LATERAL (SELECT count() c FROM t2 WHERE t2.k = t1.k LIMIT -1) l ORDER BY t1.k")
+                    .noLeakCheck()
+                    .withPlan("""
+                            Encode sort
+                              keys: [k]
+                                VirtualRecord
+                                  functions: [t1.k,coalesce(l.c,0L)]
+                                    Hash Left Outer Join Light
+                                      condition: l.__qdb_outer_ref__0_k=t1.k
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t1
+                                        Hash
+                                            SelectedRecord
+                                                GroupBy vectorized: true workers: 1
+                                                  keys: [k]
+                                                  values: [count(*)]
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: t2
+                            """)
+                    .returns(counts);
+            assertQuery("SELECT t1.k, l.c FROM t1 LEFT JOIN LATERAL (SELECT count() c FROM t2 WHERE t2.k = t1.k LIMIT -1) l ON true ORDER BY t1.k")
+                    .noLeakCheck()
+                    .returns(counts);
+            assertQuery("SELECT t1.k, l.c FROM t1 CROSS JOIN LATERAL (SELECT count() c FROM t2 WHERE t2.k = t1.k LIMIT -2, -1) l ORDER BY t1.k")
+                    .noLeakCheck()
+                    .returns("k\tc\n");
+            assertQuery("SELECT t1.k, l.c FROM t1 LEFT JOIN LATERAL (SELECT count() c FROM t2 WHERE t2.k = t1.k LIMIT -2, -1) l ON true ORDER BY t1.k")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tc
+                            1\tnull
+                            2\tnull
+                            3\tnull
+                            """);
         });
     }
 
@@ -1562,8 +8231,7 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLateralScalarCountBelowAggregateLimit() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1), (2), (3)");
+            createT1("(1), (2), (3)");
             execute("CREATE TABLE t2 (k INT)");
             execute("INSERT INTO t2 VALUES (1), (1), (2)");
 
@@ -1621,12 +8289,10 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLateralScalarCountBelowAggregateLimitPerSideShape() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1), (2), (3)");
+            createT1("(1), (2), (3)");
             execute("CREATE TABLE t2 (k INT)");
             execute("INSERT INTO t2 VALUES (1), (1), (2)");
-            execute("CREATE TABLE t3 (k INT)");
-            execute("INSERT INTO t3 VALUES (1), (2), (3)");
+            createT3("(1), (2), (3)");
 
             String sql = "SELECT t1.k, l.c FROM t1 LEFT JOIN LATERAL "
                     + "(SELECT count() c FROM ("
@@ -1657,8 +8323,7 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLateralScalarCountBindVariableLimit() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1), (2), (3)");
+            createT1("(1), (2), (3)");
             execute("CREATE TABLE t2 (k INT)");
             execute("INSERT INTO t2 VALUES (1), (1), (2)");
 
@@ -1698,8 +8363,7 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLateralScalarCountBindVariableLimitCachedPlan() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1), (2), (3)");
+            createT1("(1), (2), (3)");
             execute("CREATE TABLE t2 (k INT)");
             execute("INSERT INTO t2 VALUES (1), (1), (2)");
 
@@ -1753,8 +8417,7 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLateralScalarCountBindVariableLimitNegativeRejected() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1), (2), (3)");
+            createT1("(1), (2), (3)");
             execute("CREATE TABLE t2 (k INT)");
             execute("INSERT INTO t2 VALUES (1), (1), (2)");
             execute("CREATE TABLE t3 (k INT, v INT)");
@@ -1777,8 +8440,8 @@ public class LateralJoinTest extends AbstractCairoTest {
                     bindVariableService -> bindVariableService.setLong("lim", 1)
             ));
             countCases.add(BindVarTuple.ok(
-                    "null limit keeps dropping the aggregate row",
-                    "k\tc\n1\tnull\n2\tnull\n3\tnull\n",
+                    "null limit keeps the aggregate row",
+                    "k\tc\n1\t2\n2\t1\n3\t0\n",
                     bindVariableService -> bindVariableService.setLong("lim", Numbers.LONG_NULL)
             ));
 
@@ -1817,8 +8480,7 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLateralScalarCountBindVariableLimitOuterWhere() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1), (2), (3)");
+            createT1("(1), (2), (3)");
             execute("CREATE TABLE t2 (k INT)");
             execute("INSERT INTO t2 VALUES (1), (1), (2)");
 
@@ -1854,12 +8516,10 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLateralScalarCountChainBindVarLimitPerSideShape() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1), (2), (3)");
+            createT1("(1), (2), (3)");
             execute("CREATE TABLE t2 (k INT)");
             execute("INSERT INTO t2 VALUES (1), (1), (2)");
-            execute("CREATE TABLE t3 (k INT)");
-            execute("INSERT INTO t3 VALUES (1), (2), (3)");
+            createT3("(1), (2), (3)");
 
             String sql = "SELECT t1.k, l.c FROM t1 LEFT JOIN LATERAL "
                     + "(SELECT count() c FROM t2 "
@@ -1927,12 +8587,10 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLateralScalarCountChainTwoSidedBindVarLimitPerSideShape() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1), (2), (3)");
+            createT1("(1), (2), (3)");
             execute("CREATE TABLE t2 (k INT)");
             execute("INSERT INTO t2 VALUES (1), (1), (2)");
-            execute("CREATE TABLE t3 (k INT)");
-            execute("INSERT INTO t3 VALUES (1), (2), (3)");
+            createT3("(1), (2), (3)");
 
             String sql = "SELECT t1.k, l.c FROM t1 LEFT JOIN LATERAL "
                     + "(SELECT count() c FROM t2 "
@@ -1977,12 +8635,10 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLateralScalarCountJoinBranchBindVarLimitPerSide() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1), (2), (3)");
+            createT1("(1), (2), (3)");
             execute("CREATE TABLE t2 (k INT)");
             execute("INSERT INTO t2 VALUES (1), (1), (2)");
-            execute("CREATE TABLE t3 (k INT)");
-            execute("INSERT INTO t3 VALUES (1), (2), (3)");
+            createT3("(1), (2), (3)");
 
             String sql = "SELECT t1.k, l.c FROM t1 LEFT JOIN LATERAL "
                     + "(SELECT count() c FROM t2 "
@@ -2015,12 +8671,10 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLateralScalarCountJoinBranchTwoSidedBindVarLimit() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1), (2)");
+            createT1("(1), (2)");
             execute("CREATE TABLE t2 (k INT)");
             execute("INSERT INTO t2 VALUES (1), (1), (2)");
-            execute("CREATE TABLE t3 (k INT)");
-            execute("INSERT INTO t3 VALUES (1), (1), (2)");
+            createT3("(1), (1), (2)");
 
             String sql = "SELECT t1.k, l.c FROM t1 LEFT JOIN LATERAL "
                     + "(SELECT count() c FROM t2 "
@@ -2041,12 +8695,10 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLateralScalarCountLeftJoinBranchBindVarLimit() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1), (2), (3)");
+            createT1("(1), (2), (3)");
             execute("CREATE TABLE t2 (k INT)");
             execute("INSERT INTO t2 VALUES (1), (1), (2)");
-            execute("CREATE TABLE t3 (k INT)");
-            execute("INSERT INTO t3 VALUES (1), (2), (3)");
+            createT3("(1), (2), (3)");
 
             String sql = "SELECT t1.k, l.c FROM t1 LEFT JOIN LATERAL "
                     + "(SELECT count() c FROM t2 "
@@ -2072,9 +8724,8 @@ public class LateralJoinTest extends AbstractCairoTest {
         });
     }
 
-    // The pinned contract in testLateralScalarCountOuterColumnLimitRejected: only a
-    // LIMIT over the scalar count itself is rejected. The same LIMIT on a NON-count
-    // join branch inside the body must stay supported.
+    // An outer-column LIMIT on a NON-count join branch inside a scalar count body limits
+    // the branch per outer row.
     @Test
     public void testLateralScalarCountNonCountBranchOuterColumnLimitSupported() throws Exception {
         assertMemoryLeak(() -> {
@@ -2082,8 +8733,7 @@ public class LateralJoinTest extends AbstractCairoTest {
             execute("INSERT INTO t1 VALUES (1,1), (2,1), (3,1)");
             execute("CREATE TABLE t2 (k INT)");
             execute("INSERT INTO t2 VALUES (1), (1), (2)");
-            execute("CREATE TABLE t3 (k INT)");
-            execute("INSERT INTO t3 VALUES (1), (2), (3)");
+            createT3("(1), (2), (3)");
 
             assertQuery("SELECT t1.k, l.c FROM t1 LEFT JOIN LATERAL "
                     + "(SELECT count() c FROM t2 "
@@ -2105,8 +8755,7 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLateralScalarCountNonLiteralPositiveLimitKeepsCoalesce() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1), (2), (3)");
+            createT1("(1), (2), (3)");
             execute("CREATE TABLE t2 (k INT)");
             execute("INSERT INTO t2 VALUES (1), (1), (2)");
 
@@ -2151,10 +8800,11 @@ public class LateralJoinTest extends AbstractCairoTest {
                             k\tv
                             1\t4
                             2\t3
-                            3\tnull
+                            3\t2
                             4\tnull
                             """);
 
+            // no .expectSize(): the count joins t1 in a Hash Left Outer Join Light, which reports no size
             assertQuery("""
                     SELECT t1.k, l.v
                     FROM t1
@@ -2169,14 +8819,15 @@ public class LateralJoinTest extends AbstractCairoTest {
                     ) l
                     ORDER BY t1.k
                     """)
-                    .expectSize()
                     .noLeakCheck()
                     .returns("""
                             k\tv
                             1\t4
                             2\t3
+                            3\t2
                             """);
 
+            // no .expectSize(): the count joins t1 in a Hash Left Outer Join Light, which reports no size
             assertQuery("""
                     SELECT t1.k, l.v
                     FROM t1
@@ -2191,40 +8842,213 @@ public class LateralJoinTest extends AbstractCairoTest {
                     ) l ON true
                     ORDER BY t1.k
                     """)
-                    .expectSize()
                     .noLeakCheck()
                     .returns("""
                             k\tv
                             1\t4
                             2\t3
+                            3\t2
                             """);
         });
     }
 
-    // A LIMIT reading an outer column cannot be guarded: the guard is evaluated in the
-    // outer projection, where the body-local rewrite of that reference does not resolve.
     @Test
-    public void testLateralScalarCountOuterColumnLimitRejected() throws Exception {
+    public void testLateralScalarCountExpressionOuterColumnLimit() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t1 (k INT, n INT)");
-            execute("INSERT INTO t1 VALUES (1,2), (2,2), (3,2)");
+            execute("INSERT INTO t1 VALUES (1, 2), (2, 1), (3, 1), (4, 0)");
+            execute("CREATE TABLE t2 (k INT)");
+            execute("INSERT INTO t2 VALUES (1), (1), (2), (4)");
+
+            final String bareBody = "SELECT count(*) + 2 AS v FROM t2 WHERE t2.k = t1.k LIMIT t1.n";
+            final String wrappedBody = "SELECT v FROM (SELECT count(*) + 2 AS v FROM t2 WHERE t2.k = t1.k) counted LIMIT t1.n";
+            final String leftExpected = """
+                    k\tv
+                    1\t4
+                    2\t3
+                    3\t2
+                    4\tnull
+                    """;
+            final String crossExpected = """
+                    k\tv
+                    1\t4
+                    2\t3
+                    3\t2
+                    """;
+            assertQuery("SELECT t1.k, l.v FROM t1 LEFT JOIN LATERAL (" + bareBody + ") l ON true ORDER BY t1.k")
+                    .noLeakCheck()
+                    .returns(leftExpected);
+            assertQuery("SELECT t1.k, l.v FROM t1 LEFT JOIN LATERAL (" + wrappedBody + ") l ON true ORDER BY t1.k")
+                    .noLeakCheck()
+                    .returns(leftExpected);
+            assertQuery("SELECT t1.k, l.v FROM t1 CROSS JOIN LATERAL (" + bareBody + ") l ORDER BY t1.k")
+                    .noLeakCheck()
+                    .returns(crossExpected);
+            // no .expectSize(): the count joins t1 in a Hash Left Outer Join Light, which reports no size
+            assertQuery("SELECT t1.k, l.v FROM t1 CROSS JOIN LATERAL (" + wrappedBody + ") l ORDER BY t1.k")
+                    .noLeakCheck()
+                    .returns(crossExpected);
+        });
+    }
+
+    // A LIMIT reading an outer column over a scalar count: the count's row exists for an
+    // outer row when its LIMIT keeps rank 1 (a NULL LIMIT keeps it), and reads 0 where
+    // nothing matches. t2 holds k = 0 rows no outer row has, whose LIMIT t1.k - 1 would be
+    // negative; the step guard evaluates the LIMIT per outer row only.
+    @Test
+    public void testLateralScalarCountOuterColumnLimit() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t1 (k INT, n INT)");
+            execute("INSERT INTO t1 VALUES (1, 0), (1, 1), (2, 2), (2, NULL), (3, 1), (3, 0), (NULL, 1)");
+            execute("CREATE TABLE t2 (k INT)");
+            execute("INSERT INTO t2 VALUES (1), (1), (2), (0), (0), (NULL)");
+
+            final String keptRows = """
+                    k\tn\tc
+                    null\t1\t1
+                    1\t1\t2
+                    2\tnull\t1
+                    2\t2\t1
+                    3\t1\t0
+                    """;
+            assertQuery("SELECT t1.k, t1.n, l.c FROM t1 CROSS JOIN LATERAL (SELECT count() c FROM t2 WHERE t2.k = t1.k LIMIT t1.n) l ORDER BY t1.k, t1.n")
+                    .noLeakCheck()
+                    .returns(keptRows);
+            assertQuery("SELECT t1.k, t1.n, l.c FROM t1 JOIN LATERAL (SELECT count() c FROM t2 WHERE t2.k = t1.k LIMIT t1.n) l ON true ORDER BY t1.k, t1.n")
+                    .noLeakCheck()
+                    .returns(keptRows);
+            final String leftRows = """
+                    k\tn\tc
+                    null\t1\t1
+                    1\t0\tnull
+                    1\t1\t2
+                    2\tnull\t1
+                    2\t2\t1
+                    3\t0\tnull
+                    3\t1\t0
+                    """;
+            assertQuery("SELECT t1.k, t1.n, l.c FROM t1 LEFT JOIN LATERAL (SELECT count() c FROM t2 WHERE t2.k = t1.k LIMIT t1.n) l ON true ORDER BY t1.k, t1.n")
+                    .noLeakCheck()
+                    .returns(leftRows);
+            assertQuery("SELECT t1.k, t1.n, l.c FROM t1 LEFT JOIN LATERAL (SELECT c FROM (SELECT count() c FROM t2 WHERE t2.k = t1.k LIMIT t1.n) x) l ON true ORDER BY t1.k, t1.n")
+                    .noLeakCheck()
+                    .returns(leftRows);
+            assertQuery("SELECT t1.k, t1.n, l.c FROM t1 LEFT JOIN LATERAL (SELECT count() c FROM t2 WHERE t2.k = t1.k LIMIT t1.n) l ON l.c < 2 ORDER BY t1.k, t1.n")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tn\tc
+                            null\t1\t1
+                            1\t0\tnull
+                            1\t1\tnull
+                            2\tnull\t1
+                            2\t2\t1
+                            3\t0\tnull
+                            3\t1\t0
+                            """);
+            assertQuery("SELECT t1.k, t1.n, l.c FROM t1 LEFT JOIN LATERAL (SELECT count() + 1 c FROM t2 WHERE t2.k = t1.k LIMIT t1.n) l ON true ORDER BY t1.k, t1.n")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tn\tc
+                            null\t1\t2
+                            1\t0\tnull
+                            1\t1\t3
+                            2\tnull\t2
+                            2\t2\t2
+                            3\t0\tnull
+                            3\t1\t1
+                            """);
+
+            final String leftKeyRows = """
+                    k\tn\tc
+                    null\t1\t1
+                    1\t0\tnull
+                    1\t1\tnull
+                    2\tnull\t1
+                    2\t2\t1
+                    3\t0\t0
+                    3\t1\t0
+                    """;
+            assertQuery("SELECT t1.k, t1.n, l.c FROM t1 LEFT JOIN LATERAL (SELECT count() c FROM t2 WHERE t2.k = t1.k LIMIT t1.k - 1) l ON true ORDER BY t1.k, t1.n")
+                    .noLeakCheck()
+                    .withPlan("""
+                            Encode sort
+                              keys: [k, n]
+                                VirtualRecord
+                                  functions: [t1.k,t1.n,case([__lateral_limit(t1.k-1,9223372036854775807L)>=1,coalesce(l.c,0L),nullL])]
+                                    Hash Left Outer Join Light
+                                      condition: l.__qdb_outer_ref__0_k=t1.k
+                                      filter: true
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t1
+                                        Hash
+                                            SelectedRecord
+                                                GroupBy vectorized: true workers: 1
+                                                  keys: [k]
+                                                  values: [count(*)]
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: t2
+                            """)
+                    .returns(leftKeyRows);
+            assertQuery("SELECT t1.k, t1.n, l.c FROM t1 LEFT JOIN LATERAL (SELECT c FROM (SELECT count() c FROM t2 WHERE t2.k = t1.k LIMIT t1.k - 1) x) l ON true ORDER BY t1.k, t1.n")
+                    .noLeakCheck()
+                    .returns(leftKeyRows);
+            final String crossKeyRows = """
+                    k\tn\tc
+                    null\t1\t1
+                    2\tnull\t1
+                    2\t2\t1
+                    3\t0\t0
+                    3\t1\t0
+                    """;
+            assertQuery("SELECT t1.k, t1.n, l.c FROM t1 CROSS JOIN LATERAL (SELECT count() c FROM t2 WHERE t2.k = t1.k LIMIT t1.k - 1) l ORDER BY t1.k, t1.n")
+                    .noLeakCheck()
+                    .returns(crossKeyRows);
+            assertQuery("SELECT t1.k, t1.n, l.c FROM t1 CROSS JOIN LATERAL (SELECT c FROM (SELECT count() c FROM t2 WHERE t2.k = t1.k LIMIT t1.k - 1) x) l ORDER BY t1.k, t1.n")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(crossKeyRows);
+            assertQuery("SELECT t1.k, t1.n, l.x FROM t1 LEFT JOIN LATERAL (SELECT t2.k x FROM t2 WHERE t2.k = t1.k ORDER BY t2.k LIMIT t1.n) l ON true ORDER BY t1.k, t1.n, l.x")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tn\tx
+                            null\t1\tnull
+                            1\t0\tnull
+                            1\t1\t1
+                            2\tnull\t2
+                            2\t2\t2
+                            3\t0\tnull
+                            3\t1\tnull
+                            """);
+        });
+    }
+
+    // An INNER LATERAL keyed on the count joins the count's row before its LIMIT applies: a
+    // LIMIT that drops the row drops the outer row even where the key matches.
+    @Test
+    public void testLateralScalarCountOuterColumnLimitKeyedInner() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t1 (k INT, n LONG)");
+            execute("INSERT INTO t1 VALUES (1, 2), (2, 1)");
             execute("CREATE TABLE t2 (k INT)");
             execute("INSERT INTO t2 VALUES (1), (1), (2)");
 
-            assertException("SELECT t1.k, l.c FROM t1 LEFT JOIN LATERAL "
-                            + "(SELECT count() c FROM t2 WHERE t2.k = t1.k LIMIT t1.n) l ON true",
-                    93, "LIMIT referencing an outer column is not supported over a scalar count");
-
-            // the same LIMIT over a NON-count body stays supported
-            assertQuery("SELECT t1.k, l.x FROM t1 LEFT JOIN LATERAL "
-                    + "(SELECT t2.k x FROM t2 WHERE t2.k = t1.k ORDER BY t2.k LIMIT t1.n) l ON true ORDER BY t1.k, l.x")
+            assertQuery("SELECT t1.k, t1.n, l.c FROM t1 JOIN LATERAL (SELECT count() c FROM t2 WHERE t2.k = t1.k LIMIT 2 - t1.n) l ON l.c = t1.n ORDER BY t1.k")
                     .noLeakCheck()
                     .returns("""
-                            k\tx
-                            1\t1
-                            1\t1
-                            2\t2
-                            3\tnull
+                            k\tn\tc
+                            2\t1\t1
+                            """);
+            assertQuery("SELECT t1.k, t1.n, l.c FROM t1 JOIN LATERAL (SELECT count() c FROM t2 WHERE t2.k = t1.k LIMIT 0) l ON l.c = t1.n ORDER BY t1.k")
+                    .noLeakCheck()
+                    .returns("k\tn\tc\n");
+            assertQuery("SELECT t1.k, t1.n, l.c FROM t1 JOIN LATERAL (SELECT count() c FROM t2 WHERE t2.k = t1.k LIMIT -1) l ON l.c = t1.n ORDER BY t1.k")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tn\tc
+                            1\t2\t2
+                            2\t1\t1
                             """);
         });
     }
@@ -2235,12 +9059,10 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLateralScalarCountOwnLimitWithJoinBranchLimit() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1), (2), (3)");
+            createT1("(1), (2), (3)");
             execute("CREATE TABLE t2 (k INT)");
             execute("INSERT INTO t2 VALUES (1), (1), (2)");
-            execute("CREATE TABLE t3 (k INT)");
-            execute("INSERT INTO t3 VALUES (1), (2), (3)");
+            createT3("(1), (2), (3)");
 
             String sql = "SELECT t1.k, l.c FROM t1 LEFT JOIN LATERAL "
                     + "(SELECT count() c FROM t2 "
@@ -2268,13 +9090,113 @@ public class LateralJoinTest extends AbstractCairoTest {
         });
     }
 
+    // A step after the lateral reads the count before the projection over the join: through its key, its ON
+    // condition, a WHERE that becomes its key or as an outer column of its own body. The count reads 0 for the outer
+    // rows NULL and 7, which nothing matches, so they join the q row with n = 0.
+    @Test
+    public void testLateralScalarCountReadByLaterStep() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (ok INT)");
+            execute("INSERT INTO o VALUES (1), (2), (3), (NULL), (7)");
+            execute("CREATE TABLE i (k INT)");
+            execute("INSERT INTO i VALUES (1), (1), (2), (3), (5)");
+            execute("CREATE TABLE q (n LONG, qk INT)");
+            execute("INSERT INTO q VALUES (0, 7), (1, 1), (2, 2), (9, 9)");
+
+            final String matched = """
+                    ok\tc\tqk
+                    null\t0\t7
+                    1\t2\t2
+                    2\t1\t1
+                    3\t1\t1
+                    7\t0\t7
+                    """;
+            assertQuery("SELECT o.ok, b.c, q.qk FROM o CROSS JOIN LATERAL (SELECT count() c FROM i WHERE k = o.ok) b JOIN q ON q.n = b.c ORDER BY 1, 3")
+                    .noLeakCheck()
+                    .returns(matched);
+            assertQuery("SELECT o.ok, b.c, q.qk FROM o CROSS JOIN LATERAL (SELECT count() c FROM i WHERE k = o.ok) b CROSS JOIN q WHERE q.n = b.c ORDER BY 1, 3")
+                    .noLeakCheck()
+                    .returns(matched);
+            assertQuery("SELECT o.ok, b.c, z.qk FROM o CROSS JOIN LATERAL (SELECT count() c FROM i WHERE k = o.ok) b CROSS JOIN LATERAL (SELECT qk FROM q WHERE q.n = b.c) z ORDER BY 1, 3")
+                    .noLeakCheck()
+                    .returns(matched);
+            assertQuery("SELECT o.ok, b.c, q.qk FROM o CROSS JOIN LATERAL (SELECT count() c FROM i WHERE k = o.ok) b LEFT JOIN q ON q.n = b.c AND q.qk > 1 ORDER BY 1, 3")
+                    .noLeakCheck()
+                    .returns("""
+                            ok\tc\tqk
+                            null\t0\t7
+                            1\t2\t2
+                            2\t1\tnull
+                            3\t1\tnull
+                            7\t0\t7
+                            """);
+            assertQuery("SELECT o.ok, b.c, q.qk FROM o CROSS JOIN LATERAL (SELECT count() c FROM i WHERE k = o.ok) b LEFT JOIN q ON q.n <= b.c AND q.qk = 7 ORDER BY 1, 3")
+                    .noLeakCheck()
+                    .returns("""
+                            ok\tc\tqk
+                            null\t0\t7
+                            1\t2\t7
+                            2\t1\t7
+                            3\t1\t7
+                            7\t0\t7
+                            """);
+            assertQuery("SELECT o.ok, b.c, q.qk FROM o CROSS JOIN LATERAL (SELECT count() c FROM i WHERE k = o.ok) b JOIN q ON q.n < b.c + 1 ORDER BY 1, 3")
+                    .noLeakCheck()
+                    .returns("""
+                            ok\tc\tqk
+                            null\t0\t7
+                            1\t2\t1
+                            1\t2\t2
+                            1\t2\t7
+                            2\t1\t1
+                            2\t1\t7
+                            3\t1\t1
+                            3\t1\t7
+                            7\t0\t7
+                            """);
+
+            assertQuery("SELECT o.ok, b.c, q.qk FROM o CROSS JOIN LATERAL (SELECT count() c FROM i WHERE k = o.ok) b JOIN q ON q.qk = o.ok")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            VirtualRecord
+                              functions: [o.ok,coalesce(b.c,0L),q.qk]
+                                Hash Join Light
+                                  condition: q.qk=o.ok
+                                    Hash Left Outer Join Light
+                                      condition: b.__qdb_outer_ref__0_ok=o.ok
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: o
+                                        Hash
+                                            SelectedRecord
+                                                GroupBy vectorized: true workers: 1
+                                                  keys: [k]
+                                                  values: [count(*)]
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: i
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: q
+                            """);
+            assertQuery("SELECT o.ok, b.c, q.qk FROM o CROSS JOIN LATERAL (SELECT count() c FROM i WHERE k = o.ok) b JOIN q ON q.qk = o.ok ORDER BY 1")
+                    .noLeakCheck()
+                    .returns("""
+                            ok\tc\tqk
+                            1\t2\t1
+                            2\t1\t2
+                            7\t0\t7
+                            """);
+        });
+    }
+
     // A limit that provably removes the single aggregate row must NOT be
     // compensated - NULL fill is the correct answer there.
     @Test
     public void testLateralScalarCountRowDroppingLimitYieldsNull() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1), (2), (3)");
+            createT1("(1), (2), (3)");
             execute("CREATE TABLE t2 (k INT)");
             execute("INSERT INTO t2 VALUES (1), (1), (2)");
 
@@ -2298,12 +9220,10 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLateralScalarCountTwoJoinBranchesBindVarLimitsPerSide() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1), (2), (3)");
+            createT1("(1), (2), (3)");
             execute("CREATE TABLE t2 (k INT)");
             execute("INSERT INTO t2 VALUES (1), (1), (2)");
-            execute("CREATE TABLE t3 (k INT)");
-            execute("INSERT INTO t3 VALUES (1), (2), (3)");
+            createT3("(1), (2), (3)");
             execute("CREATE TABLE t4 (k INT)");
             execute("INSERT INTO t4 VALUES (1), (2), (3)");
 
@@ -2342,13 +9262,1176 @@ public class LateralJoinTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testLateralScalarAggregateSetOpWithOuterJoinAllowedShapes() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT)");
+            execute("INSERT INTO o VALUES (1, 1), (2, 2), (3, 99)");
+            execute("CREATE TABLE t (id INT, x INT)");
+            execute("INSERT INTO t VALUES (10, 1), (11, 1), (12, 2)");
+            execute("CREATE TABLE e (k INT)");
+            execute("CREATE TABLE r_nonempty (k INT)");
+            execute("INSERT INTO r_nonempty VALUES (1), (2)");
+
+            // Single-branch RIGHT JOIN + scalar count(*) stays compensated and returns zero-count rows
+            assertQuery("""
+                    SELECT o.id, l.c1, l.c2
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT count(*) c1, count(t.x) c2 FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k
+                    ) l
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tc1\tc2
+                            1\t0\t0
+                            2\t0\t0
+                            3\t0\t0
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, l.c1, l.c2
+                    FROM o
+                    LEFT JOIN LATERAL (
+                        SELECT count(*) c1, count(t.x) c2 FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k
+                    ) l
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tc1\tc2
+                            1\t0\t0
+                            2\t0\t0
+                            3\t0\t0
+                            """);
+
+            // Uncorrelated UNION ALL table feeding a single-branch RIGHT JOIN + scalar count(*)
+            assertQuery("""
+                    SELECT o.id, l.c1
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT count(*) c1
+                        FROM (SELECT id, x FROM t UNION ALL SELECT id, x FROM t WHERE id < 0) u
+                        RIGHT JOIN e r ON u.x = r.k AND r.k = o.k
+                    ) l
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tc1
+                            1\t0
+                            2\t0
+                            3\t0
+                            """);
+
+            // Explicit GROUP BY with RIGHT JOIN inside a set operation is not a scalar aggregate
+            assertQuery("""
+                    SELECT o.id, l.rk, l.c1
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT r.k rk, count(*) c1 FROM t RIGHT JOIN r_nonempty r ON t.x = r.k AND r.k = o.k WHERE r.k = o.k GROUP BY r.k
+                        UNION ALL
+                        SELECT t.x, 7L FROM t WHERE t.x = o.k
+                    ) l
+                    ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\trk\tc1
+                            1\t1\t2
+                            1\t1\t7
+                            1\t1\t7
+                            2\t2\t1
+                            2\t2\t7
+                            """);
+
+            // Implicit GROUP BY (inner non-aggregate column alongside count(*)) is not a scalar aggregate
+            assertQuery("""
+                    SELECT o.id, l.rk, l.c1
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT r.k rk, count(*) c1 FROM t RIGHT JOIN r_nonempty r ON t.x = r.k AND r.k = o.k WHERE r.k = o.k
+                        UNION ALL
+                        SELECT t.x, 7L FROM t WHERE t.x = o.k
+                    ) l
+                    ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\trk\tc1
+                            1\t1\t2
+                            1\t1\t7
+                            1\t1\t7
+                            2\t2\t1
+                            2\t2\t7
+                            """);
+
+            // Window expression using count(*) OVER () inside a set-op branch with RIGHT JOIN is not a scalar aggregate
+            assertQuery("""
+                    SELECT o.id, l.v
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT count(*) OVER () v FROM t RIGHT JOIN r_nonempty r ON t.x = r.k AND r.k = o.k WHERE r.k = o.k
+                        UNION ALL
+                        SELECT 7L FROM t WHERE t.x = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tv
+                            1\t2
+                            1\t2
+                            1\t7
+                            1\t7
+                            2\t1
+                            2\t7
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, l.v
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT r.k::LONG v FROM t RIGHT JOIN r_nonempty r ON t.x = r.k AND r.k = o.k WHERE r.k = o.k
+                        UNION ALL
+                        SELECT (row_number() OVER ())::LONG FROM t WHERE t.x = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tv
+                            1\t1
+                            1\t1
+                            1\t1
+                            1\t2
+                            2\t1
+                            2\t2
+                            """);
+
+            // Uncorrelated scalar subquery in WHERE of a non-aggregate RIGHT JOIN branch is not a scalar-aggregate branch
+            assertQuery("""
+                    SELECT o.id, l.v
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT r.k::LONG v FROM t RIGHT JOIN r_nonempty r ON t.x = r.k AND r.k = o.k WHERE t.x >= (SELECT max(x) FROM t)
+                        UNION ALL
+                        SELECT 7L FROM t WHERE t.x = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tv
+                            1\t7
+                            1\t7
+                            2\t2
+                            2\t7
+                            """);
+
+            // Uncorrelated RIGHT JOIN inside a subquery of a set-op branch is not reached by tagged-prefix decorrelation
+            assertQuery("""
+                    SELECT o.id, l.v
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT count(*) v FROM t WHERE t.x = o.k
+                        UNION ALL
+                        SELECT s.k::LONG FROM (SELECT r.k FROM t RIGHT JOIN r_nonempty r ON t.x = r.k) s WHERE s.k = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tv
+                            1\t1
+                            1\t1
+                            1\t2
+                            2\t1
+                            2\t2
+                            3\t0
+                            """);
+
+            // Uncorrelated scalar aggregate in FROM joined to RIGHT JOIN is not grouped per outer row
+            assertQuery("""
+                    SELECT o.id, l.v
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT r.k::LONG v FROM (SELECT max(x) m FROM t) s RIGHT JOIN r_nonempty r ON s.m = r.k AND r.k = o.k WHERE r.k = o.k
+                        UNION ALL
+                        SELECT 7L FROM t WHERE t.x = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tv
+                            1\t1
+                            1\t7
+                            1\t7
+                            2\t2
+                            2\t7
+                            """);
+
+            // Nested LATERAL with RIGHT JOIN referencing only the inner outer-table (depth 2) does not trigger at depth 1
+            execute("CREATE TABLE o2 (k INT)");
+            execute("INSERT INTO o2 VALUES (1), (2)");
+            assertQuery("""
+                    SELECT o.id, l1.v
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT count(*) v FROM t WHERE t.x = o.k
+                        UNION ALL
+                        SELECT l2.rid FROM o2 JOIN LATERAL (
+                            SELECT r.k::LONG rid FROM t RIGHT JOIN r_nonempty r ON t.x = r.k AND r.k = o2.k WHERE r.k = o2.k
+                        ) l2 WHERE o2.k = o.k
+                    ) l1
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tv
+                            1\t1
+                            1\t1
+                            1\t2
+                            2\t1
+                            2\t2
+                            3\t0
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralScalarAggregateSetOpWithOuterJoinCompensated() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT)");
+            execute("INSERT INTO o VALUES (1, 1), (2, 2), (3, 99)");
+            execute("CREATE TABLE t (id INT, x INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("CREATE TABLE e (k INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("CREATE TABLE e2 (k INT)");
+
+            final String zeroTwoCols = """
+                    id\tc1\tc2
+                    1\t0\t0
+                    2\t0\t0
+                    3\t0\t0
+                    """;
+            final String zeroOneCol = """
+                    id\tc1
+                    1\t0
+                    2\t0
+                    3\t0
+                    """;
+
+            // Per-branch compensation returns exact zero-count rows across UNION ALL, UNION, EXCEPT, and INTERSECT
+            for (String op : new String[]{"UNION ALL", "UNION", "EXCEPT", "INTERSECT"}) {
+                String sql = "SELECT o.id, l.c1, l.c2 FROM o JOIN LATERAL ("
+                        + "SELECT count(*) c1, count(t.x) c2 FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k "
+                        + op + " SELECT 7L, 7L FROM t WHERE t.x = o.k) l ORDER BY 1";
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("INTERSECT".equals(op) ? "id\tc1\tc2\n" : zeroTwoCols);
+            }
+
+            assertQuery("""
+                    SELECT o.id, l.c1, l.c2
+                    FROM o
+                    LEFT JOIN LATERAL (
+                        SELECT count(*) c1, count(t.x) c2 FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k
+                        UNION ALL
+                        SELECT 7L, 7L FROM t WHERE t.x = o.k
+                    ) l
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .returns(zeroTwoCols);
+
+            // RIGHT JOIN in one branch and plain correlated count(*) in the other (both orders)
+            assertQuery("""
+                    SELECT o.id, l.c1, l.c2
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT t.x::LONG c1, r.k::LONG c2 FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k
+                        UNION ALL
+                        SELECT count(*), count(t.x) FROM t WHERE t.x = o.k
+                    ) l
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(zeroTwoCols);
+
+            assertQuery("""
+                    SELECT o.id, l.c1, l.c2
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT count(*) c1, count(t.x) c2 FROM t WHERE t.x = o.k
+                        UNION ALL
+                        SELECT t.x::LONG, r.k::LONG FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k
+                    ) l
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(zeroTwoCols);
+
+            // RIGHT JOIN + count(*) in branch 2
+            assertQuery("""
+                    SELECT o.id, l.c1, l.c2
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT 7L c1, 7L c2 FROM t WHERE t.x = o.k
+                        UNION ALL
+                        SELECT count(*), count(t.x) FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k
+                    ) l
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(zeroTwoCols);
+
+            // 3-way set operation: plain branch 1, scalar count branch 2, RIGHT JOIN branch 3
+            assertQuery("""
+                    SELECT o.id, l.c1
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT 7L c1 FROM t WHERE t.x = o.k
+                        UNION ALL
+                        SELECT count(*) FROM t WHERE t.x = o.k
+                        UNION ALL
+                        SELECT r.k::LONG FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k
+                    ) l
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(zeroOneCol);
+
+            // FULL JOIN and SPLICE JOIN
+            assertQuery("""
+                    SELECT o.id, l.c1
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT count(*) c1 FROM e FULL JOIN e2 r ON e.k = r.k AND r.k = o.k
+                        UNION ALL
+                        SELECT 7L FROM t WHERE t.x = o.k
+                    ) l
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(zeroOneCol);
+
+            assertQuery("""
+                    SELECT o.id, l.c1
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT count(*) c1 FROM t SPLICE JOIN e r WHERE t.x = o.k
+                        UNION ALL
+                        SELECT 7L FROM t WHERE t.x = o.k
+                    ) l
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(zeroOneCol);
+
+            // Plain (non-count) scalar aggregate and scalar aggregate projecting outer column
+            assertQuery("""
+                    SELECT o.id, l.s1
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT sum(t.x) s1 FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k
+                        UNION ALL
+                        SELECT 7L FROM t WHERE t.x = o.k
+                    ) l
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ts1
+                            1\tnull
+                            2\tnull
+                            3\tnull
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, l.k, l.c1
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT o.k k, count(*) c1 FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k
+                        UNION ALL
+                        SELECT o.k, 7L FROM t WHERE t.x = o.k
+                    ) l
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tk\tc1
+                            1\t1\t0
+                            2\t2\t0
+                            3\t99\t0
+                            """);
+
+            // Pass 1b null-rejected RIGHT JOIN
+            assertQuery("""
+                    SELECT o.id, l.c1, l.c2
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT count(*) c1, count(t.x) c2 FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k WHERE t.x IS NOT NULL
+                        UNION ALL
+                        SELECT 7L, 7L FROM t WHERE t.x = o.k
+                    ) l
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(zeroTwoCols);
+
+            // Subquery-wrapped RIGHT JOIN under scalar aggregate
+            assertQuery("""
+                    SELECT o.id, l.c1
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT count(*) c1 FROM (SELECT t.x FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k) s
+                        UNION ALL
+                        SELECT 7L FROM t WHERE t.x = o.k
+                    ) l
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(zeroOneCol);
+
+            // Wrapped set-op inside outer SELECT
+            assertQuery("""
+                    SELECT o.id, l.c1
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT * FROM (
+                            SELECT count(*) c1 FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k
+                            UNION ALL
+                            SELECT 7L FROM t WHERE t.x = o.k
+                        )
+                    ) l
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(zeroOneCol);
+
+            // Branch 2 rejecting zero count via WHERE c1 > 0 leaves branch 1 zero-count rows intact
+            assertQuery("""
+                    SELECT o.id, l.c1
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT count(*) c1 FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k
+                        UNION ALL
+                        SELECT c1 FROM (SELECT count(*) c1 FROM t WHERE t.x = o.k) WHERE c1 > 0
+                    ) l
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(zeroOneCol);
+
+            // Correlated projection over uncorrelated RIGHT JOIN
+            assertQuery("""
+                    SELECT o.id, l.k, l.c1
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT o.k k, count(*) c1 FROM t RIGHT JOIN e r ON t.x = r.k
+                        UNION ALL
+                        SELECT o.k, 7L FROM t WHERE t.x = o.k
+                    ) l
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tk\tc1
+                            1\t1\t0
+                            2\t2\t0
+                            3\t99\t0
+                            """);
+
+            // Uncorrelated RIGHT JOIN directly in branch 2
+            assertQuery("""
+                    SELECT o.id, l.c1
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT count(*) c1 FROM t WHERE t.x = o.k
+                        UNION ALL
+                        SELECT r.k::LONG FROM t RIGHT JOIN e r ON t.x = r.k
+                    ) l
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(zeroOneCol);
+
+            // Correlated scalar-aggregate FROM sub-query joined to another table inside a set-op branch
+            execute("CREATE TABLE e3 (k INT)");
+            execute("INSERT INTO e3 VALUES (1), (2)");
+            assertQuery("""
+                    SELECT o.id, l.c1
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT s.c1 FROM (SELECT count(*) c1 FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k) s CROSS JOIN e3
+                        UNION ALL
+                        SELECT 7L FROM t WHERE t.x = o.k
+                    ) l
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc1
+                            1\t0
+                            1\t0
+                            2\t0
+                            2\t0
+                            3\t0
+                            3\t0
+                            """);
+
+            // Nested LATERAL whose set-op references the outer depth (depth 1), both pure-outer and mixed-depth
+            execute("CREATE TABLE o2 (k INT)");
+            assertQuery("""
+                    SELECT o.id, l1.c1
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT l2.c1 FROM o2 JOIN LATERAL (
+                            SELECT count(*) c1 FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k
+                            UNION ALL
+                            SELECT 7L FROM t WHERE t.x = o.k
+                        ) l2
+                    ) l1
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("id\tc1\n");
+
+            execute("INSERT INTO o2 VALUES (1)");
+            assertQuery("""
+                    SELECT o.id, l1.c1
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT l2.c1 FROM o2 JOIN LATERAL (
+                            SELECT count(*) c1 FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k
+                            UNION ALL
+                            SELECT 7L FROM t WHERE t.x = o.k
+                        ) l2
+                    ) l1
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(zeroOneCol);
+
+            assertQuery("""
+                    SELECT o.id, l1.c1
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT l2.c1 FROM o2 JOIN LATERAL (
+                            SELECT count(*) c1 FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k
+                            UNION ALL
+                            SELECT 7L FROM t WHERE t.x = o2.k
+                        ) l2
+                    ) l1
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(zeroOneCol);
+        });
+    }
+
+    @Test
+    public void testLateralSiblingSelectAliasComputedAndRenamed() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT)");
+            execute("INSERT INTO o VALUES (1, 1), (2, 2), (3, 3), (4, 1)");
+            execute("CREATE TABLE a (k INT, x INT)");
+            execute("INSERT INTO a VALUES (1, 100), (2, 200)");
+            execute("CREATE TABLE b (k INT, x INT)");
+            execute("INSERT INTO b VALUES (1, 10), (2, 20)");
+            execute("CREATE TABLE o_empty (id INT, k INT)");
+            execute("CREATE TABLE a_empty (k INT, x INT)");
+            execute("CREATE TABLE o_null (id INT, k INT)");
+            execute("INSERT INTO o_null VALUES (NULL, 1), (1, 1), (NULL, 3)");
+            execute("CREATE TABLE o_types (k INT, s VARCHAR, d DOUBLE)");
+            execute("INSERT INTO o_types VALUES (1, NULL, NULL), (1, 'hi', 2.5), (2, 'ok', NULL)");
+            execute("CREATE TABLE o_dup (id INT, k INT)");
+            execute("INSERT INTO o_dup VALUES (1, 1), (1, 1), (2, 2)");
+
+            for (int mode = 0; mode < 2; mode++) {
+                if (mode == 1) {
+                    allowFunctionMemoization();
+                }
+
+                // Computed sibling alias referenced alongside an outer column (CROSS / JOIN / LEFT / empty)
+                assertQuery("""
+                        SELECT o.id, l.z
+                        FROM o CROSS JOIN LATERAL (
+                            SELECT a.x + 1 AS y, y + o.id AS z FROM a WHERE a.k = o.k
+                        ) l
+                        ORDER BY o.id
+                        """)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\tz
+                                1\t102
+                                2\t203
+                                4\t105
+                                """);
+
+                assertQuery("""
+                        SELECT o.id, l.z
+                        FROM o JOIN LATERAL (
+                            SELECT a.x + 1 AS y, y + o.id AS z FROM a WHERE a.k = o.k
+                        ) l ON true
+                        ORDER BY o.id
+                        """)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\tz
+                                1\t102
+                                2\t203
+                                4\t105
+                                """);
+
+                assertQuery("""
+                        SELECT o.id, l.z
+                        FROM o LEFT JOIN LATERAL (
+                            SELECT a.x + 1 AS y, y + o.id AS z FROM a WHERE a.k = o.k
+                        ) l ON true
+                        ORDER BY o.id
+                        """)
+                        .noLeakCheck()
+                        .returns("""
+                                id\tz
+                                1\t102
+                                2\t203
+                                3\tnull
+                                4\t105
+                                """);
+
+                assertQuery("""
+                        SELECT o_empty.id, l.z
+                        FROM o_empty CROSS JOIN LATERAL (
+                            SELECT a_empty.x + 1 AS y, y + o_empty.id AS z FROM a_empty WHERE a_empty.k = o_empty.k
+                        ) l
+                        """)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("id\tz\n");
+
+                // Renamed sibling alias referenced alongside an outer column (CROSS / JOIN / LEFT / empty)
+                // no .expectSize(): the body joins o in a Hash Join Light, which reports no size
+                assertQuery("""
+                        SELECT o.id, l.z
+                        FROM o CROSS JOIN LATERAL (
+                            SELECT a.x AS y, y + o.id AS z FROM a WHERE a.k = o.k
+                        ) l
+                        ORDER BY o.id
+                        """)
+                        .noLeakCheck()
+                        .returns("""
+                                id\tz
+                                1\t101
+                                2\t202
+                                4\t104
+                                """);
+
+                // no .expectSize(): the body joins o in a Hash Join Light, which reports no size
+                assertQuery("""
+                        SELECT o.id, l.z
+                        FROM o JOIN LATERAL (
+                            SELECT a.x AS y, y + o.id AS z FROM a WHERE a.k = o.k
+                        ) l ON true
+                        ORDER BY o.id
+                        """)
+                        .noLeakCheck()
+                        .returns("""
+                                id\tz
+                                1\t101
+                                2\t202
+                                4\t104
+                                """);
+
+                assertQuery("""
+                        SELECT o.id, l.z
+                        FROM o LEFT JOIN LATERAL (
+                            SELECT a.x AS y, y + o.id AS z FROM a WHERE a.k = o.k
+                        ) l ON true
+                        ORDER BY o.id
+                        """)
+                        .noLeakCheck()
+                        .returns("""
+                                id\tz
+                                1\t101
+                                2\t202
+                                3\tnull
+                                4\t104
+                                """);
+
+                assertQuery("""
+                        SELECT o_empty.id, l.z
+                        FROM o_empty CROSS JOIN LATERAL (
+                            SELECT a_empty.x AS y, y + o_empty.id AS z FROM a_empty WHERE a_empty.k = o_empty.k
+                        ) l
+                        """)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("id\tz\n");
+
+                // Chained sibling aliases
+                assertQuery("""
+                        SELECT o.id, l.z
+                        FROM o CROSS JOIN LATERAL (
+                            SELECT a.x + 1 AS y, y * 2 AS w, w + o.id AS z FROM a WHERE a.k = o.k
+                        ) l
+                        ORDER BY o.id
+                        """)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\tz
+                                1\t203
+                                2\t404
+                                4\t206
+                                """);
+
+                // Later sibling referencing an earlier outer-ref column (with and without outer ref)
+                assertQuery("""
+                        SELECT o.id, l.w
+                        FROM o CROSS JOIN LATERAL (
+                            SELECT a.x + o.id AS z, z + 1 AS w FROM a WHERE a.k = o.k
+                        ) l
+                        ORDER BY o.id
+                        """)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\tw
+                                1\t102
+                                2\t203
+                                4\t105
+                                """);
+
+                assertQuery("""
+                        SELECT o.id, l.w
+                        FROM o CROSS JOIN LATERAL (
+                            SELECT a.x + o.id AS z, z + o.id AS w FROM a WHERE a.k = o.k
+                        ) l
+                        ORDER BY o.id
+                        """)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\tw
+                                1\t102
+                                2\t204
+                                4\t108
+                                """);
+
+                assertQuery("""
+                        SELECT o.id, l.w
+                        FROM o CROSS JOIN LATERAL (
+                            SELECT o.id AS z, z + 1 AS w FROM a WHERE a.k = o.k
+                        ) l
+                        ORDER BY o.id
+                        """)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\tw
+                                1\t2
+                                2\t3
+                                4\t5
+                                """);
+
+                // Base column takes precedence over a same-named computed sibling alias
+                // no .expectSize(): the body joins o in a Hash Join Light, which reports no size
+                assertQuery("""
+                        SELECT o.id, l.z
+                        FROM o CROSS JOIN LATERAL (
+                            SELECT a.x + 1 AS x, x + o.id AS z FROM a WHERE a.k = o.k
+                        ) l
+                        ORDER BY o.id
+                        """)
+                        .noLeakCheck()
+                        .returns("""
+                                id\tz
+                                1\t101
+                                2\t202
+                                4\t104
+                                """);
+
+                // Invalid forward sibling reference fails with Invalid column
+                String forwardRefSql = "SELECT o.id, l.z FROM o CROSS JOIN LATERAL "
+                        + "(SELECT y + o.id AS z, a.x + 1 AS y FROM a WHERE a.k = o.k) l";
+                assertException(forwardRefSql, forwardRefSql.indexOf("y +"), "Invalid column: y");
+
+                // Outer SELECT *, ORDER BY, ON clause, and LEFT JOIN coalesce NULL preservation
+                assertQuery("""
+                        SELECT *
+                        FROM o CROSS JOIN LATERAL (
+                            SELECT a.x + 1 AS y, y + o.id AS z FROM a WHERE a.k = o.k
+                        ) l
+                        ORDER BY o.id
+                        """)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\tk\ty\tz
+                                1\t1\t101\t102
+                                2\t2\t201\t203
+                                4\t1\t101\t105
+                                """);
+
+                assertQuery("""
+                        SELECT o.id, l.y
+                        FROM o JOIN LATERAL (
+                            SELECT a.x + 1 AS y, y + o.id AS z FROM a WHERE a.k = o.k
+                        ) l ON l.z > 102
+                        ORDER BY o.id
+                        """)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\ty
+                                2\t201
+                                4\t101
+                                """);
+
+                assertQuery("""
+                        SELECT o.id, l.y
+                        FROM o LEFT JOIN LATERAL (
+                            SELECT a.x + 1 AS y, y + o.id AS z FROM a WHERE a.k = o.k
+                        ) l ON l.z > 102
+                        ORDER BY o.id
+                        """)
+                        .noLeakCheck()
+                        .returns("""
+                                id\ty
+                                1\tnull
+                                2\t201
+                                3\tnull
+                                4\t101
+                                """);
+
+                assertQuery("""
+                        SELECT o.id, l.z
+                        FROM o LEFT JOIN LATERAL (
+                            SELECT a.x + 1 AS y, coalesce(y, 0) + o.id AS z FROM a WHERE a.k = o.k
+                        ) l ON true
+                        ORDER BY o.id
+                        """)
+                        .noLeakCheck()
+                        .returns("""
+                                id\tz
+                                1\t102
+                                2\t203
+                                3\tnull
+                                4\t105
+                                """);
+
+                assertQuery("""
+                        SELECT o.id, l.z
+                        FROM o CROSS JOIN LATERAL (
+                            SELECT a.x + 1 AS y, y + o.id AS z FROM a WHERE a.k = o.k
+                        ) l
+                        ORDER BY l.z DESC
+                        """)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\tz
+                                2\t203
+                                4\t105
+                                1\t102
+                                """);
+
+                // Multi-table join + wildcard inside the lateral body
+                assertQuery("""
+                        SELECT o.id, l.z
+                        FROM o CROSS JOIN LATERAL (
+                            SELECT *, a.x + b.x AS y, y + o.id AS z FROM a JOIN b ON a.k = b.k WHERE a.k = o.k
+                        ) l
+                        ORDER BY o.id
+                        """)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\tz
+                                1\t111
+                                2\t222
+                                4\t114
+                                """);
+
+                // NULL / NaN outer keys and duplicate outer rows
+                assertQuery("""
+                        SELECT o_null.id, o_null.k, l.z
+                        FROM o_null LEFT JOIN LATERAL (
+                            SELECT a.x + 1 AS y, y + o_null.id AS z FROM a WHERE a.k = o_null.k
+                        ) l ON true
+                        ORDER BY o_null.k, o_null.id
+                        """)
+                        .noLeakCheck()
+                        .returns("""
+                                id\tk\tz
+                                null\t1\tnull
+                                1\t1\t102
+                                null\t3\tnull
+                                """);
+
+                assertQuery("""
+                        SELECT o_types.k, o_types.s, o_types.d, l.z, l.ds
+                        FROM o_types CROSS JOIN LATERAL (
+                            SELECT a.x + 1 AS y, y + o_types.d AS z, concat(y, o_types.s) AS ds FROM a WHERE a.k = o_types.k
+                        ) l
+                        ORDER BY o_types.k, o_types.d
+                        """)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                k\ts\td\tz\tds
+                                1\t\tnull\tnull\t101
+                                1\thi\t2.5\t103.5\t101hi
+                                2\tok\tnull\tnull\t201ok
+                                """);
+
+                assertQuery("""
+                        SELECT o_dup.id, l.z
+                        FROM o_dup CROSS JOIN LATERAL (
+                            SELECT a.x + 1 AS y, y + o_dup.id AS z FROM a WHERE a.k = o_dup.k
+                        ) l
+                        ORDER BY o_dup.id
+                        """)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\tz
+                                1\t102
+                                1\t102
+                                2\t203
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testLateralSiblingSelectAliasUnrelatedAndPass3Preserved() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT)");
+            execute("INSERT INTO o VALUES (1, 1), (2, 2), (3, 3), (4, 1)");
+            execute("CREATE TABLE a (k INT, x INT)");
+            execute("INSERT INTO a VALUES (1, 100), (2, 200)");
+
+            allowFunctionMemoization();
+
+            // Unrelated computed sibling alias with !isAllEqualities keeps Pass 3 single-join plan
+            assertQuery("""
+                    SELECT o.id, l.y2
+                    FROM o CROSS JOIN LATERAL (
+                        SELECT a.x + 1 AS y, y AS y2 FROM a WHERE a.k = o.k AND a.x > o.id
+                    ) l
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            id\ty2
+                            1\t101
+                            2\t201
+                            4\t101
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, l.y2
+                    FROM o LEFT JOIN LATERAL (
+                        SELECT a.x + 1 AS y, y AS y2 FROM a WHERE a.k = o.k AND a.x > o.id
+                    ) l ON true
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            id\ty2
+                            1\t101
+                            2\t201
+                            3\tnull
+                            4\t101
+                            """);
+
+            // Unrelated computed sibling alias with isAllEqualities + residual predicate keeps Pass 3
+            assertQuery("""
+                    SELECT o.id, l.y2
+                    FROM o CROSS JOIN LATERAL (
+                        SELECT a.x + 1 AS y, y AS y2 FROM a WHERE a.k = o.k AND a.x > o.k
+                    ) l
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            id\ty2
+                            1\t101
+                            2\t201
+                            4\t101
+                            """);
+
+            // Unrelated renamed sibling alias keeps Pass 3
+            assertQuery("""
+                    SELECT o.id, l.y2
+                    FROM o CROSS JOIN LATERAL (
+                        SELECT a.x AS y, y AS y2 FROM a WHERE a.k = o.k AND a.x > o.id
+                    ) l
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            id\ty2
+                            1\t100
+                            2\t200
+                            4\t100
+                            """);
+
+            // Plain non-renamed column and self-named outer-ref column keep Pass 3
+            assertQuery("""
+                    SELECT o.id, l.z
+                    FROM o CROSS JOIN LATERAL (
+                        SELECT x, x + o.id AS z FROM a WHERE a.k = o.k
+                    ) l
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            id\tz
+                            1\t101
+                            2\t202
+                            4\t104
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, l.x
+                    FROM o CROSS JOIN LATERAL (
+                        SELECT x + o.id AS x FROM a WHERE a.k = o.k
+                    ) l
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            id\tx
+                            1\t101
+                            2\t202
+                            4\t104
+                            """);
+
+            // isAllEqualities with sibling alias + outer ref keeps Pass 3
+            execute("INSERT INTO o VALUES (100, 1)");
+            assertQuery("""
+                    SELECT o.id, l.z
+                    FROM o CROSS JOIN LATERAL (
+                        SELECT a.x + 1 AS y, y + o.id AS z FROM a WHERE a.k = o.k AND a.x = o.id
+                    ) l
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            id\tz
+                            100\t201
+                            """);
+
+            // WHERE cannot read a sibling SELECT alias
+            String invalidWhereSql = "SELECT o.id, l.y FROM o CROSS JOIN LATERAL "
+                    + "(SELECT a.x + 1 AS y FROM a WHERE a.k = o.k AND y > o.id) l";
+            assertException(invalidWhereSql, invalidWhereSql.indexOf("y >"), "Invalid column: y");
+        });
+    }
+
+    @Test
+    public void testLateralScalarExpressionsOverNoRows() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE trades (order_id INT, qty INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            createOrders("""
+                    (1, '2024-01-01T00:00:00.000000Z'),
+                    (2, '2024-01-01T01:00:00.000000Z'),
+                    (3, '2024-01-01T02:00:00.000000Z')
+                    """);
+            execute("""
+                    INSERT INTO trades VALUES
+                    (1, 10, '2024-01-01T00:10:00.000000Z'),
+                    (1, 20, '2024-01-01T00:20:00.000000Z'),
+                    (2, 30, '2024-01-01T01:10:00.000000Z')
+                    """);
+            final String body = """
+                    SELECT coalesce(sum(qty), -1) s, coalesce(max(qty), 0) mx, CASE WHEN sum(qty) IS NULL THEN 'none' ELSE 'some' END tag,
+                        sum(qty) + 1 inc, count() + coalesce(min(qty), 100) cm
+                    FROM trades WHERE order_id = o.id""";
+            final String expected = """
+                    id\ts\tmx\ttag\tinc\tcm
+                    1\t30\t20\tsome\t31\t12
+                    2\t30\t30\tsome\t31\t31
+                    3\t-1\t0\tnone\tnull\t100
+                    """;
+            for (String join : new String[]{"CROSS JOIN LATERAL (" + body + ")", "LEFT JOIN LATERAL (" + body + ")", "CROSS JOIN LATERAL (" + body + " LIMIT 1)",
+                    "CROSS JOIN LATERAL (" + body + " LIMIT o.id)"}) {
+                assertQuery("SELECT o.id, sub.s, sub.mx, sub.tag, sub.inc, sub.cm FROM orders o " + join + " sub ORDER BY o.id")
+                        .noLeakCheck()
+                        .returns(expected);
+            }
+            assertQuery("SELECT o.id, sub.s, sub.mx, sub.tag, sub.inc, sub.cm FROM orders o LEFT JOIN LATERAL (" + body + ") sub ON sub.s < 0 ORDER BY o.id")
+                    .noLeakCheck()
+                    .returns("""
+                            id\ts\tmx\ttag\tinc\tcm
+                            1\tnull\tnull\t\tnull\tnull
+                            2\tnull\tnull\t\tnull\tnull
+                            3\t-1\t0\tnone\tnull\t100
+                            """);
+            for (String join : new String[]{"CROSS", "LEFT"}) {
+                assertQuery("SELECT o.id, sub.s, sub.n, sub.mx FROM orders o " + join + " JOIN LATERAL ("
+                        + "SELECT x.s, y.n, y.mx FROM (SELECT coalesce(sum(qty), -1) s FROM trades WHERE order_id = o.id) x "
+                        + "CROSS JOIN (SELECT count() n, coalesce(max(qty), 0) mx FROM trades WHERE order_id = o.id) y"
+                        + ") sub ORDER BY o.id")
+                        .noLeakCheck()
+                        .expectSize(join.equals("CROSS"))
+                        .returns("""
+                                id\ts\tn\tmx
+                                1\t30\t2\t20
+                                2\t30\t1\t30
+                                3\t-1\t0\t0
+                                """);
+            }
+        });
+    }
+
     // Test LATERAL keyword as standalone (LATERAL (subquery) alias — no JOIN keyword)
     @Test
     public void testLateralStandalone() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            createOrders("(1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-01T01:00:00.000000Z')");
             execute("CREATE TABLE trades (id INT, order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("INSERT INTO orders VALUES (1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-01T01:00:00.000000Z')");
             execute("""
                     INSERT INTO trades VALUES
                     (1, 1, 10.0, '2024-01-01T00:10:00.000000Z'),
@@ -2370,13 +10453,398 @@ public class LateralJoinTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testLateralTwoLayerOuterWhereComputedAndRenamed() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT)");
+            execute("INSERT INTO o VALUES (1, 1), (2, 2), (3, 3), (4, 1)");
+            execute("CREATE TABLE a (k INT, x INT)");
+            execute("INSERT INTO a VALUES (1, 100), (2, 200)");
+
+            allowFunctionMemoization();
+
+            // Qualified and unqualified outer WHERE on computed inner column keep Pass 3
+            assertQuery("""
+                    SELECT o.id, l.y
+                    FROM o CROSS JOIN LATERAL (
+                        SELECT sub.y FROM (SELECT a.x + 1 AS y FROM a WHERE a.k = o.k) sub WHERE sub.y > o.id
+                    ) l
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            id\ty
+                            1\t101
+                            2\t201
+                            4\t101
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, l.y
+                    FROM o CROSS JOIN LATERAL (
+                        SELECT y FROM (SELECT a.x + 1 AS y FROM a WHERE a.k = o.k) sub WHERE y > o.id
+                    ) l
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            id\ty
+                            1\t101
+                            2\t201
+                            4\t101
+                            """);
+
+            // Qualified and unqualified outer WHERE on renamed inner column keep Pass 3
+            assertQuery("""
+                    SELECT o.id, l.y
+                    FROM o CROSS JOIN LATERAL (
+                        SELECT sub.y FROM (SELECT a.x AS y FROM a WHERE a.k = o.k) sub WHERE sub.y > o.id
+                    ) l
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            id\ty
+                            1\t100
+                            2\t200
+                            4\t100
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, l.y
+                    FROM o CROSS JOIN LATERAL (
+                        SELECT y FROM (SELECT a.x AS y FROM a WHERE a.k = o.k) sub WHERE y > o.id
+                    ) l
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            id\ty
+                            1\t100
+                            2\t200
+                            4\t100
+                            """);
+
+            // LEFT JOIN, SELECT *, equality, unselected filter column, and 3-layer outer WHERE
+            assertQuery("""
+                    SELECT o.id, l.y
+                    FROM o LEFT JOIN LATERAL (
+                        SELECT sub.y FROM (SELECT a.x + 1 AS y FROM a WHERE a.k = o.k) sub WHERE sub.y > o.id
+                    ) l ON true
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            id\ty
+                            1\t101
+                            2\t201
+                            3\tnull
+                            4\t101
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, l.y
+                    FROM o CROSS JOIN LATERAL (
+                        SELECT * FROM (SELECT a.x + 1 AS y FROM a WHERE a.k = o.k) sub WHERE sub.y > o.id
+                    ) l
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            id\ty
+                            1\t101
+                            2\t201
+                            4\t101
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, l.y
+                    FROM o CROSS JOIN LATERAL (
+                        SELECT sub.y FROM (SELECT a.x + 1 AS y FROM a WHERE a.k = o.k) sub WHERE sub.y = o.id + 100
+                    ) l
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            id\ty
+                            1\t101
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, l.z
+                    FROM o CROSS JOIN LATERAL (
+                        SELECT sub.z FROM (SELECT a.x + 1 AS y, a.x + 2 AS z FROM a WHERE a.k = o.k) sub WHERE sub.y > o.id
+                    ) l
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            id\tz
+                            1\t102
+                            2\t202
+                            4\t102
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, l.y
+                    FROM o CROSS JOIN LATERAL (
+                        SELECT y FROM (SELECT y FROM (SELECT a.x + 1 AS y FROM a WHERE a.k = o.k) s1 WHERE y > o.id) s2
+                    ) l
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            id\ty
+                            1\t101
+                            2\t201
+                            4\t101
+                            """);
+
+            // Invalid two-layer outer WHERE fails with Invalid column
+            String missingColSql = "SELECT o.id, l.y FROM o CROSS JOIN LATERAL "
+                    + "(SELECT sub.y FROM (SELECT a.x + 1 AS y FROM a WHERE a.k = o.k) sub WHERE sub.missing > o.id) l";
+            assertException(missingColSql, missingColSql.indexOf("sub.missing"), "Invalid column: sub.missing");
+        });
+    }
+
+    // A RIGHT or FULL join of a LATERAL body keeps the rows that it NULL-extends once per outer row,
+    // also when the rows that it joins them with read the outer row ahead of an UNNEST: through a
+    // correlated FROM sub-query, written with a wildcard or with columns, an ON clause, or the
+    // correlated sub-query of a join. Per outer row, t2 holds the t rows whose oid equals o.id, as =
+    // matches NULL to NULL: u row 100 matches the t row of o.id 1, u row 200 the t rows of o.id 2, u
+    // row 500 the t row of the NULL o.id, and u row 400 no t row, so the RIGHT join NULL-extends every
+    // other u row of each outer row, the four of o.id 3 included. The FULL join adds the t row of
+    // o.id 3, which matches no u row, once per array element. DuckDB, with IS NOT DISTINCT FROM for =
+    // and an explicit CROSS JOIN for the comma, returns the rows of each body.
+    @Test
+    public void testLateralUnnestBeforeRightJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            createUnnestBeforeRightJoinTables();
+            final String constantArrayRows = """
+                    id\ttoid\ttv\te\tuk\tuw
+                    null\tnull\tnull\tnull\t1\t100
+                    null\tnull\tnull\tnull\t2\t200
+                    null\tnull\tnull\tnull\t4\t400
+                    null\tnull\t30\t1.0\tnull\t500
+                    null\tnull\t30\t2.0\tnull\t500
+                    1\tnull\tnull\tnull\tnull\t500
+                    1\tnull\tnull\tnull\t2\t200
+                    1\tnull\tnull\tnull\t4\t400
+                    1\t1\t10\t1.0\t1\t100
+                    1\t1\t10\t2.0\t1\t100
+                    2\tnull\tnull\tnull\tnull\t500
+                    2\tnull\tnull\tnull\t1\t100
+                    2\tnull\tnull\tnull\t4\t400
+                    2\t2\t20\t1.0\t2\t200
+                    2\t2\t20\t2.0\t2\t200
+                    2\t2\t21\t1.0\t2\t200
+                    2\t2\t21\t2.0\t2\t200
+                    3\tnull\tnull\tnull\tnull\t500
+                    3\tnull\tnull\tnull\t1\t100
+                    3\tnull\tnull\tnull\t2\t200
+                    3\tnull\tnull\tnull\t4\t400
+                    """;
+            final String innerJoinRows = """
+                    id\ttv\tt3v\te\tuk
+                    null\tnull\tnull\tnull\t1
+                    null\tnull\tnull\tnull\t2
+                    null\tnull\tnull\tnull\t4
+                    null\t30\t30\t1.0\tnull
+                    null\t30\t30\t2.0\tnull
+                    1\tnull\tnull\tnull\tnull
+                    1\tnull\tnull\tnull\t2
+                    1\tnull\tnull\tnull\t4
+                    1\t10\t10\t1.0\t1
+                    1\t10\t10\t2.0\t1
+                    2\tnull\tnull\tnull\tnull
+                    2\tnull\tnull\tnull\t1
+                    2\tnull\tnull\tnull\t4
+                    2\t20\t20\t1.0\t2
+                    2\t20\t20\t2.0\t2
+                    2\t20\t21\t1.0\t2
+                    2\t20\t21\t2.0\t2
+                    2\t21\t20\t1.0\t2
+                    2\t21\t20\t2.0\t2
+                    2\t21\t21\t1.0\t2
+                    2\t21\t21\t2.0\t2
+                    3\tnull\tnull\tnull\tnull
+                    3\tnull\tnull\tnull\t1
+                    3\tnull\tnull\tnull\t2
+                    3\tnull\tnull\tnull\t4
+                    """;
+            final String[][] cases = {
+                    {
+                            "SELECT t2.oid toid, t2.v tv, x.e, u.k uk, u.w uw FROM (SELECT * FROM t WHERE t.oid = o.id) t2, UNNEST(ARRAY[1.0, 2.0]) x(e) RIGHT JOIN u ON t2.oid = u.k",
+                            constantArrayRows
+                    },
+                    {
+                            "SELECT t2.oid toid, t2.v tv, x.e, u.k uk, u.w uw FROM (SELECT oid, v FROM t WHERE t.oid = o.id) t2, UNNEST(ARRAY[1.0, 2.0]) x(e) RIGHT JOIN u ON t2.oid = u.k",
+                            constantArrayRows
+                    },
+                    {
+                            "SELECT t2.oid toid, t2.v tv, x.e, u.k uk, u.w uw FROM (SELECT oid, v FROM t WHERE t.oid = o.id) t2, UNNEST(ARRAY[1.0, 2.0]) x(e) FULL JOIN u ON t2.oid = u.k",
+                            constantArrayRows + """
+                                    3\t3\t31\t1.0\tnull\tnull
+                                    3\t3\t31\t2.0\tnull\tnull
+                                    """
+                    },
+                    {
+                            "SELECT t2.oid toid, t2.v tv, x.e, u.k uk, u.w uw FROM (SELECT oid, v, arr FROM t WHERE t.oid = o.id) t2, UNNEST(t2.arr) x(e) RIGHT JOIN u ON t2.oid = u.k",
+                            """
+                                    id\ttoid\ttv\te\tuk\tuw
+                                    null\tnull\tnull\tnull\t1\t100
+                                    null\tnull\tnull\tnull\t2\t200
+                                    null\tnull\tnull\tnull\t4\t400
+                                    null\tnull\t30\t6.0\tnull\t500
+                                    1\tnull\tnull\tnull\tnull\t500
+                                    1\tnull\tnull\tnull\t2\t200
+                                    1\tnull\tnull\tnull\t4\t400
+                                    1\t1\t10\t1.0\t1\t100
+                                    1\t1\t10\t2.0\t1\t100
+                                    2\tnull\tnull\tnull\tnull\t500
+                                    2\tnull\tnull\tnull\t1\t100
+                                    2\tnull\tnull\tnull\t4\t400
+                                    2\t2\t20\t3.0\t2\t200
+                                    2\t2\t21\t4.0\t2\t200
+                                    2\t2\t21\t5.0\t2\t200
+                                    3\tnull\tnull\tnull\tnull\t500
+                                    3\tnull\tnull\tnull\t1\t100
+                                    3\tnull\tnull\tnull\t2\t200
+                                    3\tnull\tnull\tnull\t4\t400
+                                    """
+                    },
+                    {
+                            "SELECT t2.oid toid, x.n, x.e, u.k uk FROM (SELECT * FROM t WHERE t.oid = o.id) t2, UNNEST(t2.arr) WITH ORDINALITY x(e, n) RIGHT JOIN u ON t2.oid = u.k",
+                            """
+                                    id\ttoid\tn\te\tuk
+                                    null\tnull\tnull\tnull\t1
+                                    null\tnull\tnull\tnull\t2
+                                    null\tnull\tnull\tnull\t4
+                                    null\tnull\t1\t6.0\tnull
+                                    1\tnull\tnull\tnull\tnull
+                                    1\tnull\tnull\tnull\t2
+                                    1\tnull\tnull\tnull\t4
+                                    1\t1\t1\t1.0\t1
+                                    1\t1\t2\t2.0\t1
+                                    2\tnull\tnull\tnull\tnull
+                                    2\tnull\tnull\tnull\t1
+                                    2\tnull\tnull\tnull\t4
+                                    2\t2\t1\t3.0\t2
+                                    2\t2\t1\t4.0\t2
+                                    2\t2\t2\t5.0\t2
+                                    3\tnull\tnull\tnull\tnull
+                                    3\tnull\tnull\tnull\t1
+                                    3\tnull\tnull\tnull\t2
+                                    3\tnull\tnull\tnull\t4
+                                    """
+                    },
+                    {
+                            "SELECT t2.v tv, t3.v t3v, x.e, u.k uk FROM t t2 JOIN t t3 ON t3.oid = t2.oid AND t3.oid = o.id, UNNEST(ARRAY[1.0, 2.0]) x(e) RIGHT JOIN u ON t2.oid = u.k",
+                            innerJoinRows
+                    },
+                    {
+                            "SELECT t2.v tv, t3.v t3v, x.e, u.k uk FROM t t2 JOIN (SELECT oid, v FROM t WHERE t.oid = o.id) t3 ON t3.oid = t2.oid, UNNEST(ARRAY[1.0, 2.0]) x(e) RIGHT JOIN u ON t2.oid = u.k",
+                            innerJoinRows
+                    },
+            };
+            for (String[] c : cases) {
+                final int columnCount = c[1].substring(0, c[1].indexOf('\n')).split("\t").length;
+                final StringBuilder orderBy = new StringBuilder(" ORDER BY 1");
+                for (int i = 2; i <= columnCount; i++) {
+                    orderBy.append(", ").append(i);
+                }
+                assertQuery("SELECT o.id, l.* FROM o JOIN LATERAL (" + c[0] + ") l" + orderBy)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns(c[1]);
+            }
+        });
+    }
+
+    // The tables of testLateralUnnestBeforeRightJoin() with an empty u, so that the RIGHT join keeps no
+    // row, LEFT JOIN LATERAL pads each outer row, and the FULL join keeps the t2 rows of each outer row once
+    // per element of their arrays; then with an empty t, so that the RIGHT join NULL-extends each of the
+    // four u rows once per outer row. DuckDB, with IS NOT DISTINCT FROM for =, returns these rows.
+    @Test
+    public void testLateralUnnestBeforeRightJoinEmptySides() throws Exception {
+        assertMemoryLeak(() -> {
+            createUnnestBeforeRightJoinTables();
+            execute("TRUNCATE TABLE u");
+            final String body = "SELECT t2.oid toid, x.e, u.k uk FROM (SELECT * FROM t WHERE t.oid = o.id) t2, UNNEST(t2.arr) x(e) %s JOIN u ON t2.oid = u.k";
+            assertQuery("SELECT o.id, l.* FROM o JOIN LATERAL (" + String.format(body, "RIGHT") + ") l ORDER BY 1, 2, 3, 4")
+                    .noLeakCheck()
+                    .returns("id\ttoid\te\tuk\n");
+            assertQuery("SELECT o.id, l.* FROM o LEFT JOIN LATERAL (" + String.format(body, "RIGHT") + ") l ORDER BY 1, 2, 3, 4")
+                    .noLeakCheck()
+                    .returns("""
+                            id\ttoid\te\tuk
+                            null\tnull\tnull\tnull
+                            1\tnull\tnull\tnull
+                            2\tnull\tnull\tnull
+                            3\tnull\tnull\tnull
+                            """);
+            assertQuery("SELECT o.id, l.* FROM o JOIN LATERAL (" + String.format(body, "FULL") + ") l ORDER BY 1, 2, 3, 4")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ttoid\te\tuk
+                            null\tnull\t6.0\tnull
+                            1\t1\t1.0\tnull
+                            1\t1\t2.0\tnull
+                            2\t2\t3.0\tnull
+                            2\t2\t4.0\tnull
+                            2\t2\t5.0\tnull
+                            3\t3\t7.0\tnull
+                            """);
+            execute("TRUNCATE TABLE t");
+            execute("INSERT INTO u VALUES (1, 100), (2, 200), (4, 400), (NULL, 500)");
+            assertQuery("SELECT o.id, l.n FROM o JOIN LATERAL (SELECT count(*) n FROM (SELECT * FROM t WHERE t.oid = o.id) t2, UNNEST(t2.arr) x(e) RIGHT JOIN u ON t2.oid = u.k) l ORDER BY 1")
+                    .noLeakCheck()
+                    .returns("""
+                            id\tn
+                            null\t4
+                            1\t4
+                            2\t4
+                            3\t4
+                            """);
+        });
+    }
+
+    // count(*) counts, per outer row, the rows of the RIGHT join in testLateralUnnestBeforeRightJoin()
+    // with t2.arr unnested: the u rows that match no t2 row once each, and each matching u row once per
+    // element of the arrays of the t2 rows that it matches. DuckDB, with IS NOT DISTINCT FROM for =,
+    // returns these counts.
+    @Test
+    public void testLateralUnnestBeforeRightJoinCount() throws Exception {
+        assertMemoryLeak(() -> {
+            createUnnestBeforeRightJoinTables();
+            assertQuery("SELECT o.id, l.n FROM o JOIN LATERAL (SELECT count(*) n FROM (SELECT * FROM t WHERE t.oid = o.id) t2, UNNEST(t2.arr) x(e) RIGHT JOIN u ON t2.oid = u.k) l ORDER BY 1")
+                    .noLeakCheck()
+                    .returns("""
+                            id\tn
+                            null\t4
+                            1\t5
+                            2\t6
+                            3\t4
+                            """);
+        });
+    }
+
     // Test LATERAL with unsupported join type (RIGHT JOIN LATERAL)
     @Test
     public void testLateralUnsupportedJoinType() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            createOrders("(1, '2024-01-01T00:00:00.000000Z')");
             execute("CREATE TABLE trades (id INT, order_id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("INSERT INTO orders VALUES (1, '2024-01-01T00:00:00.000000Z')");
             execute("INSERT INTO trades VALUES (1, 1, '2024-01-01T00:30:00.000000Z')");
 
             assertQuery("""
@@ -2384,6 +10852,2770 @@ public class LateralJoinTest extends AbstractCairoTest {
                     RIGHT JOIN LATERAL (SELECT * FROM trades WHERE order_id = o.id) t
                     """)
                     .fails(34, "LATERAL is only supported with INNER, LEFT, or CROSS joins");
+        });
+    }
+
+    // A condition on the outer row alone in the ON clause of a join before a RIGHT or FULL join decides,
+    // per outer row, whether the master side of that join is empty. Per outer row, o.x > 1 leaves it
+    // empty for o row 1, and the RIGHT or FULL join then NULL-extends every s row, which WHERE a.x =
+    // o.x drops, as their NULL a.x is not 1. For the NULL o.x of o row 2 it keeps them, as NULL = NULL
+    // is true, and for o row 3, a row 11 matches s row 24, once per c row that the ON clause keeps.
+    // The correlated sub-query of s keeps the s rows with a NULL x for o row 2, and o.id > 1 keeps the
+    // master side of o row 2, where only s rows 20 and 22 match no a row.
+    @Test
+    public void testLateralOuterOnlyConditionBeforeRightJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyAndComparisonTables();
+            final String nullExtendedForRow2 = """
+                    id\taid\tsid
+                    2\tnull\t20
+                    2\tnull\t21
+                    2\tnull\t22
+                    2\tnull\t23
+                    2\tnull\t24
+                    3\t11\t24
+                    """;
+            final String[][] cases = {
+                    {
+                            "a JOIN c ON c.sid = a.id + 11 AND o.x > 1 RIGHT JOIN (SELECT id, k, x FROM b WHERE x = o.x) s ON a.x = s.k",
+                            """
+                                    id\taid\tsid
+                                    2\tnull\t22
+                                    2\tnull\t23
+                                    3\t11\t24
+                                    """
+                    },
+                    {"a JOIN c ON c.sid = a.id + 11 AND o.x > 1 RIGHT JOIN b s ON a.x = s.k", nullExtendedForRow2},
+                    {"a JOIN c ON c.sid = a.id + 11 AND o.x > 1 FULL JOIN b s ON a.x = s.k", nullExtendedForRow2},
+                    {
+                            "a JOIN c ON o.x > 1 RIGHT JOIN b s ON a.x = s.k",
+                            """
+                                    id\taid\tsid
+                                    2\tnull\t20
+                                    2\tnull\t21
+                                    2\tnull\t22
+                                    2\tnull\t23
+                                    2\tnull\t24
+                                    3\t11\t24
+                                    3\t11\t24
+                                    3\t11\t24
+                                    3\t11\t24
+                                    3\t11\t24
+                                    """
+                    },
+                    {
+                            "a JOIN c ON c.sid = a.id + 11 AND o.id > 1 RIGHT JOIN b s ON a.x = s.k",
+                            """
+                                    id\taid\tsid
+                                    2\tnull\t20
+                                    2\tnull\t22
+                                    3\t11\t24
+                                    """
+                    },
+            };
+            for (String[] c : cases) {
+                assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, s.id sid FROM " + c[0] + " WHERE a.x = o.x) l ORDER BY 1, 2, 3")
+                        .noLeakCheck()
+                        .sizeMayVary()
+                        .returns(c[1]);
+            }
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, s.id sid FROM a RIGHT JOIN b s ON a.x = s.k WHERE a.x = o.x AND o.x > 1) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\taid\tsid
+                            3\t11\t24
+                            """);
+        });
+    }
+
+    // The outer-row condition on c's ON clause stays there, and the rewriter rewrites it to the key
+    // a.x, which WHERE a.x = o.x equates to the outer key in every row that it keeps: a.id > 0
+    // drops the rows that the RIGHT join NULL-extends. Per outer row, only o.x = 3 passes o.x > 1,
+    // and a row 11 matches c row 101 and b row 24. With o.id > 1, o.x = 1 fails it, and the NULL
+    // o.x leaves a row 12, which matches no b row.
+    @Test
+    public void testLateralOuterOnlyConditionBeforeRightJoinNullRejectingWhere() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyAndComparisonTables();
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid = a.id + 11 AND o.x > 1 RIGHT JOIN b ON a.x = b.k WHERE a.x = o.x AND a.id > 0) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\taid\tsid
+                            3\t11\t24
+                            """);
+            assertQuery("SELECT o.id, l.n FROM o JOIN LATERAL (SELECT count(*) n FROM a JOIN c ON c.sid = a.id + 11 AND o.x > 1 RIGHT JOIN b ON a.x = b.k WHERE a.x = o.x AND a.id > 0) l ORDER BY 1")
+                    .noLeakCheck()
+                    .returns("""
+                            id\tn
+                            1\t0
+                            2\t0
+                            3\t1
+                            """);
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid = a.id + 11 AND o.id > 1 RIGHT JOIN b ON a.x = b.k WHERE a.x = o.x AND a.id > 0) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\taid\tsid
+                            3\t11\t24
+                            """);
+        });
+    }
+
+    // o.x > 1 on the ON clause of the INNER join after the RIGHT join drops every row of o.x = 1 and
+    // of the NULL o.x, and for o.x = 3, the only row with a.x = 3 pairs a row 11 with b row 24, which
+    // no c row matches.
+    @Test
+    public void testLateralOuterOnlyConditionAfterRightJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyAndComparisonTables();
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o LEFT JOIN LATERAL (SELECT a.id aid, b.id sid FROM a RIGHT JOIN b ON a.x = b.k JOIN c ON c.sid = b.id AND o.x > 1 WHERE a.x = o.x) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .returns("""
+                            id\taid\tsid
+                            1\tnull\tnull
+                            2\tnull\tnull
+                            3\tnull\tnull
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralOuterOnlyConditionInInnerJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyAndComparisonTables();
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, b.id sid FROM a JOIN b ON a.x = b.k AND o.x > 1 WHERE a.x = o.x) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\taid\tsid
+                            3\t11\t24
+                            """);
+        });
+    }
+
+    // The SPLICE join follows the INNER join whose ON clause reads the outer row alone. The LATERAL query
+    // matches the body run with o.x as a constant, the SPLICE join reading a copy of the INNER join.
+    @Test
+    public void testLateralOuterOnlyConditionBeforeSpliceJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            createSpliceTables();
+            createSpliceKeyRows();
+            assertLateralMatchesPerOuterRow("a JOIN c ON c.sid = a.id + 11 AND {X} > 1 SPLICE JOIN b WHERE a.x = {X}");
+            assertLateralMatchesPerOuterRow("a JOIN c ON c.sid = a.id + 0 AND {X} > 1 SPLICE JOIN b WHERE a.x = {X}");
+        });
+    }
+
+    // c's ON clause reads o.x, and WHERE keys o.x on a column of the table that the RIGHT join joins,
+    // or of a later one, which no row before the RIGHT join holds. Per outer row, o.x > 1 leaves the
+    // master side of the RIGHT join empty for o.x = 1, so b rows 21 and 23 come NULL-extended, and
+    // keeps a row 11 for o.x = 3, which matches b row 24. The rows come from DuckDB, with IS NOT
+    // DISTINCT FROM for QuestDB's =. DuckDB does not run the FULL join in a LATERAL sub-query, so its
+    // rows come from DuckDB running the body once per outer row. Each query runs twice, and the same
+    // compiler then answers the query whose key is on a.
+    @Test
+    public void testLateralOuterConditionBeforeRightJoinKeyOnSlave() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyAndComparisonTables();
+            final String itemRows = """
+                    id\taid\tsid
+                    1\tnull\t21
+                    1\tnull\t23
+                    3\t11\t24
+                    """;
+            final String[][] cases = {
+                    {"SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid = a.id + 11 AND o.x > 1 RIGHT JOIN b ON a.x = b.k WHERE b.k = o.x", itemRows},
+                    // o.x inside the arithmetic of the equality: for o.x = 1, c.sid = a.id + 12 keeps a
+                    // rows 10 and 11, and a row 10 matches b rows 21 and 23; for o.x = 3, c.sid = a.id + 14
+                    // matches no a row
+                    {"SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid = a.id + 11 + o.x RIGHT JOIN b ON a.x = b.k WHERE b.k = o.x", """
+                            id\taid\tsid
+                            1\t10\t21
+                            1\t10\t23
+                            3\tnull\t24
+                            """},
+                    // o.x compared with a column of the master side, which keeps only a row 11 for o.x = 1
+                    // and no a row for o.x = 3
+                    {"SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid = a.id + 11 AND a.x > o.x RIGHT JOIN b ON a.x = b.k WHERE b.k = o.x", """
+                            id\taid\tsid
+                            1\tnull\t21
+                            1\tnull\t23
+                            3\tnull\t24
+                            """},
+                    {"SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid - 20 = o.x RIGHT JOIN b ON a.x = b.k WHERE b.k = o.x", """
+                            id\taid\tsid
+                            1\t0\t21
+                            1\t0\t23
+                            1\t10\t21
+                            1\t10\t23
+                            3\t11\t24
+                            """},
+                    // o.x as an argument of BETWEEN
+                    {"SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid = a.id + 11 AND o.x BETWEEN 2 AND 5 RIGHT JOIN b ON a.x = b.k WHERE b.k = o.x", itemRows},
+                    // the key on an INNER join after the RIGHT join
+                    {"SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid = a.id + 11 AND o.x > 1 RIGHT JOIN b ON a.x = b.k JOIN b b2 ON b2.id = b.id WHERE b2.k = o.x", itemRows},
+                    // b row 23 holds a NULL x
+                    {"SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid = a.id + 11 AND o.x > 1 RIGHT JOIN b ON a.x = b.k WHERE b.k = o.x AND b.x = o.x", """
+                            id\taid\tsid
+                            1\tnull\t21
+                            3\t11\t24
+                            """},
+                    // WHERE drops the rows that the RIGHT join NULL-extends
+                    {"SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid = a.id + 11 AND o.x > 1 RIGHT JOIN b ON a.x = b.k WHERE b.k = o.x AND a.x IS NOT NULL", """
+                            id\taid\tsid
+                            3\t11\t24
+                            """},
+                    {"SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid = a.id + 11 AND o.x > 1 right join b ON a.x = b.k WHERE b.k = o.x", itemRows},
+                    // a correlated sub-query before the RIGHT join reads o.x: for o.x = 1 every c row has
+                    // id > o.x + 98, and a row 10 matches b rows 21 and 23; for o.x = 3 the c rows left
+                    // match only a row 12, whose NULL x matches no b row
+                    {"SELECT a.id aid, b.id sid FROM a JOIN (SELECT id, sid FROM c WHERE id > o.x + 98) cs ON cs.sid = a.id + 11 RIGHT JOIN b ON a.x = b.k WHERE b.k = o.x", """
+                            id\taid\tsid
+                            1\t10\t21
+                            1\t10\t23
+                            3\tnull\t24
+                            """},
+                    // the key on a column that only the layer above the joins has
+                    {"SELECT aid, sid FROM (SELECT a.id aid, b.id sid, b.k bk FROM a JOIN c ON c.sid = a.id + 11 AND o.x > 1 RIGHT JOIN b ON a.x = b.k WHERE a.id IS NOT NULL) WHERE bk = o.x", """
+                            id\taid\tsid
+                            3\t11\t24
+                            """},
+            };
+            for (String[] c : cases) {
+                final String sql = "SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (" + c[0] + ") l ORDER BY 1, 2, 3";
+                for (int i = 0; i < 2; i++) {
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns(c[1]);
+                }
+            }
+            // the FULL join emits a coalesced outer-ref tag column so the lateral join stays a hash join with known size
+            final String fullJoinSql = "SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid = a.id + 11 AND o.x > 1 FULL JOIN b ON a.x = b.k WHERE b.k = o.x) l ORDER BY 1, 2, 3";
+            for (int i = 0; i < 2; i++) {
+                assertQuery(fullJoinSql)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns(itemRows);
+            }
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid - 20 = o.x RIGHT JOIN b ON a.x = b.k WHERE a.x = o.x AND a.id IS NOT NULL) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\taid\tsid
+                            1\t0\t21
+                            1\t0\t23
+                            1\t10\t21
+                            1\t10\t23
+                            3\t11\t24
+                            """);
+        });
+    }
+
+    // The query of testLateralOuterConditionBeforeRightJoinKeyOnSlave() with o.x > $1, compiled once.
+    // With $1 = 1 it returns the rows of that query. With a NULL $1, o.x > $1 holds for no outer row,
+    // so the master side of the RIGHT join is empty for each, and DuckDB returns the b rows whose k
+    // matches o.x, NULL-extended: 1 NULL 21, 1 NULL 23 and 3 NULL 24.
+    @Test
+    public void testLateralOuterConditionBeforeRightJoinKeyOnSlaveBindVariable() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyAndComparisonTables();
+            final String sql = "SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid = a.id + 11 AND o.x > $1 RIGHT JOIN b ON a.x = b.k WHERE b.k = o.x) l ORDER BY 1, 2, 3";
+            final ObjList<BindVarTuple> binds = new ObjList<>();
+            binds.add(BindVarTuple.ok("1", """
+                    id\taid\tsid
+                    1\tnull\t21
+                    1\tnull\t23
+                    3\t11\t24
+                    """, bindVariableService -> bindVariableService.setInt(0, 1)));
+            binds.add(BindVarTuple.ok("NULL", """
+                    id\taid\tsid
+                    1\tnull\t21
+                    1\tnull\t23
+                    3\tnull\t24
+                    """, bindVariableService -> bindVariableService.setInt(0, Numbers.INT_NULL)));
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .expectSize()
+                    .assertBinds(binds);
+            bindVariableService.clear();
+        });
+    }
+
+    // The query of testLateralOuterConditionBeforeRightJoinKeyOnSlave() in a LEFT or CROSS JOIN
+    // LATERAL, a CTE, a count(*) body, EXPLAIN and a view, with the rows of DuckDB, with IS NOT
+    // DISTINCT FROM for QuestDB's =. LEFT JOIN LATERAL adds o row 2, for which the body returns no
+    // row, and count(*) counts 2, 0 and 1 rows per outer row. With VARCHAR and SYMBOL keys,
+    // o.x != '7' holds for every outer row, so the master side of the RIGHT join keeps a rows 10, 11
+    // and 12, and a row 10 matches b rows 21 and 23 for o.x = '1', a row 11 b row 24 for o.x = '3';
+    // DuckDB, with VARCHAR keys and IS DISTINCT FROM for QuestDB's !=, returns 1 10 21, 1 10 23 and
+    // 3 11 24. On empty tables the query returns no rows.
+    @Test
+    public void testLateralOuterConditionBeforeRightJoinKeyOnSlaveContexts() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyAndComparisonTables();
+            final String body = "(SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid = a.id + 11 AND o.x > 1 RIGHT JOIN b ON a.x = b.k WHERE b.k = o.x) l";
+            final String rows = """
+                    id\taid\tsid
+                    1\tnull\t21
+                    1\tnull\t23
+                    3\t11\t24
+                    """;
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o LEFT JOIN LATERAL " + body + " ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .returns("""
+                            id\taid\tsid
+                            1\tnull\t21
+                            1\tnull\t23
+                            2\tnull\tnull
+                            3\t11\t24
+                            """);
+            final String[] queries = {
+                    "SELECT o.id, l.aid, l.sid FROM o CROSS JOIN LATERAL " + body + " ORDER BY 1, 2, 3",
+                    "WITH q AS (SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL " + body + ") SELECT * FROM q ORDER BY 1, 2, 3",
+            };
+            for (String sql : queries) {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns(rows);
+            }
+            assertQuery("SELECT o.id, l.n FROM o JOIN LATERAL (SELECT count(*) n FROM a JOIN c ON c.sid = a.id + 11 AND o.x > 1 RIGHT JOIN b ON a.x = b.k WHERE b.k = o.x) l ORDER BY 1")
+                    .noLeakCheck()
+                    .returns("""
+                            id\tn
+                            1\t2
+                            2\t0
+                            3\t1
+                            """);
+            // WHERE reads only b, the side that the RIGHT join keeps whole, so any correct plan keeps a
+            // right outer join. This pins that property of the plan, not the whole plan.
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL " + body)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Hash Right Outer Join");
+            execute("CREATE VIEW v AS (SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL " + body + ")");
+            assertQuery("SELECT * FROM v ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(rows);
+
+            final String typedRows = """
+                    id\taid\tsid
+                    1\t10\t21
+                    1\t10\t23
+                    3\t11\t24
+                    """;
+            for (String type : new String[]{"VARCHAR", "SYMBOL"}) {
+                execute("CREATE TABLE ot AS (SELECT id, x::" + type + " x FROM o)");
+                execute("CREATE TABLE at AS (SELECT id, x::" + type + " x FROM a)");
+                execute("CREATE TABLE bt AS (SELECT id, k::" + type + " k, x::" + type + " x FROM b)");
+                assertQuery("SELECT o.id, l.aid, l.sid FROM ot o JOIN LATERAL (SELECT a.id aid, b.id sid FROM at a JOIN c ON c.sid = a.id + 11 AND o.x != '7' RIGHT JOIN bt b ON a.x = b.k WHERE b.k = o.x) l ORDER BY 1, 2, 3")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns(typedRows);
+                execute("DROP TABLE ot");
+                execute("DROP TABLE at");
+                execute("DROP TABLE bt");
+            }
+
+            execute("TRUNCATE TABLE o");
+            execute("TRUNCATE TABLE a");
+            execute("TRUNCATE TABLE b");
+            execute("TRUNCATE TABLE c");
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL " + body + " ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("id\taid\tsid\n");
+        });
+    }
+
+    // c's ON clause reads o.x, and WHERE keys o.x on a column that is readable there: of a, of the
+    // RIGHT join whose own ON clause reads it, or of a LEFT join. The rows come from DuckDB, with
+    // IS NOT DISTINCT FROM for QuestDB's =, except for the RIGHT join with o.x in its own ON clause,
+    // which DuckDB does not run: per outer row, o.x = 1 and the NULL o.x match no a row, so every b
+    // row is NULL-extended, and b.k = o.x keeps b rows 21 and 23 for o.x = 1. With o2, WHERE keys
+    // o2.x on a and o2.y on b, and c's ON clause reads o2.x only, so the query runs, and matches the
+    // body run per outer row. Reading o2.y there instead, keyed on b, returns the same rows in DuckDB,
+    // also when a later ON clause before the RIGHT join reads only o2.x, keyed on a. A view over the
+    // query returns its rows, and so does the query with VARCHAR or SYMBOL keys.
+    @Test
+    public void testLateralOuterConditionBeforeRightJoinKeyOnMaster() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyAndComparisonTables();
+            execute("CREATE TABLE o2 (id INT, x INT, y INT)");
+            execute("INSERT INTO o2 VALUES (1, 1, 1), (2, 3, 3), (3, 1, 5), (4, 3, 1)");
+            final String masterKeyRows = """
+                    id\taid\tsid
+                    1\t10\t21
+                    1\t10\t23
+                    """;
+            final String twoOuterColumns = "SELECT o2.id, l.aid, l.sid FROM o2 JOIN LATERAL (SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid = a.id + 11 AND c.id > o2.x + 98 RIGHT JOIN b ON a.x = b.k WHERE a.x = o2.x AND b.k = o2.y AND a.id IS NOT NULL) l";
+            assertQuery(twoOuterColumns + " ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(masterKeyRows);
+            final String perOuterRow = "SELECT {I} id, a.id aid, b.id sid FROM a JOIN c ON c.sid = a.id + 11 AND c.id > {X} + 98 RIGHT JOIN b ON a.x = b.k WHERE a.x = {X} AND b.k = {Y} AND a.id IS NOT NULL";
+            assertSqlCursors(
+                    "SELECT * FROM ("
+                            + perOuterRow.replace("{I}", "1").replace("{X}", "1").replace("{Y}", "1") + " UNION ALL "
+                            + perOuterRow.replace("{I}", "2").replace("{X}", "3").replace("{Y}", "3") + " UNION ALL "
+                            + perOuterRow.replace("{I}", "3").replace("{X}", "1").replace("{Y}", "5") + " UNION ALL "
+                            + perOuterRow.replace("{I}", "4").replace("{X}", "3").replace("{Y}", "1")
+                            + ") ORDER BY 1, 2, 3",
+                    twoOuterColumns + " ORDER BY 1, 2, 3"
+            );
+            final String outerColumnOnBody = "SELECT o2.id, l.aid, l.sid FROM o2 JOIN LATERAL (SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid = a.id + 11 AND c.id > o2.y + 98 RIGHT JOIN b ON a.x = b.k WHERE a.x = o2.x AND b.k = o2.y AND a.id IS NOT NULL) l ORDER BY 1, 2, 3";
+            assertQuery(outerColumnOnBody)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanOf(outerColumnOnBody.replace("RIGHT JOIN", "JOIN"))
+                    .returns(masterKeyRows);
+            final String twoInnerJoins = "SELECT o2.id, l.aid, l.sid FROM o2 JOIN LATERAL (SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid = a.id + 11 AND c.id > o2.y + 98 JOIN c c2 ON c2.sid = c.sid AND o2.x > 0 RIGHT JOIN b ON a.x = b.k WHERE a.x = o2.x AND b.k = o2.y AND a.id IS NOT NULL) l ORDER BY 1, 2, 3";
+            assertQuery(twoInnerJoins)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanOf(twoInnerJoins.replace("RIGHT JOIN", "JOIN"))
+                    .returns(masterKeyRows);
+
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, b.id sid FROM a RIGHT JOIN b ON a.x = b.k AND o.x > 1 WHERE b.k = o.x) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\taid\tsid
+                            1\tnull\t21
+                            1\tnull\t23
+                            3\t11\t24
+                            """);
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid = a.id + 11 + o.x LEFT JOIN b ON a.x = b.k WHERE b.k = o.x) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(masterKeyRows);
+
+            execute("CREATE VIEW v AS (" + twoOuterColumns + ")");
+            assertQuery("SELECT * FROM v ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(masterKeyRows);
+
+            final String typedRows = """
+                    id\taid\tsid
+                    1\t10\t21
+                    1\t10\t23
+                    3\t11\t24
+                    """;
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid = a.id + 11 AND o.x != 7 RIGHT JOIN b ON a.x = b.k WHERE a.x = o.x AND a.id IS NOT NULL) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(typedRows);
+            for (String type : new String[]{"VARCHAR", "SYMBOL"}) {
+                execute("CREATE TABLE ot AS (SELECT id, x::" + type + " x FROM o)");
+                execute("CREATE TABLE at AS (SELECT id, x::" + type + " x FROM a)");
+                execute("CREATE TABLE bt AS (SELECT id, k::" + type + " k, x::" + type + " x FROM b)");
+                assertQuery("SELECT o.id, l.aid, l.sid FROM ot o JOIN LATERAL (SELECT a.id aid, b.id sid FROM at a JOIN c ON c.sid = a.id + 11 AND o.x != '7' RIGHT JOIN bt b ON a.x = b.k WHERE a.x = o.x AND a.id IS NOT NULL) l ORDER BY 1, 2, 3")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns(typedRows);
+                execute("DROP TABLE ot");
+                execute("DROP TABLE at");
+                execute("DROP TABLE bt");
+            }
+        });
+    }
+
+    // WHERE keys o.x on b2, which joins after c's ON clause reads o.x, but before the RIGHT join, as
+    // an INNER or a LEFT join. DuckDB returns 1 10 21 and 1 10 23 for both.
+    // Without a.id IS NOT NULL, which drops the rows that the RIGHT join NULL-extends, b2.k is NULL
+    // on those rows. For the NULL o.x, o.x > 0 leaves the master side empty, so the RIGHT join
+    // NULL-extends every b row, and QuestDB's = matches their NULL b2.k to the NULL o.x: DuckDB, with
+    // IS NOT DISTINCT FROM, returns b rows 20 to 24 for o row 2 next to 1 10 21 and 1 10 23.
+    @Test
+    public void testLateralOuterConditionBeforeRightJoinKeyJustBeforeIt() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyAndComparisonTables();
+            for (String join : new String[]{"JOIN", "LEFT JOIN"}) {
+                assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid = a.id + 11 AND o.x > 0 " + join + " b b2 ON b2.id = c.sid RIGHT JOIN b ON a.x = b.k WHERE b2.k = o.x AND a.id IS NOT NULL) l ORDER BY 1, 2, 3")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\taid\tsid
+                                1\t10\t21
+                                1\t10\t23
+                                """);
+            }
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid = a.id + 11 AND o.x > 0 JOIN b b2 ON b2.id = c.sid RIGHT JOIN b ON a.x = b.k WHERE b2.k = o.x) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\taid\tsid
+                            1\t10\t21
+                            1\t10\t23
+                            2\tnull\t20
+                            2\tnull\t21
+                            2\tnull\t22
+                            2\tnull\t23
+                            2\tnull\t24
+                            """);
+        });
+    }
+
+    // A UNION ALL body whose first branch is the body of
+    // testLateralOuterConditionBeforeRightJoinKeyOnSlave(), and whose second branch matches a rows 10
+    // and 0 to o.x = 1, a row 11 to o.x = 3 and a row 12 to the NULL o.x, as QuestDB's = matches NULL
+    // to NULL. DuckDB, with IS NOT DISTINCT FROM for =, returns the rows of both branches, and sorts
+    // the NULL aid first with NULLS FIRST, as QuestDB does. With the key on a the query returns the
+    // rows of DuckDB as well.
+    @Test
+    public void testLateralOuterConditionBeforeRightJoinKeyOnSlaveInUnion() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyAndComparisonTables();
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid = a.id + 11 AND o.x > 1 RIGHT JOIN b ON a.x = b.k WHERE b.k = o.x UNION ALL SELECT a.id, -1 FROM a WHERE a.x = o.x) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\taid\tsid
+                            1\tnull\t21
+                            1\tnull\t23
+                            1\t0\t-1
+                            1\t10\t-1
+                            2\t12\t-1
+                            3\t11\t-1
+                            3\t11\t24
+                            """);
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid - 20 = o.x RIGHT JOIN b ON a.x = b.k WHERE a.x = o.x AND a.id IS NOT NULL UNION ALL SELECT a.id, -1 FROM a WHERE a.x = o.x) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\taid\tsid
+                            1\t0\t-1
+                            1\t0\t21
+                            1\t0\t23
+                            1\t10\t-1
+                            1\t10\t21
+                            1\t10\t23
+                            2\t12\t-1
+                            3\t11\t-1
+                            3\t11\t24
+                            """);
+        });
+    }
+
+    // c's ON clause reads o.id, ahead of the RIGHT or FULL join, and WHERE keys o.x on b, the slave of
+    // that join, or on a later table. Per outer row, o.id > 1 leaves the master side empty for o row
+    // 1, a row 12 of the NULL o.x matches no b row, and a row 11 of o.x = 3 matches b row 24, so
+    // DuckDB, with IS NOT DISTINCT FROM for =, returns 3 11 24 for each form of the key. On a.x < b.k,
+    // a row 10 matches b row 24 instead. With c.sid = a.id + 10 + o.id, a row 10 of o row 1 matches b
+    // rows 21 and 23. The FULL join keeps a row 12 of the NULL o.x, whose NULL b.k matches o.x. Each
+    // query compiles twice. Without a filter that drops the rows that the RIGHT join NULL-extends,
+    // o row 1 keeps b rows 21 and 23, whose k is 1. A b row with a NULL k then matches a row 12 of
+    // the NULL o.x.
+    @Test
+    public void testLateralOuterConditionBeforeRightJoinKeyOnSlaveNullRejecting() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyAndComparisonTables();
+            final String item = "a JOIN c ON c.sid = a.id + 11 AND o.id > 1 RIGHT JOIN b ON a.x = b.k WHERE b.k = o.x AND a.id IS NOT NULL";
+            final String noNullRejection = "SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid = a.id + 11 AND o.id > 1 RIGHT JOIN b ON a.x = b.k WHERE b.k = o.x) l ORDER BY 1, 2, 3";
+            for (int i = 0; i < 2; i++) {
+                assertQuery(noNullRejection)
+                        .noLeakCheck()
+                        .sizeMayVary()
+                        .returns("""
+                                id\taid\tsid
+                                1\tnull\t21
+                                1\tnull\t23
+                                3\t11\t24
+                                """);
+            }
+            final String itemRows = """
+                    id\taid\tsid
+                    3\t11\t24
+                    """;
+            final String[][] cases = {
+                    {item, itemRows},
+                    {"a JOIN c ON c.sid = a.id + 11 AND o.id > 1 RIGHT JOIN b ON a.x = b.k WHERE b.k + 0 = o.x AND a.id IS NOT NULL", itemRows},
+                    {"a JOIN c ON c.sid = a.id + 11 AND o.id > 1 RIGHT JOIN b ON a.x = b.k WHERE b.k >= o.x AND a.id IS NOT NULL", itemRows},
+                    {"a JOIN c ON c.sid = a.id + 11 AND o.id > 1 RIGHT JOIN b ON a.x = b.k WHERE coalesce(b.k, -1) = o.x AND a.id IS NOT NULL", itemRows},
+                    {"a JOIN c ON c.sid = a.id + 11 AND o.id > 1 RIGHT JOIN b ON a.x = b.k WHERE b.k BETWEEN o.x AND o.x + 1 AND a.id IS NOT NULL", itemRows},
+                    {"a JOIN c ON c.sid = a.id + 11 AND o.id > 1 RIGHT JOIN b ON a.x = b.k WHERE b.k IN (o.x, 99) AND a.id IS NOT NULL", itemRows},
+                    // k only b has
+                    {"a JOIN c ON c.sid = a.id + 11 AND o.id > 1 RIGHT JOIN b ON a.x = b.k WHERE k = o.x AND a.id IS NOT NULL", itemRows},
+                    {"a JOIN c ON c.sid = a.id + 11 AND o.id > 1 RIGHT JOIN b ON a.x = b.k WHERE b.k = o.x AND b.x = o.x AND a.id IS NOT NULL", itemRows},
+                    // the key on an INNER or a LEFT join after the RIGHT join, or on a second RIGHT join
+                    {"a JOIN c ON c.sid = a.id + 11 AND o.id > 1 RIGHT JOIN b ON a.x = b.k JOIN b b2 ON b2.id = b.id WHERE b2.k = o.x AND a.id IS NOT NULL", itemRows},
+                    {"a JOIN c ON c.sid = a.id + 11 AND o.id > 1 RIGHT JOIN b ON a.x = b.k LEFT JOIN b b2 ON b2.id = b.id WHERE b2.k = o.x AND a.id IS NOT NULL", itemRows},
+                    {"a JOIN c ON c.sid = a.id + 11 AND o.id > 1 RIGHT JOIN b ON a.x = b.k RIGHT JOIN b b2 ON b2.id = b.id WHERE b2.k = o.x AND a.id IS NOT NULL", itemRows},
+                    {"a JOIN c ON c.sid = a.id + 11 AND o.id > 1 RIGHT JOIN b ON a.x < b.k WHERE b.k = o.x AND a.id IS NOT NULL", """
+                            id\taid\tsid
+                            3\t10\t24
+                            """},
+                    {"a JOIN c ON c.sid = a.id + 10 + o.id RIGHT JOIN b ON a.x = b.k WHERE b.k = o.x AND a.id IS NOT NULL", """
+                            id\taid\tsid
+                            1\t10\t21
+                            1\t10\t23
+                            """},
+                    {"a JOIN c ON c.sid = a.id + 11 AND o.id > 1 FULL JOIN b ON a.x = b.k WHERE b.k = o.x AND a.id IS NOT NULL", """
+                            id\taid\tsid
+                            2\t12\tnull
+                            3\t11\t24
+                            """},
+            };
+            // the plan runs a conjunct that reads the outer row next to a column of the body in a
+            // filter after the lateral join, which does not know its size
+            final String[][] unsizedCases = {
+                    // two conjuncts that read no b column, where a.id > o.id + 8 drops a row 11 of o row 3,
+                    // and a.id > o.id + 7 keeps it
+                    {"a JOIN c ON c.sid = a.id + 11 AND o.id > 1 RIGHT JOIN b ON a.x = b.k WHERE b.k = o.x AND a.x >= o.x - 2 AND a.id > o.id + 8 AND a.id IS NOT NULL", "id\taid\tsid\n"},
+                    {"a JOIN c ON c.sid = a.id + 11 AND o.id > 1 RIGHT JOIN b ON a.x = b.k WHERE b.k = o.x AND a.x >= o.x - 2 AND a.id > o.id + 7 AND a.id IS NOT NULL", itemRows},
+            };
+            for (String[] c : cases) {
+                final String sql = "SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, b.id sid FROM " + c[0] + ") l ORDER BY 1, 2, 3";
+                for (int i = 0; i < 2; i++) {
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .expectSize()
+                            .sizeMayVary()
+                            .returns(c[1]);
+                }
+            }
+            for (String[] c : unsizedCases) {
+                final String sql = "SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, b.id sid FROM " + c[0] + ") l ORDER BY 1, 2, 3";
+                for (int i = 0; i < 2; i++) {
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .expectSize()
+                            .withPlanOf(sql.replace("RIGHT JOIN", "JOIN"))
+                            .returns(c[1]);
+                }
+            }
+            // a conjunct that drops the NULL-extended rows and reads b and the outer row: b.k = o.x lets it read
+            // b.k in place of o.x, so it runs in the body, and the lateral join knows its size; the INNER join it
+            // reduces the RIGHT join to lets it read b.k in place of its key a.x too, so it filters the scan of b
+            final String bodyConjunct = "SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid = a.id + 11"
+                    + " AND o.id > 1 RIGHT JOIN b ON a.x = b.k WHERE b.k = o.x AND a.x < b.k + o.x) l ORDER BY 1, 2, 3";
+            for (int i = 0; i < 2; i++) {
+                assertQuery(bodyConjunct)
+                        .noLeakCheck()
+                        .expectSize()
+                        .withPlanContaining("filter: k<k+k")
+                        .returns(itemRows);
+            }
+            assertLateralMatchesPerOuterRow("a JOIN c ON c.sid = a.id + 11 AND {I} > 1 RIGHT JOIN b ON a.x = b.k WHERE b.k = {X} AND a.id IS NOT NULL");
+            assertLateralMatchesPerOuterRow("a JOIN c ON c.sid = a.id + 10 + {I} RIGHT JOIN b ON a.x = b.k WHERE b.k = {X} AND a.id IS NOT NULL");
+            assertLateralMatchesPerOuterRow("a JOIN c ON c.sid = a.id + 11 AND {I} > 1 FULL JOIN b ON a.x = b.k WHERE b.k = {X} AND a.id IS NOT NULL");
+
+            // a.id IS NOT NULL drops the rows that the RIGHT join NULL-extends, so it runs as its INNER JOIN
+            // spelling does: b.k = o.x keys the lateral join and o.id > 1 filters o
+            final String reduced = "SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid = a.id + 11 AND o.id > 1 RIGHT JOIN b ON a.x = b.k WHERE b.k = o.x AND a.x >= o.x - 2 AND a.id IS NOT NULL) l ORDER BY 1, 2, 3";
+            assertQuery(reduced)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanOf(reduced.replace("RIGHT JOIN", "JOIN"))
+                    .withPlanContaining("condition: l.__qdb_outer_ref__0_x=o.x", "filter: 1<id")
+                    .withPlanNotContaining("Outer Join")
+                    .returns(itemRows);
+
+            execute("INSERT INTO b VALUES (25, NULL, NULL)");
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, b.id sid FROM " + item + ") l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\taid\tsid
+                            2\t12\t25
+                            3\t11\t24
+                            """);
+            assertLateralMatchesPerOuterRow("a JOIN c ON c.sid = a.id + 11 AND {I} > 1 RIGHT JOIN b ON a.x = b.k WHERE b.k = {X} AND a.id IS NOT NULL");
+        });
+    }
+
+    // The query of testLateralOuterConditionBeforeRightJoinKeyOnSlaveNullRejecting() with a.id >= $1,
+    // which drops the rows that the RIGHT join NULL-extends while $1 is not NULL: with 5 it returns
+    // the rows of DuckDB. With NULL, NULL >= NULL keeps those rows, b rows 21 and 23 of o row 1, and
+    // 11 >= NULL drops a row 11.
+    @Test
+    public void testLateralOuterConditionBeforeRightJoinKeyOnSlaveNullRejectingBindVariable() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyAndComparisonTables();
+            final String sql = "SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid = a.id + 11 AND o.id > 1 RIGHT JOIN b ON a.x = b.k WHERE b.k = o.x AND a.id >= $1) l ORDER BY 1, 2, 3";
+            final String rows = "id\taid\tsid\n3\t11\t24\n";
+            final ObjList<BindVarTuple> binds = new ObjList<>();
+            binds.add(BindVarTuple.ok("5", rows, bindVariableService -> bindVariableService.setInt(0, 5)));
+            binds.add(BindVarTuple.ok(
+                    "NULL",
+                    """
+                            id\taid\tsid
+                            1\tnull\t21
+                            1\tnull\t23
+                            """,
+                    bindVariableService -> bindVariableService.setInt(0, Numbers.INT_NULL)
+            ));
+            binds.add(BindVarTuple.ok("5 again", rows, bindVariableService -> bindVariableService.setInt(0, 5)));
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .expectSize()
+                    .assertBinds(binds);
+            bindVariableService.clear();
+        });
+    }
+
+    // The query of testLateralOuterConditionBeforeRightJoinKeyOnSlaveNullRejecting() in a LEFT or
+    // CROSS JOIN LATERAL, a lower-case CTE, a count(*) body, a wrapped body, a body with ORDER BY and
+    // LIMIT, a LATERAL two levels below o, EXPLAIN and a view, with the rows of DuckDB. a.id IS NOT
+    // NULL drops the rows that the RIGHT join NULL-extends, so the plan joins b with an INNER join,
+    // keys the lateral join on b.k = o.x and filters o on o.id > 1. With VARCHAR and SYMBOL keys the
+    // query returns the same rows, and on empty tables no rows.
+    @Test
+    public void testLateralOuterConditionBeforeRightJoinKeyOnSlaveNullRejectingContexts() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyAndComparisonTables();
+            final String body = "(SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid = a.id + 11 AND o.id > 1 RIGHT JOIN b ON a.x = b.k WHERE b.k = o.x AND a.id IS NOT NULL) l";
+            final String rows = """
+                    id\taid\tsid
+                    3\t11\t24
+                    """;
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o LEFT JOIN LATERAL " + body + " ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .returns("""
+                            id\taid\tsid
+                            1\tnull\tnull
+                            2\tnull\tnull
+                            3\t11\t24
+                            """);
+            final String[] queries = {
+                    "SELECT o.id, l.aid, l.sid FROM o CROSS JOIN LATERAL " + body + " ORDER BY 1, 2, 3",
+                    "with q as (select o.id, l.aid, l.sid from o join lateral (select a.id aid, b.id sid from a join c on c.sid = a.id + 11 and o.id > 1 right join b on a.x = b.k where b.k = o.x and a.id is not null) l) select * from q order by 1, 2, 3",
+                    "SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT * FROM (SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid = a.id + 11 AND o.id > 1 RIGHT JOIN b ON a.x = b.k WHERE b.k = o.x AND a.id IS NOT NULL)) l ORDER BY 1, 2, 3",
+                    "SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT m.aid, m.sid FROM long_sequence(1) q JOIN LATERAL (SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid = a.id + 11 AND o.id > 1 RIGHT JOIN b ON a.x = b.k WHERE b.k = o.x AND a.id IS NOT NULL) m) l ORDER BY 1, 2, 3",
+            };
+            for (String sql : queries) {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns(rows);
+            }
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid = a.id + 11 AND o.id > 1 RIGHT JOIN b ON a.x = b.k WHERE b.k = o.x AND a.id IS NOT NULL ORDER BY b.id LIMIT 1) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .returns(rows);
+            assertQuery("SELECT o.id, l.n FROM o JOIN LATERAL (SELECT count(*) n FROM a JOIN c ON c.sid = a.id + 11 AND o.id > 1 RIGHT JOIN b ON a.x = b.k WHERE b.k = o.x AND a.id IS NOT NULL) l ORDER BY 1")
+                    .noLeakCheck()
+                    .returns("""
+                            id\tn
+                            1\t0
+                            2\t0
+                            3\t1
+                            """);
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL " + body)
+                    .noLeakCheck()
+                    .assertsPlanOf("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL " + body.replace("RIGHT JOIN", "JOIN"));
+            execute("CREATE VIEW v AS (SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL " + body + ")");
+            assertQuery("SELECT * FROM v ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(rows);
+
+            for (String type : new String[]{"VARCHAR", "SYMBOL"}) {
+                execute("CREATE TABLE ot AS (SELECT id, x::" + type + " x FROM o)");
+                execute("CREATE TABLE at AS (SELECT id, x::" + type + " x FROM a)");
+                execute("CREATE TABLE bt AS (SELECT id, k::" + type + " k, x::" + type + " x FROM b)");
+                assertQuery("SELECT o.id, l.aid, l.sid FROM ot o JOIN LATERAL (SELECT a.id aid, b.id sid FROM at a JOIN c ON c.sid = a.id + 11 AND o.id > 1 RIGHT JOIN bt b ON a.x = b.k WHERE b.k = o.x AND a.id IS NOT NULL) l ORDER BY 1, 2, 3")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns(rows);
+                execute("DROP TABLE ot");
+                execute("DROP TABLE at");
+                execute("DROP TABLE bt");
+            }
+
+            execute("TRUNCATE TABLE a");
+            execute("TRUNCATE TABLE b");
+            execute("TRUNCATE TABLE c");
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL " + body + " ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("id\taid\tsid\n");
+        });
+    }
+
+    // o.ts is TIMESTAMP and s.ts TIMESTAMP_NS. c's ON clause reads o.ts, which WHERE keys on s, the
+    // slave of the RIGHT join, and a.ts < o.ts + 1 adds a microsecond to o.ts, where s.ts + 1 would add
+    // a nanosecond; see testLateralWhereKeyAndCorrelatedComparisonRetypedKey().
+    // Per outer row, a.ts < o.ts + 1 keeps a row 10 (1.5us) for o row 1 (1us), which matches s row 20,
+    // and a rows 10 and 11 (5.5us) for o row 2 (5us), of which a row 11 matches s row 21, at 5us. On
+    // a nanosecond, a.ts < o.ts + 1 would keep neither of these rows. a.id IS NOT NULL drops the rows
+    // that the RIGHT join NULL-extends, so the rewriter plans it as an INNER join: the plan keys the
+    // lateral join on s.ts = o.ts and runs a.ts < o.ts + 1 on o.ts in a filter after it.
+    @Test
+    public void testLateralOuterConditionBeforeRightJoinKeyOnSlaveRetypedKey() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, ts TIMESTAMP)");
+            execute("CREATE TABLE a (id INT, x INT, ts TIMESTAMP_NS)");
+            execute("CREATE TABLE c (id INT, sid INT)");
+            execute("CREATE TABLE s (id INT, k INT, ts TIMESTAMP_NS)");
+            execute("INSERT INTO o VALUES (1, '2024-01-01T00:00:00.000001Z'), (2, '2024-01-01T00:00:00.000005Z')");
+            execute("INSERT INTO a VALUES (10, 1, '2024-01-01T00:00:00.000001500Z'), (11, 2, '2024-01-01T00:00:00.000005500Z')");
+            execute("INSERT INTO c VALUES (100, 21), (101, 22)");
+            execute("INSERT INTO s VALUES (20, 1, '2024-01-01T00:00:00.000001000Z'), (21, 2, '2024-01-01T00:00:00.000005000Z')");
+            final String body = "SELECT a.id aid, s.id sid FROM a JOIN c ON c.sid = a.id + 11 AND {T} > '2024-01-01'::timestamp RIGHT JOIN s ON a.x = s.k WHERE s.ts = {T} AND a.ts < {T} + 1 AND a.id IS NOT NULL";
+            final String sql = "SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (" + body.replace("{T}", "o.ts") + ") l ORDER BY 1, 2, 3";
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .withPlanContaining(
+                            "Filter filter: a.ts<__qdb_outer_ref__0.__qdb_outer_ref__0_ts+1",
+                            "condition: l.__qdb_outer_ref__0_ts=o.ts",
+                            "condition: s.k=a.x"
+                    )
+                    .withPlanNotContaining("Outer Join")
+                    .expectSize()
+                    .returns("""
+                            id\taid\tsid
+                            1\t10\t20
+                            2\t11\t21
+                            """);
+            assertSqlCursors(
+                    "SELECT * FROM (SELECT 1 id, aid, sid FROM (" + body.replace("{T}", "'2024-01-01T00:00:00.000001Z'::timestamp")
+                            + ") UNION ALL SELECT 2 id, aid, sid FROM (" + body.replace("{T}", "'2024-01-01T00:00:00.000005Z'::timestamp")
+                            + ")) ORDER BY 1, 2, 3",
+                    sql
+            );
+        });
+    }
+
+    // A UNION ALL, EXCEPT or INTERSECT body keeps the outer-ref join, and the body of
+    // testLateralOuterConditionBeforeRightJoinKeyOnSlaveInUnion() with a.id IS NOT NULL drops the
+    // rows that the RIGHT join NULL-extends. The rewriter moves b.k = o.x after the RIGHT join, and
+    // the query returns the rows of DuckDB in a JOIN or LEFT JOIN LATERAL, with the RIGHT join in the
+    // first or the second branch, and the body run once per outer row.
+    @Test
+    public void testLateralOuterConditionBeforeRightJoinKeyOnSlaveInUnionNullRejecting() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyAndComparisonTables();
+            final String rightBranch = "SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid = a.id + 11 AND {X} > 1 RIGHT JOIN b ON a.x = b.k WHERE b.k = {X} AND a.id IS NOT NULL";
+            final String plainBranch = "SELECT a.id aid, -1 sid FROM a WHERE a.x = {X}";
+            final String unionRows = """
+                    id\taid\tsid
+                    1\t0\t-1
+                    1\t10\t-1
+                    2\t12\t-1
+                    3\t11\t-1
+                    3\t11\t24
+                    """;
+            final String union = rightBranch + " UNION ALL " + plainBranch;
+            final String[] bodies = {union, plainBranch + " UNION ALL " + rightBranch};
+            for (String body : bodies) {
+                final String sql = "SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (" + body.replace("{X}", "o.x") + ") l ORDER BY 1, 2, 3";
+                for (int i = 0; i < 2; i++) {
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns(unionRows);
+                }
+            }
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o LEFT JOIN LATERAL (" + union.replace("{X}", "o.x") + ") l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .returns(unionRows);
+            assertSqlCursors(
+                    "SELECT * FROM (SELECT 1 id, aid, sid FROM (" + union.replace("{X}", "1")
+                            + ") UNION ALL SELECT 2 id, aid, sid FROM (" + union.replace("{X}", "NULL::int")
+                            + ") UNION ALL SELECT 3 id, aid, sid FROM (" + union.replace("{X}", "3")
+                            + ")) ORDER BY 1, 2, 3",
+                    "SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (" + union.replace("{X}", "o.x") + ") l ORDER BY 1, 2, 3"
+            );
+            final String itemRows = """
+                    id\taid\tsid
+                    3\t11\t24
+                    """;
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (" + (rightBranch + " EXCEPT " + plainBranch).replace("{X}", "o.x") + ") l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(itemRows);
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (" + (rightBranch + " INTERSECT SELECT a.id, 24 FROM a WHERE a.x = {X}").replace("{X}", "o.x") + ") l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(itemRows);
+        });
+    }
+
+    // c's ON clause reads o.x, and WHERE keys o.x on b, which a SPLICE or ASOF join joins after c. Each
+    // query matches its body run once per outer row.
+    @Test
+    public void testLateralOuterConditionBeforeSpliceJoinKeyOnSlave() throws Exception {
+        assertMemoryLeak(() -> {
+            createSpliceTables();
+            createSpliceKeyRows();
+            assertLateralMatchesPerOuterRow("a JOIN c ON c.sid = a.id + 11 AND {X} > 1 SPLICE JOIN b WHERE b.k = {X}");
+            assertLateralMatchesPerOuterRow("a JOIN c ON c.sid = a.id + 11 + {X} SPLICE JOIN b WHERE b.k = {X}");
+            assertLateralMatchesPerOuterRow("a JOIN c ON c.sid = a.id + 0 AND {X} > 1 SPLICE JOIN b WHERE b.k = {X}");
+            assertLateralMatchesPerOuterRow("a JOIN c ON c.sid = a.id + 0 AND {X} > 1 SPLICE JOIN b JOIN c d ON d.id = b.id + 80 WHERE d.sid = {X}");
+            assertLateralMatchesPerOuterRow("a JOIN c ON c.sid = a.id + 0 AND {X} > 1 ASOF JOIN b WHERE b.k = {X}");
+        });
+    }
+
+    // A RIGHT join after the SPLICE join: c's ON clause reads o.x, and WHERE keys o.x on e, which the
+    // RIGHT join joins.
+    @Test
+    public void testLateralOuterConditionBeforeSpliceThenRightJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            createSpliceTables();
+            createSpliceKeyRows();
+            assertLateralMatchesPerOuterRow("a JOIN c ON c.sid = a.id + 0 AND {X} > 1 SPLICE JOIN b RIGHT JOIN c e ON e.sid = b.k WHERE e.sid = {X}");
+            assertLateralMatchesPerOuterRow("a JOIN c ON c.sid = a.id + 0 AND {X} > 1 SPLICE JOIN b RIGHT JOIN c e ON e.sid = b.k");
+        });
+    }
+
+    // a.x > o.x, with no equality to o.x, in a GROUP BY body over two tables. Per outer row, a row 11
+    // is the only a row with x above 1, and b row 24 shares its x; no a row has x above 3, and > is
+    // false for the NULL o.x. DuckDB returns 1 11 1.
+    @Test
+    public void testLateralWhereComparisonOnTwoTablesGroupBy() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyAndComparisonTables();
+            assertQuery("SELECT o.id, l.aid, l.n FROM o JOIN LATERAL (SELECT a.id aid, count(*) n FROM a JOIN b ON b.x = a.x WHERE a.x > o.x GROUP BY a.id) l ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .returns("""
+                            id\taid\tn
+                            1\t11\t1
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralWhereDuplicatedKeyAndComparison() throws Exception {
+        assertKeyAndComparison(
+                false,
+                "SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT a.id aid FROM a WHERE a.x = o.x AND a.x = o.x AND a.id > o.x) l ORDER BY 1, 2",
+                """
+                        id\taid
+                        1\t10
+                        3\t11
+                        """
+        );
+    }
+
+    // The lateral join keys on a.x = o.x, so a.id = o.x + 9 reads a.x for o.x and filters the scan of a.
+    @Test
+    public void testLateralWhereKeyAndComputedEquality() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyAndComparisonTables();
+            assertQuery("SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT a.id aid FROM a WHERE a.x = o.x AND a.id = o.x + 9) l ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Join Light", "Async JIT Filter", "filter: id=x+9", "Frame forward scan on: a")
+                    .withPlanNotContaining("Filter filter", "Group By", "GroupBy")
+                    .returns("""
+                            id\taid
+                            1\t10
+                            """);
+        });
+    }
+
+    // The lateral join keys on a.x = o.x, so a.id > o.x reads a.x for o.x: the scan of a evaluates it once
+    // per row of a, and the body joins no distinct values of o.
+    @Test
+    public void testLateralWhereKeyAndCorrelatedComparison() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyAndComparisonTables();
+            assertQuery("SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT a.id aid FROM a WHERE a.x = o.x AND a.id > o.x) l ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Join Light", "Async JIT Filter", "filter: x<id", "Frame forward scan on: a")
+                    .withPlanNotContaining("Group By", "GroupBy", "Filter filter")
+                    .returns("""
+                            id\taid
+                            1\t10
+                            3\t11
+                            """);
+        });
+    }
+
+    // A bind variable in the comparison: $1 = -2 keeps a row 0 for o.x = 1, and a NULL $1 makes the
+    // comparison false for every row. One compiled query serves each value.
+    @Test
+    public void testLateralWhereKeyAndCorrelatedComparisonBindVariable() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyAndComparisonTables();
+            final ObjList<BindVarTuple> cases = new ObjList<>();
+            cases.add(BindVarTuple.ok(
+                    "zero",
+                    """
+                            id\taid
+                            1\t10
+                            3\t11
+                            """,
+                    bindVariableService -> bindVariableService.setInt(0, 0)
+            ));
+            cases.add(BindVarTuple.ok(
+                    "negative",
+                    """
+                            id\taid
+                            1\t0
+                            1\t10
+                            3\t11
+                            """,
+                    bindVariableService -> bindVariableService.setInt(0, -2)
+            ));
+            cases.add(BindVarTuple.ok(
+                    "NULL",
+                    "id\taid\n",
+                    bindVariableService -> bindVariableService.setInt(0, Numbers.INT_NULL)
+            ));
+            assertQuery("SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT a.id aid FROM a WHERE a.x = o.x AND a.id > o.x + $1) l ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .assertBinds(cases);
+        });
+    }
+
+    @Test
+    public void testLateralWhereKeyAndCorrelatedComparisonCount() throws Exception {
+        assertKeyAndComparison(
+                false,
+                "SELECT o.id, l.n FROM o JOIN LATERAL (SELECT count(*) n FROM a WHERE a.x = o.x AND a.id > o.x) l ORDER BY 1",
+                """
+                        id\tn
+                        1\t1
+                        2\t0
+                        3\t1
+                        """
+        );
+    }
+
+    @Test
+    public void testLateralWhereKeyAndCorrelatedComparisonDistinct() throws Exception {
+        assertKeyAndComparison(
+                false,
+                "SELECT o.id, l.ax FROM o JOIN LATERAL (SELECT DISTINCT a.x ax FROM a WHERE a.x = o.x AND a.id > o.x) l ORDER BY 1, 2",
+                """
+                        id\tax
+                        1\t1
+                        3\t3
+                        """
+        );
+    }
+
+    @Test
+    public void testLateralWhereKeyAndCorrelatedComparisonGroupBy() throws Exception {
+        assertKeyAndComparison(
+                false,
+                "SELECT o.id, l.ax, l.n FROM o JOIN LATERAL (SELECT a.x ax, count(*) n FROM a WHERE a.x = o.x AND a.id > o.x GROUP BY a.x) l ORDER BY 1, 2",
+                """
+                        id\tax\tn
+                        1\t1\t1
+                        3\t3\t1
+                        """
+        );
+    }
+
+    // a.id > o.x on the inner table of an INNER join; per outer row, b rows 21 and 23 match a rows 10
+    // and 0 for o.x = 1, and only row 23 has an id above 21. The join in the body makes the lateral join
+    // a full-fat hash join, which hashes the body, so the comparison stays after it, on o.x, and the
+    // cursor does not know its size.
+    @Test
+    public void testLateralWhereKeyAndCorrelatedComparisonInnerJoinSlave() throws Exception {
+        assertKeyAndComparison(
+                true,
+                "SELECT o.id, l.aid, l.bid FROM o JOIN LATERAL (SELECT a.id aid, b.id bid FROM a JOIN b ON a.x = b.k WHERE a.x = o.x AND b.id > o.x + 20) l ORDER BY 1, 2, 3",
+                """
+                        id\taid\tbid
+                        1\t0\t23
+                        1\t10\t23
+                        3\t11\t24
+                        """
+        );
+    }
+
+    // The WHERE key is on the outer layer over a sub-query of a.
+    @Test
+    public void testLateralWhereKeyAndCorrelatedComparisonKeyOnOuterLayer() throws Exception {
+        assertKeyAndComparison(
+                false,
+                "SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT t.id aid FROM (SELECT id, x FROM a) t WHERE t.x = o.x AND t.id > o.x) l ORDER BY 1, 2",
+                """
+                        id\taid
+                        1\t10
+                        3\t11
+                        """
+        );
+    }
+
+    // b.id > o.x on the slave of a LEFT join: for o.x = 1, b rows 21 and 23 match a rows 10 and 0;
+    // the NULL o.x leaves a row 12, which matches no b row, and b.id > NULL drops it. As in
+    // testLateralWhereKeyAndCorrelatedComparisonInnerJoinSlave(), the comparison stays after the full-fat
+    // lateral join.
+    @Test
+    public void testLateralWhereKeyAndCorrelatedComparisonLaterLeftJoinSlave() throws Exception {
+        assertKeyAndComparison(
+                true,
+                "SELECT o.id, l.aid, l.bid FROM o JOIN LATERAL (SELECT a.id aid, b.id bid FROM a LEFT JOIN b ON a.x = b.k WHERE a.x = o.x AND b.id > o.x) l ORDER BY 1, 2, 3",
+                """
+                        id\taid\tbid
+                        1\t0\t21
+                        1\t0\t23
+                        1\t10\t21
+                        1\t10\t23
+                        3\t11\t24
+                        """
+        );
+    }
+
+    // The LATEST ON body filters the rows before it picks the latest per s: for k = 1, v > 1 drops
+    // row (p, 0) at 02:00 and leaves (p, 5) at 01:00; the NULL k matches row (p, 9), which v > NULL
+    // drops; for k = 2, only (q, 8) passes v > 2.
+    @Test
+    public void testLateralWhereKeyAndCorrelatedComparisonLatestOn() throws Exception {
+        assertMemoryLeak(() -> {
+            createLatestOnKeyTables();
+            assertQuery("SELECT o.id, l.s, l.v FROM o JOIN LATERAL (SELECT s, v, ts FROM t WHERE k = o.k AND v > o.k LATEST ON ts PARTITION BY s) l ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .returns("""
+                            id\ts\tv
+                            1\tp\t5
+                            1\tq\t7
+                            2\tp\t5
+                            2\tq\t7
+                            4\tq\t8
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralWhereKeyAndCorrelatedComparisonLeftLateral() throws Exception {
+        assertKeyAndComparison(
+                false,
+                "SELECT o.id, l.aid FROM o LEFT JOIN LATERAL (SELECT a.id aid FROM a WHERE a.x = o.x AND a.id > o.x) l ORDER BY 1, 2",
+                """
+                        id\taid
+                        1\t10
+                        2\tnull
+                        3\t11
+                        """
+        );
+    }
+
+    // With JIT off, the scan of a evaluates the comparison as well, see
+    // testLateralWhereKeyAndCorrelatedComparison().
+    @Test
+    public void testLateralWhereKeyAndCorrelatedComparisonJitDisabled() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyAndComparisonTables();
+            final int callerJitMode = sqlExecutionContext.getJitMode();
+            try {
+                sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+                assertQuery("SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT a.id aid FROM a WHERE a.x = o.x AND a.id > o.x) l ORDER BY 1, 2")
+                        .noLeakCheck()
+                        .withPlanContaining("Hash Join Light", "Async Filter", "filter: x<id")
+                        .withPlanNotContaining("Filter filter", "Async JIT Filter")
+                        .returns("""
+                                id\taid
+                                1\t10
+                                3\t11
+                                """);
+            } finally {
+                sqlExecutionContext.setJitMode(callerJitMode);
+            }
+        });
+    }
+
+    // o.ts is TIMESTAMP and a.ts TIMESTAMP_NS, which compare equal at the same instant, but + 1 adds
+    // a microsecond to the first and a nanosecond to the second. Per outer row, o.ts + 1 is 2us for
+    // o row 1 and 6us for o row 2, so a.y < o.ts + 1 keeps a row 10 (y 1.5us), and a.y > o.ts + 1
+    // and a.y BETWEEN o.ts + 1 AND o.ts + 10 keep a row 11 (y 7us). On a.ts + 1, 1.001us and
+    // 5.001us, each would change. The comparison stays after the lateral join, on the TIMESTAMP outer
+    // column: the hash join moves a condition onto the key of the body only when both keys have one
+    // type.
+    @Test
+    public void testLateralWhereKeyAndCorrelatedComparisonRetypedKey() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, ts TIMESTAMP)");
+            execute("CREATE TABLE a (id INT, ts TIMESTAMP_NS, y TIMESTAMP_NS)");
+            execute("INSERT INTO o VALUES (1, '2024-01-01T00:00:00.000001Z'), (2, '2024-01-01T00:00:00.000005Z')");
+            execute("""
+                    INSERT INTO a VALUES
+                    (10, '2024-01-01T00:00:00.000001000Z', '2024-01-01T00:00:00.000001500Z'),
+                    (11, '2024-01-01T00:00:00.000005000Z', '2024-01-01T00:00:00.000007000Z')
+                    """);
+            assertQuery("SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT a.id aid FROM a WHERE a.ts = o.ts AND a.y < o.ts + 1) l ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\taid
+                            1\t10
+                            """);
+            assertQuery("SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT a.id aid FROM a WHERE a.ts = o.ts AND a.y BETWEEN o.ts + 1 AND o.ts + 10) l ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\taid
+                            2\t11
+                            """);
+            assertQuery("SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT a.id aid FROM a WHERE a.ts = o.ts AND a.y > o.ts + 1) l ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .withPlanContaining("Filter filter: __qdb_outer_ref__0.__qdb_outer_ref__0_ts+1<y", "Hash Join Light")
+                    .expectSize()
+                    .returns("""
+                            id\taid
+                            2\t11
+                            """);
+        });
+    }
+
+    // testLateralWhereKeyAndCorrelatedComparisonRetypedKey() over a computed master column: the
+    // sub-query casts a.ts, which is TIMESTAMP_NS already, to TIMESTAMP_NS. o.ts is TIMESTAMP, so
+    // o.ts + 1 adds a microsecond per outer row, as the body run once per outer row with o.ts as a
+    // TIMESTAMP literal shows: a.y < o.ts + 1 keeps a row 10 (1.5us < 2us) for o row 1, and
+    // a.y > o.ts + 1 and a.y BETWEEN o.ts + 1 AND o.ts + 10 keep a row 11 (7us, against 6us and
+    // 15us) for o row 2. The NULL o.ts of o row 3 matches no row. On a.ts + 1, which adds a
+    // nanosecond, each comparison keeps other rows.
+    @Test
+    public void testLateralWhereKeyAndCorrelatedComparisonRetypedKeyComputedMaster() throws Exception {
+        assertMemoryLeak(() -> {
+            createRetypedKeyComparisonTables();
+            final String[][] cases = {
+                    {"a.y < o.ts + 1", "id\taid\n1\t10\n"},
+                    {"a.y > o.ts + 1", "id\taid\n2\t11\n"},
+                    {"a.y BETWEEN o.ts + 1 AND o.ts + 10", "id\taid\n2\t11\n"},
+            };
+            for (String[] c : cases) {
+                assertQuery("SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT a.id aid FROM (SELECT id, ts::timestamp_ns ts, y FROM a) a WHERE a.ts = o.ts AND " + c[0] + ") l ORDER BY 1, 2")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns(c[1]);
+            }
+        });
+    }
+
+    // The comparisons of testLateralWhereKeyAndCorrelatedComparisonRetypedKeyComputedMaster() on a
+    // UNION ALL of a, whose second branch is empty, joined to t by id. Per outer row, with o.ts as a
+    // TIMESTAMP literal, a.y < o.ts + 1 keeps a row 10 for o row 1, and a.y > o.ts + 1 and
+    // a.y BETWEEN o.ts + 1 AND o.ts + 10 keep a row 11 for o row 2, each joined to the t row of its id.
+    @Test
+    public void testLateralWhereKeyAndCorrelatedComparisonRetypedKeyJoinedUnion() throws Exception {
+        assertMemoryLeak(() -> {
+            createRetypedKeyComparisonTables();
+            final String[][] cases = {
+                    {"a.y < o.ts + 1", "id\taid\ttid\n1\t10\t10\n"},
+                    {"a.y > o.ts + 1", "id\taid\ttid\n2\t11\t11\n"},
+                    {"a.y BETWEEN o.ts + 1 AND o.ts + 10", "id\taid\ttid\n2\t11\t11\n"},
+            };
+            for (String[] c : cases) {
+                assertQuery("SELECT o.id, l.aid, l.tid FROM o JOIN LATERAL (SELECT a.id aid, t.id tid FROM t JOIN (SELECT * FROM a UNION ALL SELECT * FROM a WHERE id < 0) a ON a.id = t.id WHERE a.ts = o.ts AND " + c[0] + ") l ORDER BY 1, 2, 3")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns(c[1]);
+            }
+        });
+    }
+
+    // The outer column is computed: o.ts cast to TIMESTAMP_NS, keyed to the TIMESTAMP a2.ts, so
+    // o.ts + 1 adds a nanosecond. Per outer row, with o.ts as a TIMESTAMP_NS literal,
+    // a.y <= o.ts + 1 keeps a2 row 13 (5us <= 5.000001us) for o row 2 but not a2 row 12
+    // (2us > 1.000001us) for o row 1, and a.y > o.ts + 1 keeps a2 row 12 only. On a.ts + 1, which
+    // adds a microsecond, each comparison keeps other rows.
+    @Test
+    public void testLateralWhereKeyAndCorrelatedComparisonRetypedKeyComputedOuter() throws Exception {
+        assertMemoryLeak(() -> {
+            createRetypedKeyComparisonTables();
+            final String[][] cases = {
+                    {"a.y <= o.ts + 1", "id\taid\n2\t13\n"},
+                    {"a.y > o.ts + 1", "id\taid\n1\t12\n"},
+            };
+            for (String[] c : cases) {
+                assertQuery("SELECT o.id, l.aid FROM (SELECT id, ts::timestamp_ns ts FROM o) o JOIN LATERAL (SELECT a.id aid FROM a2 a WHERE a.ts = o.ts AND " + c[0] + ") l ORDER BY 1, 2")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns(c[1]);
+            }
+        });
+    }
+
+    // The lateral join equates o.x with a.x, so the comparison reads a alone and its scan evaluates it, once per row of
+    // a, 6, not once per row of the join, 7. o rows 1, 2 and 3 share x = 1, which a rows 10 and 11 pass (10us and
+    // 11us > 1us); a row 12 fails 1us > 2us, and no row of o has the x of a rows 13, 14 and 15.
+    @Test
+    public void testLateralWhereKeyAndCorrelatedComparisonOncePerInnerRow() throws Exception {
+        node1.setProperty(PropertyKey.DEV_MODE_ENABLED, true);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, x INT)");
+            execute("CREATE TABLE a (id INT, x INT, ts TIMESTAMP)");
+            execute("INSERT INTO o VALUES (1, 1), (2, 1), (3, 1), (4, 2)");
+            execute("""
+                    INSERT INTO a VALUES
+                    (10, 1, 10::TIMESTAMP), (11, 1, 11::TIMESTAMP), (12, 2, 1::TIMESTAMP),
+                    (13, 3, 13::TIMESTAMP), (14, 3, 14::TIMESTAMP), (15, 3, 15::TIMESTAMP)
+                    """);
+            final String sql = "SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT a.id aid FROM a WHERE a.x = o.x AND test_timestamp_counter(a.ts) > o.x::TIMESTAMP) l";
+            TestTimestampCounterFactory.COUNTER.set(0);
+            long rows = 0;
+            try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                while (cursor.hasNext()) {
+                    rows++;
+                }
+            }
+            Assert.assertEquals(6, rows);
+            Assert.assertEquals(6, TestTimestampCounterFactory.COUNTER.get());
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Hash Join Light", "Async Filter workers: 1\n                  filter: x::timestamp<test_timestamp_counter");
+        });
+    }
+
+    // Per outer row, ORDER BY a.id LIMIT 1 picks a row 10, not row 0, for o.x = 1, as a.id > o.x
+    // drops row 0 first.
+    @Test
+    public void testLateralWhereKeyAndCorrelatedComparisonOrderByLimit() throws Exception {
+        assertKeyAndComparison(
+                false,
+                "SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT a.id aid FROM a WHERE a.x = o.x AND a.id > o.x ORDER BY a.id LIMIT 1) l ORDER BY 1, 2",
+                """
+                        id\taid
+                        1\t10
+                        3\t11
+                        """
+        );
+    }
+
+    @Test
+    public void testLateralWhereKeyAndCorrelatedComparisonOuterFirst() throws Exception {
+        assertKeyAndComparison(
+                false,
+                "SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT a.id aid FROM a WHERE o.x = a.x AND o.x < a.id) l ORDER BY 1, 2",
+                """
+                        id\taid
+                        1\t10
+                        3\t11
+                        """
+        );
+    }
+
+    // b.id > o.x on the slave of a RIGHT join to a table: the rows that the join NULL-extends have a
+    // NULL a.x, which WHERE a.x = o.x keeps for the NULL o.x only, and b.id > NULL drops them. As in
+    // testLateralWhereKeyAndCorrelatedComparisonInnerJoinSlave(), the comparison stays after the full-fat
+    // lateral join.
+    @Test
+    public void testLateralWhereKeyAndCorrelatedComparisonRightJoinTableSlave() throws Exception {
+        assertKeyAndComparison(
+                true,
+                "SELECT o.id, l.aid, l.bid FROM o JOIN LATERAL (SELECT a.id aid, b.id bid FROM a RIGHT JOIN b ON a.x = b.k WHERE a.x = o.x AND b.id > o.x) l ORDER BY 1, 2, 3",
+                """
+                        id\taid\tbid
+                        1\t0\t21
+                        1\t0\t23
+                        1\t10\t21
+                        1\t10\t23
+                        3\t11\t24
+                        """
+        );
+    }
+
+    @Test
+    public void testLateralWhereKeyAndCorrelatedComparisonRowNumber() throws Exception {
+        assertKeyAndComparison(
+                false,
+                "SELECT o.id, l.aid, l.rn FROM o JOIN LATERAL (SELECT a.id aid, row_number() OVER (ORDER BY a.id) rn FROM a WHERE a.x = o.x AND a.id > o.x) l ORDER BY 1, 2",
+                """
+                        id\taid\trn
+                        1\t10\t1
+                        3\t11\t1
+                        """
+        );
+    }
+
+    // The SAMPLE BY body filters the rows before it sums them per hour; the reference runs the body
+    // once per outer row, with its o.k as a constant.
+    @Test
+    public void testLateralWhereKeyAndCorrelatedComparisonSampleBy() throws Exception {
+        assertMemoryLeak(() -> {
+            createLatestOnKeyTables();
+            assertSqlCursors(
+                    """
+                            SELECT * FROM (
+                                SELECT 1 id, ts, total FROM (SELECT t.ts, sum(t.v) total FROM t WHERE t.k = 1 AND t.v > 1 SAMPLE BY 1h)
+                                UNION ALL
+                                SELECT 2 id, ts, total FROM (SELECT t.ts, sum(t.v) total FROM t WHERE t.k = 1 AND t.v > 1 SAMPLE BY 1h)
+                                UNION ALL
+                                SELECT 3 id, ts, total FROM (SELECT t.ts, sum(t.v) total FROM t WHERE t.k = NULL AND t.v > NULL SAMPLE BY 1h)
+                                UNION ALL
+                                SELECT 4 id, ts, total FROM (SELECT t.ts, sum(t.v) total FROM t WHERE t.k = 2 AND t.v > 2 SAMPLE BY 1h)
+                            ) ORDER BY 1, 2""",
+                    "SELECT o.id, l.ts, l.total FROM o JOIN LATERAL (SELECT t.ts, sum(t.v) total FROM t WHERE t.k = o.k AND t.v > o.k SAMPLE BY 1h) l ORDER BY 1, 2"
+            );
+            assertQuery("SELECT o.id, l.ts, l.total FROM o JOIN LATERAL (SELECT t.ts, sum(t.v) total FROM t WHERE t.k = o.k AND t.v > o.k SAMPLE BY 1h) l ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .returns("""
+                            id\tts\ttotal
+                            1\t2024-01-01T01:00:00.000000Z\t5
+                            1\t2024-01-01T04:00:00.000000Z\t7
+                            2\t2024-01-01T01:00:00.000000Z\t5
+                            2\t2024-01-01T04:00:00.000000Z\t7
+                            4\t2024-01-01T05:00:00.000000Z\t8
+                            """);
+        });
+    }
+
+    // Each type of key, with a second column k2 of the same type compared with the outer key, so that
+    // the comparison reads only the outer column that the WHERE key maps to a.k. = and != treat NULL
+    // as a value. Per outer row, the a rows whose k matches and whose k2 differs from it: 5 and 6 for
+    // v1, 1 for v2 and 2 for NULL. The rewriter removes the outer-ref join, which a GROUP BY over o
+    // would feed, and runs a.k2 != a.k on the scan of a.
+    @Test
+    public void testLateralWhereKeyAndCorrelatedComparisonSecondKeyTypes() throws Exception {
+        assertMemoryLeak(() -> {
+            final String[][] types = {
+                    {"SYMBOL", "'p'", "'q'"},
+                    {"VARCHAR", "'p'", "'q'"},
+                    {"STRING", "'p'", "'q'"},
+                    {"TIMESTAMP", "'2024-01-01T00:00:00.000000Z'", "'2024-01-02T00:00:00.000000Z'"},
+                    {"DOUBLE", "1.5", "2.5"},
+                    {"UUID", "'11111111-1111-1111-1111-111111111111'", "'22222222-2222-2222-2222-222222222222'"},
+                    {"IPv4", "'1.1.1.1'", "'2.2.2.2'"},
+                    {"LONG256", "'0x01'", "'0x02'"},
+            };
+            for (String[] type : types) {
+                final String v1 = type[1];
+                final String v2 = type[2];
+                execute("CREATE TABLE o (id INT, k " + type[0] + ")");
+                execute("CREATE TABLE a (id INT, k " + type[0] + ", k2 " + type[0] + ")");
+                execute("INSERT INTO o VALUES (1, " + v1 + "), (2, " + v2 + "), (3, NULL)");
+                execute("INSERT INTO a VALUES "
+                        + "(0, " + v1 + ", " + v1 + "), (5, " + v1 + ", " + v2 + "), (6, " + v1 + ", NULL), "
+                        + "(1, " + v2 + ", " + v1 + "), (7, " + v2 + ", " + v2 + "), "
+                        + "(2, NULL, " + v1 + "), (8, NULL, NULL)");
+                assertQuery("SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT a.id aid FROM a WHERE a.k = o.k AND a.k2 != o.k) l ORDER BY 1, 2")
+                        .noLeakCheck()
+                        .withPlanNotContaining("Group By")
+                        .returns("""
+                                id\taid
+                                1\t5
+                                1\t6
+                                2\t1
+                                3\t2
+                                """);
+                execute("DROP TABLE o");
+                execute("DROP TABLE a");
+            }
+        });
+    }
+
+    // Each type of key, with values v1, v2 and NULL; = matches NULL to NULL. Per outer row, a.id >
+    // o.id keeps the a row with the larger id of each key: 5 for v1, 6 for v2 and 7 for NULL.
+    @Test
+    public void testLateralWhereKeyAndCorrelatedComparisonTypes() throws Exception {
+        assertMemoryLeak(() -> {
+            final String[][] types = {
+                    {"SYMBOL", "'p'", "'q'"},
+                    {"VARCHAR", "'p'", "'q'"},
+                    {"STRING", "'p'", "'q'"},
+                    {"TIMESTAMP", "'2024-01-01T00:00:00.000000Z'", "'2024-01-02T00:00:00.000000Z'"},
+                    {"DOUBLE", "1.5", "2.5"},
+                    {"UUID", "'11111111-1111-1111-1111-111111111111'", "'22222222-2222-2222-2222-222222222222'"},
+                    {"IPv4", "'1.1.1.1'", "'2.2.2.2'"},
+                    {"LONG256", "'0x01'", "'0x02'"},
+            };
+            for (String[] type : types) {
+                execute("CREATE TABLE o (id INT, k " + type[0] + ")");
+                execute("CREATE TABLE a (id INT, k " + type[0] + ")");
+                execute("INSERT INTO o VALUES (1, " + type[1] + "), (2, " + type[2] + "), (3, NULL)");
+                execute("INSERT INTO a VALUES (0, " + type[1] + "), (5, " + type[1] + "), (1, " + type[2] + "), (6, " + type[2] + "), (2, NULL), (7, NULL)");
+                assertQuery("SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT a.id aid FROM a WHERE a.k = o.k AND a.id > o.id) l ORDER BY 1, 2")
+                        .noLeakCheck()
+                        .returns("""
+                                id\taid
+                                1\t5
+                                2\t6
+                                3\t7
+                                """);
+                execute("DROP TABLE o");
+                execute("DROP TABLE a");
+            }
+        });
+    }
+
+    // The key is a computed column on one side, whose type only the code generator knows: of the
+    // sub-query over a, or of the outer sub-query over o. The rewriter removes the outer-ref join,
+    // which a GROUP BY over o would feed, and runs the comparison after the lateral join, on o.x.
+    @Test
+    public void testLateralWhereKeyAndCorrelatedComparisonUnknownKeyType() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyAndComparisonTables();
+            assertQuery("SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT t.id aid FROM (SELECT id, x + 0 x FROM a) t WHERE t.x = o.x AND t.id > o.x) l ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .withPlanNotContaining("Group By")
+                    .returns("""
+                            id\taid
+                            1\t10
+                            3\t11
+                            """);
+            assertQuery("SELECT o.id, l.aid FROM (SELECT id, x + 0 x FROM o) o JOIN LATERAL (SELECT a.id aid FROM a WHERE a.x = o.x AND a.id > o.x) l ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .withPlanNotContaining("Group By")
+                    .returns("""
+                            id\taid
+                            1\t10
+                            3\t11
+                            """);
+        });
+    }
+
+    // The body under SELECT * FROM (...).
+    @Test
+    public void testLateralWhereKeyAndCorrelatedComparisonWrapped() throws Exception {
+        assertKeyAndComparison(
+                false,
+                "SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT * FROM (SELECT a.id aid FROM a WHERE a.x = o.x AND a.id > o.x)) l ORDER BY 1, 2",
+                """
+                        id\taid
+                        1\t10
+                        3\t11
+                        """
+        );
+    }
+
+    // Other conditions that read the outer column next to the key, with the rows of the body run
+    // once per outer row: OR keeps a row 12 of the NULL o.x by a.id = 12; NOT (a.id > o.x) keeps
+    // a row 0, and a row 12 of the NULL o.x, as a comparison with NULL is false; IN keeps a
+    // row 11; CASE keeps rows 10 and 11; coalesce(o.x, 3) = 3 keeps the rows of the NULL o.x and of
+    // o.x = 3; an equality between o.x and an expression keeps a row 10, whose id - 9 is 1.
+    @Test
+    public void testLateralWhereKeyAndCorrelatedConditionForms() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyAndComparisonTables();
+            final String[][] cases = {
+                    {"(a.id > o.x OR a.id = 12)", "1\t10\n2\t12\n3\t11\n"},
+                    {"NOT (a.id > o.x)", "1\t0\n2\t12\n"},
+                    {"a.id IN (o.x, 11)", "3\t11\n"},
+                    {"CASE WHEN a.id > o.x THEN true ELSE false END", "1\t10\n3\t11\n"},
+                    {"coalesce(o.x, 3) = 3", "2\t12\n3\t11\n"},
+                    {"o.x = a.id - 9", "1\t10\n"},
+                    {"a.id - 9 = o.x", "1\t10\n"},
+            };
+            for (String[] c : cases) {
+                assertQuery("SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT a.id aid FROM a WHERE a.x = o.x AND " + c[0] + ") l ORDER BY 1, 2")
+                        .noLeakCheck()
+                        .returns("id\taid\n" + c[1]);
+            }
+        });
+    }
+
+    @Test
+    public void testLateralWhereKeyAndOuterOnlyCondition() throws Exception {
+        assertKeyAndComparison(
+                false,
+                "SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT a.id aid FROM a WHERE a.x = o.x AND o.x > 1) l ORDER BY 1, 2",
+                """
+                        id\taid
+                        3\t11
+                        """
+        );
+    }
+
+    // The WHERE key reads bk, an alias of b.k that only the layer above the joins has, and the joins
+    // compare c.id with o.x. Per outer row, a rows 10, 11 and 12 match c rows 100, 101 and 103 by
+    // c.sid = a.id + 11, and a row 10 matches b rows 21 and 23, a row 11 b row 24 by a.x = b.k.
+    // c.id > o.x + 98 keeps c rows 100, 101 and 103 for o.x = 1, and c row 103 only for o.x = 3,
+    // whose a row 12 matches no b row, so bk = o.x keeps the two rows of a row 10 for o row 1.
+    // DuckDB, with IS NOT DISTINCT FROM for =, returns 1 10 1 twice.
+    @Test
+    public void testLateralWhereKeyOnUpperLayerAliasAndCorrelatedCondition() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyAndComparisonTables();
+            assertQuery("SELECT o.id, l.aid, l.bk FROM o JOIN LATERAL (SELECT * FROM (SELECT a.id aid, b.k bk FROM a JOIN c ON c.sid = a.id + 11 JOIN b ON a.x = b.k WHERE c.id > o.x + 98) WHERE bk = o.x) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\taid\tbk
+                            1\t10\t1
+                            1\t10\t1
+                            """);
+        });
+    }
+
+    // The query of testLateralWhereKeyOnUpperLayerAliasAndCorrelatedCondition() with the alias sid,
+    // which c has as a column too. The WHERE key still reads b.k through the alias, so DuckDB, with
+    // IS NOT DISTINCT FROM for =, returns 1 10 1 twice, and LEFT JOIN LATERAL adds o rows 2 and 3
+    // with no row of the body.
+    @Test
+    public void testLateralWhereKeyOnUpperLayerAliasNamedLikeJoinColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyAndComparisonTables();
+            final String body = "(SELECT * FROM (SELECT a.id aid, b.k sid FROM a JOIN c ON c.sid = a.id + 11 JOIN b ON a.x = b.k WHERE c.id > o.x + 98) WHERE sid = o.x) l ORDER BY 1, 2, 3";
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL " + body)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\taid\tsid
+                            1\t10\t1
+                            1\t10\t1
+                            """);
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o LEFT JOIN LATERAL " + body)
+                    .noLeakCheck()
+                    .returns("""
+                            id\taid\tsid
+                            1\t10\t1
+                            1\t10\t1
+                            2\tnull\tnull
+                            3\tnull\tnull
+                            """);
+        });
+    }
+
+    // c's ON clause reads o.x before a RIGHT join, and the WHERE key of the layer above reads sid, an
+    // alias of b.k, the slave of that join, which c has as a column too. Per outer row, o.x > 1 leaves
+    // the master side of the RIGHT join empty for o.x = 1 and NULL, so a.id IS NOT NULL drops every
+    // row there, and for o.x = 3 a row 11 matches b row 24, whose k is 3. DuckDB returns 3 11 3, as a
+    // LATERAL query with IS NOT DISTINCT FROM for QuestDB's = and as the body run once per outer row.
+    // a.id IS NOT NULL drops the rows that the RIGHT join NULL-extends, so the plan joins b with an
+    // INNER join, and knows its size.
+    @Test
+    public void testLateralWhereKeyOnUpperLayerAliasNamedLikeJoinColumnBeforeRightJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyAndComparisonTables();
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT * FROM (SELECT a.id aid, b.k sid FROM a JOIN c ON c.sid = a.id + 11 AND o.x > 1 RIGHT JOIN b ON a.x = b.k WHERE a.id IS NOT NULL) WHERE sid = o.x) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\taid\tsid
+                            3\t11\t3
+                            """);
+        });
+    }
+
+    // a.x = o.x and b.x = o.x key both tables of a GROUP BY body to o.x, and b.x = a.x joins them on
+    // that key. Per outer row, a rows 10 and 0 each count b rows 20 and 21 for o.x = 1, a row 12 counts
+    // b rows 22 and 23 for the NULL o.x, as = matches NULL to NULL, and a row 11 counts b row 24 for
+    // o.x = 3. Every outer row has a group, so LEFT and CROSS JOIN LATERAL return the rows of JOIN
+    // LATERAL. DuckDB, with IS NOT DISTINCT FROM for =, returns the same rows.
+    @Test
+    public void testLateralWhereKeysOfTwoTablesGroupBy() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyAndComparisonTables();
+            final String body = " LATERAL (SELECT a.id aid, count(*) n FROM a JOIN b ON b.x = a.x WHERE a.x = o.x AND b.x = o.x GROUP BY a.id) l ORDER BY 1, 2";
+            for (String join : new String[]{"JOIN", "LEFT JOIN", "CROSS JOIN"}) {
+                assertQuery("SELECT o.id, l.aid, l.n FROM o " + join + body)
+                        .noLeakCheck()
+                        .returns("""
+                                id\taid\tn
+                                1\t0\t2
+                                1\t10\t2
+                                2\t12\t2
+                                3\t11\t1
+                                """);
+            }
+        });
+    }
+
+    // The body of testLateralWhereKeysOfTwoTablesGroupBy() with the tables joined on b.k = a.x, so
+    // neither key implies the other, and each filters its table before the GROUP BY. Per outer row, a
+    // rows 10 and 0 match b row 21 for o.x = 1, a row 11 matches b row 24 for o.x = 3, and a row 12 of
+    // the NULL o.x matches no b.k, so LEFT JOIN LATERAL gives o row 2 NULLs. Without a.x = o.x, a rows
+    // 10 and 0 would match b row 23, whose x is NULL, for o row 2. DuckDB, with IS NOT DISTINCT FROM
+    // for =, returns the same rows.
+    @Test
+    public void testLateralWhereKeysOfTwoTablesGroupByJoinedOnOtherColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyAndComparisonTables();
+            final String body = " LATERAL (SELECT a.id aid, count(*) n FROM a JOIN b ON b.k = a.x WHERE a.x = o.x AND b.x = o.x GROUP BY a.id) l ORDER BY 1, 2";
+            assertQuery("SELECT o.id, l.aid, l.n FROM o JOIN" + body)
+                    .noLeakCheck()
+                    .returns("""
+                            id\taid\tn
+                            1\t0\t1
+                            1\t10\t1
+                            3\t11\t1
+                            """);
+            assertQuery("SELECT o.id, l.aid, l.n FROM o LEFT JOIN" + body)
+                    .noLeakCheck()
+                    .returns("""
+                            id\taid\tn
+                            1\t0\t1
+                            1\t10\t1
+                            2\tnull\tnull
+                            3\t11\t1
+                            """);
+        });
+    }
+
+    // a.x = o.x and b.x = o.x over a LEFT join of b, which NULL-extends b for a row 13: no b row has its x,
+    // 9. b.x = a.x then does not make the two equalities equivalent, and both filter before the GROUP BY. Per
+    // outer row, a row 10 matches b row 20 for o.x = 1, a row 12 matches b row 21 for the NULL o.x, as =
+    // matches NULL to NULL, and a row 11 matches b row 22 for o.x = 3. The NULL b.x of a row 13 equals the
+    // NULL o.x, but its x does not. DuckDB, with IS NOT DISTINCT FROM for =, returns the same rows.
+    @Test
+    public void testLateralWhereKeysOfTwoTablesGroupByLeftJoinedTable() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, x INT)");
+            execute("CREATE TABLE a (id INT, x INT)");
+            execute("CREATE TABLE b (id INT, x INT)");
+            execute("INSERT INTO o VALUES (1, 1), (2, NULL), (3, 3)");
+            execute("INSERT INTO a VALUES (10, 1), (11, 3), (12, NULL), (13, 9)");
+            execute("INSERT INTO b VALUES (20, 1), (21, NULL), (22, 3)");
+            assertQuery("SELECT o.id, l.aid, l.n FROM o JOIN LATERAL (SELECT a.id aid, count(*) n FROM a LEFT JOIN b ON b.x = a.x WHERE a.x = o.x AND b.x = o.x GROUP BY a.id) l ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .returns("""
+                            id\taid\tn
+                            1\t10\t1
+                            2\t12\t1
+                            3\t11\t1
+                            """);
+        });
+    }
+
+    // b.x = a.x equates the keys of the query of testLateralWhereKeysOfTwoTablesGroupBy(), so the lateral join
+    // enforces both equalities with o.x by b.x = o.x alone, and the plan is the one of a body with that key
+    // only: no outer-ref join, whose sub-query would scan o once more, and the GROUP BY over the join of a and
+    // b. A chain of such equalities, through a second b, does the same; a row of a counts the four pairs of
+    // b rows of its x for o.x = 1 and the NULL o.x.
+    @Test
+    public void testLateralWhereKeysOfTwoTablesGroupByPlan() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyAndComparisonTables();
+            assertQuery("SELECT o.id, l.aid, l.n FROM o JOIN LATERAL (SELECT a.id aid, count(*) n FROM a JOIN b ON b.x = a.x WHERE a.x = o.x AND b.x = o.x GROUP BY a.id) l ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .withPlan("""
+                            Encode sort
+                              keys: [id, aid]
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: l.__qdb_outer_ref__0_x=o.x
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: o
+                                        Hash
+                                            SelectedRecord
+                                                Async Hash Join Group By workers: 1
+                                                  logicalJoinType: inner
+                                                  physicalJoinType: inner
+                                                  inputSwapped: true
+                                                  condition: b.x=a.x
+                                                  buildStrategy: shared
+                                                  buildPayload: copied when the probe is large enough
+                                                  keys: [id,__qdb_outer_ref__0_x]
+                                                  values: [count(*)]
+                                                    Probe
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: b
+                                                    Build
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: a
+                            """)
+                    .returns("""
+                            id\taid\tn
+                            1\t0\t2
+                            1\t10\t2
+                            2\t12\t2
+                            3\t11\t1
+                            """);
+            assertQuery("SELECT o.id, l.aid, l.n FROM o JOIN LATERAL (SELECT a.id aid, count(*) n FROM a JOIN b b2 ON b2.x = a.x JOIN b ON b.x = b2.x WHERE a.x = o.x AND b.x = o.x GROUP BY a.id) l ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .withPlan("""
+                            Encode sort
+                              keys: [id, aid]
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: l.__qdb_outer_ref__0_x=o.x
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: o
+                                        Hash
+                                            SelectedRecord
+                                                GroupBy vectorized: false
+                                                  keys: [id,__qdb_outer_ref__0_x]
+                                                  values: [count(*)]
+                                                    Hash Join Light
+                                                      condition: b.x=b2.x and b.x=a.x
+                                                        Hash Join Light
+                                                          condition: b2.x=a.x
+                                                            PageFrame
+                                                                Row forward scan
+                                                                Frame forward scan on: b
+                                                            Hash
+                                                                PageFrame
+                                                                    Row forward scan
+                                                                    Frame forward scan on: a
+                                                        Hash
+                                                            PageFrame
+                                                                Row forward scan
+                                                                Frame forward scan on: b
+                            """)
+                    .returns("""
+                            id\taid\tn
+                            1\t0\t4
+                            1\t10\t4
+                            2\t12\t4
+                            3\t11\t1
+                            """);
+        });
+    }
+
+    // Other GROUP BY bodies that key a and b to o.x, with the rows of
+    // testLateralWhereKeysOfTwoTablesGroupBy(): the tables in the other order, a comma join, the
+    // equalities with o.x first, a GROUP BY and an aggregate on a column of b, an ORDER BY with a
+    // LIMIT, which keeps the largest a.id of each outer row, and a third table, c, which matches b rows
+    // 20 to 23 once each and b row 24 not at all. Then bodies whose other joins and conditions bear on
+    // whether b.x = a.x makes the two equalities equivalent: a second conjunct in the ON clause, b.id > 20,
+    // which drops b row 20; a RIGHT join of c, which drops b row 24, the only one of o.x = 3, and adds c row
+    // 104 with a NULL a and b, which the NULL o.x keeps; a sub-query in place of a; a join of c on an
+    // expression, which matches each b row once; a LEFT join of c, which NULL-extends every row, so that
+    // c.sid = a.x keeps a row 12 only; and UNNEST of two elements, which doubles each count. DuckDB, with IS
+    // NOT DISTINCT FROM for =, returns the rows of each.
+    @Test
+    public void testLateralWhereKeysOfTwoTablesGroupByShapes() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyAndComparisonTables();
+            final String countRows = """
+                    id\taid\tn
+                    1\t0\t2
+                    1\t10\t2
+                    2\t12\t2
+                    3\t11\t1
+                    """;
+            final String[][] cases = {
+                    {"SELECT a.id aid, count(*) n FROM b JOIN a ON b.x = a.x WHERE a.x = o.x AND b.x = o.x GROUP BY a.id", countRows},
+                    {"SELECT a.id aid, count(*) n FROM a, b WHERE b.x = a.x AND a.x = o.x AND b.x = o.x GROUP BY a.id", countRows},
+                    {"SELECT a.id aid, count(*) n FROM a JOIN b ON b.x = a.x WHERE o.x = a.x AND o.x = b.x GROUP BY a.id", countRows},
+                    {
+                            "SELECT b.id bid, count(*) n FROM a JOIN b ON b.x = a.x WHERE a.x = o.x AND b.x = o.x GROUP BY b.id",
+                            """
+                                    id\tbid\tn
+                                    1\t20\t2
+                                    1\t21\t2
+                                    2\t22\t1
+                                    2\t23\t1
+                                    3\t24\t1
+                                    """
+                    },
+                    {
+                            "SELECT a.id aid, sum(b.id) s FROM a JOIN b ON b.x = a.x WHERE a.x = o.x AND b.x = o.x GROUP BY a.id",
+                            """
+                                    id\taid\ts
+                                    1\t0\t41
+                                    1\t10\t41
+                                    2\t12\t45
+                                    3\t11\t24
+                                    """
+                    },
+                    {
+                            "SELECT a.id aid, count(*) n FROM a JOIN b ON b.x = a.x WHERE a.x = o.x AND b.x = o.x GROUP BY a.id ORDER BY aid DESC LIMIT 1",
+                            """
+                                    id\taid\tn
+                                    1\t10\t2
+                                    2\t12\t2
+                                    3\t11\t1
+                                    """
+                    },
+                    {
+                            "SELECT a.id aid, count(*) n FROM a JOIN b ON b.x = a.x JOIN c ON c.sid = b.id WHERE a.x = o.x AND b.x = o.x GROUP BY a.id",
+                            """
+                                    id\taid\tn
+                                    1\t0\t2
+                                    1\t10\t2
+                                    2\t12\t2
+                                    """
+                    },
+                    {
+                            "SELECT a.id aid, count(*) n FROM a JOIN b ON a.x = b.x AND b.id > 20 WHERE a.x = o.x AND b.x = o.x GROUP BY a.id",
+                            """
+                                    id\taid\tn
+                                    1\t0\t1
+                                    1\t10\t1
+                                    2\t12\t2
+                                    3\t11\t1
+                                    """
+                    },
+                    {
+                            "SELECT a.id aid, count(*) n FROM a JOIN b ON b.x = a.x RIGHT JOIN c ON c.sid = b.id WHERE a.x = o.x AND b.x = o.x GROUP BY a.id",
+                            """
+                                    id\taid\tn
+                                    1\t0\t2
+                                    1\t10\t2
+                                    2\tnull\t1
+                                    2\t12\t2
+                                    """
+                    },
+                    {"SELECT a2.id aid, count(*) n FROM (SELECT id, x FROM a) a2 JOIN b ON b.x = a2.x WHERE a2.x = o.x AND b.x = o.x GROUP BY a2.id", countRows},
+                    {"SELECT a.id aid, count(*) n FROM a JOIN b ON b.x = a.x JOIN c ON c.id = b.id + 80 WHERE a.x = o.x AND b.x = o.x GROUP BY a.id", countRows},
+                    {"SELECT a.id aid, count(*) n FROM a JOIN b ON b.x = a.x JOIN c ON b.id + 80 = c.id WHERE a.x = o.x AND b.x = o.x GROUP BY a.id", countRows},
+                    {
+                            "SELECT a.id aid, count(*) n FROM a JOIN b ON b.x = a.x LEFT JOIN c ON c.sid = a.id WHERE c.sid = a.x AND a.x = o.x AND b.x = o.x GROUP BY a.id",
+                            """
+                                    id\taid\tn
+                                    2\t12\t2
+                                    """
+                    },
+                    {
+                            "SELECT a.id aid, count(*) n FROM a JOIN b ON b.x = a.x, UNNEST(ARRAY[1.0, 2.0]) u(v) WHERE a.x = o.x AND b.x = o.x GROUP BY a.id",
+                            """
+                                    id\taid\tn
+                                    1\t0\t4
+                                    1\t10\t4
+                                    2\t12\t4
+                                    3\t11\t2
+                                    """
+                    },
+            };
+            for (String[] c : cases) {
+                assertQuery("SELECT o.id, l.* FROM o JOIN LATERAL (" + c[0] + ") l ORDER BY 1, 2")
+                        .noLeakCheck()
+                        .returns(c[1]);
+            }
+        });
+    }
+
+    // Each type of key, with values v1, v2 and NULL; = matches NULL to NULL. Per outer row, b.k = a.k
+    // joins the a and b rows that a.k = o.k and b.k = o.k key to o.k: a rows 10 and 11 each count b row
+    // 20 for v1, a row 12 counts b rows 21 and 22 for v2, and a row 13 counts b row 23 for NULL.
+    @Test
+    public void testLateralWhereKeysOfTwoTablesGroupByTypes() throws Exception {
+        assertMemoryLeak(() -> {
+            final String[][] types = {
+                    {"SYMBOL", "'p'", "'q'"},
+                    {"VARCHAR", "'p'", "'q'"},
+                    {"STRING", "'p'", "'q'"},
+                    {"TIMESTAMP", "'2024-01-01T00:00:00.000000Z'", "'2024-01-02T00:00:00.000000Z'"},
+                    {"DOUBLE", "1.5", "2.5"},
+                    {"UUID", "'11111111-1111-1111-1111-111111111111'", "'22222222-2222-2222-2222-222222222222'"},
+                    {"IPv4", "'1.1.1.1'", "'2.2.2.2'"},
+                    {"LONG256", "'0x01'", "'0x02'"},
+            };
+            for (String[] type : types) {
+                final String v1 = type[1];
+                final String v2 = type[2];
+                execute("CREATE TABLE o (id INT, k " + type[0] + ")");
+                execute("CREATE TABLE a (id INT, k " + type[0] + ")");
+                execute("CREATE TABLE b (id INT, k " + type[0] + ")");
+                execute("INSERT INTO o VALUES (1, " + v1 + "), (2, " + v2 + "), (3, NULL)");
+                execute("INSERT INTO a VALUES (10, " + v1 + "), (11, " + v1 + "), (12, " + v2 + "), (13, NULL)");
+                execute("INSERT INTO b VALUES (20, " + v1 + "), (21, " + v2 + "), (22, " + v2 + "), (23, NULL)");
+                assertQuery("SELECT o.id, l.aid, l.n FROM o JOIN LATERAL (SELECT a.id aid, count(*) n FROM a JOIN b ON b.k = a.k WHERE a.k = o.k AND b.k = o.k GROUP BY a.id) l ORDER BY 1, 2")
+                        .noLeakCheck()
+                        .returns("""
+                                id\taid\tn
+                                1\t10\t1
+                                1\t11\t1
+                                2\t12\t2
+                                3\t13\t1
+                                """);
+                execute("DROP TABLE o");
+                execute("DROP TABLE a");
+                execute("DROP TABLE b");
+            }
+        });
+    }
+
+    // Both equalities read o.x: a.x = o.x and a.id = o.x. Per outer row, only a row 1 has both
+    // a.x = 1 and a.id = 1; without either equality, a row 3 would match too.
+    @Test
+    public void testLateralWhereTwoKeysOnOneOuterColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, x INT)");
+            execute("CREATE TABLE a (id INT, x INT)");
+            execute("INSERT INTO o VALUES (1, 1), (2, NULL), (3, 3)");
+            execute("INSERT INTO a VALUES (1, 1), (3, 1)");
+            assertQuery("SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT a.id aid FROM a WHERE a.x = o.x AND a.id = o.x) l ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .returns("""
+                            id\taid
+                            1\t1
+                            """);
+        });
+    }
+
+    // The data of testT102WindowJoinInsideLateral() with a second key on the trades, iid, which equals o.id
+    // only where instrument_id does, except for the trade at 00:02: its instrument_id is 1 and its iid 2, so
+    // no instrument keeps it. The trade of instrument 1 at 00:01 sums 19.5 and the one of instrument 2 sums
+    // 39.0 over their quotes, as in that test.
+    @Test
+    public void testLateralWhereTwoKeysOnOneOuterColumnWindowJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE instruments (id INT, tag SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE trades (instrument_id INT, iid INT, price DOUBLE, tag SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE quotes (price DOUBLE, tag SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO instruments VALUES
+                    (1, 'A', '2024-01-01T00:00:00.000000Z'),
+                    (2, 'B', '2024-01-01T00:00:00.000000Z')
+                    """);
+            execute("""
+                    INSERT INTO trades VALUES
+                    (1, 1, 10.0, 'A', '2024-01-01T00:01:00.000000Z'),
+                    (1, 2, 11.0, 'A', '2024-01-01T00:02:00.000000Z'),
+                    (2, 2, 20.0, 'B', '2024-01-01T00:01:00.000000Z')
+                    """);
+            execute("""
+                    INSERT INTO quotes VALUES
+                    (9.5, 'A', '2024-01-01T00:00:30.000000Z'),
+                    (10.5, 'A', '2024-01-01T00:01:30.000000Z'),
+                    (19.0, 'B', '2024-01-01T00:00:30.000000Z')
+                    """);
+            assertQuery("""
+                    SELECT i.id, sub.sum
+                    FROM instruments i
+                    JOIN LATERAL (
+                        SELECT sum(t.price + q.price) AS sum
+                        FROM trades t
+                        WINDOW JOIN quotes q ON tag
+                            RANGE BETWEEN 1 MINUTE PRECEDING AND CURRENT ROW
+                        WHERE t.instrument_id = i.id AND t.iid = i.id
+                    ) sub
+                    ORDER BY i.id, sub.sum
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tsum
+                            1\t19.5
+                            2\t39.0
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralWhereUpperJoinedColumnNotMisresolved() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE outer_t (id INT, x INT, k INT)");
+            execute("INSERT INTO outer_t VALUES (1, 1, 10), (2, 1, 99)");
+            execute("CREATE TABLE b (x INT, k INT, v INT)");
+            execute("INSERT INTO b VALUES (1, 2, 20)");
+            execute("CREATE TABLE c (id INT, k INT)");
+            execute("INSERT INTO c VALUES (2, 10)");
+            execute("CREATE TABLE c_m (id INT, m INT)");
+            execute("INSERT INTO c_m VALUES (2, 10)");
+
+            execute("CREATE TABLE outer_w (id INT, x INT, k INT)");
+            execute("INSERT INTO outer_w VALUES (1, 1, 20)");
+            execute("CREATE TABLE bw (x INT, k INT, v INT)");
+            execute("INSERT INTO bw VALUES (1, 10, 100), (1, 20, 200)");
+            execute("CREATE TABLE bw_lim (x INT, k INT, v INT)");
+            execute("INSERT INTO bw_lim VALUES (1, 10, 1), (1, 20, 2)");
+            execute("CREATE TABLE cw (id INT, k INT)");
+            execute("INSERT INTO cw VALUES (10, 20), (20, 20)");
+
+            execute("CREATE TABLE outer_n (id INT, x INT, k INT)");
+            execute("INSERT INTO outer_n VALUES (1, 1, null)");
+            execute("CREATE TABLE cn (id INT, k INT)");
+            execute("INSERT INTO cn VALUES (99, 5)");
+
+            final String expectedSingle = """
+                    id\tv\tck
+                    1\t20\t10
+                    """;
+
+            // CROSS JOIN LATERAL with joined-table WHERE column sharing an unqualified name with inner_sub
+            assertQuery("""
+                    SELECT o.id, lat.v, lat.ck
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT inner_sub.v, c.k AS ck
+                        FROM (SELECT b.x, b.k, b.v FROM b WHERE b.x = o.x) inner_sub
+                        JOIN c ON c.id = inner_sub.k
+                        WHERE c.k = o.k
+                    ) lat
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedSingle);
+
+            // INNER JOIN LATERAL
+            assertQuery("""
+                    SELECT o.id, lat.v, lat.ck
+                    FROM outer_t o
+                    INNER JOIN LATERAL (
+                        SELECT inner_sub.v, c.k AS ck
+                        FROM (SELECT b.x, b.k, b.v FROM b WHERE b.x = o.x) inner_sub
+                        JOIN c ON c.id = inner_sub.k
+                        WHERE c.k = o.k
+                    ) lat ON true
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedSingle);
+
+            // LEFT JOIN LATERAL: row 1 must match, row 2 must NULL-extend
+            assertQuery("""
+                    SELECT o.id, lat.v, lat.ck
+                    FROM outer_t o
+                    LEFT JOIN LATERAL (
+                        SELECT inner_sub.v, c.k AS ck
+                        FROM (SELECT b.x, b.k, b.v FROM b WHERE b.x = o.x) inner_sub
+                        JOIN c ON c.id = inner_sub.k
+                        WHERE c.k = o.k
+                    ) lat ON true
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tv\tck
+                            1\t20\t10
+                            2\tnull\tnull
+                            """);
+
+            // Intermediate renaming projection (c.k AS ck) above the join
+            assertQuery("""
+                    SELECT o.id, lat.v, lat.ck
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT mid.v, mid.ck
+                        FROM (
+                            SELECT inner_sub.v, c.k AS ck
+                            FROM (SELECT b.x, b.k, b.v FROM b WHERE b.x = o.x) inner_sub
+                            JOIN c ON c.id = inner_sub.k
+                        ) mid
+                        WHERE mid.ck = o.k
+                    ) lat
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedSingle);
+
+            // Two-level nested correlated FROM subquery joined to c
+            assertQuery("""
+                    SELECT o.id, lat.v, lat.ck
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT mid1.v, c.k AS ck
+                        FROM (
+                            SELECT s1.x, s1.k, s1.v
+                            FROM (SELECT b.x, b.k, b.v FROM b WHERE b.x = o.x) s1
+                        ) mid1
+                        JOIN c ON c.id = mid1.k
+                        WHERE c.k = o.k
+                    ) lat
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedSingle);
+
+            // Alias collision where inner_sub renames b.k AS m matching c_m.m
+            assertQuery("""
+                    SELECT o.id, lat.v, lat.cm AS ck
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT inner_sub.v, c_m.m AS cm
+                        FROM (SELECT b.x, b.k AS m, b.v FROM b WHERE b.x = o.x) inner_sub
+                        JOIN c_m ON c_m.id = inner_sub.m
+                        WHERE c_m.m = o.k
+                    ) lat
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedSingle);
+
+            // Self-alias JOIN c b matching inner data source table name b
+            assertQuery("""
+                    SELECT o.id, lat.v, lat.ck
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT inner_sub.v, b.k AS ck
+                        FROM (SELECT b.x, b.k, b.v FROM b WHERE b.x = o.x) inner_sub
+                        JOIN c b ON b.id = inner_sub.k
+                        WHERE b.k = o.k
+                    ) lat
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedSingle);
+
+            // LEFT JOIN inside LATERAL body with joined-table WHERE equality
+            assertQuery("""
+                    SELECT o.id, lat.v, lat.ck
+                    FROM outer_w o
+                    CROSS JOIN LATERAL (
+                        SELECT inner_sub.v, cw.k AS ck
+                        FROM (SELECT bw.x, bw.k, bw.v FROM bw WHERE bw.x = o.x) inner_sub
+                        LEFT JOIN cw ON cw.id = inner_sub.k
+                        WHERE cw.k = o.k
+                    ) lat
+                    ORDER BY o.id, lat.v
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tv\tck
+                            1\t100\t20
+                            1\t200\t20
+                            """);
+
+            // Aggregate over joined correlated FROM subquery
+            assertQuery("""
+                    SELECT o.id, lat.sv
+                    FROM outer_w o
+                    CROSS JOIN LATERAL (
+                        SELECT sum(inner_sub.v) AS sv
+                        FROM (SELECT bw.x, bw.k, bw.v FROM bw WHERE bw.x = o.x) inner_sub
+                        JOIN cw ON cw.id = inner_sub.k
+                        WHERE cw.k = o.k
+                    ) lat
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tsv
+                            1\t300
+                            """);
+
+            // Wrapped ORDER BY ... LIMIT 1 must keep the true rank-1 row (v = 1), not bogus (v = 2)
+            assertQuery("""
+                    SELECT o.id, lat.v, lat.ck
+                    FROM outer_w o
+                    CROSS JOIN LATERAL (
+                        SELECT sub.v, sub.ck
+                        FROM (
+                            SELECT inner_sub.v, cw.k AS ck
+                            FROM (SELECT bw_lim.x, bw_lim.k, bw_lim.v FROM bw_lim WHERE bw_lim.x = o.x) inner_sub
+                            JOIN cw ON cw.id = inner_sub.k
+                            WHERE cw.k = o.k
+                        ) sub
+                        ORDER BY sub.v ASC
+                        LIMIT 1
+                    ) lat
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tv\tck
+                            1\t1\t20
+                            """);
+
+            // Wrapped window sum(v) OVER () must sum both rows (300.0), not split by bw.k (200.0)
+            assertQuery("""
+                    SELECT o.id, lat.v, lat.sv
+                    FROM outer_w o
+                    CROSS JOIN LATERAL (
+                        SELECT sub.v, sum(sub.v) OVER () AS sv
+                        FROM (
+                            SELECT inner_sub.v, cw.k AS ck
+                            FROM (SELECT bw.x, bw.k, bw.v FROM bw WHERE bw.x = o.x) inner_sub
+                            JOIN cw ON cw.id = inner_sub.k
+                            WHERE cw.k = o.k
+                        ) sub
+                    ) lat
+                    ORDER BY o.id, lat.v
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tv\tsv
+                            1\t100\t300.0
+                            1\t200\t300.0
+                            """);
+
+            // Master-nulling RIGHT and FULL joins on the upper layer with NULL outer key
+            assertQuery("""
+                    SELECT o.id, lat.v, lat.ck
+                    FROM outer_n o
+                    CROSS JOIN LATERAL (
+                        SELECT inner_sub.v, cn.k AS ck
+                        FROM (SELECT bw.x, bw.k, bw.v FROM bw WHERE bw.x = o.x) inner_sub
+                        RIGHT JOIN cn ON cn.id = inner_sub.k
+                        WHERE inner_sub.k = o.k
+                    ) lat
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tv\tck
+                            1\tnull\t5
+                            """);
+            assertQuery("""
+                    SELECT o.id, lat.v, lat.ck
+                    FROM outer_n o
+                    CROSS JOIN LATERAL (
+                        SELECT inner_sub.v, cn.k AS ck
+                        FROM (SELECT bw.x, bw.k, bw.v FROM bw WHERE bw.x = o.x) inner_sub
+                        FULL JOIN cn ON cn.id = inner_sub.k
+                        WHERE inner_sub.k = o.k
+                    ) lat
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tv\tck
+                            1\tnull\t5
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralWhereUpperPartitionedOperatorAndWildcardNotMisresolved() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE outer_w (id INT, x INT, k INT)");
+            execute("INSERT INTO outer_w VALUES (1, 1, 20), (2, 1, 10)");
+            execute("CREATE TABLE bw_lim (x INT, k INT, v INT)");
+            execute("INSERT INTO bw_lim VALUES (1, 10, 1), (1, 20, 2)");
+            execute("CREATE TABLE bw (x INT, k INT, v INT)");
+            execute("INSERT INTO bw VALUES (1, 10, 100), (1, 20, 200)");
+            execute("CREATE TABLE b_ts (ts TIMESTAMP, x INT, g SYMBOL, k INT, v INT) TIMESTAMP(ts)");
+            execute("INSERT INTO b_ts VALUES ('2025-01-01T00:00:00.000000Z', 1, 'A', 20, 100)");
+            execute("INSERT INTO b_ts VALUES ('2025-01-01T00:01:00.000000Z', 1, 'A', 10, 200)");
+
+            execute("CREATE TABLE outer_t (id INT, x INT, k INT)");
+            execute("INSERT INTO outer_t VALUES (1, 1, 10)");
+            execute("CREATE TABLE b (x INT, k INT, v INT)");
+            execute("INSERT INTO b VALUES (1, 2, 20)");
+            execute("CREATE TABLE c (id INT, k INT)");
+            execute("INSERT INTO c VALUES (2, 10)");
+            execute("CREATE TABLE b_sh (x INT, k INT, v INT)");
+            execute("INSERT INTO b_sh VALUES (1, 99, 20)");
+            execute("CREATE TABLE b_sh2 (x INT, k INT, v INT)");
+            execute("INSERT INTO b_sh2 VALUES (1, 19, 100)");
+            execute("CREATE TABLE b3 (id INT, x INT, k INT, v INT)");
+            execute("INSERT INTO b3 VALUES (1, 1, 20, 777)");
+            execute("CREATE TABLE d3 (id INT, k INT)");
+            execute("INSERT INTO d3 VALUES (1, 999)");
+
+            // Inner ORDER BY ... LIMIT 1: upper WHERE must filter AFTER LIMIT 1, not partition by k
+            assertQuery("""
+                    SELECT o.id, lat.k, lat.v
+                    FROM outer_w o
+                    CROSS JOIN LATERAL (
+                        SELECT inner_sub.k, inner_sub.v
+                        FROM (
+                            SELECT bw_lim.x, bw_lim.k, bw_lim.v
+                            FROM bw_lim
+                            WHERE bw_lim.x = o.x
+                            ORDER BY bw_lim.v ASC
+                            LIMIT 1
+                        ) inner_sub
+                        WHERE inner_sub.k = o.k
+                    ) lat
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tk\tv
+                            2\t10\t1
+                            """);
+
+            // Inner bare LIMIT 1 (no ORDER BY): must not promote k into LIMIT partitioning
+            assertQuery("""
+                    SELECT o.id, lat.k, lat.v
+                    FROM outer_w o
+                    CROSS JOIN LATERAL (
+                        SELECT inner_sub.k, inner_sub.v
+                        FROM (
+                            SELECT bw.x, bw.k, bw.v
+                            FROM bw
+                            WHERE bw.x = o.x
+                            LIMIT 1
+                        ) inner_sub
+                        WHERE inner_sub.k = o.k
+                    ) lat
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tk\tv
+                            2\t10\t100
+                            """);
+
+            // Inner window sum() OVER (): upper WHERE must not split window partition by bw.k
+            assertQuery("""
+                    SELECT o.id, lat.k, lat.sv
+                    FROM outer_w o
+                    CROSS JOIN LATERAL (
+                        SELECT inner_sub.k, inner_sub.sv
+                        FROM (
+                            SELECT bw.x, bw.k, sum(bw.v) OVER () AS sv
+                            FROM bw
+                            WHERE bw.x = o.x
+                        ) inner_sub
+                        WHERE inner_sub.k = o.k
+                    ) lat
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tk\tsv
+                            1\t20\t300.0
+                            2\t10\t300.0
+                            """);
+
+            // Inner row_number() OVER (ORDER BY v ASC): upper WHERE must keep rank 2 for k = 20
+            assertQuery("""
+                    SELECT o.id, lat.k, lat.rn
+                    FROM outer_w o
+                    CROSS JOIN LATERAL (
+                        SELECT inner_sub.k, inner_sub.rn
+                        FROM (
+                            SELECT bw.x, bw.k, row_number() OVER (ORDER BY bw.v ASC) AS rn
+                            FROM bw
+                            WHERE bw.x = o.x
+                        ) inner_sub
+                        WHERE inner_sub.k = o.k
+                    ) lat
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tk\trn
+                            1\t20\t2
+                            2\t10\t1
+                            """);
+
+            // Inner LATEST ON ts PARTITION BY g: upper WHERE must not add k to LATEST BY
+            assertQuery("""
+                    SELECT o.id, lat.k, lat.v
+                    FROM outer_w o
+                    CROSS JOIN LATERAL (
+                        SELECT inner_sub.k, inner_sub.v
+                        FROM (
+                            SELECT x, k, v
+                            FROM b_ts
+                            WHERE x = o.x
+                            LATEST ON ts PARTITION BY g
+                        ) inner_sub
+                        WHERE inner_sub.k = o.k
+                    ) lat
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tk\tv
+                            2\t10\t200
+                            """);
+
+            // Wildcard + alias shadowing (direct and intermediate)
+            assertQuery("""
+                    SELECT o.id, lat.k, lat.v
+                    FROM outer_w o
+                    CROSS JOIN LATERAL (
+                        SELECT inner_sub.k, inner_sub.v
+                        FROM (SELECT b_sh.v AS k, * FROM b_sh WHERE b_sh.x = o.x) inner_sub
+                        WHERE k = o.k
+                    ) lat
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tk\tv
+                            1\t20\t20
+                            """);
+            assertQuery("""
+                    SELECT o.id, lat.k, lat.v
+                    FROM outer_w o
+                    CROSS JOIN LATERAL (
+                        SELECT mid.k, mid.v
+                        FROM (
+                            SELECT inner_sub.v AS k, *
+                            FROM (SELECT b_sh.x, b_sh.k, b_sh.v FROM b_sh WHERE b_sh.x = o.x) inner_sub
+                        ) mid
+                        WHERE k = o.k
+                    ) lat
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tk\tv
+                            1\t20\t20
+                            """);
+
+            // Wildcard + computed expression shadowing (direct and intermediate)
+            assertQuery("""
+                    SELECT o.id, lat.k, lat.v
+                    FROM outer_w o
+                    CROSS JOIN LATERAL (
+                        SELECT inner_sub.k, inner_sub.v
+                        FROM (SELECT b_sh2.k + 1 AS k, * FROM b_sh2 WHERE b_sh2.x = o.x) inner_sub
+                        WHERE k = o.k
+                    ) lat
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tk\tv
+                            1\t20\t100
+                            """);
+            assertQuery("""
+                    SELECT o.id, lat.k, lat.v
+                    FROM outer_w o
+                    CROSS JOIN LATERAL (
+                        SELECT mid.k, mid.v
+                        FROM (
+                            SELECT inner_sub.k + 1 AS k, *
+                            FROM (SELECT b_sh2.x, b_sh2.k, b_sh2.v FROM b_sh2 WHERE b_sh2.x = o.x) inner_sub
+                        ) mid
+                        WHERE k = o.k
+                    ) lat
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tk\tv
+                            1\t20\t100
+                            """);
+
+            // Wildcard + joined-table alias shadowing over inner_sub JOIN c
+            assertQuery("""
+                    SELECT o.id, lat.v, lat.k
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT mid.v, mid.k
+                        FROM (
+                            SELECT c.k AS k, *
+                            FROM (SELECT b.x, b.k, b.v FROM b WHERE b.x = o.x) inner_sub
+                            JOIN c ON c.id = inner_sub.k
+                        ) mid
+                        WHERE mid.k = o.k
+                    ) lat
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tv\tk
+                            1\t20\t10
+                            """);
+
+            // Wildcard over join where inner joined table alias collides with outer subquery alias
+            assertQuery("""
+                    SELECT o.id, lat.v
+                    FROM outer_w o
+                    CROSS JOIN LATERAL (
+                        SELECT inner_sub.v
+                        FROM (
+                            SELECT *
+                            FROM b3
+                            JOIN d3 inner_sub ON inner_sub.id = b3.id
+                            WHERE b3.x = o.x
+                        ) inner_sub
+                        WHERE inner_sub.k = o.k
+                    ) lat
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tv
+                            1\t777
+                            """);
+
+            // Plain SELECT * with joined-table WHERE, bare WHERE, and qualified WHERE
+            assertQuery("""
+                    SELECT o.id, lat.v, lat.ck
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT inner_sub.v, c.k AS ck
+                        FROM (SELECT * FROM b WHERE b.x = o.x) inner_sub
+                        JOIN c ON c.id = inner_sub.k
+                        WHERE c.k = o.k
+                    ) lat
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tv\tck
+                            1\t20\t10
+                            """);
+            assertQuery("""
+                    SELECT o.id, lat.v
+                    FROM outer_w o
+                    CROSS JOIN LATERAL (
+                        SELECT inner_sub.v
+                        FROM (SELECT * FROM bw WHERE bw.x = o.x) inner_sub
+                        WHERE k = o.k
+                    ) lat
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tv
+                            1\t200
+                            2\t100
+                            """);
+
+            // Implicit-SELECT subquery syntax (b WHERE ...) with joined, qualified, and bare WHERE
+            assertQuery("""
+                    SELECT o.id, lat.v, lat.ck
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT inner_sub.v, c.k AS ck
+                        FROM (b WHERE b.x = o.x) inner_sub
+                        JOIN c ON c.id = inner_sub.k
+                        WHERE c.k = o.k
+                    ) lat
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tv\tck
+                            1\t20\t10
+                            """);
+            assertQuery("""
+                    SELECT o.id, lat.v
+                    FROM outer_w o
+                    CROSS JOIN LATERAL (
+                        SELECT inner_sub.v
+                        FROM (bw WHERE bw.x = o.x) inner_sub
+                        WHERE inner_sub.k = o.k
+                    ) lat
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tv
+                            1\t200
+                            2\t100
+                            """);
+            assertQuery("""
+                    SELECT o.id, lat.v
+                    FROM outer_w o
+                    CROSS JOIN LATERAL (
+                        SELECT inner_sub.v
+                        FROM (bw WHERE bw.x = o.x) inner_sub
+                        WHERE k = o.k
+                    ) lat
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tv
+                            1\t200
+                            2\t100
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralWhereUpperPass3PreservedWhenSafe() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE outer_w (id INT, x INT, k INT)");
+            execute("INSERT INTO outer_w VALUES (1, 1, 20)");
+            execute("CREATE TABLE bw (x INT, k INT, v INT)");
+            execute("INSERT INTO bw VALUES (1, 10, 100), (1, 20, 200), (1, 20, 200)");
+            execute("CREATE TABLE cw (id INT, k INT)");
+            execute("INSERT INTO cw VALUES (10, 20), (20, 20)");
+            execute("CREATE TABLE outer_same (id INT, x INT)");
+            execute("INSERT INTO outer_same VALUES (1, 20)");
+            execute("CREATE TABLE bw_same (x INT, k INT, v INT)");
+            execute("INSERT INTO bw_same VALUES (20, 20, 200), (20, 10, 100)");
+
+            // Relation-0 WHERE column (direct and renamed) over JOIN cw reads no domain of outer values
+            assertQuery("""
+                    SELECT o.id, lat.v, lat.ck
+                    FROM outer_w o
+                    CROSS JOIN LATERAL (
+                        SELECT inner_sub.v, cw.k AS ck
+                        FROM (SELECT bw.x, bw.k, bw.v FROM bw WHERE bw.x = o.x) inner_sub
+                        JOIN cw ON cw.id = inner_sub.k
+                        WHERE inner_sub.k = o.k
+                    ) lat
+                    ORDER BY o.id, lat.v
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanNotContaining("GroupBy")
+                    .returns("""
+                            id\tv\tck
+                            1\t200\t20
+                            1\t200\t20
+                            """);
+            assertQuery("""
+                    SELECT o.id, lat.v, lat.ck
+                    FROM outer_w o
+                    CROSS JOIN LATERAL (
+                        SELECT inner_sub.v, cw.k AS ck
+                        FROM (SELECT bw.x, bw.k AS bk, bw.v FROM bw WHERE bw.x = o.x) inner_sub
+                        JOIN cw ON cw.id = inner_sub.bk
+                        WHERE inner_sub.bk = o.k
+                    ) lat
+                    ORDER BY o.id, lat.v
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanNotContaining("GroupBy")
+                    .returns("""
+                            id\tv\tck
+                            1\t200\t20
+                            1\t200\t20
+                            """);
+
+            // Inner GROUP BY k and DISTINCT read no domain of outer values (outer_w scanned once)
+            assertQuery("""
+                    SELECT o.id, lat.k, lat.sv
+                    FROM outer_w o
+                    CROSS JOIN LATERAL (
+                        SELECT inner_sub.k, inner_sub.sv
+                        FROM (
+                            SELECT bw.k, sum(bw.v) AS sv
+                            FROM bw
+                            WHERE bw.x = o.x
+                            GROUP BY bw.k
+                        ) inner_sub
+                        WHERE inner_sub.k = o.k
+                    ) lat
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("GroupBy vectorized")
+                    .returns("""
+                            id\tk\tsv
+                            1\t20\t400
+                            """);
+            assertQuery("""
+                    SELECT o.id, lat.k, lat.v
+                    FROM outer_w o
+                    CROSS JOIN LATERAL (
+                        SELECT inner_sub.k, inner_sub.v
+                        FROM (
+                            SELECT DISTINCT bw.x, bw.k, bw.v
+                            FROM bw
+                            WHERE bw.x = o.x
+                        ) inner_sub
+                        WHERE inner_sub.k = o.k
+                    ) lat
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("GroupBy")
+                    .returns("""
+                            id\tk\tv
+                            1\t20\t200
+                            """);
+
+            // Simple SELECT * chain lifts upper WHERE via !isAllEqualities and reads no domain of outer values
+            assertQuery("""
+                    SELECT o.id, lat.v
+                    FROM outer_w o
+                    CROSS JOIN LATERAL (
+                        SELECT inner_sub.v
+                        FROM (SELECT * FROM bw WHERE bw.x = o.x) inner_sub
+                        WHERE inner_sub.k = o.k
+                    ) lat
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            id\tv
+                            1\t200
+                            1\t200
+                            """);
+
+            // Same outer column in inner_sub and upper WHERE does not clobber dataSourceLayer's mapping
+            assertQuery("""
+                    SELECT o.id, lat.v, lat.ck
+                    FROM outer_same o
+                    CROSS JOIN LATERAL (
+                        SELECT inner_sub.v, cw.k AS ck
+                        FROM (SELECT bw_same.x, bw_same.k, bw_same.v FROM bw_same WHERE bw_same.x = o.x) inner_sub
+                        JOIN cw ON cw.id = inner_sub.k
+                        WHERE inner_sub.k = o.x
+                    ) lat
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanNotContaining("GroupBy")
+                    .returns("""
+                            id\tv\tck
+                            1\t200\t20
+                            """);
         });
     }
 
@@ -2479,10 +13711,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLateralWithUnionAllBuckets() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (id INT, order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z'),
@@ -2710,12 +13940,482 @@ public class LateralJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLeftJoinLateralOuterRefProjectionNotLifted() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT, m INT)");
+            execute("INSERT INTO o VALUES (1, 1, 10), (2, 2, 20), (3, 3, 55), (4, 4, 10), (5, 1, 500)");
+            execute("CREATE TABLE ov (id INT, k INT, v INT)");
+            execute("INSERT INTO ov VALUES (1, 99, 100), (2, 1, 200), (3, 2, NULL)");
+            execute("CREATE TABLE ta (id INT, x INT, sh SHORT, v INT)");
+            execute("INSERT INTO ta VALUES (1, 1, 10, 100), (2, 2, 20, 200), (3, 1, 30, 300), (4, 3, 40, 400)");
+            execute("CREATE TABLE tb (id INT, x INT, v INT)");
+            execute("INSERT INTO tb VALUES (51, 1, 15), (52, 2, 25), (53, 3, 35), (54, 1, 45)");
+            execute("CREATE TABLE r (rid INT)");
+            execute("INSERT INTO r VALUES (1), (99)");
+
+            // Shared-column multi-table LEFT JOIN LATERAL: CASE ... ELSE 0 (wildcard and explicit),
+            // with both key-miss (row 4) and key-hit / filter-miss (row 5)
+            final String expectedCase = """
+                    oid\tid\ts
+                    1\t1\t51
+                    1\t1\t54
+                    1\t3\t51
+                    1\t3\t54
+                    2\t2\t52
+                    3\t4\t0
+                    4\tnull\tnull
+                    5\tnull\tnull
+                    """;
+            assertQuery("""
+                    SELECT o.id oid, l.*
+                    FROM o LEFT JOIN LATERAL (
+                        SELECT a.id, CASE WHEN b.v > o.m THEN b.id ELSE 0 END s
+                        FROM ta a JOIN tb b ON b.x = a.x
+                        WHERE a.x = o.k AND a.v > o.m
+                    ) l
+                    ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedCase);
+            assertQuery("""
+                    SELECT o.id oid, l.id, l.s
+                    FROM o LEFT JOIN LATERAL (
+                        SELECT a.id, CASE WHEN b.v > o.m THEN b.id ELSE 0 END s
+                        FROM ta a JOIN tb b ON b.x = a.x
+                        WHERE a.x = o.k AND a.v > o.m
+                    ) l
+                    ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedCase);
+
+            // Outer ON referencing the outer-ref projection column
+            assertQuery("""
+                    SELECT o.id oid, l.id, l.s
+                    FROM o LEFT JOIN LATERAL (
+                        SELECT a.id, CASE WHEN b.v > o.m THEN b.id ELSE 0 END s
+                        FROM ta a JOIN tb b ON b.x = a.x
+                        WHERE a.x = o.k AND a.v > o.m
+                    ) l ON l.s > 0
+                    ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            oid\tid\ts
+                            1\t1\t51
+                            1\t1\t54
+                            1\t3\t51
+                            1\t3\t54
+                            2\t2\t52
+                            3\tnull\tnull
+                            4\tnull\tnull
+                            5\tnull\tnull
+                            """);
+
+            // Shared-column multi-table LEFT JOIN LATERAL: bare outer column (including matched row with NULL v)
+            final String expectedOv = """
+                    id\ty
+                    1\tnull
+                    2\t200
+                    2\t200
+                    2\t200
+                    2\t200
+                    3\tnull
+                    """;
+            assertQuery("""
+                    SELECT o.id, l.y
+                    FROM ov o LEFT JOIN LATERAL (
+                        SELECT o.v AS y FROM ta a JOIN tb b ON b.x = a.x WHERE a.x = o.k
+                    ) l
+                    ORDER BY o.id, l.y
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedOv);
+            assertQuery("""
+                    SELECT o.id, l.*
+                    FROM ov o LEFT JOIN LATERAL (
+                        SELECT o.v AS y FROM ta a JOIN tb b ON b.x = a.x WHERE a.x = o.k
+                    ) l
+                    ORDER BY o.id, l.y
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedOv);
+
+            // Shared-column multi-table LEFT JOIN LATERAL: coalesce(b.v, o.v)
+            assertQuery("""
+                    SELECT o.id, l.y
+                    FROM ov o LEFT JOIN LATERAL (
+                        SELECT coalesce(b.v, o.v) AS y FROM ta a JOIN tb b ON b.x = a.x WHERE a.x = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\ty
+                            1\tnull
+                            2\t15
+                            2\t15
+                            2\t45
+                            2\t45
+                            3\t25
+                            """);
+
+            // Mapped equality key o.k projected while !isAllEqualities due to extra predicate a.v > o.m
+            assertQuery("""
+                    SELECT o.id, l.y
+                    FROM o LEFT JOIN LATERAL (
+                        SELECT o.k AS y FROM ta a JOIN tb b ON b.x = a.x WHERE a.x = o.k AND a.v > o.m
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\ty
+                            1\t1
+                            1\t1
+                            1\t1
+                            1\t1
+                            2\t2
+                            3\t3
+                            4\tnull
+                            5\tnull
+                            """);
+
+            // Single-table LEFT JOIN LATERAL: bare outer ref, CASE, coalesce, non-nullable BOOLEAN and SHORT
+            assertQuery("""
+                    SELECT o.id, l.y
+                    FROM ov o LEFT JOIN LATERAL (
+                        SELECT o.v AS y FROM ta a WHERE a.x = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\ty
+                            1\tnull
+                            2\t200
+                            2\t200
+                            3\tnull
+                            """);
+            assertQuery("""
+                    SELECT o.id oid, l.*
+                    FROM o LEFT JOIN LATERAL (
+                        SELECT a.id, CASE WHEN a.v > o.m THEN a.id ELSE 0 END s
+                        FROM ta a WHERE a.x = o.k AND a.v > o.m
+                    ) l
+                    ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            oid\tid\ts
+                            1\t1\t1
+                            1\t3\t3
+                            2\t2\t2
+                            3\t4\t4
+                            4\tnull\tnull
+                            5\tnull\tnull
+                            """);
+            assertQuery("""
+                    SELECT o.id, l.y
+                    FROM ov o LEFT JOIN LATERAL (
+                        SELECT coalesce(a.v, o.v) AS y FROM ta a WHERE a.x = o.k
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\ty
+                            1\tnull
+                            2\t100
+                            2\t300
+                            3\t200
+                            """);
+            // BOOLEAN: unmatched row must be false (NullRecordFactory), not true (NULL != 10)
+            assertQuery("""
+                    SELECT o.id, l.flag
+                    FROM o LEFT JOIN LATERAL (
+                        SELECT a.v != o.m AS flag FROM ta a WHERE a.x = o.k AND a.v > o.m
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tflag
+                            1\ttrue
+                            1\ttrue
+                            2\ttrue
+                            3\ttrue
+                            4\tfalse
+                            5\tfalse
+                            """);
+            // SHORT: NullRecordFactory fills unmatched SHORT with 0, so lifted a.sh + o.m would return 0 + o.m
+            assertQuery("""
+                    SELECT o.id, l.s
+                    FROM o LEFT JOIN LATERAL (
+                        SELECT a.sh + o.m AS s FROM ta a WHERE a.x = o.k AND a.v > o.m
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\ts
+                            1\t20
+                            1\t40
+                            2\t40
+                            3\t95
+                            4\tnull
+                            5\tnull
+                            """);
+
+            // SYMBOL type preservation, INTERVAL, and DOUBLE[] (types that synthetic CASE wrapping breaks)
+            execute("CREATE TABLE o_exotic (id INT, k INT, sym SYMBOL, arr DOUBLE[])");
+            execute("INSERT INTO o_exotic VALUES (1, 99, 'MISS', ARRAY[1.0, 2.0]), (2, 1, 'HIT', ARRAY[3.0])");
+            final String symSql = """
+                    SELECT o.id, l.y, l.a
+                    FROM o_exotic o LEFT JOIN LATERAL (
+                        SELECT o.sym AS y, o.arr AS a FROM ta a WHERE a.x = o.k
+                    ) l
+                    ORDER BY 1
+                    """;
+            assertQuery(symSql)
+                    .noLeakCheck()
+                    .returns("""
+                            id\ty\ta
+                            1\t\tnull
+                            2\tHIT\t[3.0]
+                            2\tHIT\t[3.0]
+                            """);
+            try (RecordCursorFactory factory = select(symSql)) {
+                Assert.assertEquals(ColumnType.SYMBOL, factory.getMetadata().getColumnType("y"));
+            }
+            assertQuery("""
+                    WITH oi AS (
+                        SELECT 1 AS id, 99 AS k, interval('2024-01-01T00:00:00Z', '2024-01-02T00:00:00Z') AS iv
+                        UNION ALL
+                        SELECT 2 AS id, 2 AS k, interval('2024-01-03T00:00:00Z', '2024-01-04T00:00:00Z') AS iv
+                    )
+                    SELECT o.id, l.y
+                    FROM oi o LEFT JOIN LATERAL (
+                        SELECT o.iv AS y FROM ta a WHERE a.x = o.k
+                    ) l
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\ty
+                            1\t
+                            2\t('2024-01-03T00:00:00.000Z', '2024-01-04T00:00:00.000Z')
+                            """);
+
+            // INNER JOIN LATERAL followed by RIGHT JOIN / FULL JOIN (shared-column and single-table)
+            assertQuery("""
+                    SELECT r.rid, l.id, l.s
+                    FROM o JOIN LATERAL (
+                        SELECT a.id, CASE WHEN b.v > o.m THEN b.id ELSE 0 END s
+                        FROM ta a JOIN tb b ON b.x = a.x
+                        WHERE a.x = o.k AND a.v > o.m
+                    ) l
+                    RIGHT JOIN r ON r.rid = o.id
+                    ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            rid\tid\ts
+                            1\t1\t51
+                            1\t1\t54
+                            1\t3\t51
+                            1\t3\t54
+                            99\tnull\tnull
+                            """);
+            assertQuery("""
+                    SELECT r.rid, l.id, l.s
+                    FROM o JOIN LATERAL (
+                        SELECT a.id, CASE WHEN a.v > o.m THEN a.id ELSE 0 END s
+                        FROM ta a WHERE a.x = o.k AND a.v > o.m
+                    ) l
+                    RIGHT JOIN r ON r.rid = o.id
+                    ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            rid\tid\ts
+                            1\t1\t1
+                            1\t3\t3
+                            99\tnull\tnull
+                            """);
+            assertQuery("""
+                    SELECT o.id oid, r.rid, l.id, l.s
+                    FROM o JOIN LATERAL (
+                        SELECT a.id, CASE WHEN b.v > o.m THEN b.id ELSE 0 END s
+                        FROM ta a JOIN tb b ON b.x = a.x
+                        WHERE a.x = o.k AND a.v > o.m
+                    ) l
+                    FULL JOIN r ON r.rid = o.id
+                    ORDER BY 1, 2, 3, 4
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            oid\trid\tid\ts
+                            null\t99\tnull\tnull
+                            1\t1\t1\t51
+                            1\t1\t1\t54
+                            1\t1\t3\t51
+                            1\t1\t3\t54
+                            2\tnull\t2\t52
+                            3\tnull\t4\t0
+                            """);
+
+            // Nested LEFT JOIN LATERAL (... JOIN LATERAL (...) l2) l1
+            assertQuery("""
+                    SELECT o.id oid, l1.id, l1.s
+                    FROM o LEFT JOIN LATERAL (
+                        SELECT a.id, l2.s
+                        FROM ta a
+                        JOIN LATERAL (
+                            SELECT CASE WHEN b.v > o.m THEN b.id ELSE 0 END s
+                            FROM tb b WHERE b.x = a.x
+                        ) l2
+                        WHERE a.x = o.k AND a.v > o.m
+                    ) l1
+                    ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedCase);
+        });
+    }
+
+    @Test
+    public void testLeftJoinLateralPass3PreservedWhenSafe() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT, m INT)");
+            execute("INSERT INTO o VALUES (1, 1, 10), (2, 2, 20), (3, 3, 55), (4, 4, 10)");
+            execute("CREATE TABLE ta (id INT, x INT, v INT)");
+            execute("INSERT INTO ta VALUES (1, 1, 100), (2, 2, 200), (3, 1, 300), (4, 3, 400)");
+            execute("CREATE TABLE tb (id INT, x INT, v INT)");
+            execute("INSERT INTO tb VALUES (51, 1, 15), (52, 2, 25), (53, 3, 35), (54, 1, 45)");
+            execute("CREATE TABLE r (rid INT)");
+            execute("INSERT INTO r VALUES (1), (99)");
+
+            // LEFT JOIN LATERAL with outer ref only in WHERE (no outer-ref SELECT projection): no domain of outer values
+            assertQuery("""
+                    SELECT o.id oid, l.*
+                    FROM o LEFT JOIN LATERAL (
+                        SELECT a.id, b.v
+                        FROM ta a JOIN tb b ON b.x = a.x
+                        WHERE a.x = o.k AND b.v > o.m
+                    ) l
+                    ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Left Outer Join", "condition: l.__qdb_outer_ref__0_k=o.k")
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            oid\tid\tv
+                            1\t1\t15
+                            1\t1\t45
+                            1\t3\t15
+                            1\t3\t45
+                            2\t2\t25
+                            3\tnull\tnull
+                            4\tnull\tnull
+                            """);
+
+            // LEFT JOIN LATERAL with isAllEqualities == true: outer ref rewritten inside branchTop, no domain of outer values
+            assertQuery("""
+                    SELECT o.id, l.y
+                    FROM o LEFT JOIN LATERAL (
+                        SELECT o.k AS y FROM ta a JOIN tb b ON b.x = a.x WHERE a.x = o.k
+                    ) l
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Left Outer Join", "condition: l.__qdb_outer_ref__0_k=o.k")
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            id\ty
+                            1\t1
+                            1\t1
+                            1\t1
+                            1\t1
+                            2\t2
+                            3\t3
+                            4\tnull
+                            """);
+
+            // INNER JOIN LATERAL with outer-ref SELECT projection and no later master-nulling join: no domain of outer values
+            assertQuery("""
+                    SELECT o.id oid, l.id, l.s
+                    FROM o JOIN LATERAL (
+                        SELECT a.id, CASE WHEN b.v > o.m THEN b.id ELSE 0 END s
+                        FROM ta a JOIN tb b ON b.x = a.x
+                        WHERE a.x = o.k AND a.v > o.m
+                    ) l
+                    ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Join", "condition: l.__qdb_outer_ref__0_k=o.k")
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            oid\tid\ts
+                            1\t1\t51
+                            1\t1\t54
+                            1\t3\t51
+                            1\t3\t54
+                            2\t2\t52
+                            3\t4\t0
+                            """);
+
+            // RIGHT JOIN before INNER JOIN LATERAL does not NULL-extend the lateral side: no domain of outer values
+            assertQuery("""
+                    SELECT r.rid, l.id, l.s
+                    FROM o RIGHT JOIN r ON r.rid = o.id
+                    JOIN LATERAL (
+                        SELECT a.id, CASE WHEN b.v > o.m THEN b.id ELSE 0 END s
+                        FROM ta a JOIN tb b ON b.x = a.x
+                        WHERE a.x = o.k AND a.v > o.m
+                    ) l
+                    ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            rid\tid\ts
+                            1\t1\t51
+                            1\t1\t54
+                            1\t3\t51
+                            1\t3\t54
+                            """);
+
+            // LEFT JOIN after INNER JOIN LATERAL only NULL-extends r, not l: no domain of outer values
+            assertQuery("""
+                    SELECT o.id oid, r.rid, l.id, l.s
+                    FROM o JOIN LATERAL (
+                        SELECT a.id, CASE WHEN b.v > o.m THEN b.id ELSE 0 END s
+                        FROM ta a JOIN tb b ON b.x = a.x
+                        WHERE a.x = o.k AND a.v > o.m
+                    ) l
+                    LEFT JOIN r ON r.rid = o.id
+                    ORDER BY 1, 2, 3, 4
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("GroupBy", "Async Group By")
+                    .returns("""
+                            oid\trid\tid\ts
+                            1\t1\t1\t51
+                            1\t1\t1\t54
+                            1\t1\t3\t51
+                            1\t1\t3\t54
+                            2\tnull\t2\t52
+                            3\tnull\t4\t0
+                            """);
+        });
+    }
+
+    @Test
     public void testLeftLateralApproxCountDistinctZeroOnNoMatch() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE fills (order_id INT, venue_id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -2749,12 +14449,10 @@ public class LateralJoinTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testLeftLateralCoalesceSumBodyNotCompensated() throws Exception {
+    public void testLeftLateralCoalesceSumBodyCompensated() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, qty INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -2766,8 +14464,6 @@ public class LateralJoinTest extends AbstractCairoTest {
                     (2, 30, '2024-01-01T01:10:00.000000Z')
                     """);
 
-            // only zero-on-empty aggregates are compensated; a null-absorbing wrapper over
-            // sum() is not, so the unmatched row keeps NULL rather than coalesce(NULL, 0) = 0
             assertQuery("""
                     SELECT o.id, sub.s
                     FROM orders o
@@ -2781,7 +14477,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             id\ts
                             1\t30
                             2\t30
-                            3\tnull
+                            3\t0
                             """);
         });
     }
@@ -2789,10 +14485,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLeftLateralCountArithmetic() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, qty LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -2863,11 +14557,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLeftLateralCountArithmeticAggregateOverInnerLateral() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE t1 (k INT)");
             execute("CREATE TABLE trades (order_id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -2908,10 +14600,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLeftLateralCountArithmeticBindVariable() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -2967,10 +14657,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLeftLateralCountArithmeticConstantColumnCompensated() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, venue SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
@@ -2999,10 +14687,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLeftLateralCountArithmeticDistinctConsumer() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -3078,10 +14764,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLeftLateralCountArithmeticFilteredByParent() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -3132,10 +14816,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLeftLateralCountArithmeticGroupByOrderByQualified() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -3230,10 +14912,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLeftLateralCountArithmeticImplicitKeyNotCompensated() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, venue SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
@@ -3293,10 +14973,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLeftLateralCountArithmeticInCte() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -3333,10 +15011,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLeftLateralCountArithmeticMixedAggregates() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, qty LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -3389,11 +15065,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLeftLateralCountArithmeticMultipleJoins() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE fills (order_id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -3430,10 +15104,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLeftLateralCountArithmeticNegativeGuards() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, qty LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -3506,11 +15178,12 @@ public class LateralJoinTest extends AbstractCairoTest {
 
     @Test
     public void testLeftLateralCountArithmeticNestedBodyDoesNotExplode() throws Exception {
+        // Each level reads the level below twice; without the memoization the server runs with, a row would evaluate
+        // the count 2^24 times.
+        allowFunctionMemoization();
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, venue SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
@@ -3523,13 +15196,12 @@ public class LateralJoinTest extends AbstractCairoTest {
             for (int i = 1; i <= 24; i++) {
                 body.insert(0, "SELECT v" + (i - 1) + " + v" + (i - 1) + " AS v" + i + " FROM (").append(')');
             }
-            // the template budget degrades to uncompensated NULL instead of expanding 2^24 nodes
             assertQuery("SELECT o.id, sub.v24 FROM orders o LEFT JOIN LATERAL (" + body + ") sub ORDER BY o.id")
                     .noLeakCheck()
                     .returns("""
                             id\tv24
                             1\t16777216
-                            2\tnull
+                            2\t0
                             """);
         });
     }
@@ -3537,8 +15209,7 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLeftLateralCountArithmeticOnRejectsRow() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1), (2)");
+            createT1("(1), (2)");
             execute("CREATE TABLE t2 (k INT)");
             execute("INSERT INTO t2 VALUES (1)");
 
@@ -3561,15 +15232,11 @@ public class LateralJoinTest extends AbstractCairoTest {
         });
     }
 
-    // Known limitation: compensation does not reach a column referenced only in
-    // ORDER BY, so the unmatched row sorts as NULL (first) instead of as 10.
     @Test
     public void testLeftLateralCountArithmeticOrderByOnlyNotCompensated() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -3594,9 +15261,9 @@ public class LateralJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .returns("""
                             id
-                            3
                             1
                             2
+                            3
                             """);
         });
     }
@@ -3604,10 +15271,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLeftLateralCountArithmeticOuterRef() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -3642,10 +15307,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLeftLateralCountArithmeticRenamed() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -3700,10 +15363,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLeftLateralCountArithmeticRepeatedLeaf() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -3768,10 +15429,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLeftLateralCountArithmeticSumWithOuterRef() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, qty LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -3806,10 +15465,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLeftLateralCountArithmeticUnaliased() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -3844,10 +15501,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLeftLateralCountArithmeticUnionConsumer() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -3970,9 +15625,11 @@ public class LateralJoinTest extends AbstractCairoTest {
                     """;
 
             bindVariableService.setLong("lim", 1);
+            // sub.v >= 0 drops the rows that the LEFT JOIN NULL-extends, so it runs as its JOIN LATERAL spelling does
+            assertQuery(sql).noLeakCheck().assertsPlanOf(sql.replace("LEFT JOIN LATERAL", "JOIN LATERAL"));
             assertQuery(sql).noLeakCheck().assertsPlanContaining(
                     "Filter filter: (v>=0 and v>=0)",
-                    "memoize(case([__lateral_limit(:lim"
+                    "memoize(coalesce(sub.__qdb_count_carrier__0,0L)+test_timestamp_counter::long)"
             );
             try (RecordCursorFactory factory = select(sql)) {
                 TestTimestampCounterFactory.COUNTER.set(0);
@@ -4001,10 +15658,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLeftLateralCountArithmeticWhereMixedTerms() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -4107,10 +15762,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLeftLateralCountArithmeticWhereOnlyRef() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -4144,10 +15797,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLeftLateralCountArithmeticWhereUnqualified() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -4181,10 +15832,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLeftLateralCountArithmeticWildcard() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
@@ -4212,10 +15861,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLeftLateralCountArithmeticWildcardRenamed() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, qty LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -4274,10 +15921,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLeftLateralCountArithmeticWrapped() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -4314,10 +15959,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLeftLateralCountArithmeticWrappedSubqueryWhere() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -4417,10 +16060,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLeftLateralCountCase() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -4455,10 +16096,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLeftLateralCountCoalesceWrapped() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -4491,10 +16130,82 @@ public class LateralJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLeftLateralCountCompensationRepeatedCursor() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE trades (order_id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            createOrders("""
+                    (1, '2024-01-01T00:00:00.000000Z'),
+                    (2, '2024-01-01T01:00:00.000000Z'),
+                    (3, '2024-01-01T02:00:00.000000Z')
+                    """);
+            execute("""
+                    INSERT INTO trades VALUES
+                    (1, '1970-01-01T00:00:00.000001Z'),
+                    (1, '1970-01-01T00:00:00.000002Z'),
+                    (2, '1970-01-01T00:00:00.000003Z')
+                    """);
+
+            assertQuery("""
+                    SELECT o.id, sub.later AND NOT sub.later AS never, sub.later OR NOT sub.later AS always, sub.later
+                    FROM orders o
+                    LEFT JOIN LATERAL (
+                        SELECT count()::timestamp > (SELECT min(ts) FROM trades) AS later
+                        FROM trades
+                        WHERE order_id = o.id
+                    ) sub
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tnever\talways\tlater
+                            1\tfalse\ttrue\ttrue
+                            2\tfalse\ttrue\tfalse
+                            3\tfalse\ttrue\tfalse
+                            """);
+        });
+    }
+
+    @Test
+    public void testLeftLateralCountCompensationRepeatedDescriptions() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE trades (order_id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            createOrders("""
+                    (1, '2024-01-01T00:00:00.000000Z'),
+                    (2, '2024-01-01T01:00:00.000000Z'),
+                    (3, '2024-01-01T02:00:00.000000Z')
+                    """);
+            execute("""
+                    INSERT INTO trades VALUES
+                    (1, '2024-01-01T00:10:00.000000Z'),
+                    (1, '2024-01-01T00:20:00.000000Z'),
+                    (2, '2024-01-01T01:10:00.000000Z')
+                    """);
+
+            bindVariableService.setLong("bonus", 10);
+            assertQuery("""
+                    SELECT o.id, sub.v * sub.v + sub.v AS w
+                    FROM orders o
+                    LEFT JOIN LATERAL (
+                        SELECT (count() + :bonus + (2 * 3))::DECIMAL(10, 2) AS v
+                        FROM trades
+                        WHERE order_id = o.id
+                    ) sub
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tw
+                            1\t342.0000
+                            2\t306.0000
+                            3\t272.0000
+                            """);
+        });
+    }
+
+    @Test
     public void testLeftLateralCountDistinctAndApproxCountDistinctOnRejectsRow() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1), (2)");
+            createT1("(1), (2)");
             execute("CREATE TABLE t2 (k INT)");
             execute("INSERT INTO t2 VALUES (1)");
 
@@ -4537,10 +16248,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLeftLateralCountDistinctArithmetic() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE fills (order_id INT, venue_id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -4577,10 +16286,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLeftLateralCountDistinctZeroOnNoMatch() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE fills (order_id INT, venue_id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -4634,12 +16341,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLeftLateralCountMarkerAliasCollision() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1), (1)");
+            createT0("(1), (2)");
+            createT1("(1)");
+            createT2("(1), (1)");
 
             assertQuery("""
                     SELECT t0.a, l1.*
@@ -4784,10 +16488,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testLeftLateralCountQuotedDottedAlias() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -5058,7 +16760,7 @@ public class LateralJoinTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testLeftLateralUnionCountBodyNotCompensated() throws Exception {
+    public void testLeftLateralUnionCountBodyCompensated() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -5075,8 +16777,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                     (2, '2024-01-01T01:10:00.000000Z')
                     """);
 
-            // a correlated empty UNION-ALL branch defeats the zero-rejection proof, so the
-            // count body is not admitted for compensation and the unmatched row keeps NULL
+            // Per-branch compensation emits the zero-count row for unmatched outer row 3
             assertQuery("""
                     SELECT o.id, sub.c
                     FROM orders o
@@ -5092,20 +16793,412 @@ public class LateralJoinTest extends AbstractCairoTest {
                             id\tc
                             1\t2
                             2\t1
-                            3\tnull
+                            3\t0
                             """);
         });
     }
 
-    // Window functions have no meaningful zero-on-empty value; template extraction
-    // must reject them and keep the uncompensated NULL on unmatched rows.
+    @Test
+    public void testLeftLateralExceptIntersectOverDifferentOuterColumns() throws Exception {
+        assertMemoryLeak(() -> {
+            createSetOperationTables();
+            final String equality = """
+                    SELECT id, s FROM o LEFT JOIN LATERAL (
+                        SELECT s FROM a WHERE a.x = o.k
+                        %s
+                        SELECT s FROM b WHERE b.y = o.id
+                    ) t ON true ORDER BY id, s
+                    """;
+            assertQuery(equality.formatted("EXCEPT"))
+                    .noLeakCheck()
+                    .returns("""
+                            id\ts
+                            1\t
+                            2\tq
+                            3\tr
+                            4\t
+                            """);
+            assertQuery(equality.formatted("INTERSECT ALL"))
+                    .noLeakCheck()
+                    .returns("""
+                            id\ts
+                            1\tp
+                            1\tp
+                            2\t
+                            3\tp
+                            3\tq
+                            4\t
+                            """);
+            final String nonEquality = """
+                    SELECT id, s FROM ol o LEFT JOIN LATERAL (
+                        SELECT s FROM a WHERE a.x <= o.k
+                        %s
+                        SELECT s FROM b WHERE b.y > o.id
+                    ) t ON true ORDER BY id, s
+                    """;
+            assertQuery(nonEquality.formatted("EXCEPT ALL"))
+                    .noLeakCheck()
+                    .returns("""
+                            id\ts
+                            1\t
+                            2\t
+                            3\tp
+                            3\tp
+                            3\tp
+                            3\tq
+                            3\tq
+                            3\tr
+                            4\t
+                            """);
+            assertQuery(nonEquality.formatted("INTERSECT"))
+                    .noLeakCheck()
+                    .returns("""
+                            id\ts
+                            1\tp
+                            2\tp
+                            2\tq
+                            3\t
+                            4\t
+                            """);
+            final String threeBranches = """
+                    SELECT id, s FROM o LEFT JOIN LATERAL (
+                        SELECT s FROM a WHERE a.x = o.k
+                        %1$s
+                        SELECT s FROM b WHERE b.y = o.id
+                        %1$s
+                        SELECT s FROM c WHERE c.z <= o.id
+                    ) t ON true ORDER BY id, s
+                    """;
+            assertQuery(threeBranches.formatted("EXCEPT"))
+                    .noLeakCheck()
+                    .returns("""
+                            id\ts
+                            1\t
+                            2\tq
+                            3\t
+                            4\t
+                            """);
+            assertQuery(threeBranches.formatted("INTERSECT"))
+                    .noLeakCheck()
+                    .returns("""
+                            id\ts
+                            1\t
+                            2\t
+                            3\tp
+                            3\tq
+                            4\t
+                            """);
+        });
+    }
+
+    @Test
+    public void testLeftLateralLiftedColumnAliasCollision() throws Exception {
+        assertMemoryLeak(() -> {
+            createT0("(1), (2), (3)");
+            execute("CREATE TABLE t1 (k INT, x INT)");
+            execute("INSERT INTO t1 VALUES (10, 1), (20, 2)");
+            // the correlation lifts t1.x above the projection, whose visible column already takes the name x, and whose
+            // other aliases take the first names the lifted column would be given next
+            assertQuery("""
+                    SELECT t0.a, l.x, l."__qdb_lifted_0_x", l."__qdb_lifted_1_x"
+                    FROM t0
+                    LEFT JOIN LATERAL (
+                        SELECT k AS x, k + 1 AS "__qdb_lifted_0_x", k + 2 AS "__qdb_lifted_1_x"
+                        FROM t1
+                        WHERE t1.x = t0.a
+                    ) l
+                    ORDER BY t0.a
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            a	x	__qdb_lifted_0_x	__qdb_lifted_1_x
+                            1	10	11	12
+                            2	20	21	22
+                            3	null	null	null
+                            """);
+        });
+    }
+
+    @Test
+    public void testLeftLateralRowMarkerAliasCollision() throws Exception {
+        assertMemoryLeak(() -> {
+            createT0("(1), (2)");
+            createT2("(1), (1)");
+            execute("CREATE TABLE t3 (y INT)");
+            execute("INSERT INTO t3 VALUES (1), (3)");
+            // the count of the unmatched row of t3 reads NULL, not 0, by the row marker of the first input, whose name the
+            // sub-query aliases; a = 1 counts 2 rows and matches y = 1, and y = 3 matches no row
+            assertQuery("""
+                    SELECT t0.a, t0."__qdb_row_marker__0", t0."__qdb_row_marker__1", t0."__qdb_row_marker__2", l.n, t3.y
+                    FROM (
+                        SELECT a, a AS "__qdb_row_marker__0", a AS "__qdb_row_marker__1", a AS "__qdb_row_marker__2"
+                        FROM t0
+                    ) t0
+                    LEFT JOIN LATERAL (SELECT count(*) n FROM t2 WHERE t2.x = t0.a) l
+                    RIGHT JOIN t3 ON t0.a = t3.y
+                    ORDER BY t3.y
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            a	__qdb_row_marker__0	__qdb_row_marker__1	__qdb_row_marker__2	n	y
+                            1	1	1	1	2	1
+                            null	null	null	null	null	3
+                            """);
+        });
+    }
+
+    @Test
+    public void testLeftLateralSetOperationCountBranches() throws Exception {
+        assertMemoryLeak(() -> {
+            createCountSetOperationTables();
+            final String equality = """
+                    SELECT o.id, c FROM o LEFT JOIN LATERAL (
+                        SELECT count() c FROM a WHERE a.x = o.k
+                        %s
+                        SELECT count() c FROM b WHERE b.y = o.id
+                    ) l ORDER BY o.id, c
+                    """;
+            assertQuery(equality.formatted("UNION ALL"))
+                    .noLeakCheck()
+                    .returns("""
+                            id\tc
+                            1\t1
+                            1\t2
+                            2\t0
+                            2\t1
+                            3\t1
+                            3\t2
+                            4\t0
+                            4\t1
+                            5\t0
+                            5\t0
+                            """);
+            assertQuery(equality.formatted("EXCEPT"))
+                    .noLeakCheck()
+                    .returns("""
+                            id\tc
+                            1\t2
+                            2\t1
+                            3\t1
+                            4\t0
+                            5\tnull
+                            """);
+            assertQuery(equality.formatted("INTERSECT"))
+                    .noLeakCheck()
+                    .returns("""
+                            id\tc
+                            1\tnull
+                            2\tnull
+                            3\tnull
+                            4\tnull
+                            5\t0
+                            """);
+            final String nonEquality = """
+                    SELECT o.id, c FROM o LEFT JOIN LATERAL (
+                        SELECT count() c FROM a WHERE a.x > o.k
+                        %s
+                        SELECT count() c FROM b WHERE b.y < o.id
+                    ) l ORDER BY o.id, c
+                    """;
+            assertQuery(nonEquality.formatted("UNION"))
+                    .noLeakCheck()
+                    .returns("""
+                            id\tc
+                            1\t0
+                            1\t2
+                            2\t1
+                            3\t0
+                            3\t1
+                            4\t0
+                            4\t3
+                            5\t0
+                            5\t4
+                            """);
+            assertQuery(nonEquality.formatted("EXCEPT ALL"))
+                    .noLeakCheck()
+                    .returns("""
+                            id\tc
+                            1\t2
+                            2\tnull
+                            3\t0
+                            4\t0
+                            5\t0
+                            """);
+            assertQuery(nonEquality.formatted("INTERSECT ALL"))
+                    .noLeakCheck()
+                    .returns("""
+                            id\tc
+                            1\tnull
+                            2\t1
+                            3\tnull
+                            4\tnull
+                            5\tnull
+                            """);
+            assertQuery("""
+                    SELECT o.id, c FROM o LEFT JOIN LATERAL (
+                        SELECT sum(v) c FROM a WHERE a.x = o.k
+                        UNION ALL
+                        SELECT sum(w) c FROM b WHERE b.y = o.id
+                    ) l ORDER BY o.id, c
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tc
+                            1\t1
+                            1\t7
+                            2\tnull
+                            2\t5
+                            3\tnull
+                            3\t17
+                            4\tnull
+                            4\t3
+                            5\tnull
+                            5\tnull
+                            """);
+        });
+    }
+
+    @Test
+    public void testLeftLateralUnionCountBranchKeepsZeroCount() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE trades (order_id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            createOrders("""
+                    (1, '2024-01-01T00:00:00.000000Z'),
+                    (2, '2024-01-01T01:00:00.000000Z'),
+                    (3, '2024-01-01T02:00:00.000000Z')
+                    """);
+            execute("""
+                    INSERT INTO trades VALUES
+                    (1, '2024-01-01T00:10:00.000000Z'),
+                    (1, '2024-01-01T00:20:00.000000Z'),
+                    (2, '2024-01-01T01:10:00.000000Z')
+                    """);
+
+            assertQuery("""
+                    SELECT o.id, sub.c
+                    FROM orders o
+                    LEFT JOIN LATERAL (
+                        SELECT count(*) AS c FROM trades WHERE order_id = o.id
+                        UNION ALL
+                        SELECT 9 AS c FROM trades WHERE order_id = o.id AND 1 = 0
+                    ) sub
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tc
+                            1\t2
+                            2\t1
+                            3\t0
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralCorrelatedUnionCountBranchKeepsZeroCount() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT)");
+            execute("CREATE TABLE t (x INT)");
+            execute("INSERT INTO o VALUES (1, 1), (4, 4)");
+            execute("INSERT INTO t VALUES (1), (1)");
+            final String[] joins = {"JOIN", "LEFT JOIN", "CROSS JOIN"};
+            final boolean[] isSizeKnown = {true, false, true};
+            for (int i = 0; i < joins.length; i++) {
+                final String join = joins[i];
+                assertQuery("SELECT o.id, l.c FROM o " + join + " LATERAL (" +
+                        "SELECT count(*) c FROM t WHERE t.x = o.k UNION ALL SELECT 7L c FROM t WHERE t.x = o.k" +
+                        ") l ORDER BY o.id, l.c")
+                        .noLeakCheck()
+                        .expectSize(isSizeKnown[i])
+                        .returns("""
+                                id\tc
+                                1\t2
+                                1\t7
+                                1\t7
+                                4\t0
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testLateralOuterJoinOverCorrelatedScalarAggregateKeepsUnmatchedRows() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE orders (id INT, k INT)");
+            execute("CREATE TABLE trades (id INT, x INT)");
+            execute("CREATE TABLE refunds (id INT, k INT)");
+            execute("INSERT INTO orders VALUES (1, 1), (2, 2)");
+            execute("INSERT INTO trades VALUES (10, 1)");
+            execute("INSERT INTO refunds VALUES (100, 1), (101, 2)");
+            final String body = "SELECT t.c, r.id rid FROM (SELECT count(*)::int c FROM trades WHERE x = o.k) t %s refunds r ON t.c = r.k";
+            assertQuery("SELECT o.id, l.c, l.rid FROM orders o JOIN LATERAL (" + body.formatted("RIGHT JOIN") + ") l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc\trid
+                            1\tnull\t101
+                            1\t1\t100
+                            2\tnull\t100
+                            2\tnull\t101
+                            """);
+            assertQuery("SELECT o.id, l.c, l.rid FROM orders o JOIN LATERAL (" + body.formatted("FULL JOIN") + ") l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc\trid
+                            1\tnull\t101
+                            1\t1\t100
+                            2\tnull\t100
+                            2\tnull\t101
+                            2\t0\tnull
+                            """);
+            execute("INSERT INTO refunds VALUES (102, 0)");
+            assertQuery("SELECT o.id, l.c, l.rid FROM orders o JOIN LATERAL (" + body.formatted("RIGHT JOIN") + ") l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc\trid
+                            1\tnull\t101
+                            1\tnull\t102
+                            1\t1\t100
+                            2\tnull\t100
+                            2\tnull\t101
+                            2\t0\t102
+                            """);
+        });
+    }
+
+    @Test
+    public void testLeftLateralWithoutOnKeepsOuterRowsOfEmptyUncorrelatedBody() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT)");
+            execute("INSERT INTO o VALUES (1), (2)");
+            execute("CREATE TABLE t1 (k INT)");
+            for (String on : new String[]{"", " ON true"}) {
+                assertQuery("SELECT o.id, l.* FROM o LEFT JOIN LATERAL (SELECT a.k FROM t1 a) l" + on + " ORDER BY o.id")
+                        .noLeakCheck()
+                        .returns("""
+                                id\tk
+                                1\tnull
+                                2\tnull
+                                """);
+            }
+            execute("INSERT INTO t1 VALUES (5)");
+            assertQuery("SELECT o.id, l.* FROM o LEFT JOIN LATERAL (SELECT a.k FROM t1 a) l ORDER BY o.id")
+                    .noLeakCheck()
+                    .returns("""
+                            id\tk
+                            1\t5
+                            2\t5
+                            """);
+        });
+    }
+
     @Test
     public void testLeftLateralWindowFunctionBodyNotCompensated() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -5136,7 +17229,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             id\twcnt
                             1\t1
                             2\t1
-                            3\tnull
+                            3\t1
                             """);
 
             assertQuery("""
@@ -5158,19 +17251,670 @@ public class LateralJoinTest extends AbstractCairoTest {
                             id\twv
                             1\t3
                             2\t2
-                            3\tnull
+                            3\t1
                             """);
+        });
+    }
+
+    @Test
+    public void testLateralDomainKeepsFiltersPlacedOnItsSource() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (i INT)");
+            execute("CREATE TABLE x (k INT, v INT)");
+            execute("CREATE TABLE y (k INT, c INT)");
+            execute("INSERT INTO a VALUES (1), (2)");
+            execute("INSERT INTO x VALUES (1, 10), (2, 3), (3, 7)");
+            execute("INSERT INTO y VALUES (1, 100), (2, 20), (3, 3), (4, 4)");
+            // the WHERE conjunct reaches x only through filter placement, after decorrelation built the domain
+            assertQuery("SELECT a.i, x.k, x.v, l.s FROM a CROSS JOIN x JOIN LATERAL (SELECT sum(c) s FROM y WHERE y.k > x.k) l ON true WHERE x.v > 5 ORDER BY a.i, x.k")
+                    .withPlan("""
+                            Encode sort
+                              keys: [i, k]
+                                SelectedRecord
+                                    Hash Left Outer Join Light
+                                      condition: l.__qdb_outer_ref__0_k=x.k
+                                        Cross Join
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: a
+                                            Materialize
+                                                Async JIT Filter workers: 1
+                                                  filter: 5<v
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: x
+                                        Hash
+                                            SelectedRecord
+                                                GroupBy vectorized: false
+                                                  keys: [__qdb_outer_ref__0_k]
+                                                  values: [sum(c)]
+                                                    Filter filter: __qdb_outer_ref__0.__qdb_outer_ref__0_k<k
+                                                        Cross Join
+                                                            PageFrame
+                                                                Row forward scan
+                                                                Frame forward scan on: y
+                                                            Async JIT Group By workers: 1
+                                                              keys: [__qdb_outer_ref__0_k]
+                                                              filter: 5<v
+                                                                PageFrame
+                                                                    Row forward scan
+                                                                    Frame forward scan on: x
+                            """)
+                    .returns("""
+                            i\tk\tv\ts
+                            1\t1\t10\t27
+                            1\t3\t7\t4
+                            2\t1\t10\t27
+                            2\t3\t7\t4
+                            """);
+            assertQuery("SELECT * FROM (SELECT x.k, x.v, l.s FROM x CROSS JOIN LATERAL (SELECT sum(c) s FROM y WHERE y.k > x.k) l) WHERE v > 5 ORDER BY k")
+                    .withPlanContaining("""
+                                                            Async JIT Group By workers: 1
+                                                              keys: [__qdb_outer_ref__0_k]
+                                                              filter: 5<v
+                            """)
+                    .returns("""
+                            k\tv\ts
+                            1\t10\t27
+                            3\t7\t4
+                            """);
+            // a conjunct of the LATERAL body that reads only the outer column joins the one placement moved
+            assertQuery("SELECT a.i, x.k, x.v, l.s FROM a CROSS JOIN x JOIN LATERAL (SELECT sum(c) s FROM y WHERE y.k > x.k AND x.k > 1) l ON true WHERE x.v > 5 ORDER BY a.i, x.k")
+                    .withPlanContaining("""
+                                                            Async JIT Group By workers: 1
+                                                              keys: [__qdb_outer_ref__0_k]
+                                                              filter: (5<v and 1<k)
+                            """)
+                    .returns("""
+                            i\tk\tv\ts
+                            1\t1\t10\tnull
+                            1\t3\t7\t4
+                            2\t1\t10\tnull
+                            2\t3\t7\t4
+                            """);
+        });
+    }
+
+    @Test
+    public void testChainedLateralJoinsReadEarlierStepsOnce() throws Exception {
+        node1.setProperty(PropertyKey.DEV_MODE_ENABLED, true);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (k INT, a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE y (c INT)");
+            execute("INSERT INTO x VALUES (1, 1, '2024-01-01'), (2, 3, '2024-01-02')");
+            execute("INSERT INTO y VALUES (10), (20)");
+            for (int n = 1; n <= 7; n++) {
+                final StringBuilder sql = new StringBuilder("SELECT x.k, l").append(n - 1).append(".v FROM")
+                        .append(" (SELECT k, a FROM x WHERE test_timestamp_counter(ts) IS NOT NULL) x")
+                        .append(" CROSS JOIN LATERAL (SELECT c + x.a v FROM y ORDER BY c LIMIT 1) l0");
+                for (int i = 1; i < n; i++) {
+                    sql.append(" CROSS JOIN LATERAL (SELECT c + l").append(i - 1).append(".v v FROM y ORDER BY c LIMIT 1) l").append(i);
+                }
+                // each step adds the smallest c, 10, to the value of the step before it, starting from a
+                assertQuery(sql + " ORDER BY 1").noLeakCheck().sizeMayVary()
+                        .returns("k\tv\n1\t" + (1 + 10 * n) + "\n2\t" + (3 + 10 * n) + "\n");
+                // the domain of each step reads every earlier step through a shared read of its rows, and a copy of x
+                printSql("EXPLAIN " + sql);
+                final String plan = sink.toString();
+                Assert.assertEquals(plan, n * (n - 1) / 2, TestUtils.countOccurrences(plan, "(Shared)"));
+                Assert.assertEquals(plan, n + 1, TestUtils.countOccurrences(plan, "Frame forward scan on: x"));
+                try (RecordCursorFactory factory = select(sql)) {
+                    TestTimestampCounterFactory.COUNTER.set(0);
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        while (cursor.hasNext()) {
+                            Assert.assertTrue(cursor.getRecord().getInt(0) > 0);
+                        }
+                    }
+                    Assert.assertEquals(sql.toString(), 2 * (n + 1), TestTimestampCounterFactory.COUNTER.get());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testChainedLateralJoinsAfterAsofJoinCopyPrefixOnce() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t0 (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE t1 (y INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t0 VALUES (1, '2024-01-01'), (2, '2024-01-02'), (3, '2024-01-03')");
+            execute("INSERT INTO t1 VALUES (10, '2024-01-01'), (20, '2024-01-02T12:00:00.000000Z')");
+            final int[] xs = {1, 2, 3};
+            final int[] ys = {10, 10, 20};
+            for (int n : new int[]{2, 4, 8}) {
+                final StringBuilder sql = new StringBuilder("SELECT t0.x, t1.y, l").append(n).append(".c").append(n)
+                        .append(" FROM t0 ASOF JOIN t1 CROSS JOIN LATERAL (SELECT count() c1 FROM t0 s WHERE s.x * 10 > t1.y) l1");
+                for (int i = 2; i <= n; i++) {
+                    sql.append(" CROSS JOIN LATERAL (SELECT count() c").append(i).append(" FROM t0 s WHERE s.x > l")
+                            .append(i - 1).append(".c").append(i - 1).append(") l").append(i);
+                }
+                final StringBuilder expected = new StringBuilder("x\ty\tc").append(n).append('\n');
+                for (int r = 0; r < xs.length; r++) {
+                    long c = 0;
+                    for (int x : xs) {
+                        c += x * 10 > ys[r] ? 1 : 0;
+                    }
+                    for (int i = 2; i <= n; i++) {
+                        long next = 0;
+                        for (int x : xs) {
+                            next += x > c ? 1 : 0;
+                        }
+                        c = next;
+                    }
+                    expected.append(xs[r]).append('\t').append(ys[r]).append('\t').append(c).append('\n');
+                }
+                assertQuery(sql + " ORDER BY 1").noLeakCheck().sizeMayVary().returns(expected);
+                // the domain of each step copies t0 ASOF JOIN t1 once and reads each earlier step through a source
+                // read; EXPLAIN prints the GROUP BY of the domain of each step but the last twice, once more under the
+                // shared cursor the compensation of the step reads
+                printSql("EXPLAIN " + sql);
+                final String plan = sink.toString();
+                Assert.assertEquals(plan, 2 * n, TestUtils.countOccurrences(plan, "Frame forward scan on: t1"));
+                Assert.assertEquals(plan, 2 * n, TestUtils.countOccurrences(plan, "AsOf Join"));
+                Assert.assertEquals(plan, (n - 1) * (n - 1), TestUtils.countOccurrences(plan, "source: l"));
+            }
+        });
+    }
+
+    @Test
+    public void testNestedLateralJoinsExceedPlanCopyBudget() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t0 (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE t1 (y INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE u (x INT)");
+            execute("INSERT INTO t0 VALUES (1, '2024-01-01'), (2, '2024-01-02'), (3, '2024-01-03')");
+            execute("INSERT INTO t1 VALUES (0, '2024-01-01'), (1, '2024-01-02T12:00:00.000000Z')");
+            execute("INSERT INTO u SELECT x::INT FROM long_sequence(10)");
+            final int[] ys = {0, 0, 1};
+            String m = "t0";
+            String nested = null;
+            for (int d = 1; d <= 11; d++) {
+                m = "(SELECT l.c x, m.ts FROM " + m + " m ASOF JOIN t1 CROSS JOIN LATERAL (SELECT count() c FROM u WHERE u.x > m.x + t1.y) l)";
+                if (d == 3) {
+                    nested = "SELECT x FROM " + m + " q ORDER BY ts";
+                }
+            }
+            // each level replaces x with the count of the ten values of u above x plus the y of t1 at or before ts
+            final StringBuilder expected = new StringBuilder("x\n");
+            for (int r = 0; r < 3; r++) {
+                int x = r + 1;
+                for (int d = 0; d < 3; d++) {
+                    x = Math.max(0, Math.min(10, 10 - x - ys[r]));
+                }
+                expected.append(x).append('\n');
+            }
+            assertQuery(nested).noLeakCheck().noRandomAccess().sizeMayVary().returns(expected);
+            // a domain copies the plan of the first input of a prefix that an ASOF JOIN matches by timestamp, so the
+            // copies double with each level; the ten inner levels fit the budget and the outermost LATERAL join
+            // exceeds it
+            final String tooDeep = "SELECT x FROM " + m + " q ORDER BY ts";
+            assertException(tooDeep, tooDeep.lastIndexOf("CROSS JOIN LATERAL"), "statement is too complex to plan [copiedPlanNodes=20001, max=20000]");
+            assertQuery(nested).noLeakCheck().noRandomAccess().sizeMayVary().returns(expected);
+        });
+    }
+
+    @Test
+    public void testLateralRandomValueEvaluatesOncePerRow() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x::INT id, (x % 5)::INT k FROM long_sequence(50))");
+            execute("CREATE TABLE u AS (SELECT (x % 3)::INT k FROM long_sequence(9))");
+            execute("CREATE TABLE w AS (SELECT x::INT one FROM long_sequence(1))");
+            sqlExecutionContext.setRandom(new Rnd());
+            try {
+                // u holds three rows of each k in 0, 1 and 2, and none of 3 and 4
+                assertRandomLateralRows(
+                        "SELECT t.id, t.k, lat.r, lat.c FROM t LEFT JOIN LATERAL (SELECT count() + rnd_int(1, 100, 0) r, count() c FROM u WHERE u.k = t.k) lat ON lat.r > 50",
+                        (id, k, r, c) -> {
+                            Assert.assertEquals(r == Numbers.LONG_NULL, c == Numbers.LONG_NULL);
+                            if (c != Numbers.LONG_NULL) {
+                                Assert.assertTrue(r > 50);
+                                Assert.assertEquals(k < 3 ? 3 : 0, c);
+                                Assert.assertTrue(r - c >= 1 && r - c <= 100);
+                            }
+                            return c != Numbers.LONG_NULL;
+                        }
+                );
+                assertRandomLateralRows(
+                        "SELECT t.id, t.k, lat.r, lat.r + 0 r2 FROM t CROSS JOIN LATERAL (SELECT count() + rnd_int(1, 100, 0) r FROM u WHERE u.k = t.k) lat",
+                        (id, k, r, r2) -> {
+                            Assert.assertEquals(r, r2);
+                            Assert.assertTrue(r - (k < 3 ? 3 : 0) >= 1 && r - (k < 3 ? 3 : 0) <= 100);
+                            return r - (k < 3 ? 3 : 0) > 50;
+                        }
+                );
+                assertRandomLateralRows(
+                        "SELECT t.id, t.k, lat.c, lat.d FROM t LEFT JOIN LATERAL (SELECT count() c, max(u.k)::LONG d FROM u WHERE u.k = t.k) lat ON rnd_int(0, 1, 0) = 1",
+                        (id, k, c, d) -> {
+                            if (c == Numbers.LONG_NULL) {
+                                Assert.assertEquals(Numbers.LONG_NULL, d);
+                                return false;
+                            }
+                            Assert.assertEquals(k < 3 ? 3 : 0, c);
+                            Assert.assertEquals(k < 3 ? k : Numbers.LONG_NULL, d);
+                            return true;
+                        }
+                );
+                assertRandomLateralRows(
+                        "SELECT t.id, t.k, lat.r, lat.r2 FROM t LEFT JOIN LATERAL (SELECT a.r, a.r + 0 r2 FROM w CROSS JOIN (SELECT count() + rnd_int(1, 100, 0) r FROM u WHERE u.k = t.k) a) lat ON true",
+                        (id, k, r, r2) -> {
+                            Assert.assertEquals(r, r2);
+                            Assert.assertTrue(r - (k < 3 ? 3 : 0) >= 1 && r - (k < 3 ? 3 : 0) <= 100);
+                            return r - (k < 3 ? 3 : 0) > 50;
+                        }
+                );
+                assertRandomLateralRows(
+                        "SELECT t.id, t.k, lat.c, lat.c c2 FROM t LEFT JOIN LATERAL (SELECT count() c FROM u WHERE u.k = t.k LIMIT t.k * 0 + rnd_int(0, 1, 0)) lat ON true",
+                        (id, k, c, c2) -> {
+                            Assert.assertEquals(c, c2);
+                            if (c != Numbers.LONG_NULL) {
+                                Assert.assertEquals(k < 3 ? 3 : 0, c);
+                            }
+                            return c != Numbers.LONG_NULL;
+                        }
+                );
+                assertRandomLateralRows(
+                        "SELECT t.id, t.k, lat.r, lat.c FROM t LEFT JOIN LATERAL (SELECT count() + rnd_int(1, 100, 0) r, count() c FROM u WHERE u.k = t.k LIMIT 1) lat ON lat.r > 50",
+                        (id, k, r, c) -> {
+                            Assert.assertEquals(r == Numbers.LONG_NULL, c == Numbers.LONG_NULL);
+                            if (c != Numbers.LONG_NULL) {
+                                Assert.assertTrue(r > 50);
+                                Assert.assertEquals(k < 3 ? 3 : 0, c);
+                                Assert.assertTrue(r - c >= 1 && r - c <= 100);
+                            }
+                            return c != Numbers.LONG_NULL;
+                        }
+                );
+                assertRandomLateralRows(
+                        "SELECT t.id, t.k, lat.c, lat.c c2 FROM t LEFT JOIN LATERAL (SELECT count() c FROM u WHERE u.k = t.k LIMIT 0, t.k * 0 + rnd_int(0, 1, 0)) lat ON true",
+                        (id, k, c, c2) -> {
+                            Assert.assertEquals(c, c2);
+                            if (c != Numbers.LONG_NULL) {
+                                Assert.assertEquals(k < 3 ? 3 : 0, c);
+                            }
+                            return c != Numbers.LONG_NULL;
+                        }
+                );
+                final StringBuilder stable = new StringBuilder("id\tr\tr2\n");
+                for (int id = 1; id <= 50; id++) {
+                    final int count = id % 5 < 3 ? 3 : 0;
+                    stable.append(id).append('\t').append(count).append('\t').append(count).append('\n');
+                }
+                assertQuery("SELECT t.id, lat.r, lat.r2 FROM t LEFT JOIN LATERAL (SELECT a.r, a.r + 0 r2 FROM w CROSS JOIN (SELECT count() r FROM u WHERE u.k = t.k) a) lat ON true ORDER BY 1")
+                        .noLeakCheck()
+                        .sizeMayVary()
+                        .returns(stable);
+                // the lifted value reads the outer id, so the ON condition and the projection would each compute it
+                final String lifted = "SELECT t.id, t.k, lat.v, lat.w FROM t LEFT JOIN LATERAL (SELECT u.k + t.id + rnd_int(1, 100, 0) v, u.k::LONG w FROM u WHERE u.k = t.k) lat ON lat.v > 60";
+                final int[] matches = new int[51];
+                final int[] misses = new int[51];
+                try (RecordCursorFactory factory = select(lifted); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    final Record record = cursor.getRecord();
+                    while (cursor.hasNext()) {
+                        final int id = record.getInt(0);
+                        final int k = record.getInt(1);
+                        final int v = record.getInt(2);
+                        final long w = record.getLong(3);
+                        Assert.assertEquals(v == Numbers.INT_NULL, w == Numbers.LONG_NULL);
+                        if (v == Numbers.INT_NULL) {
+                            misses[id]++;
+                        } else {
+                            Assert.assertTrue(v > 60);
+                            Assert.assertEquals(k, w);
+                            Assert.assertTrue(v - k - id >= 1 && v - k - id <= 100);
+                            matches[id]++;
+                        }
+                    }
+                }
+                int matched = 0;
+                for (int id = 1; id <= 50; id++) {
+                    Assert.assertTrue(misses[id] == 1 && matches[id] == 0 || misses[id] == 0 && matches[id] > 0 && matches[id] <= (id % 5 < 3 ? 3 : 0));
+                    matched += matches[id];
+                }
+                Assert.assertTrue(matched > 0);
+                for (String sql : new String[]{
+                        "SELECT t.id, t.k, lat.r, lat.c FROM t LEFT JOIN LATERAL (SELECT count() + rnd_int(1, 100, 0) r, count() c FROM u WHERE u.k = t.k) lat ON lat.r > 50",
+                        "SELECT t.id, t.k, lat.r, lat.r + 0 r2 FROM t CROSS JOIN LATERAL (SELECT count() + rnd_int(1, 100, 0) r FROM u WHERE u.k = t.k) lat",
+                        "SELECT t.id, t.k, lat.c, lat.d FROM t LEFT JOIN LATERAL (SELECT count() c, max(u.k)::LONG d FROM u WHERE u.k = t.k) lat ON rnd_int(0, 1, 0) = 1",
+                        "SELECT t.id, t.k, lat.r, lat.r2 FROM t LEFT JOIN LATERAL (SELECT a.r, a.r + 0 r2 FROM w CROSS JOIN (SELECT count() + rnd_int(1, 100, 0) r FROM u WHERE u.k = t.k) a) lat ON true",
+                        "SELECT t.id, t.k, lat.c, lat.c c2 FROM t LEFT JOIN LATERAL (SELECT count() c FROM u WHERE u.k = t.k LIMIT t.k * 0 + rnd_int(0, 1, 0)) lat ON true",
+                        lifted
+                }) {
+                    printSql("EXPLAIN " + sql);
+                    Assert.assertEquals(sink.toString(), 1, TestUtils.countOccurrences(sink.toString(), "rnd_int("));
+                }
+            } finally {
+                sqlExecutionContext.setRandom(null);
+            }
+        });
+    }
+
+    @Test
+    public void testLateralUnstableTermStaysBelowStep() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x::INT id, (x % 5)::INT k FROM long_sequence(50))");
+            execute("CREATE TABLE u AS (SELECT (x % 3)::INT k FROM long_sequence(9))");
+            // each term reads the outer id, which no equality maps, so decorrelation would lift a stable one above the
+            // step, where the ON condition and the projection over the join each compute it
+            final String[][] cases = {
+                    {"SELECT t.id, lat.v FROM t LEFT JOIN LATERAL (SELECT u.k w, u.k + t.id + rnd_int(1, 100, 0) v FROM u WHERE u.k = t.k) lat ON lat.v > 60", "rnd_int("},
+                    {"SELECT t.id, lat.v FROM t LEFT JOIN LATERAL (SELECT u.k w, dateadd('s', t.id, systimestamp()) v FROM u WHERE u.k = t.k) lat ON lat.v IS NOT NULL", "systimestamp()"},
+                    {"SELECT t.id, lat.w FROM t LEFT JOIN LATERAL (SELECT u.k w FROM u WHERE u.k = t.k AND rnd_int(0, 9, 0) < t.id) lat ON true", "rnd_int("},
+                    {"SELECT t.id, lat.w FROM t LEFT JOIN LATERAL (SELECT u.k w FROM u WHERE u.k = t.k AND systimestamp() > dateadd('s', t.id, '2020-01-01')) lat ON true", "systimestamp()"},
+            };
+            for (String[] c : cases) {
+                printSql("EXPLAIN " + c[0]);
+                final String plan = sink.toString();
+                Assert.assertEquals(plan, 1, TestUtils.countOccurrences(plan, c[1]));
+                Assert.assertTrue(plan, plan.contains("keys: [__qdb_outer_ref__0_id,__qdb_outer_ref__0_k]"));
+                Assert.assertFalse(plan, planLineOf(plan, c[1]).startsWith("filter:"));
+            }
+            // the stable counterpart of the first term moves above the step
+            printSql("EXPLAIN SELECT t.id, lat.w FROM t LEFT JOIN LATERAL (SELECT u.k w FROM u WHERE u.k = t.k AND u.k + 3 < t.id) lat ON true");
+            final String plan = sink.toString();
+            Assert.assertEquals(plan, "filter: lat.w+3<t.id", planLineOf(plan, "+3<"));
+            Assert.assertFalse(plan, plan.contains("keys: ["));
+        });
+    }
+
+    @Test
+    public void testLateralSetOperationKeepsSymbolOuterColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (id INT, s SYMBOL)");
+            execute("CREATE TABLE u1 (a INT, s SYMBOL)");
+            execute("CREATE TABLE u2 (a INT, s SYMBOL)");
+            execute("INSERT INTO t VALUES (1, 'x'), (2, 'y'), (3, NULL), (4, 'w')");
+            execute("INSERT INTO u1 VALUES (10, 'x'), (11, 'y'), (12, NULL)");
+            execute("INSERT INTO u2 VALUES (20, 'x'), (21, 'z')");
+            final String[][] cases = {
+                    {
+                            "SELECT a x FROM u1 WHERE u1.s = t.s UNION ALL SELECT a x FROM u2 WHERE u2.s = t.s",
+                            "id\tx\to\n1\t10\tx\n1\t20\tx\n2\t11\ty\n3\t12\t\n"
+                    },
+                    {
+                            "SELECT a x FROM u1 WHERE u1.s = t.s UNION ALL SELECT a x FROM u2 WHERE u2.s = t.s UNION ALL SELECT a + 100 x FROM u1 WHERE u1.s = t.s",
+                            "id\tx\to\n1\t10\tx\n1\t20\tx\n1\t110\tx\n2\t11\ty\n2\t111\ty\n3\t12\t\n3\t112\t\n"
+                    },
+                    {
+                            "SELECT a x FROM u1 WHERE u1.s = t.s UNION SELECT a - 10 x FROM u2 WHERE u2.s = t.s",
+                            "id\tx\to\n1\t10\tx\n2\t11\ty\n3\t12\t\n"
+                    },
+                    {
+                            "SELECT a::LONG x FROM u1 WHERE u1.s = t.s EXCEPT SELECT a x FROM u2 WHERE u2.s = t.s",
+                            "id\tx\to\n1\t10\tx\n2\t11\ty\n3\t12\t\n"
+                    },
+                    {
+                            "SELECT a x FROM u1 WHERE u1.s = t.s INTERSECT SELECT a - 10 x FROM u2 WHERE u2.s = t.s",
+                            "id\tx\to\n1\t10\tx\n"
+                    },
+                    {
+                            "SELECT a x FROM u1 WHERE u1.s = t.s AND u1.a > t.id UNION ALL SELECT a x FROM u2 WHERE u2.s = t.s AND u2.a > t.id + 15",
+                            "id\tx\to\n1\t10\tx\n1\t20\tx\n2\t11\ty\n3\t12\t\n"
+                    },
+            };
+            // QuestDB compares a NULL symbol equal to a NULL symbol, so the row of t with a NULL s matches 12 of u1
+            for (String[] c : cases) {
+                final String sql = "SELECT t.id, lat.x, lat.o FROM t CROSS JOIN LATERAL (SELECT x, t.s o FROM (" + c[0] + ")) lat ORDER BY 1, 2";
+                assertQuery(sql).noLeakCheck().sizeMayVary().returns(c[1]);
+                try (RecordCursorFactory factory = select(sql)) {
+                    Assert.assertEquals(sql, ColumnType.SYMBOL, factory.getMetadata().getColumnType(2));
+                }
+            }
+            assertQuery("""
+                    SELECT t.id, lat.x, lat.o FROM t LEFT JOIN LATERAL (
+                        SELECT x, t.s o FROM (SELECT a x FROM u1 WHERE u1.s = t.s UNION ALL SELECT a x FROM u2 WHERE u2.s = t.s)
+                    ) lat ON true ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            id\tx\to
+                            1\t10\tx
+                            1\t20\tx
+                            2\t11\ty
+                            3\t12\t
+                            4\tnull\t
+                            """);
+            assertQuery("""
+                    SELECT t.id, lat.x FROM t CROSS JOIN LATERAL (
+                        SELECT a x FROM u1 WHERE u1.s = t.s UNION ALL SELECT a x FROM u2 WHERE u2.s = t.s
+                    ) lat WHERE t.s = 'x' ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            id\tx
+                            1\t10
+                            1\t20
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralSharedSourceCopyKeepsToJoinBudget() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_PAGE_SIZE, 256L);
+        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_LIGHT_VALUE_PAGE_SIZE, 256L);
+        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_MAX_PAGES, 1);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x FROM long_sequence(1_000))");
+            execute("CREATE TABLE u AS (SELECT x FROM long_sequence(3))");
+            // the domain of l and the join share one copy of the rows of o, whose x the random call keeps the domain
+            // from computing again; a thousand rows exceed the join budget of one page of 256 bytes, and three fit
+            final String lateral = " CROSS JOIN LATERAL (SELECT count() c FROM u WHERE u.x > o.x) l";
+            assertQuery("SELECT o.x, l.c FROM (SELECT x + rnd_int(0, 1, 0) * 0 x FROM t) o" + lateral)
+                    .failsWith("materialized rows exceed the memory limit [maxBytes=256] (raise cairo.sql.hash.join.value.max.pages)");
+            assertQuery("SELECT o.x, l.c FROM (SELECT x + rnd_int(0, 1, 0) * 0 x FROM u) o" + lateral + " ORDER BY o.x")
+                    .withPlanContaining("Materialize")
+                    .returns("""
+                            x\tc
+                            1\t2
+                            2\t1
+                            3\t0
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralDomainReadKeepsHashJoinAggregation() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (i INT, d DOUBLE)");
+            execute("CREATE TABLE b (i INT, d DOUBLE)");
+            execute("INSERT INTO a VALUES (1, 1.5), (2, 2.5)");
+            execute("INSERT INTO b VALUES (1, 10.0), (2, 20.0), (3, 30.0)");
+            // the second branch holds a LATERAL join, so the domain of l reads a copy of the rows of s, and the GROUP BY
+            // at the head of s, which no read shares, still fuses into its hash join; the head returns the largest i of
+            // a that b matches, 2, the second branch each i of a, and every d of b exceeds them all
+            assertQuery("SELECT s.n, l.c FROM (SELECT max(a.i) n, 0.0 m FROM a JOIN b ON a.i = b.i"
+                    + " UNION ALL SELECT a.i, l0.m FROM a CROSS JOIN LATERAL (SELECT max(b.d) m FROM b WHERE b.i = a.i) l0) s"
+                    + " CROSS JOIN LATERAL (SELECT count() c FROM b WHERE b.d > s.n) l ORDER BY 1")
+                    .withPlanContaining("Async Hash Join Group By")
+                    .withPlanContaining("Materialize")
+                    .returns("""
+                            n\tc
+                            1\t3
+                            2\t3
+                            2\t3
+                            """);
+            // a count of the joined rows serves no shared cursor, so no read counts it and it fuses into the hash
+            // join; a count of a join of tables yields the same row on every evaluation, so the domain builds it
+            // again instead of reading a copy; two rows of b match a, and two values of d exceed 10
+            assertQuery("SELECT s.n, l.c FROM (SELECT count() n FROM a JOIN b ON a.i = b.i) s"
+                    + " CROSS JOIN LATERAL (SELECT count() c FROM b WHERE b.d > s.n * 5) l")
+                    .noRandomAccess()
+                    .withPlanNotContaining("Materialize")
+                    .withPlanContaining("Async Hash Join Group By")
+                    .returns("""
+                            n\tc
+                            2\t2
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralDomainCopiesInputOrderedAfterIt() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (k INT, a INT)");
+            execute("CREATE TABLE y (c INT)");
+            execute("CREATE TABLE o (k INT)");
+            execute("CREATE TABLE z (k INT)");
+            execute("INSERT INTO x VALUES (1, 1), (2, 3)");
+            execute("INSERT INTO y VALUES (10), (20)");
+            execute("INSERT INTO o VALUES (1), (2)");
+            execute("INSERT INTO z VALUES (1), (2), (3)");
+            // m and zz hold a LATERAL join; the domain of l2 reads columns of m and o, so it reads the join of m, zz
+            // and o, but the CROSS join of zz runs after l2, so the domain copies zz and reads m alone; v is the
+            // smallest c, 10, plus a, and w adds the smallest c to v and the key of o
+            final String m = "(SELECT x.k, l.v FROM x CROSS JOIN LATERAL (SELECT c + x.a v FROM y ORDER BY c LIMIT 1) l) m";
+            final String zz = "(SELECT z.k, l.u FROM z CROSS JOIN LATERAL (SELECT c + z.k u FROM y ORDER BY c LIMIT 1) l) zz";
+            assertQuery("SELECT m.k, zz.k zk, o.k ok, l2.w FROM " + m + " CROSS JOIN " + zz + " CROSS JOIN o"
+                    + " CROSS JOIN LATERAL (SELECT c + m.v + o.k w FROM y ORDER BY c LIMIT 1) l2 ORDER BY 1, 2, 3")
+                    .withPlanContaining("source: m")
+                    .withPlanNotContaining("source: zz")
+                    .returns("""
+                            k\tzk\tok\tw
+                            1\t1\t1\t22
+                            1\t1\t2\t23
+                            1\t2\t1\t22
+                            1\t2\t2\t23
+                            1\t3\t1\t22
+                            1\t3\t2\t23
+                            2\t1\t1\t24
+                            2\t1\t2\t25
+                            2\t2\t1\t24
+                            2\t2\t2\t25
+                            2\t3\t1\t24
+                            2\t3\t2\t25
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralDomainReadsEmptiedInputOfManyTypes() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (k INT, a INT, s SYMBOL, vc VARCHAR, u UUID, ip IPv4)");
+            execute("CREATE TABLE y (c INT)");
+            execute("CREATE TABLE o (k INT)");
+            execute("CREATE TABLE d (k INT)");
+            execute("""
+                    INSERT INTO x VALUES
+                    (1, 1, 'p', 'ab', '11111111-1111-1111-1111-111111111111', '1.1.1.1'),
+                    (2, 3, 'q', 'cd', '22222222-2222-2222-2222-222222222222', '2.2.2.2')
+                    """);
+            execute("INSERT INTO y VALUES (10), (20)");
+            execute("INSERT INTO o VALUES (1), (2)");
+            execute("INSERT INTO d VALUES (1), (5)");
+            // the false ON empties t, so the domain reads none of its rows, whatever their types: every row of d meets
+            // NULL in t and o, and both rows of y pass
+            final String t = "(SELECT x.k, x.s, x.vc, x.u, x.ip, l.v FROM x CROSS JOIN LATERAL (SELECT c + x.a v FROM y ORDER BY c LIMIT 1) l) t";
+            assertQuery("SELECT t.s, t.vc, t.u, t.ip, l2.w, d.k dk FROM " + t + " JOIN o ON t.k = o.k RIGHT JOIN d ON d.k = t.k AND 1 = 0"
+                    + " CROSS JOIN LATERAL (SELECT count() w FROM y WHERE c > coalesce(t.v, 0)"
+                    + " AND (t.s IS NULL OR t.s <> 'q') AND (t.vc IS NULL OR t.vc <> 'cd')"
+                    + " AND (t.u IS NULL OR t.u <> '22222222-2222-2222-2222-222222222222') AND (t.ip IS NULL OR t.ip <> '2.2.2.2')) l2 ORDER BY dk")
+                    .returns("""
+                            s\tvc\tu\tip\tw\tdk
+                            \t\t\t\t2\t1
+                            \t\t\t\t2\t5
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralDomainReadsInputEmptiedByFalseOn() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (k INT, a INT)");
+            execute("CREATE TABLE y (c INT)");
+            execute("CREATE TABLE o (k INT)");
+            execute("CREATE TABLE d (k INT)");
+            execute("INSERT INTO x VALUES (1, 1), (2, 3)");
+            execute("INSERT INTO y VALUES (10), (20)");
+            execute("INSERT INTO o VALUES (1), (2)");
+            execute("INSERT INTO d VALUES (1), (5)");
+            // t holds a LATERAL join, so a domain that reads columns of t and of a later input reads t through a
+            // shared read; v is the smallest c, 10, plus a
+            final String t = "(SELECT x.k, l.v FROM x CROSS JOIN LATERAL (SELECT c + x.a v FROM y ORDER BY c LIMIT 1) l) t";
+            // the false ON matches no row of t, so the RIGHT join returns each row of d with NULL in t and o, and l2
+            // adds the smallest c to zero
+            assertQuery("SELECT t.k, t.v, o.k ok, l2.w, d.k dk FROM " + t + " JOIN o ON t.k = o.k RIGHT JOIN d ON d.k = t.k AND 1 = 0"
+                    + " CROSS JOIN LATERAL (SELECT c + coalesce(t.v, 0) w FROM y ORDER BY c LIMIT 1) l2 ORDER BY dk")
+                    .returns("""
+                            k\tv\tok\tw\tdk
+                            null\tnull\tnull\t10\t1
+                            null\tnull\tnull\t10\t5
+                            """);
+            assertQuery("SELECT t.k, t.v, o.k ok, l2.w, d.k dk FROM " + t + " JOIN o ON t.k = o.k RIGHT JOIN d ON d.k = t.k AND 1 = 0"
+                    + " CROSS JOIN LATERAL (SELECT count() w FROM y WHERE c > coalesce(t.v, 0) + coalesce(o.k, 15)) l2 ORDER BY dk")
+                    .returns("""
+                            k\tv\tok\tw\tdk
+                            null\tnull\tnull\t1\t1
+                            null\tnull\tnull\t1\t5
+                            """);
+            // the LEFT step NULL-extends o in every row of t, and c > v holds for c = 20 alone
+            assertQuery("SELECT t.k, t.v, o.k ok, l2.w FROM " + t + " LEFT JOIN o ON t.k = o.k AND 1 = 0"
+                    + " CROSS JOIN LATERAL (SELECT count() w FROM y WHERE c > t.v + coalesce(o.k, 0)) l2 ORDER BY t.k")
+                    .returns("""
+                            k\tv\tok\tw
+                            1\t11\tnull\t1
+                            2\t13\tnull\t1
+                            """);
+        });
+    }
+
+    @Test
+    public void testNestedLateralJoinsGrowLinearly() throws Exception {
+        node1.setProperty(PropertyKey.DEV_MODE_ENABLED, true);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (k INT, a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE y (c INT)");
+            execute("INSERT INTO x VALUES (1, 1, '2024-01-01'), (2, 3, '2024-01-02')");
+            execute("INSERT INTO y VALUES (10), (20)");
+            execute("CREATE TABLE z (k INT)");
+            execute("INSERT INTO z VALUES (0)");
+            // each LATERAL join keeps the rows of its left side, so every nesting level returns the rows of x, and
+            // the sum over y of c + a is 30 + 2a; z holds one row, so crossing it keeps them too
+            final String[][] shapes = {
+                    {"SELECT t.k, t.a, count() n FROM (%s) t CROSS JOIN LATERAL (SELECT c + t.a v FROM y LIMIT 1) l", "k\ta\tn\n1\t1\t1\n2\t3\t1\n"},
+                    {"SELECT t.k, t.a FROM (%s) t CROSS JOIN LATERAL (SELECT c + t.a v FROM y LIMIT 1) l", "k\ta\n1\t1\n2\t3\n"},
+                    {"SELECT t.k, t.a FROM (%s) t LEFT JOIN LATERAL (SELECT c + t.a v FROM y LIMIT 1) l ON true", "k\ta\n1\t1\n2\t3\n"},
+                    {"SELECT t.k, t.a, l.s FROM (%s) t CROSS JOIN LATERAL (SELECT sum(c + t.a) s FROM y) l", "k\ta\ts\n1\t1\t32\n2\t3\t36\n"},
+                    // the domain reads columns of two inputs, so it reads the join of both
+                    {"SELECT t.k, t.a FROM (%s) t CROSS JOIN z CROSS JOIN LATERAL (SELECT c + t.a + z.k v FROM y LIMIT 1) l", "k\ta\n1\t1\n2\t3\n"}
+            };
+            for (String[] shape : shapes) {
+                String sql = "SELECT k, a FROM x WHERE test_timestamp_counter(ts) IS NOT NULL";
+                int firstGrowth = -1;
+                int lineCount = 0;
+                for (int n = 1; n <= 8; n++) {
+                    sql = String.format(shape[0], sql);
+                    printSql("EXPLAIN " + sql);
+                    final int nextLineCount = sink.toString().split("\n").length;
+                    if (n == 2) {
+                        firstGrowth = nextLineCount - lineCount;
+                    } else if (n > 2) {
+                        Assert.assertEquals(sql, firstGrowth, nextLineCount - lineCount);
+                    }
+                    lineCount = nextLineCount;
+                    assertQuery(sql + " ORDER BY 1").noLeakCheck().sizeMayVary().returns(shape[1]);
+                    // the innermost LATERAL join reads x again through a copy of its scan, and each join above it
+                    // reads the rows of the join below it through a shared copy, so an execution scans the two rows
+                    // of x twice at any depth
+                    try (RecordCursorFactory factory = select(sql)) {
+                        TestTimestampCounterFactory.COUNTER.set(0);
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            while (cursor.hasNext()) {
+                                Assert.assertTrue(cursor.getRecord().getInt(0) > 0);
+                            }
+                        }
+                        Assert.assertEquals(sql, 4, TestTimestampCounterFactory.COUNTER.get());
+                    }
+                }
+            }
         });
     }
 
     @Test
     public void testNestedLateralLeftCountAliasLessCollision() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
+            createT0("(1), (2)");
             execute("CREATE TABLE t1 (cnt INT)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1)");
+            createT2("(1)");
 
             assertQuery("""
                     SELECT t0.a, l1.cnt
@@ -5215,12 +17959,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountAliasLessSurfaces() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1)");
+            createT0("(1), (2)");
+            createT1("(1)");
+            createT2("(1)");
 
             assertQuery("""
                     SELECT t0.a, l1.cnt
@@ -5306,10 +18047,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountAsSecondJoinModel() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1), (1)");
+            createT0("(1), (2)");
+            createT2("(1), (1)");
 
             assertQuery("""
                     SELECT t0.a, l1.cnt
@@ -5337,10 +18076,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountAsSecondJoinModelOuterRefExpression() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (3)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1)");
+            createT0("(1), (3)");
+            createT2("(1)");
 
             assertQuery("""
                     SELECT t0.a, l1.val
@@ -5368,12 +18105,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountBranchArithmetic() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1), (1)");
+            createT0("(1), (2)");
+            createT1("(1)");
+            createT2("(1), (1)");
 
             assertQuery("""
                     SELECT t0.a, l1.*
@@ -5401,12 +18135,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountBranchDistinctProjection() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1)");
+            createT0("(1), (2)");
+            createT1("(1)");
+            createT2("(1)");
 
             assertQuery("""
                     SELECT t0.a, l1.cnt
@@ -5434,10 +18165,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountBranchMultipleSourceCounts() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1)");
+            createT0("(1), (2)");
+            createT1("(1)");
             execute("CREATE TABLE t2 (x INT, v INT)");
             execute("INSERT INTO t2 VALUES (1, 10), (1, NULL)");
 
@@ -5494,10 +18223,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountBranchProjectionWildcardAliasCollisions() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1)");
+            createT0("(1), (2)");
+            createT1("(1)");
             execute("CREATE TABLE t2 (x INT, v INT)");
             execute("INSERT INTO t2 VALUES (1, 10)");
 
@@ -5581,12 +18308,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountBranchProjectionWildcardAliasLessWrapper() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1)");
+            createT0("(1), (2)");
+            createT1("(1)");
+            createT2("(1)");
 
             assertQuery("""
                     SELECT t0.a, l1.cnt
@@ -5615,10 +18339,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountBranchProjectionWildcardDottedSourceIdentity() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1)");
+            createT0("(1), (2)");
+            createT1("(1)");
             execute("CREATE TABLE t2 (x INT, v INT)");
             execute("INSERT INTO t2 VALUES (1, 10)");
 
@@ -5651,10 +18373,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountBranchProjectionWildcardInputAliasBoundary() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1)");
+            createT0("(1), (2)");
+            createT1("(1)");
             execute("CREATE TABLE t2 (x INT, v INT, cnt INT)");
             execute("INSERT INTO t2 VALUES (1, 10, 99)");
 
@@ -5687,12 +18407,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountBranchProjectionWrapper() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1)");
+            createT0("(1), (2)");
+            createT1("(1)");
+            createT2("(1)");
 
             assertQuery("""
                     SELECT t0.a, l1.cnt
@@ -5812,12 +18529,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountCorrelatedBranchesAligned() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (7)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1)");
+            createT0("(1), (2)");
+            createT1("(7)");
+            createT2("(1)");
             execute("CREATE TABLE t3 (x INT, v INT)");
             execute("INSERT INTO t3 VALUES (1, 10), (2, 20)");
 
@@ -5850,8 +18564,7 @@ public class LateralJoinTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t0 (a INT, b INT)");
             execute("INSERT INTO t0 VALUES (1, 11), (2, 22), (2, 22)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (7)");
+            createT1("(7)");
             execute("CREATE TABLE t2 (x INT, y INT)");
             execute("INSERT INTO t2 VALUES (1, 11)");
             execute("CREATE TABLE t3 (x INT, y INT, v INT)");
@@ -5972,12 +18685,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountDataSourceAliasCollision() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (7)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1)");
+            createT0("(1), (2)");
+            createT1("(7)");
+            createT2("(1)");
             execute("CREATE TABLE t3 (v INT)");
             execute("INSERT INTO t3 VALUES (9)");
 
@@ -6032,8 +18742,7 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountDirectBodyAliasProjection() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
+            createT0("(1), (2)");
             execute("CREATE TABLE t2 (x INT, v INT)");
             execute("INSERT INTO t2 VALUES (1, 10)");
 
@@ -6122,8 +18831,7 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountDirectBodyCardinality() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
+            createT0("(1), (2)");
             execute("CREATE TABLE t2 (x INT, v INT)");
             execute("INSERT INTO t2 VALUES (1, NULL)");
 
@@ -6265,14 +18973,12 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountDirectBodyExactSourceExpressions() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
+            createT0("(1), (2)");
             execute("CREATE TABLE u (cnt INT)");
             execute("INSERT INTO u VALUES (NULL)");
             execute("CREATE TABLE t2 (x INT, v INT)");
             execute("INSERT INTO t2 VALUES (1, NULL)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (10)");
+            createT1("(10)");
             execute("CREATE TABLE empty_t1 (k INT)");
 
             assertQuery("""
@@ -6517,10 +19223,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountDirectBodyMixedWildcardExpressions() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1)");
+            createT0("(1), (2)");
+            createT2("(1)");
 
             assertQuery("""
                     SELECT t0.a, l1.*, l1.cnt + 1 AS cnt_plus_one
@@ -6584,8 +19288,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T00:01:00.000000Z')
                     """);
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1)");
+            createT2("(1)");
             execute("CREATE TABLE q (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
                     INSERT INTO q VALUES
@@ -6623,8 +19326,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T00:01:00.000000Z')
                     """);
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1)");
+            createT2("(1)");
             execute("CREATE TABLE q (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
                     INSERT INTO q VALUES
@@ -6661,12 +19363,10 @@ public class LateralJoinTest extends AbstractCairoTest {
         // allocator skips to __qdb_count_driver__2, whose derived key collides
         // with a physical sibling column __qdb_count_driver__2_a
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
+            createT0("(1), (2)");
             execute("CREATE TABLE t1 (k INT, __qdb_count_driver__2_a INT)");
             execute("INSERT INTO t1 VALUES (7, 70)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1)");
+            createT2("(1)");
 
             assertQuery("""
                     SELECT t0.a, l1.k, l1.w, l1.cnt
@@ -6697,12 +19397,10 @@ public class LateralJoinTest extends AbstractCairoTest {
         // T7: two correlated scalar-count branches share one driver whose key
         // name collides with a physical sibling column
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
+            createT0("(1), (2)");
             execute("CREATE TABLE t1 (__qdb_count_driver__1_a INT)");
             execute("INSERT INTO t1 VALUES (7)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1)");
+            createT2("(1)");
             execute("CREATE TABLE t3 (y INT)");
             execute("INSERT INTO t3 VALUES (2)");
 
@@ -6771,12 +19469,10 @@ public class LateralJoinTest extends AbstractCairoTest {
         // driver key must not make the rewritten join criteria ambiguous;
         // the column is not projected inside the lateral body
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
+            createT0("(1), (2)");
             execute("CREATE TABLE t1 (__qdb_count_driver__1_a INT)");
             execute("INSERT INTO t1 VALUES (7)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1)");
+            createT2("(1)");
 
             assertQuery("""
                     SELECT t0.a, l1.cnt
@@ -6827,12 +19523,10 @@ public class LateralJoinTest extends AbstractCairoTest {
         // key is projected under a user alias, so basename matching would
         // silently redirect the join key to the user column
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
+            createT0("(1), (2)");
             execute("CREATE TABLE t1 (__qdb_count_driver__1_a INT)");
             execute("INSERT INTO t1 VALUES (7)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1)");
+            createT2("(1)");
 
             assertQuery("""
                     SELECT t0.a, l1.v, l1.cnt
@@ -6861,12 +19555,10 @@ public class LateralJoinTest extends AbstractCairoTest {
     public void testNestedLateralLeftCountDriverKeyQuotedColumnCollision() throws Exception {
         // T10: quoted creation and quoted references of the colliding column
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
+            createT0("(1), (2)");
             execute("CREATE TABLE t1 (\"__qdb_count_driver__1_a\" INT)");
             execute("INSERT INTO t1 VALUES (7)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1)");
+            createT2("(1)");
 
             assertQuery("""
                     SELECT t0.a, l1.v, l1.cnt
@@ -6894,12 +19586,10 @@ public class LateralJoinTest extends AbstractCairoTest {
         // T9: upper-case physical column; case-insensitive basename matching
         // would capture it even though the spelling differs in case
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
+            createT0("(1), (2)");
             execute("CREATE TABLE t1 (\"__QDB_COUNT_DRIVER__1_A\" INT)");
             execute("INSERT INTO t1 VALUES (7)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1)");
+            createT2("(1)");
 
             assertQuery("""
                     SELECT t0.a, l1.v, l1.cnt
@@ -6929,12 +19619,9 @@ public class LateralJoinTest extends AbstractCairoTest {
         // inserted generated key must dedupe and the deduped alias must chain
         // upward into the final alignment criteria
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (7)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1)");
+            createT0("(1), (2)");
+            createT1("(7)");
+            createT2("(1)");
 
             assertQuery("""
                     SELECT t0.a, l1.v, l1.cnt
@@ -6987,11 +19674,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountEmptyDrivingRelation() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
+            createT0("(1), (2)");
             execute("CREATE TABLE t1 (k INT)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1)");
+            createT2("(1)");
 
             assertQuery("""
                     SELECT t0.a, l1.cnt
@@ -7036,12 +19721,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountInternalAliasWildcardVisibility() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (7)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1)");
+            createT0("(1), (2)");
+            createT1("(7)");
+            createT2("(1)");
 
             assertQuery("""
                     SELECT t0.a, l1.*
@@ -7103,12 +19785,10 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountLimitBody() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2), (3)");
+            createT0("(1), (2), (3)");
             execute("CREATE TABLE t1 (k INT, cnt INT)");
             execute("INSERT INTO t1 VALUES (1, null), (2, 7)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1), (1)");
+            createT2("(1), (1)");
 
             assertQuery("""
                     SELECT t0.a, l1.cnt, l1.c2
@@ -7159,12 +19839,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountLimitCardinality() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (7)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1)");
+            createT0("(1), (2)");
+            createT1("(7)");
+            createT2("(1)");
 
             assertQuery("""
                     SELECT t0.a, l1.*
@@ -7293,11 +19970,10 @@ public class LateralJoinTest extends AbstractCairoTest {
                             2\tnull\tnull
                             """);
 
-            // LIMIT reading an outer column (t0.a) cannot be guarded: the guard is
-            // evaluated in the outer projection, which does not carry that column.
-            // Answering NULL unconditionally would be wrong whenever the window keeps
-            // the row (a = 0 gives LIMIT 0,1, where a no-match outer row must yield 0).
-            assertException("""
+            // A LIMIT reading an outer column (t0.a) keeps the count's row only where it
+            // keeps rank 1: never for LIMIT a, a + 1 with a > 0, and for LIMIT 2 - a, 3 - a
+            // only at a = 2, where nothing matches and the count reads 0.
+            assertQuery("""
                     SELECT t0.a, l1.k, l1.cnt
                     FROM t0
                     LEFT JOIN LATERAL (
@@ -7311,7 +19987,34 @@ public class LateralJoinTest extends AbstractCairoTest {
                         ) l2
                     ) l1
                     ORDER BY t0.a
-                    """, 202, "LIMIT referencing an outer column is not supported over a scalar count");
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            a\tk\tcnt
+                            1\tnull\tnull
+                            2\tnull\tnull
+                            """);
+            assertQuery("""
+                    SELECT t0.a, l1.k, l1.cnt
+                    FROM t0
+                    LEFT JOIN LATERAL (
+                        SELECT t1.k, l2.cnt
+                        FROM t1
+                        CROSS JOIN LATERAL (
+                            SELECT count(*) AS cnt
+                            FROM t2
+                            WHERE t2.x = t0.a
+                            LIMIT 2 - t0.a, 3 - t0.a
+                        ) l2
+                    ) l1
+                    ORDER BY t0.a
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            a\tk\tcnt
+                            1\tnull\tnull
+                            2\t7\t0
+                            """);
 
             assertQuery("""
                     SELECT t0.a, l1.k, l1.cnt
@@ -7343,12 +20046,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountMultipleDrivingRows() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (10), (20)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1)");
+            createT0("(1), (2)");
+            createT1("(10), (20)");
+            createT2("(1)");
 
             assertQuery("""
                     SELECT t0.a, l1.k, l1.cnt
@@ -7402,12 +20102,10 @@ public class LateralJoinTest extends AbstractCairoTest {
         // hardens the wrapper insertion, while in-branch bare outer-ref
         // references remain HEAD-pre-existing behavior (S1/C1 scope ruling)
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
+            createT0("(1), (2)");
             execute("CREATE TABLE t1 (__qdb_outer_ref__0_a INT)");
             execute("INSERT INTO t1 VALUES (7)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1)");
+            createT2("(1)");
 
             assertQuery("""
                     SELECT t0.a, l1.v, l1.cnt
@@ -7435,14 +20133,11 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountOuterRefThreeLevels() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1)");
+            createT0("(1), (2)");
+            createT1("(1)");
             execute("CREATE TABLE t1b (m INT)");
             execute("INSERT INTO t1b VALUES (1)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1), (1)");
+            createT2("(1), (1)");
 
             assertQuery("""
                     SELECT t0.a, l1.val
@@ -7477,12 +20172,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountOuterRefTwoLevels() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1), (1)");
+            createT0("(1), (2)");
+            createT1("(1)");
+            createT2("(1), (1)");
 
             assertQuery("""
                     SELECT t0.a, l1.val
@@ -7512,11 +20204,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountOuterRefTwoLevelsEmptyMiddle() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
+            createT0("(1), (2)");
             execute("CREATE TABLE t1 (k INT)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1), (1)");
+            createT2("(1), (1)");
 
             assertQuery("""
                     SELECT t0.a, l1.val
@@ -7544,12 +20234,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountOuterRefTwoLevelsNull() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (NULL)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1)");
+            createT0("(NULL)");
+            createT1("(1)");
+            createT2("(1)");
 
             assertQuery("""
                     SELECT t0.a, l1.val
@@ -7578,12 +20265,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountOuterRefTwoLevelsWildcard() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1), (1)");
+            createT0("(1), (2)");
+            createT1("(1)");
+            createT2("(1), (1)");
 
             assertQuery("""
                     SELECT t0.a, l1.*
@@ -7613,12 +20297,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountQualifiedWildcardAliasCollisions() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (NULL)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1)");
+            createT0("(1), (2)");
+            createT1("(NULL)");
+            createT2("(1)");
             execute("CREATE TABLE t3 (k INT, cnt INT)");
             execute("INSERT INTO t3 VALUES (NULL, NULL)");
 
@@ -7722,12 +20403,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountQualifiedWildcardExcludes() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (NULL)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1)");
+            createT0("(1), (2)");
+            createT1("(NULL)");
+            createT2("(1)");
 
             assertQuery("""
                     SELECT t0.a, l1.cnt
@@ -7791,12 +20469,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountQualifiedWildcardRepeatedProjection() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1)");
+            createT0("(1), (2)");
+            createT1("(1)");
+            createT2("(1)");
 
             assertQuery("""
                     SELECT t0.a, l1.cnt AS c1, l1.cnt AS c2
@@ -7822,12 +20497,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountQualifiedWildcardSurfaces() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1)");
+            createT0("(1), (2)");
+            createT1("(1)");
+            createT2("(1)");
 
             assertQuery("""
                     SELECT t0.a, l1.cnt
@@ -7872,12 +20544,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountQuotedDottedAlias() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1)");
+            createT0("(1), (2)");
+            createT1("(1)");
+            createT2("(1)");
 
             assertQuery("""
                     SELECT t0.a, l1."c.dot"
@@ -7911,10 +20580,8 @@ public class LateralJoinTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t0 (a INT, b INT)");
             execute("INSERT INTO t0 VALUES (1, 10), (2, 20)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1)");
+            createT1("(1)");
+            createT2("(1)");
 
             assertQuery("""
                     SELECT t0.a, t0.b, l1.cnt
@@ -7945,10 +20612,8 @@ public class LateralJoinTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t0 (a INT, b INT)");
             execute("INSERT INTO t0 VALUES (1, 10), (2, 20)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1)");
+            createT1("(1)");
+            createT2("(1)");
 
             assertQuery("""
                     SELECT t0.a, t0.b, l1.c2
@@ -7972,17 +20637,15 @@ public class LateralJoinTest extends AbstractCairoTest {
     }
 
     // Same shape as testNestedLateralLeftCountSkipLevelQualified, but the
-    // innermost correlated reference to t0.a is unqualified, so the rewriter
-    // must recognize it through its lateralDepth tag.
+    // innermost correlated reference to t0.a is unqualified, so LateralBinder
+    // must resolve it to the right outer scope.
     @Test
     public void testNestedLateralLeftCountSkipLevelUnqualified() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t0 (a INT, b INT)");
             execute("INSERT INTO t0 VALUES (1, 10), (2, 20)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1)");
+            createT1("(1)");
+            createT2("(1)");
 
             assertQuery("""
                     SELECT t0.a, t0.b, l1.cnt
@@ -8011,10 +20674,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountWrapperFilterConjunctionDropsZeroRow() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1), (1)");
+            createT0("(1), (2)");
+            createT2("(1), (1)");
 
             // cnt >= 0 holds at 0 but cnt > 1 does not, and FALSE AND TRUE is FALSE
             assertQuery("""
@@ -8052,10 +20713,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountWrapperFilterDisjunctionCoversZero() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1), (1)");
+            createT0("(1), (2)");
+            createT2("(1), (1)");
 
             assertQuery("""
                     SELECT t0.a, l1.cnt
@@ -8083,10 +20742,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountWrapperFilterInequalityDropsZeroRow() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1), (1)");
+            createT0("(1), (2)");
+            createT2("(1), (1)");
 
             assertQuery("""
                     SELECT t0.a, l1.cnt
@@ -8114,10 +20771,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountWrapperFilterKeepsZeroRow() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1), (1)");
+            createT0("(1), (2)");
+            createT2("(1), (1)");
 
             assertQuery("""
                     SELECT t0.a, l1.cnt
@@ -8145,10 +20800,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountWrapperFilterLowerBoundAcceptsWholeDomain() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1), (1)");
+            createT0("(1), (2)");
+            createT2("(1), (1)");
 
             // count() is non-negative, so cnt > -1 cannot reject anything
             assertQuery("""
@@ -8177,10 +20830,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountWrapperFilterTautology() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1), (1)");
+            createT0("(1), (2)");
+            createT2("(1), (1)");
 
             assertQuery("""
                     SELECT t0.a, l1.cnt
@@ -8208,10 +20859,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountWrapperGroupByCountOutput() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1), (1)");
+            createT0("(1), (2)");
+            createT2("(1), (1)");
 
             // GROUP BY above the aggregate groups the single zero row by its own
             // value: one group in, one group out. The row survives.
@@ -8241,10 +20890,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountWrapperJoinKeepsZeroRow() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1), (1)");
+            createT0("(1), (2)");
+            createT2("(1), (1)");
 
             // count body as the FIRST join model. The companion shape with the
             // operands swapped is asserted by
@@ -8285,10 +20932,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountWrapperNegatedFilterLifted() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1), (1)");
+            createT0("(1), (2)");
+            createT2("(1), (1)");
 
             assertQuery("""
                     SELECT t0.a, l1.cnt
@@ -8316,10 +20961,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountWrapperNonTotalFilterLifted() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1), (1)");
+            createT0("(1), (2)");
+            createT2("(1), (1)");
 
             // cnt < 2 accepts the zero row but rejects a count of 2
             assertQuery("""
@@ -8350,10 +20993,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountWrapperNonTotalFilterLiftedBindVarLimit() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1), (1)");
+            createT0("(1), (2)");
+            createT2("(1), (1)");
 
             String sql = """
                     SELECT t0.a, l1.cnt
@@ -8401,10 +21042,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountWrapperNonTotalFilterNotLiftedWhenBodyHasOtherColumns() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1), (1)");
+            createT0("(1)");
+            createT2("(1), (1)");
 
             assertQuery("""
                     SELECT t0.a, l1.cnt, l1.tag
@@ -8431,10 +21070,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountWrapperUnionAllEmptyBranch() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1), (1)");
+            createT0("(1), (2)");
+            createT2("(1), (1)");
 
             // the second branch is provably empty for every outer row, so the union
             // contributes exactly the first branch: one row per outer row.
@@ -8471,10 +21108,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testNestedLateralLeftCountWrapperWildcardFilter() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t0 (a INT)");
-            execute("INSERT INTO t0 VALUES (1), (2)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1), (1)");
+            createT0("(1), (2)");
+            createT2("(1), (1)");
 
             assertQuery("""
                     SELECT t0.a, l1.cnt
@@ -8507,10 +21142,8 @@ public class LateralJoinTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t0 (a INT, b INT)");
             execute("INSERT INTO t0 VALUES (1, 10), (2, 20)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1)");
+            createT1("(1)");
+            createT2("(1)");
 
             assertQuery("""
                     SELECT t0.a, t0.b, l1.cnt
@@ -8538,10 +21171,8 @@ public class LateralJoinTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t0 (a INT, b INT)");
             execute("INSERT INTO t0 VALUES (1, 10), (2, 20)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1)");
+            createT1("(1)");
+            createT2("(1)");
 
             assertQuery("""
                     SELECT t0.a, t0.b, l1.val
@@ -8569,10 +21200,8 @@ public class LateralJoinTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t0 (a INT, b INT)");
             execute("INSERT INTO t0 VALUES (1, 10), (2, 20)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1)");
-            execute("CREATE TABLE t2 (x INT)");
-            execute("INSERT INTO t2 VALUES (1), (1)");
+            createT1("(1)");
+            createT2("(1), (1)");
 
             assertQuery("""
                     SELECT t0.a, t0.b, l1.cnt
@@ -8598,13 +21227,127 @@ public class LateralJoinTest extends AbstractCairoTest {
     // Adjacent pin: nested CROSS lateral sum with a skip-level unqualified
     // correlated ref. Every outer row matches, so no compensation fires; the
     // decorrelated aggregate must still evaluate per outer row.
+    // The innermost body's LIMIT reads g.m, an outer column two levels up; the rows match the same query with
+    // g.m substituted as a literal per row of g.
+    @Test
+    public void testNestedLateralLimitReadsOuterColumnTwoLevelsUp() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE g (id INT, m INT)");
+            execute("INSERT INTO g VALUES (1, 1), (2, 2), (3, 0)");
+            execute("CREATE TABLE p (ok INT)");
+            execute("INSERT INTO p VALUES (1), (1), (2), (3), (NULL), (4)");
+            execute("CREATE TABLE t (k INT, v LONG)");
+            execute("INSERT INTO t VALUES (1, 10), (1, 11), (2, 20), (2, 21), (NULL, 7), (0, 1)");
+
+            final String innerRows = """
+                    id\tok\tv
+                    1\tnull\t7
+                    1\t1\t10
+                    1\t1\t10
+                    1\t2\t20
+                    2\tnull\t7
+                    2\t1\t10
+                    2\t1\t10
+                    2\t1\t11
+                    2\t1\t11
+                    2\t2\t20
+                    2\t2\t21
+                    """;
+            final String cross = """
+                    SELECT g.id, x.ok, x.v FROM g CROSS JOIN LATERAL (
+                        SELECT p.ok, s.v FROM p CROSS JOIN LATERAL (SELECT v FROM t WHERE t.k = p.ok ORDER BY v LIMIT g.m) s
+                    ) x ORDER BY 1, 2, 3
+                    """;
+            assertQuery(cross).noLeakCheck().expectSize().returns(innerRows);
+            assertQuery("""
+                    SELECT * FROM (
+                        SELECT 1 id, p.ok, s.v FROM p CROSS JOIN LATERAL (SELECT v FROM t WHERE t.k = p.ok ORDER BY v LIMIT 1) s
+                        UNION ALL
+                        SELECT 2 id, p.ok, s.v FROM p CROSS JOIN LATERAL (SELECT v FROM t WHERE t.k = p.ok ORDER BY v LIMIT 2) s
+                        UNION ALL
+                        SELECT 3 id, p.ok, s.v FROM p CROSS JOIN LATERAL (SELECT v FROM t WHERE t.k = p.ok ORDER BY v LIMIT 0) s
+                    ) ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .returns(innerRows);
+
+            final String leftRows = """
+                    id\tok\tv
+                    1\tnull\t7
+                    1\t1\t10
+                    1\t1\t10
+                    1\t2\t20
+                    1\t3\tnull
+                    1\t4\tnull
+                    2\tnull\t7
+                    2\t1\t10
+                    2\t1\t10
+                    2\t1\t11
+                    2\t1\t11
+                    2\t2\t20
+                    2\t2\t21
+                    2\t3\tnull
+                    2\t4\tnull
+                    3\tnull\tnull
+                    3\t1\tnull
+                    3\t1\tnull
+                    3\t2\tnull
+                    3\t3\tnull
+                    3\t4\tnull
+                    """;
+            final String left = """
+                    SELECT g.id, x.ok, x.v FROM g LEFT JOIN LATERAL (
+                        SELECT p.ok, s.v FROM p LEFT JOIN LATERAL (SELECT v FROM t WHERE t.k = p.ok ORDER BY v LIMIT g.m) s ON true
+                    ) x ON true ORDER BY 1, 2, 3
+                    """;
+            assertQuery(left).noLeakCheck().returns(leftRows);
+            assertQuery("""
+                    SELECT * FROM (
+                        SELECT 1 id, p.ok, s.v FROM p LEFT JOIN LATERAL (SELECT v FROM t WHERE t.k = p.ok ORDER BY v LIMIT 1) s ON true
+                        UNION ALL
+                        SELECT 2 id, p.ok, s.v FROM p LEFT JOIN LATERAL (SELECT v FROM t WHERE t.k = p.ok ORDER BY v LIMIT 2) s ON true
+                        UNION ALL
+                        SELECT 3 id, p.ok, s.v FROM p LEFT JOIN LATERAL (SELECT v FROM t WHERE t.k = p.ok ORDER BY v LIMIT 0) s ON true
+                    ) ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .returns(leftRows);
+
+            assertQuery("""
+                    SELECT g.id, x.ok, x.c FROM g CROSS JOIN LATERAL (
+                        SELECT p.ok, s.c FROM p CROSS JOIN LATERAL (SELECT count() c FROM t WHERE t.k = p.ok LIMIT g.m) s
+                    ) x ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tok\tc
+                            1\tnull\t1
+                            1\t1\t2
+                            1\t1\t2
+                            1\t2\t2
+                            1\t3\t0
+                            1\t4\t0
+                            2\tnull\t1
+                            2\t1\t2
+                            2\t1\t2
+                            2\t2\t2
+                            2\t3\t0
+                            2\t4\t0
+                            """);
+
+            execute("INSERT INTO g VALUES (4, -1)");
+            assertQuery(cross).noLeakCheck().failsWith("negative LIMIT is not supported in a correlated lateral sub-query [limit=-1]");
+            assertQuery(left).noLeakCheck().failsWith("negative LIMIT is not supported in a correlated lateral sub-query [limit=-1]");
+        });
+    }
+
     @Test
     public void testNestedLateralSkipLevelAggregate() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t0 (a INT, b INT)");
             execute("INSERT INTO t0 VALUES (1, 10), (2, 20)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1)");
+            createT1("(1)");
             execute("CREATE TABLE t2 (x INT, v INT)");
             execute("INSERT INTO t2 VALUES (1, 100), (1, 200), (2, 300)");
 
@@ -8637,8 +21380,7 @@ public class LateralJoinTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t0 (a INT, b INT)");
             execute("INSERT INTO t0 VALUES (1, 10), (2, 20), (3, 30)");
-            execute("CREATE TABLE t1 (k INT)");
-            execute("INSERT INTO t1 VALUES (1)");
+            createT1("(1)");
             execute("CREATE TABLE t2 (x INT, v INT)");
             execute("INSERT INTO t2 VALUES (1, 100), (2, 200), (3, 300)");
 
@@ -8665,59 +21407,74 @@ public class LateralJoinTest extends AbstractCairoTest {
         });
     }
 
+    // A correlated body with LIMIT moves its ORDER BY into a row_number() window, which cannot move NULLs from where
+    // the type sorts them. A placement that moves them is rejected; one that repeats the default of the type is the
+    // plain order.
     @Test
-    public void testOuterRefWildcardExcludedModelLifecycle() {
-        QueryModel model = QueryModel.FACTORY.newInstance();
-        QueryModelWrapper wrapper = new QueryModelWrapper();
-        wrapper.setDelegate(model);
+    public void testOrderByNullsWithLimitIsRejected() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t1 (k INT)");
+            execute("INSERT INTO t1 VALUES (1), (2), (3)");
+            execute("CREATE TABLE t2 (k INT)");
+            execute("INSERT INTO t2 VALUES (1), (1), (2), (NULL)");
 
-        Assert.assertFalse(model.isLateralCountCoalesceRequired());
-        Assert.assertFalse(model.isOuterRefWildcardExcluded());
-        Assert.assertFalse(wrapper.isLateralCountCoalesceRequired());
-        Assert.assertFalse(wrapper.isOuterRefWildcardExcluded());
-        model.setLateralCountCoalesceRequired(true);
-        model.setOuterRefWildcardExcluded(true);
-        Assert.assertTrue(model.isLateralCountCoalesceRequired());
-        Assert.assertTrue(model.isOuterRefWildcardExcluded());
-        Assert.assertTrue(wrapper.isLateralCountCoalesceRequired());
-        Assert.assertTrue(wrapper.isOuterRefWildcardExcluded());
-        try {
-            wrapper.setLateralCountCoalesceRequired(false);
-            Assert.fail("QueryModelWrapper must remain read-only");
-        } catch (UnsupportedOperationException ignored) {
-        }
-        try {
-            wrapper.setOuterRefWildcardExcluded(false);
-            Assert.fail("QueryModelWrapper must remain read-only");
-        } catch (UnsupportedOperationException ignored) {
-        }
-
-        QueryColumn template = new QueryColumn().of("cnt", null);
-        try {
-            wrapper.addLateralCountTemplate(template);
-            Assert.fail("QueryModelWrapper must remain read-only");
-        } catch (UnsupportedOperationException ignored) {
-        }
-        model.addLateralCountTemplate(template);
-        Assert.assertEquals(1, model.getLateralCountTemplates().size());
-        Assert.assertSame(template, wrapper.getLateralCountTemplates().getQuick(0));
-
-        model.clear();
-        Assert.assertFalse(model.isLateralCountCoalesceRequired());
-        Assert.assertFalse(model.isOuterRefWildcardExcluded());
-        Assert.assertFalse(wrapper.isLateralCountCoalesceRequired());
-        Assert.assertFalse(wrapper.isOuterRefWildcardExcluded());
-        Assert.assertEquals(0, wrapper.getLateralCountTemplates().size());
+            final String query = "SELECT t1.k, l.x FROM t1 LEFT JOIN LATERAL "
+                    + "(SELECT t2.k x FROM t2 WHERE t2.k = t1.k ORDER BY x%s LIMIT 1) l ON true ORDER BY t1.k";
+            for (String placement : new String[]{" NULLS LAST", " DESC NULLS FIRST"}) {
+                final String rejected = String.format(query, placement);
+                assertException(
+                        rejected,
+                        rejected.indexOf("ORDER BY x") + 9,
+                        "NULLS FIRST and NULLS LAST are not supported with LIMIT in a correlated lateral sub-query"
+                );
+            }
+            final String secondKey = "SELECT t1.k, l.x FROM t1 LEFT JOIN LATERAL "
+                    + "(SELECT t2.k x, t2.k * 2 y FROM t2 WHERE t2.k = t1.k ORDER BY x, y NULLS LAST LIMIT 1) l ON true";
+            assertException(
+                    secondKey,
+                    secondKey.indexOf("y NULLS"),
+                    "NULLS FIRST and NULLS LAST are not supported with LIMIT in a correlated lateral sub-query"
+            );
+            for (String placement : new String[]{" NULLS FIRST", " DESC NULLS LAST"}) {
+                assertQuery(String.format(query, placement))
+                        .noLeakCheck()
+                        .returns("""
+                                k\tx
+                                1\t1
+                                2\t2
+                                3\tnull
+                                """);
+                assertSqlCursors(String.format(query, placement.replace(" NULLS FIRST", "").replace(" NULLS LAST", "")), String.format(query, placement));
+            }
+            // without LIMIT the order of the body is dropped
+            assertQuery("SELECT t1.k, l.x FROM t1 LEFT JOIN LATERAL "
+                    + "(SELECT t2.k x FROM t2 WHERE t2.k = t1.k ORDER BY x NULLS LAST) l ON true ORDER BY t1.k")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tx
+                            1\t1
+                            1\t1
+                            2\t2
+                            3\tnull
+                            """);
+            // an uncorrelated body is not decorrelated: its sort keeps the placement, and the NULL comes last
+            assertQuery("SELECT t1.k, l.x FROM t1 LEFT JOIN LATERAL "
+                    + "(SELECT t2.k x FROM t2 ORDER BY x NULLS LAST LIMIT 1) l ON true ORDER BY t1.k")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tx
+                            1\t1
+                            2\t1
+                            3\t1
+                            """);
+        });
     }
 
     @Test
     public void testPerSidePushInnerBranch() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE base_data (order_id INT, category STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
@@ -8726,8 +21483,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                     (1, 'A', '2024-01-01T00:05:00.000000Z'),
                     (2, 'B', '2024-01-01T01:05:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 10.0, '2024-01-01T00:10:00.000000Z'),
                     (1, 20.0, '2024-01-01T00:20:00.000000Z'),
                     (2, 30.0, '2024-01-01T01:10:00.000000Z')
@@ -8761,11 +21517,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testPerSidePushIntermediateLayerProjection() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE base_data (order_id INT, category STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
@@ -8774,8 +21527,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                     (1, 'A', '2024-01-01T00:05:00.000000Z'),
                     (2, 'B', '2024-01-01T01:05:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 10.0, '2024-01-01T00:10:00.000000Z'),
                     (1, 20.0, '2024-01-01T00:20:00.000000Z'),
                     (2, 30.0, '2024-01-01T01:10:00.000000Z')
@@ -8855,12 +21607,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testPerSidePushMultipleBranches() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE base_data (order_id INT, category STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE returns (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
@@ -8869,8 +21618,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                     (1, 'A', '2024-01-01T00:05:00.000000Z'),
                     (2, 'B', '2024-01-01T01:05:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 10.0, '2024-01-01T00:10:00.000000Z'),
                     (1, 20.0, '2024-01-01T00:20:00.000000Z'),
                     (2, 30.0, '2024-01-01T01:10:00.000000Z')
@@ -9023,10 +21771,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testScalarCountBodyPreservesCrossLateralRows() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, venue SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
@@ -9079,6 +21825,430 @@ public class LateralJoinTest extends AbstractCairoTest {
                             1\t2024-01-01T00:10:00.000000Z
                             2\t
                             """);
+        });
+    }
+
+    @Test
+    public void testScalarAggregateWrappersPreserveCarriers() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (k INT)");
+            execute("INSERT INTO o VALUES (1), (1), (2), (3)");
+            execute("CREATE TABLE i (k INT, v INT)");
+
+            for (boolean hasRows : new boolean[]{false, true}) {
+                if (hasRows) {
+                    execute("INSERT INTO i VALUES (1, 10), (1, null), (3, null)");
+                }
+                for (boolean isLeft : new boolean[]{false, true}) {
+                    assertQuery("SELECT o.k, l.c, l.s FROM o " + (isLeft ? "LEFT" : "CROSS") + " JOIN LATERAL ("
+                            + "SELECT DISTINCT count(*) + count(v) + coalesce(sum(v), 0) c, sum(v) s "
+                            + "FROM i WHERE i.k = o.k ORDER BY c DESC) l" + (isLeft ? " ON true" : "") + " ORDER BY o.k")
+                            .noLeakCheck()
+                            .returns(hasRows ? """
+                                    k\tc\ts
+                                    1\t13\t10
+                                    1\t13\t10
+                                    2\t0\tnull
+                                    3\t1\tnull
+                                    """ : """
+                                    k\tc\ts
+                                    1\t0\tnull
+                                    1\t0\tnull
+                                    2\t0\tnull
+                                    3\t0\tnull
+                                    """);
+                    assertQuery("SELECT o.k, l.s FROM o " + (isLeft ? "LEFT" : "CROSS") + " JOIN LATERAL ("
+                            + "SELECT DISTINCT sum(v) s FROM i WHERE i.k = o.k ORDER BY s) l"
+                            + (isLeft ? " ON true" : "") + " ORDER BY o.k")
+                            .noLeakCheck()
+                            .returns(hasRows ? """
+                                    k\ts
+                                    1\t10
+                                    1\t10
+                                    2\tnull
+                                    3\tnull
+                                    """ : """
+                                    k\ts
+                                    1\tnull
+                                    1\tnull
+                                    2\tnull
+                                    3\tnull
+                                    """);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testScalarCountWrappersKeepFiltersAndLimits() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (k INT)");
+            execute("INSERT INTO o VALUES (1), (2)");
+            execute("CREATE TABLE i (k INT)");
+            execute("INSERT INTO i VALUES (1)");
+
+            for (boolean isLeft : new boolean[]{false, true}) {
+                final String join = "SELECT o.k, l.c FROM o " + (isLeft ? "LEFT" : "CROSS") + " JOIN LATERAL (";
+                final String tail = ") l" + (isLeft ? " ON true" : "") + " ORDER BY o.k";
+                final String scalar = "SELECT DISTINCT count(*) c FROM i WHERE i.k = o.k ORDER BY c";
+                for (int lo = 0; lo < 2; lo++) {
+                    for (int hi = 0; hi < 3; hi++) {
+                        assertQuery(join + scalar + " LIMIT " + lo + "," + hi + tail)
+                                .noLeakCheck()
+                                .returns(Math.min(lo, hi) == 0 && Math.max(lo, hi) > 0 ? """
+                                        k\tc
+                                        1\t1
+                                        2\t0
+                                        """ : isLeft ? """
+                                        k\tc
+                                        1\tnull
+                                        2\tnull
+                                        """ : "k\tc\n");
+                    }
+                }
+                assertQuery(join + "SELECT c FROM (" + scalar + ") WHERE c > 0" + tail)
+                        .noLeakCheck()
+                        .returns(isLeft ? """
+                                k\tc
+                                1\t1
+                                2\tnull
+                                """ : """
+                                k\tc
+                                1\t1
+                                """);
+            }
+            assertQuery("""
+                    SELECT o.k, l.c FROM o
+                    LEFT JOIN LATERAL (
+                        SELECT DISTINCT count(*) c FROM i WHERE i.k = o.k ORDER BY c
+                    ) l ON o.k = 1
+                    ORDER BY o.k
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            k\tc
+                            1\t1
+                            2\tnull
+                            """);
+        });
+    }
+
+    @Test
+    public void testScalarComputedOuterCrossJoinPreservesEmptyInput() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE outer_t (k INT)");
+            execute("INSERT INTO outer_t VALUES (1), (2)");
+            execute("CREATE TABLE inner_t (k INT)");
+            execute("INSERT INTO inner_t VALUES (1)");
+
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                assertQuery("""
+                        SELECT o.k, s.z, s.n FROM outer_t o
+                        CROSS JOIN LATERAL (SELECT o.k + 1 z, count() n FROM inner_t i WHERE i.k = o.k) s
+                        ORDER BY o.k
+                        """)
+                        .noLeakCheck()
+                        .fullFatJoins(isFullFat)
+                        .returns("""
+                                k\tz\tn
+                                1\t2\t1
+                                2\t3\t0
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testScalarComputedOuterDecimalOrderBy() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE outer_t (k INT, d DECIMAL(18, 2))");
+            execute("INSERT INTO outer_t VALUES (1, 1.25m), (2, null), (3, 2.50m)");
+            execute("CREATE TABLE inner_t (k INT)");
+            execute("INSERT INTO inner_t VALUES (1)");
+
+            final ObjList<String> projections = new ObjList<>();
+            projections.add("count() n");
+            projections.add("o.k + 1 z, count() n");
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                for (int j = 0; j < projections.size(); j++) {
+                    assertQuery("SELECT o.k, s.n FROM outer_t o CROSS JOIN LATERAL (SELECT "
+                            + projections.getQuick(j) + " FROM inner_t i WHERE i.k = o.k ORDER BY o.d + 1m) s ORDER BY o.k")
+                            .noLeakCheck()
+                            .expectSize(isFullFat)
+                            .fullFatJoins(isFullFat)
+                            .returns("""
+                                    k\tn
+                                    1\t1
+                                    2\t0
+                                    3\t0
+                                    """);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testScalarComputedOuterExplicitGroupAndDistinctStayEmpty() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE outer_t (k INT)");
+            execute("INSERT INTO outer_t VALUES (1), (2)");
+            execute("CREATE TABLE inner_t (k INT)");
+            execute("INSERT INTO inner_t VALUES (1)");
+
+            final ObjList<String> bodies = new ObjList<>();
+            bodies.add("SELECT o.k + 1 z, count() n FROM inner_t i WHERE i.k = o.k GROUP BY o.k + 1");
+            bodies.add("SELECT o.k + 1 z, count() n FROM inner_t i WHERE i.k = o.k GROUP BY z");
+            bodies.add("SELECT o.k + 1 z, count() n FROM inner_t i WHERE i.k = o.k GROUP BY 1");
+            bodies.add("SELECT DISTINCT o.k + 1 z FROM inner_t i WHERE i.k = o.k");
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                for (boolean isLeft : new boolean[]{false, true}) {
+                    for (int j = 0; j < bodies.size(); j++) {
+                        assertQuery("SELECT o.k, s.z FROM outer_t o " + (isLeft ? "LEFT" : "CROSS")
+                                + " JOIN LATERAL (" + bodies.getQuick(j) + ") s"
+                                + (isLeft ? " ON true" : "") + " ORDER BY o.k")
+                                .noLeakCheck()
+                                .expectSize(isFullFat && !isLeft)
+                                .fullFatJoins(isFullFat)
+                                .returns("k\tz\n1\t2\n" + (isLeft ? "2\tnull\n" : ""));
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testScalarComputedOuterLeftJoinPreservesEmptyInput() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE outer_t (k INT)");
+            execute("INSERT INTO outer_t VALUES (1), (2)");
+            execute("CREATE TABLE inner_t (k INT)");
+            execute("INSERT INTO inner_t VALUES (1)");
+
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                assertQuery("""
+                        SELECT o.k, s.z, s.n FROM outer_t o
+                        LEFT JOIN LATERAL (SELECT o.k + 1 z, count() n FROM inner_t i WHERE i.k = o.k) s ON true
+                        ORDER BY o.k
+                        """)
+                        .noLeakCheck()
+                        .fullFatJoins(isFullFat)
+                        .returns("""
+                                k\tz\tn
+                                1\t2\t1
+                                2\t3\t0
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testScalarComputedOuterNullableAndFoldedInput() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE outer_t (id INT, k INT, txt STRING)");
+            execute("INSERT INTO outer_t VALUES (1, 1, 'a'), (2, 2, null), (3, null, 'c')");
+            execute("CREATE TABLE inner_t (k INT)");
+
+            final ObjList<String> orders = new ObjList<>();
+            orders.add("typeof(i.k) || o.txt || 'x'");
+            orders.add("count() + coalesce(sum(i.k), 0) + coalesce(o.k, 10)");
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                for (boolean isLeft : new boolean[]{false, true}) {
+                    for (int j = 0; j < orders.size(); j++) {
+                        assertQuery("SELECT o.id, s.z, s.fallback, s.folded, s.n, s.total FROM outer_t o "
+                                + (isLeft ? "LEFT" : "CROSS") + " JOIN LATERAL ("
+                                + "SELECT o.k + 1 z, (coalesce(o.k, 10) + 1)::LONG fallback, "
+                                + "typeof(i.k) || o.txt folded, count() n, sum(i.k) total "
+                                + "FROM inner_t i WHERE i.k = o.k ORDER BY " + orders.getQuick(j) + ") s"
+                                + (isLeft ? " ON true" : "") + " ORDER BY o.id")
+                                .noLeakCheck()
+                                .expectSize(isFullFat && !isLeft)
+                                .fullFatJoins(isFullFat)
+                                .returns("""
+                                        id\tz\tfallback\tfolded\tn\ttotal
+                                        1\t2\t2\tINTa\t0\tnull
+                                        2\t3\t3\tINT\t0\tnull
+                                        3\tnull\t11\tINTc\t0\tnull
+                                        """);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testScalarComputedOuterOnRejectsRow() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE outer_t (k INT)");
+            execute("INSERT INTO outer_t VALUES (1), (2), (3)");
+            execute("CREATE TABLE inner_t (k INT)");
+            execute("INSERT INTO inner_t VALUES (1), (2), (2)");
+
+            final ObjList<String> projections = new ObjList<>();
+            projections.add("o.k + 1 z, count() n");
+            projections.add("count() n, o.k + 1 z");
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                for (int j = 0; j < projections.size(); j++) {
+                    assertQuery("SELECT o.k, s.z + s.z doubled, coalesce(s.z, -1) fallback, s.z again, s.n "
+                            + "FROM outer_t o LEFT JOIN LATERAL (SELECT " + projections.getQuick(j)
+                            + " FROM inner_t i WHERE i.k = o.k) s ON s.n = 0 ORDER BY o.k")
+                            .noLeakCheck()
+                            .fullFatJoins(isFullFat)
+                            .returns("""
+                                    k\tdoubled\tfallback\tagain\tn
+                                    1\tnull\t-1\tnull\tnull
+                                    2\tnull\t-1\tnull\tnull
+                                    3\t8\t4\t4\t0
+                                    """);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testScalarComputedOuterTwoDependencies() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE outer_t (k INT, j INT)");
+            execute("INSERT INTO outer_t VALUES (1, 10), (1, 20), (2, null)");
+            execute("CREATE TABLE inner_t (k INT)");
+            execute("INSERT INTO inner_t VALUES (1)");
+
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                for (boolean isEmpty : new boolean[]{false, true}) {
+                    assertQuery("SELECT o.k, o.j, s.z, s.n FROM outer_t o CROSS JOIN LATERAL ("
+                            + "SELECT o.k + coalesce(o.j, 30) z, count() n FROM inner_t i WHERE "
+                            + (isEmpty ? "i.k < 0" : "i.k = o.k") + ") s ORDER BY o.k, o.j")
+                            .noLeakCheck()
+                            .fullFatJoins(isFullFat)
+                            .returns("k\tj\tz\tn\n1\t10\t11\t" + (isEmpty ? 0 : 1)
+                                    + "\n1\t20\t21\t" + (isEmpty ? 0 : 1) + "\n2\tnull\t32\t0\n");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testScalarCountOnDoesNotRewriteInsertedGuards() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (k INT)");
+            execute("INSERT INTO o VALUES (1), (2)");
+            execute("CREATE TABLE i (k INT)");
+            execute("INSERT INTO i VALUES (1), (2)");
+
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                assertQuery("""
+                        SELECT o.k, s.z FROM o
+                        LEFT JOIN LATERAL (SELECT o.k z, count() n FROM i WHERE i.k = o.k) s
+                        ON s.n = 0 ORDER BY o.k
+                        """)
+                        .noLeakCheck()
+                        .fullFatJoins(isFullFat)
+                        .returns("""
+                                k\tz
+                                1\tnull
+                                2\tnull
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testScalarCountOnGuardedExpressions() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (k INT)");
+            execute("INSERT INTO o VALUES (1), (2)");
+            execute("CREATE TABLE i (k INT)");
+            execute("INSERT INTO i VALUES (1), (2)");
+
+            final ObjList<String> projections = new ObjList<>();
+            projections.add("o.k z, count() n");
+            projections.add("count() n, o.k z");
+            projections.add("99 z, count() n");
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                for (int j = 0; j < projections.size(); j++) {
+                    assertQuery("SELECT o.k, s.z + s.z doubled, coalesce(s.z, -1) fallback, s.z again, s.n "
+                            + "FROM o LEFT JOIN LATERAL (SELECT " + projections.getQuick(j)
+                            + " FROM i WHERE i.k = o.k) s ON s.n = 0 ORDER BY o.k")
+                            .noLeakCheck()
+                            .fullFatJoins(isFullFat)
+                            .returns("""
+                                    k\tdoubled\tfallback\tagain\tn
+                                    1\tnull\t-1\tnull\tnull
+                                    2\tnull\t-1\tnull\tnull
+                                    """);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testScalarCountOnGuardedMixedInput() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (k INT)");
+            execute("INSERT INTO o VALUES (1), (2), (3)");
+            execute("CREATE TABLE i (k INT)");
+            execute("INSERT INTO i VALUES (1), (2), (2)");
+
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                assertQuery("""
+                        SELECT o.k, s.z, s.n FROM o
+                        LEFT JOIN LATERAL (SELECT o.k z, count() n FROM i WHERE i.k = o.k) s
+                        ON s.n <> 1 ORDER BY o.k
+                        """)
+                        .noLeakCheck()
+                        .fullFatJoins(isFullFat)
+                        .returns("""
+                                k\tz\tn
+                                1\tnull\tnull
+                                2\t2\t2
+                                3\t3\t0
+                                """);
+                assertQuery("""
+                        SELECT o.k, s.z, s.n FROM o
+                        LEFT JOIN LATERAL (SELECT o.k z, count() n FROM i WHERE i.k = o.k GROUP BY o.k) s
+                        ON s.n <> 1 ORDER BY o.k
+                        """)
+                        .noLeakCheck()
+                        .fullFatJoins(isFullFat)
+                        .returns("""
+                                k\tz\tn
+                                1\tnull\tnull
+                                2\t2\t2
+                                3\tnull\tnull
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testScalarCountWrappersPreserveEmptyInput() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (k INT)");
+            execute("INSERT INTO o VALUES (1), (2)");
+            execute("CREATE TABLE i (k INT)");
+            execute("INSERT INTO i VALUES (1)");
+
+            final ObjList<String> bodies = new ObjList<>();
+            bodies.add("SELECT count(*) c FROM i WHERE i.k = o.k");
+            bodies.add("SELECT count(*) c FROM i WHERE i.k = o.k LIMIT 1");
+            bodies.add("SELECT DISTINCT count(*) c FROM i WHERE i.k = o.k");
+            bodies.add("SELECT count(*) c FROM i WHERE i.k = o.k ORDER BY c");
+            bodies.add("SELECT DISTINCT count(*) c FROM i WHERE i.k = o.k ORDER BY c");
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                for (boolean isLeft : new boolean[]{false, true}) {
+                    for (int j = 0; j < bodies.size(); j++) {
+                        assertQuery("SELECT o.k, l.c FROM o " + (isLeft ? "LEFT" : "CROSS")
+                                + " JOIN LATERAL (" + bodies.getQuick(j) + ") l"
+                                + (isLeft ? " ON true" : "") + " ORDER BY o.k")
+                                .noLeakCheck()
+                                .fullFatJoins(isFullFat)
+                                .returns("""
+                                        k\tc
+                                        1\t1
+                                        2\t0
+                                        """);
+                    }
+                }
+            }
         });
     }
 
@@ -9165,10 +22335,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT04GroupByCountLeft() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (id INT, order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -9308,10 +22476,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT08DistinctInner() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (id INT, order_id INT, category STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
@@ -9344,10 +22510,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT09UnionAll() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            createOrders("(1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-01T01:00:00.000000Z')");
             execute("CREATE TABLE trades_a (id INT, order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades_b (id INT, order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("INSERT INTO orders VALUES (1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-01T01:00:00.000000Z')");
             execute("INSERT INTO trades_a VALUES (1, 1, 10.0, '2024-01-01T00:10:00.000000Z'), (2, 2, 20.0, '2024-01-01T01:10:00.000000Z')");
             execute("INSERT INTO trades_b VALUES (1, 1, 30.0, '2024-01-01T00:20:00.000000Z'), (2, 2, 40.0, '2024-01-01T01:20:00.000000Z')");
 
@@ -9377,10 +22542,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT100LeftCountInExpression() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -9415,16 +22578,12 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT100RightJoinBranchInsideLateral() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE adjustments (order_id INT, adj DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 10.0, '2024-01-01T00:10:00.000000Z'),
                     (1, 20.0, '2024-01-01T00:20:00.000000Z')
                     """);
@@ -9464,16 +22623,12 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT100bFullOuterJoinBranchInsideLateral() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE refunds (order_id INT, amount DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 10.0, '2024-01-01T00:10:00.000000Z'),
                     (1, 20.0, '2024-01-01T00:20:00.000000Z')
                     """);
@@ -9486,6 +22641,9 @@ public class LateralJoinTest extends AbstractCairoTest {
             // FULL OUTER JOIN: both sides preserved
             // For order 1: trades match, no refunds → (10, null), (20, null)
             // For order 2: no trades, refund matches → (null, 5.0)
+            // The rewriter places the outer-ref CROSS JOIN after the FULL JOIN, so the
+            // unmatched refund repeats per outer row without relying on the optimiser
+            // to reorder the joins.
             assertQuery("""
                     SELECT o.id, sub.qty, sub.amount
                     FROM orders o
@@ -9499,6 +22657,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .expectSize()
+                    .withPlanContaining("Cross Join\n                            Hash Full Outer Join Light")
                     .returns("""
                             id\tqty\tamount
                             1\t10.0\tnull
@@ -9512,17 +22671,13 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT100cMixedLeftRightJoinBranchesInsideLateral() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE adjustments (order_id INT, adj DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE discounts (order_id INT, disc DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 10.0, '2024-01-01T00:10:00.000000Z'),
                     (2, 30.0, '2024-01-01T01:10:00.000000Z')
                     """);
@@ -9559,6 +22714,122 @@ public class LateralJoinTest extends AbstractCairoTest {
                     .returns("""
                             id\tqty\tadj\tdisc
                             2\t30.0\tnull\t0.8
+                            """);
+        });
+    }
+
+    // T100d: the FULL JOIN keeps the unmatched refund once per outer row when only
+    // a later LEFT JOIN reads the outer row
+    @Test
+    public void testT100dFullJoinKeepsUnmatchedRowsWithCorrelatedLaterLeftJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            createOrdersTradesRefundsAndXs();
+
+            assertQuery("""
+                    SELECT o.id, sub.qty, sub.amount, sub.xv
+                    FROM orders o
+                    JOIN LATERAL (
+                        SELECT t.qty, r.amount, x.v xv
+                        FROM trades t
+                        FULL JOIN refunds r ON r.order_id = t.order_id
+                        LEFT JOIN xs x ON x.k = o.id
+                    ) sub
+                    ORDER BY o.id, sub.qty, sub.amount
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tqty\tamount\txv
+                            1\tnull\t5.0\t100
+                            1\t10.0\tnull\t100
+                            1\t20.0\tnull\t100
+                            2\tnull\t5.0\tnull
+                            2\t10.0\tnull\tnull
+                            2\t20.0\tnull\tnull
+                            """);
+        });
+    }
+
+    // T100e: the RIGHT JOIN keeps the unmatched refund once per outer row when only
+    // a later LEFT JOIN reads the outer row
+    @Test
+    public void testT100eRightJoinKeepsUnmatchedRowsWithCorrelatedLaterLeftJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            createOrdersTradesRefundsAndXs();
+
+            assertQuery("""
+                    SELECT o.id, sub.qty, sub.amount, sub.xv
+                    FROM orders o
+                    JOIN LATERAL (
+                        SELECT t.qty, r.amount, x.v xv
+                        FROM trades t
+                        RIGHT JOIN refunds r ON r.order_id = t.order_id
+                        LEFT JOIN xs x ON x.k = o.id
+                    ) sub
+                    ORDER BY o.id, sub.qty, sub.amount
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tqty\tamount\txv
+                            1\tnull\t5.0\t100
+                            2\tnull\t5.0\tnull
+                            """);
+        });
+    }
+
+    // T100f: the FULL JOIN keeps the unmatched refund for the outer row that the
+    // later correlated INNER JOIN accepts
+    @Test
+    public void testT100fFullJoinKeepsUnmatchedRowsWithCorrelatedLaterInnerJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            createOrdersTradesRefundsAndXs();
+
+            assertQuery("""
+                    SELECT o.id, sub.qty, sub.amount, sub.xv
+                    FROM orders o
+                    JOIN LATERAL (
+                        SELECT t.qty, r.amount, x.v xv
+                        FROM trades t
+                        FULL JOIN refunds r ON r.order_id = t.order_id
+                        JOIN xs x ON x.k = o.id
+                    ) sub
+                    ORDER BY o.id, sub.qty, sub.amount
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tqty\tamount\txv
+                            1\tnull\t5.0\t100
+                            1\t10.0\tnull\t100
+                            1\t20.0\tnull\t100
+                            """);
+        });
+    }
+
+    // T100g: count(*) over a FULL JOIN counts the unmatched refund for every outer
+    // row when only a later LEFT JOIN reads the outer row
+    @Test
+    public void testT100gLeftLateralCountFullJoinWithCorrelatedLaterLeftJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            createOrdersTradesRefundsAndXs();
+
+            assertQuery("""
+                    SELECT o.id, sub.c
+                    FROM orders o
+                    LEFT JOIN LATERAL (
+                        SELECT count(*) c
+                        FROM trades t
+                        FULL JOIN refunds r ON r.order_id = t.order_id
+                        LEFT JOIN xs x ON x.k = o.id
+                    ) sub
+                    ORDER BY o.id
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tc
+                            1\t3
+                            2\t3
                             """);
         });
     }
@@ -9799,15 +23070,11 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT103ReplaceColumnRefBinaryExpr() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 10.0, '2024-01-01T00:10:00.000000Z'),
                     (2, 30.0, '2024-01-01T01:10:00.000000Z')
                     """);
@@ -9832,10 +23099,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT103bReplaceColumnRefMultiArgFunction() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, qty DOUBLE, qty2 DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
@@ -9866,15 +23131,11 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT103cReplaceColumnRefNestedExpr() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 10.0, '2024-01-01T00:10:00.000000Z'),
                     (2, 30.0, '2024-01-01T01:10:00.000000Z')
                     """);
@@ -9952,16 +23213,12 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT106LeftJoinCorrelatedOnSemantics() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE adjustments (order_id INT, adj DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 10.0, '2024-01-01T00:10:00.000000Z'),
                     (2, 30.0, '2024-01-01T01:10:00.000000Z')
                     """);
@@ -9998,16 +23255,12 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT106bRightJoinCorrelatedOnSemantics() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE adjustments (order_id INT, adj DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 10.0, '2024-01-01T00:10:00.000000Z')
                     """);
             // Adjustments for both orders
@@ -10047,16 +23300,12 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT106cFullOuterJoinCorrelatedOnSemantics() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE refunds (order_id INT, amount DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 10.0, '2024-01-01T00:10:00.000000Z'),
                     (1, 20.0, '2024-01-01T00:20:00.000000Z')
                     """);
@@ -10094,16 +23343,12 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT106dRightJoinSubqueryBranchCorrelatedOn() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE adjustments (order_id INT, adj DOUBLE, active INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 10.0, '2024-01-01T00:10:00.000000Z')
                     """);
             execute("""
@@ -10141,15 +23386,13 @@ public class LateralJoinTest extends AbstractCairoTest {
     public void testT106eLeftJoinNonEqCorrelatedOn() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE orders (id INT, min_qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE bonuses (trade_order_id INT, bonus DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
                     INSERT INTO orders VALUES
                     (1, 15.0, '2024-01-01T00:00:00.000000Z'),
                     (2, 5.0, '2024-01-01T01:00:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 10.0, '2024-01-01T00:10:00.000000Z'),
                     (1, 20.0, '2024-01-01T00:20:00.000000Z'),
                     (2, 30.0, '2024-01-01T01:10:00.000000Z')
@@ -10185,19 +23428,75 @@ public class LateralJoinTest extends AbstractCairoTest {
         });
     }
 
+    // T106f: the sub-query branch of an outer join reads the outer column, and the WHERE equality of the
+    // body equates it to another column of the branch. Per outer row, a b row stays when both its x and its
+    // k equal the outer column, NULL equal to NULL: b row 21 for o.x = 1 and b row 24 for the NULL o.x.
+    // Row 23 has the x of the NULL o.x and the k of o.x = 1, so neither outer row keeps it. Through c, the
+    // WHERE equality names a column of another input, which keys the branch.
+    @Test
+    public void testT106fOuterJoinSubqueryBranchCorrelatedTwice() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, x INT)");
+            execute("CREATE TABLE a (id INT, x INT)");
+            execute("CREATE TABLE b (id INT, k INT, x INT)");
+            execute("INSERT INTO o VALUES (1, 1), (2, NULL), (3, 3)");
+            execute("INSERT INTO a VALUES (10, 1)");
+            execute("INSERT INTO b VALUES (20, 5, 1), (21, 1, 1), (22, 7, NULL), (23, 1, NULL), (24, NULL, NULL)");
+            execute("CREATE TABLE c (id INT, k INT)");
+            execute("INSERT INTO c VALUES (30, 1), (31, 5)");
+            final String[][] cases = {
+                    {"RIGHT", "id, k, x", "s.k = o.x", "1\t10\t21\n2\tnull\t24\n"},
+                    {"RIGHT", "id, k", "s.k = o.x", "1\t10\t21\n2\tnull\t24\n"},
+                    {"RIGHT", "id, k, x", "s.k = o.x AND s.id > 21", "2\tnull\t24\n"},
+                    {"RIGHT", "id, k, x", "s.x = o.x", "1\tnull\t20\n1\t10\t21\n2\tnull\t22\n2\tnull\t24\n2\t10\t23\n"},
+                    {"FULL", "id, k, x", "s.k = o.x", "1\t10\t21\n2\tnull\t24\n"},
+                    {"LEFT", "id, k, x", "s.k = o.x", "1\t10\t21\n"},
+            };
+            for (String[] c : cases) {
+                assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, s.id sid FROM a " + c[0]
+                        + " JOIN (SELECT " + c[1] + " FROM b WHERE x = o.x) s ON a.x = s.k WHERE " + c[2] + ") l ORDER BY 1, 2, 3")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("id\taid\tsid\n" + c[3]);
+            }
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o LEFT JOIN LATERAL (SELECT a.id aid, s.id sid FROM a RIGHT JOIN (SELECT id, k, x FROM b WHERE x = o.x) s"
+                    + " ON a.x = s.k WHERE s.k = o.x) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .returns("""
+                            id\taid\tsid
+                            1\t10\t21
+                            2\tnull\t24
+                            3\tnull\tnull
+                            """);
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, s.id sid FROM a RIGHT JOIN c ON a.x = c.k"
+                    + " JOIN (SELECT id, k, x FROM b WHERE x = o.x) s ON s.k = c.k WHERE c.k = o.x) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\taid\tsid
+                            1\t10\t21
+                            """);
+            assertQuery("SELECT o.id, l.n FROM o JOIN LATERAL (SELECT count(*) n FROM a RIGHT JOIN (SELECT id, k, x FROM b WHERE x = o.x) s"
+                    + " ON a.x = s.k WHERE s.k = o.x) l ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .returns("""
+                            id\tn
+                            1\t1
+                            2\t1
+                            3\t0
+                            """);
+        });
+    }
+
     @Test
     public void testT107CorrelatedJoinAboveDataSourceLevel() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE adjustments (order_id INT, adj DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 10.0, '2024-01-01T00:10:00.000000Z'),
                     (1, 20.0, '2024-01-01T00:20:00.000000Z'),
                     (2, 30.0, '2024-01-01T01:10:00.000000Z')
@@ -10209,7 +23508,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                     """);
 
             // The join with adjustments is at the SELECT level (above trades),
-            // not at the data source level where terminateHere runs.
+            // not at the data source level.
             assertQuery("""
                     SELECT o.id, sub.qty, sub.adj
                     FROM orders o
@@ -10235,16 +23534,12 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT108aTerminateNonCorrelatedUnionBranch() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE returns (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 10.0, '2024-01-01T00:10:00.000000Z'),
                     (2, 30.0, '2024-01-01T01:10:00.000000Z')
                     """);
@@ -10280,14 +23575,12 @@ public class LateralJoinTest extends AbstractCairoTest {
     public void testT108bTerminateDeepCorrelation() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE orders (id INT, min_qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
                     INSERT INTO orders VALUES
                     (1, 15.0, '2024-01-01T00:00:00.000000Z'),
                     (2, 5.0, '2024-01-01T01:00:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 10.0, '2024-01-01T00:10:00.000000Z'),
                     (1, 20.0, '2024-01-01T00:20:00.000000Z'),
                     (2, 30.0, '2024-01-01T01:10:00.000000Z')
@@ -10317,10 +23610,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT108cWhereCorrelatedOverNonCorrelatedSubquery() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, category SYMBOL, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
@@ -10406,11 +23697,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT10Intersect() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades_a (id INT, order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades_b (id INT, order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
@@ -10505,16 +23794,12 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT110OuterAliasSaveStackTwoBranches() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE fees (order_id INT, fee DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 10.0, '2024-01-01T00:10:00.000000Z'),
                     (1, 20.0, '2024-01-01T00:20:00.000000Z'),
                     (2, 30.0, '2024-01-01T01:10:00.000000Z')
@@ -10550,17 +23835,13 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT110bOuterAliasSaveStackThreeBranches() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE fees (order_id INT, fee DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE discounts (order_id INT, disc DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 10.0, '2024-01-01T00:10:00.000000Z'),
                     (2, 30.0, '2024-01-01T01:10:00.000000Z')
                     """);
@@ -10646,15 +23927,11 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT111LatestByPartitionByCorrelationColumn() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 10.0, '2024-01-01T00:10:00.000000Z'),
                     (1, 20.0, '2024-01-01T00:20:00.000000Z'),
                     (2, 30.0, '2024-01-01T01:10:00.000000Z'),
@@ -10662,7 +23939,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                     """);
 
             // PARTITION BY order_id is the same as the correlation column
-            // compensateLatestBy should detect it's already present and skip adding
+            // LateralBinder should detect it's already present and skip adding
             assertQuery("""
                     SELECT o.id, sub.qty
                     FROM orders o
@@ -10687,11 +23964,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT112CorrelatedSubqueryJoinBranch() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, tag_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE tags (id INT, order_id INT, label STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
@@ -10760,14 +24035,12 @@ public class LateralJoinTest extends AbstractCairoTest {
     public void testT114CaseExprWithOuterRef() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE orders (id INT, lo DOUBLE, hi DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
                     INSERT INTO orders VALUES
                     (1, 10.0, 20.0, '2024-01-01T00:00:00.000000Z'),
                     (2, 25.0, 35.0, '2024-01-01T01:00:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 5.0, '2024-01-01T00:10:00.000000Z'),
                     (1, 15.0, '2024-01-01T00:20:00.000000Z'),
                     (1, 25.0, '2024-01-01T00:30:00.000000Z'),
@@ -10809,16 +24082,12 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT115LeftLateralCountInCoalesce() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 10.0, '2024-01-01T00:10:00.000000Z'),
                     (1, 20.0, '2024-01-01T00:20:00.000000Z'),
                     (2, 30.0, '2024-01-01T01:10:00.000000Z')
@@ -10852,19 +24121,17 @@ public class LateralJoinTest extends AbstractCairoTest {
     }
 
     // T116: Window function with correlated PARTITION BY inside lateral
-    // Triggers hasCorrelatedExprAtDepth window expression args path
+    // Triggers LateralBinder.hasCorrelatedColumns window expression args path
     @Test
     public void testT116WindowFunctionCorrelatedPartitionBy() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE orders (id INT, category SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
                     INSERT INTO orders VALUES
                     (1, 'A', '2024-01-01T00:00:00.000000Z'),
                     (2, 'B', '2024-01-01T01:00:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 10.0, '2024-01-01T00:10:00.000000Z'),
                     (1, 20.0, '2024-01-01T00:20:00.000000Z'),
                     (2, 30.0, '2024-01-01T01:10:00.000000Z')
@@ -10897,10 +24164,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT11InnerJoinInLateral() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            createOrders("(1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-01T01:00:00.000000Z')");
             execute("CREATE TABLE products (id INT, order_id INT, name STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE prices (id INT, product_id INT, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("INSERT INTO orders VALUES (1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-01T01:00:00.000000Z')");
             execute("""
                     INSERT INTO products VALUES
                     (1, 1, 'Widget', '2024-01-01T00:10:00.000000Z'),
@@ -10937,9 +24203,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT12LatestByInner() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            createOrders("(1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-01T01:00:00.000000Z')");
             execute("CREATE TABLE trades (id INT, order_id INT, category SYMBOL, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("INSERT INTO orders VALUES (1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-01T01:00:00.000000Z')");
             execute("""
                     INSERT INTO trades VALUES
                     (1, 1, 'A', 10.0, '2024-01-01T00:10:00.000000Z'),
@@ -11052,10 +24317,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT15EmptyResultLeft() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (id INT, order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
@@ -11079,10 +24342,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT17LimitAndWindowLeft() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (id INT, order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -11125,10 +24386,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT18NullJoinKeyInner() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (id INT, order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (null, '2024-01-01T01:00:00.000000Z')
                     """);
@@ -11158,10 +24417,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT19NullJoinKeyLeft() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (id INT, order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (null, '2024-01-01T01:00:00.000000Z'),
                     (2, '2024-01-01T02:00:00.000000Z')
@@ -11193,10 +24450,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT20UncorrelatedLateral() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
@@ -11329,13 +24584,12 @@ public class LateralJoinTest extends AbstractCairoTest {
         });
     }
 
-    // T23: SAMPLE BY (rewritten to GROUP BY), INNER — decorrelation after rewriteSampleBy
+    // T23: SAMPLE BY (rewritten to GROUP BY), INNER — decorrelation after SampleByBinder.bindSampleBy
     @Test
     public void testT23SampleByInner() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            createOrders("(1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-01T01:00:00.000000Z')");
             execute("CREATE TABLE trades (id INT, order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("INSERT INTO orders VALUES (1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-01T01:00:00.000000Z')");
             execute("""
                     INSERT INTO trades VALUES
                     (1, 1, 10.0, '2024-01-01T00:10:00.000000Z'),
@@ -11372,9 +24626,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT23bKeyedSampleByInner() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            createOrders("(1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-01T01:00:00.000000Z')");
             execute("CREATE TABLE trades (id INT, order_id INT, category SYMBOL, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("INSERT INTO orders VALUES (1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-01T01:00:00.000000Z')");
             execute("""
                     INSERT INTO trades VALUES
                     (1, 1, 'A', 10.0, '2024-01-01T00:10:00.000000Z'),
@@ -11415,11 +24668,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT23cUnion() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades_a (id INT, order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades_b (id INT, order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
@@ -11462,9 +24713,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT25MultiLevelSubquery() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            createOrders("(1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-01T01:00:00.000000Z')");
             execute("CREATE TABLE trades (id INT, order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("INSERT INTO orders VALUES (1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-01T01:00:00.000000Z')");
             execute("""
                     INSERT INTO trades VALUES
                     (1, 1, 10.0, '2024-01-01T00:10:00.000000Z'),
@@ -11564,13 +24814,12 @@ public class LateralJoinTest extends AbstractCairoTest {
         });
     }
 
-    // T28: PIVOT inside LATERAL — rewritePivot already converted to GROUP BY
+    // T28: PIVOT inside LATERAL — bindPivot already converted to GROUP BY
     @Test
     public void testT28PivotInsideLateral() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            createOrders("(1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-01T01:00:00.000000Z')");
             execute("CREATE TABLE trades (id INT, order_id INT, side SYMBOL, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("INSERT INTO orders VALUES (1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-01T01:00:00.000000Z')");
             execute("""
                     INSERT INTO trades VALUES
                     (1, 1, 'buy', 10.0, '2024-01-01T00:10:00.000000Z'),
@@ -11606,10 +24855,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT28bPivotInsideLateralLeft() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (id INT, order_id INT, side SYMBOL, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -11648,10 +24895,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT28c2SampleByCountLeft() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (id INT, order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -11691,10 +24936,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT28cSampleByLeft() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (id INT, order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -11732,9 +24975,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT28dSampleByAlignToFirstObservation() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            createOrders("(1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-01T01:00:00.000000Z')");
             execute("CREATE TABLE trades (id INT, order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("INSERT INTO orders VALUES (1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-01T01:00:00.000000Z')");
             execute("""
                     INSERT INTO trades VALUES
                     (1, 1, 10.0, '2024-01-01T00:05:00.000000Z'),
@@ -11769,9 +25011,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT28eSampleByFillLinear() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            createOrders("(1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-01T01:00:00.000000Z')");
             execute("CREATE TABLE trades (id INT, order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("INSERT INTO orders VALUES (1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-01T01:00:00.000000Z')");
             execute("""
                     INSERT INTO trades VALUES
                     (1, 1, 10.0, '2024-01-01T00:00:00.000000Z'),
@@ -11811,8 +25052,8 @@ public class LateralJoinTest extends AbstractCairoTest {
         });
     }
 
-    // T28f: ORDER BY + LIMIT over a body that selects one column twice. compensateLimit() places
-    // row_number() in that projection, ordered by the duplicated column.
+    // T28f: ORDER BY + LIMIT over a body that selects one column twice; the correlated LIMIT ranks the rows of that
+    // projection by the duplicated column.
     @Test
     public void testT28fLimitWithDuplicatedColumn() throws Exception {
         assertMemoryLeak(() -> {
@@ -11881,13 +25122,194 @@ public class LateralJoinTest extends AbstractCairoTest {
         });
     }
 
-    // T28f: SAMPLE BY + LIMIT — combined wrappers: rewriteSampleBy then compensateLimit
+    @Test
+    public void testT28fSampleByFillWithLimitStreamsWindow() throws Exception {
+        assertMemoryLeak(() -> {
+            createOrders("(1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-01T01:00:00.000000Z'), (3, '2024-01-01T02:00:00.000000Z')");
+            execute("CREATE TABLE trades (id INT, order_id INT, side SYMBOL, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO trades VALUES
+                    (1, 1, 'buy', 10.0, '2024-01-01T00:10:00.000000Z'),
+                    (2, 1, 'sell', 20.0, '2024-01-01T00:40:00.000000Z'),
+                    (3, 1, 'buy', 30.0, '2024-01-01T01:10:00.000000Z'),
+                    (4, 2, 'buy', 100.0, '2024-01-01T01:05:00.000000Z'),
+                    (5, 2, 'sell', 200.0, '2024-01-01T01:35:00.000000Z')
+                    """);
+
+            assertQuery("""
+                    SELECT o.id, t.ts, t.total
+                    FROM orders o
+                    JOIN LATERAL (
+                        SELECT ts, sum(qty) AS total
+                        FROM trades
+                        WHERE order_id = o.id
+                        SAMPLE BY 30m FILL(NULL)
+                        LIMIT 2
+                    ) t
+                    ORDER BY o.id, t.ts
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlan("""
+                            Encode sort
+                              keys: [id, ts]
+                                SelectedRecord
+                                    Hash Join
+                                      condition: t.__qdb_outer_ref__0_id=o.id
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: orders
+                                        Hash
+                                            Filter filter: 2L>=__lateral_rn
+                                                Window
+                                                  functions: [row_number() over (partition by [__qdb_outer_ref__0_id])]
+                                                    SelectedRecord
+                                                        Sample By Fill
+                                                          stride: '30m'
+                                                          fill: null
+                                                          cached: true
+                                                            Async Stream Group By workers: 1
+                                                              segmentKey: timestamp_floor_utc('30m',ts)
+                                                              keys: [ts,__qdb_outer_ref__0_id]
+                                                              keyFunctions: [timestamp_floor_utc('30m',ts)]
+                                                              values: [sum(qty)]
+                                                                PageFrame
+                                                                    Row forward scan
+                                                                    Frame forward scan on: trades
+                            """)
+                    .returns("""
+                            id\tts\ttotal
+                            1\t2024-01-01T00:00:00.000000Z\t10.0
+                            1\t2024-01-01T00:30:00.000000Z\t20.0
+                            2\t2024-01-01T00:00:00.000000Z\tnull
+                            2\t2024-01-01T00:30:00.000000Z\tnull
+                            """);
+
+            final String copyPlan = """
+                    Encode sort
+                      keys: [id, ts]
+                        SelectedRecord
+                            Hash Join
+                              condition: t.__qdb_outer_ref__0_id=o.id
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: orders
+                                Hash
+                                    Filter filter: 2L>=__lateral_rn
+                                        Window
+                                          functions: [row_number() over (partition by [__qdb_outer_ref__0_id])]
+                                            SelectedRecord
+                                                Sample By Fill
+                                                  stride: '30m'
+                                                  fill: null
+                                                  cached: true
+                                                    Async Stream Group By workers: 1
+                                                      segmentKey: timestamp_floor_utc('30m',ts)
+                                                      keys: [ts2,__qdb_outer_ref__0_id]
+                                                      keyFunctions: [timestamp_floor_utc('30m',ts)]
+                                                      values: [sum(qty)]
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: trades
+                    """;
+            final String copyResult = """
+                    id\tts\tts2\ttotal
+                    1\t2024-01-01T00:00:00.000000Z\t2024-01-01T00:00:00.000000Z\t10.0
+                    1\t2024-01-01T00:30:00.000000Z\t2024-01-01T00:30:00.000000Z\t20.0
+                    2\t2024-01-01T00:00:00.000000Z\t2024-01-01T00:00:00.000000Z\tnull
+                    2\t2024-01-01T00:30:00.000000Z\t2024-01-01T00:30:00.000000Z\tnull
+                    """;
+            assertQuery("""
+                    SELECT o.id, t.ts, t.ts2, t.total
+                    FROM orders o
+                    JOIN LATERAL (
+                        SELECT ts, ts AS ts2, sum(qty) AS total
+                        FROM trades
+                        WHERE order_id = o.id
+                        SAMPLE BY 30m FILL(NULL)
+                        LIMIT 2
+                    ) t
+                    ORDER BY o.id, t.ts
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlan(copyPlan)
+                    .returns(copyResult);
+            assertQuery("""
+                    SELECT o.id, t.ts, t.ts2, t.total
+                    FROM orders o
+                    JOIN LATERAL (
+                        SELECT ts, ts AS ts2, sum(qty) AS total
+                        FROM trades
+                        WHERE order_id = o.id
+                        SAMPLE BY 30m FILL(NULL)
+                        ORDER BY ts
+                        LIMIT 2
+                    ) t
+                    ORDER BY o.id, t.ts
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlan(copyPlan)
+                    .returns(copyResult);
+            assertQuery("""
+                    SELECT o.id, t.ts, t.total
+                    FROM orders o
+                    JOIN LATERAL (
+                        SELECT dateadd('m', 1, ts) AS ts, sum(qty) AS total
+                        FROM trades
+                        WHERE order_id = o.id
+                        SAMPLE BY 30m FILL(NULL)
+                        LIMIT 2
+                    ) t
+                    ORDER BY o.id, t.ts
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlan("""
+                            Encode sort
+                              keys: [id, ts]
+                                SelectedRecord
+                                    Hash Join
+                                      condition: t.__qdb_outer_ref__0_id=o.id
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: orders
+                                        Hash
+                                            Filter filter: 2L>=__lateral_rn
+                                                Window
+                                                  functions: [row_number() over (partition by [__qdb_outer_ref__0_id])]
+                                                    VirtualRecord
+                                                      functions: [dateadd('m',1,ts1),total,__qdb_outer_ref__0_id]
+                                                        Sample By Fill
+                                                          stride: '30m'
+                                                          fill: null
+                                                          cached: true
+                                                            Async Stream Group By workers: 1
+                                                              segmentKey: timestamp_floor_utc('30m',ts)
+                                                              keys: [ts1,__qdb_outer_ref__0_id]
+                                                              keyFunctions: [timestamp_floor_utc('30m',ts)]
+                                                              values: [sum(qty)]
+                                                                PageFrame
+                                                                    Row forward scan
+                                                                    Frame forward scan on: trades
+                            """)
+                    .returns("""
+                            id\tts\ttotal
+                            1\t2024-01-01T00:01:00.000000Z\t10.0
+                            1\t2024-01-01T00:31:00.000000Z\t20.0
+                            2\t2024-01-01T00:01:00.000000Z\tnull
+                            2\t2024-01-01T00:31:00.000000Z\tnull
+                            """);
+        });
+    }
+
+    // T28f: SAMPLE BY + LIMIT — combined wrappers: SampleByBinder.bindSampleBy then LateralBinder.bindCorrelatedLimit
     @Test
     public void testT28fSampleByWithLimit() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            createOrders("(1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-01T01:00:00.000000Z')");
             execute("CREATE TABLE trades (id INT, order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("INSERT INTO orders VALUES (1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-01T01:00:00.000000Z')");
             execute("""
                     INSERT INTO trades VALUES
                     (1, 1, 10.0, '2024-01-01T00:10:00.000000Z'),
@@ -11922,9 +25344,8 @@ public class LateralJoinTest extends AbstractCairoTest {
         });
     }
 
-    // T28f: SAMPLE BY + copy of the timestamp + LIMIT. rewriteSampleBy() moves the copy, the ORDER BY
-    // and the LIMIT to a wrapper model, so compensateLimit() places row_number() in a projection
-    // that selects the bucket column twice.
+    // T28f: SAMPLE BY + a copy of the timestamp + LIMIT; the correlated LIMIT ranks the rows of a projection that
+    // selects the bucket column twice.
     @Test
     public void testT28fSampleByWithTimestampCopyAndLimit() throws Exception {
         assertMemoryLeak(() -> {
@@ -12185,13 +25606,12 @@ public class LateralJoinTest extends AbstractCairoTest {
         });
     }
 
-    // T28g: ORDER BY with function expression — moveOrderByFunctionsIntoOuterSelect wrapper
+    // T28g: ORDER BY with function expression — OrderBinder wrapper
     @Test
     public void testT28gOrderByFunctionWrapper() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            createOrders("(1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-01T01:00:00.000000Z')");
             execute("CREATE TABLE trades (id INT, order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("INSERT INTO orders VALUES (1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-01T01:00:00.000000Z')");
             execute("""
                     INSERT INTO trades VALUES
                     (1, 1, 30.0, '2024-01-01T00:10:00.000000Z'),
@@ -12201,7 +25621,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                     (5, 2, 40.0, '2024-01-01T01:20:00.000000Z')
                     """);
 
-            // ORDER BY abs(qty - 25) triggers moveOrderByFunctionsIntoOuterSelect
+            // ORDER BY abs(qty - 25) triggers OrderBinder
             // which wraps the inner model with a SELECT * wrapper
             assertQuery("""
                     SELECT o.id, t.qty
@@ -12269,9 +25689,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT28iGroupByWithLimit() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            createOrders("(1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-01T01:00:00.000000Z')");
             execute("CREATE TABLE trades (id INT, order_id INT, category STRING, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("INSERT INTO orders VALUES (1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-01T01:00:00.000000Z')");
             execute("""
                     INSERT INTO trades VALUES
                     (1, 1, 'A', 10.0, '2024-01-01T00:10:00.000000Z'),
@@ -12295,13 +25714,13 @@ public class LateralJoinTest extends AbstractCairoTest {
                         ORDER BY total DESC
                         LIMIT 2
                     ) t
-                    ORDER BY o.id, t.total DESC
+                    ORDER BY o.id, t.total DESC, t.category
                     """)
                     .noLeakCheck()
                     .returns("""
                             id\tcategory\ttotal
-                            1\tB\t30.0
                             1\tA\t30.0
+                            1\tB\t30.0
                             2\tZ\t70.0
                             2\tY\t60.0
                             """);
@@ -12317,13 +25736,13 @@ public class LateralJoinTest extends AbstractCairoTest {
                         ORDER BY total DESC
                         LIMIT 2
                     ) t
-                    ORDER BY o.id, t.total DESC
+                    ORDER BY o.id, t.total DESC, t.category
                     """)
                     .noLeakCheck()
                     .returns("""
                             id\tcategory\ttotal
-                            1\tB\t30.0
                             1\tA\t30.0
+                            1\tB\t30.0
                             2\tZ\t70.0
                             2\tY\t60.0
                             """);
@@ -12333,9 +25752,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT28jDistinctWithLimit() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            createOrders("(1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-01T01:00:00.000000Z')");
             execute("CREATE TABLE trades (id INT, order_id INT, category STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("INSERT INTO orders VALUES (1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-01T01:00:00.000000Z')");
             execute("""
                     INSERT INTO trades VALUES
                     (1, 1, 'A', '2024-01-01T00:10:00.000000Z'),
@@ -12373,9 +25791,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT29CteInsideLateral() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            createOrders("(1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-01T01:00:00.000000Z')");
             execute("CREATE TABLE trades (id INT, order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("INSERT INTO orders VALUES (1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-01T01:00:00.000000Z')");
             execute("""
                     INSERT INTO trades VALUES
                     (1, 1, 10.0, '2024-01-01T00:10:00.000000Z'),
@@ -12407,10 +25824,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT30UngroupedCountInner() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (id INT, order_id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -12443,10 +25858,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT31UngroupedCountLeft() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (id INT, order_id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -12477,10 +25890,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT32UngroupedSumLeft() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (id INT, order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -12552,10 +25963,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT35ComplexEquality() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (id INT, group_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (10, '2024-01-01T00:00:00.000000Z'),
                     (20, '2024-01-01T01:00:00.000000Z')
                     """);
@@ -12586,14 +25995,13 @@ public class LateralJoinTest extends AbstractCairoTest {
         });
     }
 
-    // T36: Inner JOIN ON correlation — extractCorrelatedFromInnerJoins
+    // T36: Inner JOIN ON correlation — LateralBinder
     @Test
     public void testT36InnerJoinOnCorrelation() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            createOrders("(1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-01T01:00:00.000000Z')");
             execute("CREATE TABLE t1 (id INT, val STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE t2 (id INT, order_id INT, t1_id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("INSERT INTO orders VALUES (1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-01T01:00:00.000000Z')");
             execute("INSERT INTO t1 VALUES (1, 'X', '2024-01-01T00:10:00.000000Z'), (2, 'Y', '2024-01-01T01:10:00.000000Z')");
             execute("""
                     INSERT INTO t2 VALUES
@@ -12979,11 +26387,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT46Except() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades_a (id INT, order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades_b (id INT, order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
@@ -13026,11 +26432,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT47IntersectAll() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades_a (id INT, order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades_b (id INT, order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z')
                     """);
             execute("""
@@ -13070,11 +26474,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT48ExceptAll() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades_a (id INT, order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades_b (id INT, order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z')
                     """);
             execute("""
@@ -13112,11 +26514,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT49ExceptLeft() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades_a (id INT, order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades_b (id INT, order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -13160,11 +26560,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT50UnionMultiGroup() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades_a (id INT, order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades_b (id INT, order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -13341,7 +26739,6 @@ public class LateralJoinTest extends AbstractCairoTest {
                             1	111	110
                             2	231	230
                             """);
-
 
             assertQuery("""
                     SELECT t1.a, x.result1 - x.result
@@ -13565,11 +26962,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT57LeftJoinInLateralPreservesNulls() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE items (id INT, order_id INT, name STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE tags (item_id INT, order_id INT, tag STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
@@ -13607,7 +27002,7 @@ public class LateralJoinTest extends AbstractCairoTest {
         });
     }
 
-    // T58: LIMIT with function ORDER BY — compensateLimit must find LIMIT and ORDER BY
+    // T58: LIMIT with function ORDER BY — LateralBinder.bindCorrelatedLimit must find LIMIT and ORDER BY
     // on different wrapper layers and resolve ORDER BY aliases through intermediate SELECTs
     @Test
     public void testT58LimitWithFunctionOrderBy() throws Exception {
@@ -13629,7 +27024,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                     (2, 8, '2024-01-01T01:30:00.000000Z')
                     """);
 
-            // ORDER BY abs(val - 5) triggers moveOrderByFunctionsIntoOuterSelect.
+            // ORDER BY abs(val - 5) triggers OrderBinder.
             // Per-group LIMIT 2: for each t1 row, take 2 vals closest to 5.
             assertQuery("""
                     SELECT t1.a, sub.val
@@ -13744,11 +27139,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT61MultipleLateralJoinsOnSameOuter() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (id INT, order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE fills (id INT, order_id INT, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
@@ -14300,17 +27693,13 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT64CascadingLateral() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE fees (order_id INT, qty_threshold DOUBLE, fee DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 10.0, '2024-01-01T00:10:00.000000Z'),
                     (1, 20.0, '2024-01-01T00:20:00.000000Z'),
                     (2, 30.0, '2024-01-01T01:10:00.000000Z')
@@ -14352,21 +27741,17 @@ public class LateralJoinTest extends AbstractCairoTest {
 
     // T64b: Cascading lateral where first lateral has window function — verifies deepClone
     // handles WindowExpression correctly. Without deep clone, the shared model between
-    // orders.jm[1] and the second lateral's outer ref subquery causes rewriteSelectClause0
+    // orders.jm[1] and the second lateral's outer ref subquery causes SqlBinder
     // to corrupt the model on the second processing pass.
     @Test
     public void testT64bCascadingLateralWithWindow() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE bonuses (min_rank LONG, bonus DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 10.0, '2024-01-01T00:10:00.000000Z'),
                     (1, 20.0, '2024-01-01T00:20:00.000000Z'),
                     (1, 30.0, '2024-01-01T00:30:00.000000Z'),
@@ -14455,12 +27840,10 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT66ThreeWayUnionAll() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades_a (order_id INT, qty INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades_b (order_id INT, qty INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades_c (order_id INT, qty INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
@@ -14496,15 +27879,11 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT67UnionHeterogeneousBranches() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 10.0, '2024-01-01T00:10:00.000000Z'),
                     (1, 20.0, '2024-01-01T00:20:00.000000Z'),
                     (2, 30.0, '2024-01-01T01:10:00.000000Z')
@@ -14587,17 +27966,13 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT69CascadingLateralLeft() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE discounts (min_qty DOUBLE, rate DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 100.0, '2024-01-01T00:10:00.000000Z'),
                     (2,  20.0, '2024-01-01T01:10:00.000000Z')
                     """);
@@ -14638,11 +28013,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT70MultipleCorrelatedJoinsInsideLateral() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE items (order_id INT, product STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE payments (order_id INT, amount DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
@@ -14684,10 +28057,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT71PostJoinFilterAndAggregateFilter() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, category SYMBOL, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
@@ -14944,11 +28315,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT77LatestByInUnionBranch() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades_a (order_id INT, category SYMBOL, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades_b (order_id INT, category SYMBOL, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
@@ -14996,10 +28365,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT77bLatestByLeft() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, category SYMBOL, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
@@ -15154,15 +28521,11 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT77e1LatestByPartitionByOuterCol() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 10.0, '2024-01-01T00:10:00.000000Z'),
                     (1, 20.0, '2024-01-01T00:20:00.000000Z'),
                     (2, 30.0, '2024-01-01T01:10:00.000000Z')
@@ -15182,6 +28545,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                     ) t
                     ORDER BY o.id
                     """)
+                    .expectSize()
                     .noLeakCheck()
                     .returns("""
                             id\tqty
@@ -15346,6 +28710,8 @@ public class LateralJoinTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .noRandomAccess()
+                    // sub cannot tell its size and holds 4 rows, no more than 8 times the 2 rows of t1, so the join
+                    // hashes sub and reads t1 in its order, and the rows of a key come newest first
                     .returns("""
                             id	val
                             1	20
@@ -15360,15 +28726,11 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT80WindowCompensation() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 10.0, '2024-01-01T00:10:00.000000Z'),
                     (1, 30.0, '2024-01-01T00:20:00.000000Z'),
                     (1, 20.0, '2024-01-01T00:30:00.000000Z'),
@@ -15460,10 +28822,8 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT80cWindowWithPartitionBy() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, side SYMBOL, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
@@ -15509,17 +28869,13 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT81JoinInsideUnion() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE refunds (order_id INT, amount DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE labels (order_id INT, label SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 10.0, '2024-01-01T00:10:00.000000Z'),
                     (2, 20.0, '2024-01-01T01:10:00.000000Z')
                     """);
@@ -15567,12 +28923,10 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT82UnionInsideJoin() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades_a (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades_b (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE tags (order_id INT, tag SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
@@ -15615,11 +28969,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT83JoinMixedCorrelation() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, product_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE products (id INT, name STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
@@ -15663,15 +29015,11 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT84UnionMixedCorrelation() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 10.0, '2024-01-01T00:10:00.000000Z'),
                     (2, 20.0, '2024-01-01T01:10:00.000000Z')
                     """);
@@ -15704,16 +29052,12 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT85AsofJoinInsideLateral() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE prices (price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 10.0, '2024-01-01T00:10:00.000000Z'),
                     (1, 20.0, '2024-01-01T00:30:00.000000Z'),
                     (2, 30.0, '2024-01-01T01:10:00.000000Z')
@@ -15823,15 +29167,13 @@ public class LateralJoinTest extends AbstractCairoTest {
     public void testT87CorrelatedJoinOnAndBranch() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE orders (id INT, min_qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE factors (trade_order_id INT, factor DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
                     INSERT INTO orders VALUES
                     (1, 15.0, '2024-01-01T00:00:00.000000Z'),
                     (2, 5.0,  '2024-01-01T01:00:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 10.0, '2024-01-01T00:10:00.000000Z'),
                     (1, 20.0, '2024-01-01T00:20:00.000000Z'),
                     (2, 30.0, '2024-01-01T01:10:00.000000Z')
@@ -15847,6 +29189,7 @@ public class LateralJoinTest extends AbstractCairoTest {
             // WHERE has both eq correlation (order_id) and non-eq correlation (qty > min_qty)
             // order 1 (min_qty=15): only qty=20 passes ON condition, factor=1.5, result=30
             // order 2 (min_qty=5): only qty=30 passes ON condition, factor=2.0, result=60
+            // no .expectSize(): t.qty > o.min_qty filters the decorrelated join, and a filter reports no size
             assertQuery("""
                     SELECT o.id, sub.adjusted_qty
                     FROM orders o
@@ -15883,7 +29226,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                         """);
     }
 
-    // T88: Unqualified correlated ref — exercises rewriteOuterRefs no-dot fallback
+    // T88: Unqualified correlated ref — exercises LateralBinder no-dot fallback
     @Test
     public void testT88UnqualifiedCorrelatedRef() throws Exception {
         assertMemoryLeak(() -> {
@@ -15918,11 +29261,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT89GroupByInUnionBranch() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, category SYMBOL, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE refunds (order_id INT, category SYMBOL, amt DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
@@ -15964,14 +29305,12 @@ public class LateralJoinTest extends AbstractCairoTest {
         });
     }
 
-    // T90: LIMIT + offset with GROUP BY (exercises compensateLimit wrapping path)
+    // T90: LIMIT + offset with GROUP BY (exercises LateralBinder.bindCorrelatedLimit wrapping path)
     @Test
     public void testT90LimitOffsetWithGroupBy() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, category SYMBOL, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
@@ -16011,26 +29350,24 @@ public class LateralJoinTest extends AbstractCairoTest {
         });
     }
 
-    // T91: Subquery as outer table — exercises createOuterRefBase deepClone path
+    // T91: Subquery as outer table — exercises LateralBinder deepClone path
     @Test
     public void testT91SubqueryOuter() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE orders (id INT, status SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
                     INSERT INTO orders VALUES
                     (1, 'active', '2024-01-01T00:00:00.000000Z'),
                     (2, 'closed', '2024-01-01T01:00:00.000000Z'),
                     (3, 'active', '2024-01-01T02:00:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 10.0, '2024-01-01T00:10:00.000000Z'),
                     (1, 20.0, '2024-01-01T00:20:00.000000Z'),
                     (3, 30.0, '2024-01-01T02:10:00.000000Z')
                     """);
 
-            // Outer is a subquery (not a bare table) — createOuterRefBase
+            // Outer is a subquery (not a bare table) — LateralBinder
             // takes the nestedModel path and deep-clones it
             assertQuery("""
                     SELECT o.id, sub.total
@@ -16095,17 +29432,13 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT93CorrelatedSubqueryInLateral() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE valid_orders (order_id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 10.0, '2024-01-01T00:10:00.000000Z'),
                     (2, 20.0, '2024-01-01T01:10:00.000000Z'),
                     (3, 30.0, '2024-01-01T02:10:00.000000Z')
@@ -16130,14 +29463,12 @@ public class LateralJoinTest extends AbstractCairoTest {
         });
     }
 
-    // T94: Lateral with DISTINCT + GROUP BY on same query (compensateDistinct + compensateAggregate)
+    // T94: Lateral with DISTINCT + GROUP BY on same query (LateralBinder + LateralBinder.compensateScalarAggregate)
     @Test
     public void testT94DistinctWithGroupBy() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, category SYMBOL, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
@@ -16376,15 +29707,11 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT97LimitZero() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 10.0, '2024-01-01T00:10:00.000000Z'),
                     (2, 20.0, '2024-01-01T01:10:00.000000Z')
                     """);
@@ -16413,14 +29740,12 @@ public class LateralJoinTest extends AbstractCairoTest {
     public void testT98NullInNonEqualityCorrelation() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE orders (id INT, threshold DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
                     INSERT INTO orders VALUES
                     (1, 15.0, '2024-01-01T00:00:00.000000Z'),
                     (2, NULL, '2024-01-01T01:00:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 10.0, '2024-01-01T00:10:00.000000Z'),
                     (1, 20.0, '2024-01-01T00:20:00.000000Z'),
                     (2, 30.0, '2024-01-01T01:10:00.000000Z')
@@ -16449,7 +29774,6 @@ public class LateralJoinTest extends AbstractCairoTest {
     public void testT98OuterWhereFilterWithNonEqLateral() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE orders (id INT, status SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
                     INSERT INTO orders VALUES
                     (1, 'ACTIVE', '2024-01-01T00:00:00.000000Z'),
@@ -16457,8 +29781,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                     (3, 'ACTIVE', '2024-01-01T02:00:00.000000Z'),
                     (4, 'ACTIVE', '2024-01-01T03:00:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 10.0, '2024-01-01T00:10:00.000000Z'),
                     (1, 20.0, '2024-01-01T00:20:00.000000Z'),
                     (2, 30.0, '2024-01-01T01:10:00.000000Z'),
@@ -16489,20 +29812,18 @@ public class LateralJoinTest extends AbstractCairoTest {
     }
 
     // T98b: single source + unqualified WHERE column name
-    // Regression test: canResolveColumnForOuter must resolve unqualified columns
+    // Regression test: LateralBinder must resolve unqualified columns
     @Test
     public void testT98bOuterWhereUnqualifiedColumn() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE orders (id INT, status SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
                     INSERT INTO orders VALUES
                     (1, 'ACTIVE', '2024-01-01T00:00:00.000000Z'),
                     (2, 'CLOSED', '2024-01-01T01:00:00.000000Z'),
                     (3, 'ACTIVE', '2024-01-01T02:00:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 10.0, '2024-01-01T00:10:00.000000Z'),
                     (1, 20.0, '2024-01-01T00:20:00.000000Z'),
                     (2, 30.0, '2024-01-01T01:10:00.000000Z')
@@ -16524,21 +29845,21 @@ public class LateralJoinTest extends AbstractCairoTest {
                             Encode sort
                               keys: [id]
                                 VirtualRecord
-                                  functions: [id,coalesce(cnt,0)]
-                                    SelectedRecord
-                                        Hash Left Outer Join Light
-                                          condition: sub.__qdb_outer_ref__0_id=o.id
-                                          filter: true
-                                            Async JIT Filter workers: 1
-                                              filter: status='ACTIVE'
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: orders
-                                            Hash
+                                  functions: [o.id,coalesce(sub.cnt,0L)]
+                                    Hash Left Outer Join Light
+                                      condition: sub.__qdb_outer_ref__0_id=o.id
+                                      filter: true
+                                        Async JIT Filter workers: 1
+                                          filter: status='ACTIVE'
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: orders
+                                        Hash
+                                            SelectedRecord
                                                 GroupBy vectorized: false
                                                   keys: [__qdb_outer_ref__0_id]
                                                   values: [count(*)]
-                                                    Filter filter: (trades.order_id>=__qdb_outer_ref__0.__qdb_outer_ref__0_id and trades.order_id<__qdb_outer_ref__0.__qdb_outer_ref__0_id+1)
+                                                    Filter filter: (order_id>=__qdb_outer_ref__0.__qdb_outer_ref__0_id and order_id<__qdb_outer_ref__0.__qdb_outer_ref__0_id+1)
                                                         Cross Join
                                                             PageFrame
                                                                 Row forward scan
@@ -16562,16 +29883,12 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT98cOuterWhereWithFunction() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z'),
                     (3, '2024-01-01T02:00:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 10.0, '2024-01-01T00:10:00.000000Z'),
                     (2, 30.0, '2024-01-01T01:10:00.000000Z'),
                     (3, 40.0, '2024-01-01T02:10:00.000000Z')
@@ -16593,21 +29910,21 @@ public class LateralJoinTest extends AbstractCairoTest {
                             Encode sort
                               keys: [id]
                                 VirtualRecord
-                                  functions: [id,coalesce(cnt,0)]
-                                    SelectedRecord
-                                        Hash Left Outer Join Light
-                                          condition: sub.__qdb_outer_ref__0_id=o.id
-                                          filter: true
-                                            Async Filter workers: 1
-                                              filter: 1<abs(id)
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: orders
-                                            Hash
+                                  functions: [o.id,coalesce(sub.cnt,0L)]
+                                    Hash Left Outer Join Light
+                                      condition: sub.__qdb_outer_ref__0_id=o.id
+                                      filter: true
+                                        Async Filter workers: 1
+                                          filter: 1<abs(id)
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: orders
+                                        Hash
+                                            SelectedRecord
                                                 GroupBy vectorized: false
                                                   keys: [__qdb_outer_ref__0_id]
                                                   values: [count(*)]
-                                                    Filter filter: (trades.order_id>=__qdb_outer_ref__0.__qdb_outer_ref__0_id and trades.order_id<__qdb_outer_ref__0.__qdb_outer_ref__0_id+1)
+                                                    Filter filter: (order_id>=__qdb_outer_ref__0.__qdb_outer_ref__0_id and order_id<__qdb_outer_ref__0.__qdb_outer_ref__0_id+1)
                                                         Cross Join
                                                             PageFrame
                                                                 Row forward scan
@@ -16672,48 +29989,47 @@ public class LateralJoinTest extends AbstractCairoTest {
                             Encode sort
                               keys: [id]
                                 VirtualRecord
-                                  functions: [id,category,coalesce(cnt,0)]
-                                    SelectedRecord
-                                        Hash Left Outer Join Light
-                                          condition: sub.__qdb_outer_ref__0_category=t2.category and sub.__qdb_outer_ref__0_id=t1.id
-                                          symbolKeyJoin: true
-                                            Hash Join Light
-                                              condition: t2.t1_id=t1.id
+                                  functions: [t1.id,t2.category,coalesce(sub.cnt,0L)]
+                                    Hash Left Outer Join Light
+                                      condition: sub.__qdb_outer_ref__0_id=t1.id and sub.__qdb_outer_ref__0_category=t2.category
+                                      symbolKeyJoin: true
+                                        Hash Join Light
+                                          condition: t2.t1_id=t1.id
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t2
+                                            Hash
                                                 Async JIT Filter workers: 1
                                                   filter: status='ACTIVE'
                                                     PageFrame
                                                         Row forward scan
                                                         Frame forward scan on: t1
-                                                Hash
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: t2
-                                            Hash
+                                        Hash
+                                            SelectedRecord
                                                 GroupBy vectorized: false
-                                                  keys: [__qdb_outer_ref__0_category,__qdb_outer_ref__0_id]
+                                                  keys: [__qdb_outer_ref__0_id,__qdb_outer_ref__0_category]
                                                   values: [count(*)]
-                                                    Filter filter: (t3.a>=__qdb_outer_ref__0.__qdb_outer_ref__0_id and t3.a<__qdb_outer_ref__0.__qdb_outer_ref__0_id+1)
+                                                    Filter filter: (a>=__qdb_outer_ref__0.__qdb_outer_ref__0_id and a<__qdb_outer_ref__0.__qdb_outer_ref__0_id+1)
                                                         Hash Join Light
-                                                          condition: __qdb_outer_ref__0_category=t3.b
+                                                          condition: __qdb_outer_ref__0_category=b
                                                           symbolKeyJoin: true
                                                             PageFrame
                                                                 Row forward scan
                                                                 Frame forward scan on: t3
                                                             Hash
                                                                 GroupBy vectorized: false
-                                                                  keys: [__qdb_outer_ref__0_category,__qdb_outer_ref__0_id]
-                                                                    SelectedRecord
-                                                                        Hash Join Light
-                                                                          condition: t2.t1_id=t1.id
+                                                                  keys: [__qdb_outer_ref__0_id,__qdb_outer_ref__0_category]
+                                                                    Hash Join Light
+                                                                      condition: t2.t1_id=t1.id
+                                                                        PageFrame
+                                                                            Row forward scan
+                                                                            Frame forward scan on: t2
+                                                                        Hash
                                                                             Async JIT Filter workers: 1
                                                                               filter: status='ACTIVE'
                                                                                 PageFrame
                                                                                     Row forward scan
                                                                                     Frame forward scan on: t1
-                                                                            Hash
-                                                                                PageFrame
-                                                                                    Row forward scan
-                                                                                    Frame forward scan on: t2
                             """)
                     .returns("""
                             id\tcategory\tcnt
@@ -16768,34 +30084,34 @@ public class LateralJoinTest extends AbstractCairoTest {
                             Encode sort
                               keys: [id]
                                 VirtualRecord
-                                  functions: [id,t2_val,coalesce(cnt,0)]
-                                    SelectedRecord
-                                        Hash Left Outer Join Light
-                                          condition: sub.__qdb_outer_ref__0_val=t2.val and sub.__qdb_outer_ref__0_id=t1.id
-                                            Filter filter: t2.val<t1.val
-                                                Hash Join Light
-                                                  condition: t2.t1_id=t1.id
+                                  functions: [t1.id,t2.val,coalesce(sub.cnt,0L)]
+                                    Hash Left Outer Join Light
+                                      condition: sub.__qdb_outer_ref__0_id=t1.id and sub.__qdb_outer_ref__0_val1=t2.val
+                                        Filter filter: t2.val<t1.val
+                                            Hash Join Light
+                                              condition: t2.t1_id=t1.id
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: t1
+                                                Hash
                                                     PageFrame
                                                         Row forward scan
-                                                        Frame forward scan on: t1
-                                                    Hash
-                                                        PageFrame
-                                                            Row forward scan
-                                                            Frame forward scan on: t2
-                                            Hash
+                                                        Frame forward scan on: t2
+                                        Hash
+                                            SelectedRecord
                                                 GroupBy vectorized: false
-                                                  keys: [__qdb_outer_ref__0_val,__qdb_outer_ref__0_id]
+                                                  keys: [__qdb_outer_ref__0_id,__qdb_outer_ref__0_val1]
                                                   values: [count(*)]
-                                                    Filter filter: (t3.a>=__qdb_outer_ref__0.__qdb_outer_ref__0_id and t3.a<__qdb_outer_ref__0.__qdb_outer_ref__0_id+1)
+                                                    Filter filter: (a>=__qdb_outer_ref__0.__qdb_outer_ref__0_id and a<__qdb_outer_ref__0.__qdb_outer_ref__0_id+1)
                                                         Hash Join Light
-                                                          condition: __qdb_outer_ref__0_val=t3.b
+                                                          condition: __qdb_outer_ref__0_val1=b
                                                             PageFrame
                                                                 Row forward scan
                                                                 Frame forward scan on: t3
                                                             Hash
                                                                 GroupBy vectorized: false
-                                                                  keys: [__qdb_outer_ref__0_val,__qdb_outer_ref__0_id]
-                                                                    SelectedRecord
+                                                                  keys: [__qdb_outer_ref__0_id,__qdb_outer_ref__0_val1]
+                                                                    Filter filter: t2.val<t1.val
                                                                         Hash Join Light
                                                                           condition: t2.t1_id=t1.id
                                                                             PageFrame
@@ -16855,20 +30171,16 @@ public class LateralJoinTest extends AbstractCairoTest {
 
     // T99: correlated ON on join branch (ji > 0, INNER JOIN)
     // The join branch (t3) has correlated ON: t3.order_id = o.id
-    // pushDownOuterRefsForJoinBranch moves it to t3's WHERE
+    // LateralBinder moves it to t3's WHERE
     @Test
     public void testT99CorrelatedOnJoinBranch() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE adjustments (order_id INT, adj DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 10.0, '2024-01-01T00:10:00.000000Z'),
                     (1, 20.0, '2024-01-01T00:20:00.000000Z'),
                     (2, 30.0, '2024-01-01T01:10:00.000000Z')
@@ -16910,16 +30222,12 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT99bLeftJoinBranchCorrelatedOn() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE adjustments (order_id INT, adj DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 10.0, '2024-01-01T00:10:00.000000Z'),
                     (1, 20.0, '2024-01-01T00:20:00.000000Z'),
                     (2, 30.0, '2024-01-01T01:10:00.000000Z')
@@ -16958,17 +30266,13 @@ public class LateralJoinTest extends AbstractCairoTest {
     @Test
     public void testT99cMultipleCorrelatedJoinBranches() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE adjustments (order_id INT, adj DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE discounts (order_id INT, disc DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO orders VALUES
+            createOrders("""
                     (1, '2024-01-01T00:00:00.000000Z'),
                     (2, '2024-01-01T01:00:00.000000Z')
                     """);
-            execute("""
-                    INSERT INTO trades VALUES
+            createTrades("""
                     (1, 10.0, '2024-01-01T00:10:00.000000Z'),
                     (2, 30.0, '2024-01-01T01:10:00.000000Z')
                     """);
@@ -17007,6 +30311,295 @@ public class LateralJoinTest extends AbstractCairoTest {
         });
     }
 
+    // Binds $1 to a non-NULL value, under which order 1 returns trade 10 with refund 100, then to NULL,
+    // under which the query returns nullRows, then to the value again
+    private static ObjList<BindVarTuple> nullValueBindCases(int value, String nullRows) {
+        final ObjList<BindVarTuple> cases = new ObjList<>();
+        cases.add(BindVarTuple.ok("non-NULL value", "id\ttid\trid\n1\t10\t100\n", bindVariableService -> bindVariableService.setInt(0, value)));
+        cases.add(BindVarTuple.ok("NULL value", "id\ttid\trid\n" + nullRows, bindVariableService -> bindVariableService.setInt(0, Numbers.INT_NULL)));
+        cases.add(BindVarTuple.ok("non-NULL value again", "id\ttid\trid\n1\t10\t100\n", bindVariableService -> bindVariableService.setInt(0, value)));
+        return cases;
+    }
+
+    @Test
+    public void testWindowBodySelectsOuterColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, sym SYMBOL, y INT)");
+            execute("INSERT INTO o VALUES (1, 'a', 100), (2, 'b', 200), (3, 'c', 300)");
+            execute("CREATE TABLE t (sym SYMBOL, v INT)");
+            execute("INSERT INTO t VALUES ('a', 1), ('a', 2), ('b', 3), ('b', 4)");
+
+            final String expected = """
+                    id\tv\ty\trn
+                    1\t2\t100\t1
+                    1\t1\t100\t2
+                    2\t4\t200\t1
+                    2\t3\t200\t2
+                    """;
+            final String expectedPlain = """
+                    id\tv\ty
+                    1\t2\t100
+                    1\t1\t100
+                    2\t4\t200
+                    2\t3\t200
+                    """;
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, y, row_number() OVER (ORDER BY v DESC) rn FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.rn")
+                    .noLeakCheck()
+                    .returns(expected);
+            // no .expectSize(): the body joins o in a Hash Join Light, which reports no size
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, y FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.v DESC")
+                    .noLeakCheck()
+                    .returns(expectedPlain);
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, o.y, row_number() OVER (ORDER BY v DESC) rn FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.rn")
+                    .noLeakCheck()
+                    .returns(expected);
+            // no .expectSize(): the body joins o in a Hash Join Light, which reports no size
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, o.y FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.v DESC")
+                    .noLeakCheck()
+                    .returns(expectedPlain);
+            assertQuery("SELECT o.id, l.* FROM o CROSS JOIN LATERAL (SELECT v, y, row_number() OVER (ORDER BY v DESC) rn FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.rn")
+                    .noLeakCheck()
+                    .returns(expected);
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, y, row_number() OVER (ORDER BY v DESC) rn FROM t WHERE t.sym = o.sym ORDER BY y, v) l ORDER BY o.id, l.rn")
+                    .noLeakCheck()
+                    .returns(expected);
+            assertQuery("SELECT o.id, l.* FROM o LEFT JOIN LATERAL (SELECT v, y, row_number() OVER (ORDER BY v DESC) rn FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.rn")
+                    .noLeakCheck()
+                    .returns("""
+                            id\tv\ty\trn
+                            1\t2\t100\t1
+                            1\t1\t100\t2
+                            2\t4\t200\t1
+                            2\t3\t200\t2
+                            3\tnull\tnull\tnull
+                            """);
+            assertQuery("SELECT o.id, l.* FROM o LEFT JOIN LATERAL (SELECT v, y FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.v DESC")
+                    .noLeakCheck()
+                    .returns("""
+                            id\tv\ty
+                            1\t2\t100
+                            1\t1\t100
+                            2\t4\t200
+                            2\t3\t200
+                            3\tnull\tnull
+                            """);
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, y AS oy, row_number() OVER (ORDER BY v DESC) rn FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.rn")
+                    .noLeakCheck()
+                    .returns("""
+                            id\tv\toy\trn
+                            1\t2\t100\t1
+                            1\t1\t100\t2
+                            2\t4\t200\t1
+                            2\t3\t200\t2
+                            """);
+            // no .expectSize(): the body joins o in a Hash Join Light, which reports no size
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, y AS oy FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.v DESC")
+                    .noLeakCheck()
+                    .returns("""
+                            id\tv\toy
+                            1\t2\t100
+                            1\t1\t100
+                            2\t4\t200
+                            2\t3\t200
+                            """);
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, v + y vy, row_number() OVER (ORDER BY v DESC) rn FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.rn")
+                    .noLeakCheck()
+                    .returns("""
+                            id\tv\tvy\trn
+                            1\t2\t102\t1
+                            1\t1\t101\t2
+                            2\t4\t204\t1
+                            2\t3\t203\t2
+                            """);
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, v + y vy FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.v DESC")
+                    .noLeakCheck()
+                    .returns("""
+                            id\tv\tvy
+                            1\t2\t102
+                            1\t1\t101
+                            2\t4\t204
+                            2\t3\t203
+                            """);
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, y + 1 AS y, row_number() OVER (ORDER BY v DESC) rn FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.rn")
+                    .noLeakCheck()
+                    .returns("""
+                            id\tv\ty\trn
+                            1\t2\t101\t1
+                            1\t1\t101\t2
+                            2\t4\t201\t1
+                            2\t3\t201\t2
+                            """);
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, y + 1 AS y FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.v DESC")
+                    .noLeakCheck()
+                    .returns("""
+                            id\tv\ty
+                            1\t2\t101
+                            1\t1\t101
+                            2\t4\t201
+                            2\t3\t201
+                            """);
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, sum(y) OVER () AS y FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.v")
+                    .noLeakCheck()
+                    .returns("""
+                            id\tv\ty
+                            1\t1\t200.0
+                            1\t2\t200.0
+                            2\t3\t400.0
+                            2\t4\t400.0
+                            """);
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v * 2 AS y, sum(y) OVER () s FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.y")
+                    .noLeakCheck()
+                    .returns("""
+                            id\ty\ts
+                            1\t2\t6.0
+                            1\t4\t6.0
+                            2\t6\t14.0
+                            2\t8\t14.0
+                            """);
+            assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, id AS y, y AS id, row_number() OVER (ORDER BY v) rn FROM t WHERE t.sym = o.sym) l")
+                    .fails(44, "Invalid column: id");
+        });
+    }
+
+    @Test
+    public void testWindowFunctionOverMappedKeyMatchesPartitionedWindow() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE t (k INT, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO o VALUES
+                    (1, '2024-01-01T00:00:00.000000Z'),
+                    (2, '2024-01-01T00:01:00.000000Z'),
+                    (1, '2024-01-01T00:02:00.000000Z'),
+                    (3, '2024-01-01T00:03:00.000000Z'),
+                    (4, '2024-01-01T00:04:00.000000Z')
+                    """);
+            execute("""
+                    INSERT INTO t VALUES
+                    (1, NULL, '2024-01-01T00:00:00.000000Z'),
+                    (2, 5, '2024-01-01T00:30:00.000000Z'),
+                    (1, 10, '2024-01-01T01:00:00.000000Z'),
+                    (5, 50, '2024-01-01T01:15:00.000000Z'),
+                    (1, NULL, '2024-01-01T01:30:00.000000Z'),
+                    (2, NULL, '2024-01-01T02:00:00.000000Z'),
+                    (1, 30, '2024-01-01T02:30:00.000000Z'),
+                    (3, NULL, '2024-01-01T03:00:00.000000Z'),
+                    (1, 40, '2024-01-01T04:00:00.000000Z'),
+                    (2, 7, '2024-01-01T04:30:00.000000Z'),
+                    (5, 55, '2024-01-01T05:00:00.000000Z')
+                    """);
+            final String[] frameFunctions = {
+                    "first_value(v)", "first_value(v) IGNORE NULLS", "last_value(v)", "last_value(v) IGNORE NULLS",
+                    "nth_value(v, 2)", "sum(v)", "avg(v)", "count(v)", "count(*)", "min(v)", "max(v)"
+            };
+            final String[] windows = {
+                    "",
+                    "ORDER BY ts",
+                    "ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
+                    "ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING",
+                    "ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW",
+                    "ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
+                    "ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING",
+                    "ORDER BY ts RANGE BETWEEN 1 HOUR PRECEDING AND CURRENT ROW"
+            };
+            final String[] orderedFunctions = {
+                    "row_number()", "rank()", "dense_rank()", "percent_rank()", "cume_dist()", "ntile(2)",
+                    "lag(v)", "lead(v)", "lag(v) IGNORE NULLS", "lead(v) IGNORE NULLS"
+            };
+            final ObjList<String> calls = new ObjList<>();
+            for (String function : frameFunctions) {
+                for (String window : windows) {
+                    calls.add(function + " OVER (" + window + ")");
+                }
+            }
+            for (String function : orderedFunctions) {
+                calls.add(function + " OVER (ORDER BY ts)");
+            }
+            for (int i = 0, n = calls.size(); i < n; i++) {
+                final String call = calls.getQuick(i);
+                assertSqlCursors(
+                        "SELECT o.k, o.ts, x.ts lts, x.fv FROM o JOIN (SELECT k, ts, "
+                                + call.replace("OVER (", "OVER (PARTITION BY k ") + " fv FROM t) x ON x.k = o.k ORDER BY o.k, o.ts, lts",
+                        "SELECT o.k, o.ts, l.ts lts, l.fv FROM o, LATERAL (SELECT ts, " + call
+                                + " fv FROM t WHERE t.k = o.k) l ORDER BY o.k, o.ts, lts"
+                );
+            }
+        });
+    }
+
+    private static void assertRandomLateralRows(String sql, RandomLateralRowCheck check) throws Exception {
+        int kept = 0;
+        int rows = 0;
+        final boolean[] isSeen = new boolean[51];
+        try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            final Record record = cursor.getRecord();
+            while (cursor.hasNext()) {
+                rows++;
+                final int id = record.getInt(0);
+                Assert.assertFalse(sql, isSeen[id]);
+                isSeen[id] = true;
+                kept += check.isKept(id, record.getInt(1), record.getLong(2), record.getLong(3)) ? 1 : 0;
+            }
+        }
+        Assert.assertEquals(sql, 50, rows);
+        Assert.assertTrue(sql, kept > 0 && kept < rows);
+    }
+
+    /**
+     * Runs the body, which reads the outer key as {@code t1.k} and projects {@code v}, once per outer key of
+     * {@link #createLimitOracleTables} with the key in place of {@code t1.k}.
+     */
+    private static String lateralBodyOracle(String body) {
+        final String[] keys = {"1", "2", "3", "NULL::INT", "4"};
+        final StringBuilder oracle = new StringBuilder("SELECT * FROM (");
+        for (int i = 0; i < keys.length; i++) {
+            if (i > 0) {
+                oracle.append(" UNION ALL ");
+            }
+            oracle.append("SELECT ").append(keys[i]).append(" k, v FROM (").append(body.replace("t1.k", keys[i])).append(')');
+        }
+        return oracle.append(") ORDER BY k, v").toString();
+    }
+
+    private static String lateralBodyQuery(String body) {
+        return "SELECT t1.k, l.v FROM t1 JOIN LATERAL (" + body + ") l ON true ORDER BY t1.k, l.v";
+    }
+
+    private static BindVarTuple limitBounds(String description, String expected, long lo, long hi) {
+        return BindVarTuple.ok(description, expected, bindVariableService -> {
+            bindVariableService.setLong("lo", lo);
+            bindVariableService.setLong("hi", hi);
+        });
+    }
+
+    /**
+     * The trimmed line of the plan that holds {@code part}.
+     */
+    private static String planLineOf(String plan, String part) {
+        final int index = plan.indexOf(part);
+        Assert.assertTrue(plan, index > -1);
+        return plan.substring(plan.lastIndexOf('\n', index) + 1, plan.indexOf('\n', index)).trim();
+    }
+
+    private void assertLateralBodyMatchesOracle(String body, ObjList<BindVarTuple> cases) throws Exception {
+        assertQuery(lateralBodyQuery(body)).noLeakCheck().assertBinds(cases);
+        assertQuery(lateralBodyOracle(body)).noLeakCheck().sizeMayVary().assertBinds(cases);
+    }
+
+    private void assertLateralBodyMatchesOracle(String body, String expected) throws Exception {
+        assertQuery(lateralBodyQuery(body)).noLeakCheck().returns(expected);
+        assertQuery(lateralBodyOracle(body)).noLeakCheck().sizeMayVary().returns(expected);
+    }
+
+    private void assertLateralLimitMatchesOracle(String limit, String expected) throws Exception {
+        assertLateralBodyMatchesOracle("SELECT v FROM t2 WHERE t2.k = t1.k " + limit, expected);
+    }
+
+    private void assertLateralScalarBodyMatchesOracle(String body, String expected) throws Exception {
+        assertQuery(lateralBodyQuery(body)).noLeakCheck().sizeMayVary().returns(expected);
+        assertQuery(lateralBodyOracle(body)).noLeakCheck().sizeMayVary().returns(expected);
+    }
+
     private void assertPlainScalarAggregateRuntimeLimit(
             CharSequence sql,
             String expectedAtOne,
@@ -17036,8 +30629,77 @@ public class LateralJoinTest extends AbstractCairoTest {
 
         assertQuery(sql)
                 .noLeakCheck()
-                .sizeMayVary()
                 .assertBinds(cases);
+    }
+
+    // The query of testLateralCorrelatedRightJoinSubQueryWhereKeyLaterInnerJoin() with laterJoin in
+    // place of its INNER join returns the rows of expected
+    private void assertRightJoinSubQueryWhereKeyLaterJoin(String laterJoin, String expected) throws Exception {
+        assertMemoryLeak(() -> {
+            createNullOuterKeyAndLaterJoinTables();
+            assertQuery("SELECT o.id, l.aid, l.sid, l.cid FROM o JOIN LATERAL (SELECT a.id aid, s.id sid, c.id cid FROM a RIGHT JOIN (SELECT id, k, x FROM b WHERE x = o.x) s ON a.x = s.k " + laterJoin + " WHERE a.x = o.x) l ORDER BY 1, 2, 3, 4")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns(expected);
+        });
+    }
+
+    // The query of testLateralCorrelatedRightJoinSubQueryWhereKeyLaterInnerJoin() with a SPLICE join in
+    // place of its INNER join fails at the SPLICE join, as it does when it runs once per outer row, as
+    // its tables have no designated timestamp, and the tables still serve that query.
+    private void assertRightJoinSubQueryWhereKeyLaterSpliceJoinFails() throws Exception {
+        assertMemoryLeak(() -> {
+            createNullOuterKeyAndLaterJoinTables();
+            final String sql = "SELECT o.id, l.aid, l.sid, l.cid FROM o JOIN LATERAL (SELECT a.id aid, s.id sid, c.id cid FROM a RIGHT JOIN (SELECT id, k, x FROM b WHERE x = o.x) s ON a.x = s.k SPLICE JOIN c WHERE a.x = o.x) l";
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .fails(sql.indexOf("SPLICE"), "left side of time series join has no timestamp");
+            assertQuery("SELECT o.id, l.aid, l.sid, l.cid FROM o JOIN LATERAL (SELECT a.id aid, s.id sid, c.id cid FROM a RIGHT JOIN (SELECT id, k, x FROM b WHERE x = o.x) s ON a.x = s.k JOIN c ON c.sid = s.id WHERE a.x = o.x) l ORDER BY 1, 2, 3, 4")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\taid\tsid\tcid
+                            1\t10\t21\t100
+                            2\tnull\t22\t101
+                            """);
+        });
+    }
+
+    // Compares the LATERAL query over o, whose body reads o.x as {X} and o.id as {I}, with the body run
+    // once per outer row, with the o.x and o.id of that row as constants
+    private void assertLateralMatchesPerOuterRow(String body) throws Exception {
+        final String select = "SELECT a.id aid, b.id sid FROM ";
+        assertSqlCursors(
+                "SELECT * FROM ("
+                        + "SELECT 1 id, a.id aid, b.id sid FROM " + body.replace("{X}", "1").replace("{I}", "1") + " UNION ALL "
+                        + "SELECT 2 id, a.id aid, b.id sid FROM " + body.replace("{X}", "NULL::int").replace("{I}", "2") + " UNION ALL "
+                        + "SELECT 3 id, a.id aid, b.id sid FROM " + body.replace("{X}", "3").replace("{I}", "3")
+                        + ") ORDER BY 1, 2, 3",
+                "SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (" + select + body.replace("{X}", "o.x").replace("{I}", "o.id") + ") l ORDER BY 1, 2, 3"
+        );
+    }
+
+    private void createCountSetOperationTables() throws Exception {
+        execute("CREATE TABLE o (id INT, k INT)");
+        execute("INSERT INTO o VALUES (1, 10), (2, 20), (3, 30), (4, 40), (5, 50)");
+        execute("CREATE TABLE a (x INT, v INT)");
+        execute("INSERT INTO a VALUES (10, 1), (10, NULL), (20, 5), (30, NULL)");
+        execute("CREATE TABLE b (y INT, w INT)");
+        execute("INSERT INTO b VALUES (1, 7), (3, 8), (3, 9), (4, 3), (20, 6)");
+    }
+
+    private void createLimitOracleTables() throws Exception {
+        createT1("(1), (2), (3), (NULL), (4)");
+        execute("CREATE TABLE t2 (k INT, v INT)");
+        execute("""
+                INSERT INTO t2 VALUES
+                (1, 10), (1, 13), (1, 11), (1, 12), (2, 21), (2, 20), (3, 30), (NULL, 7), (NULL, 8)
+                """);
+    }
+
+    private void createOrders(String rows) throws Exception {
+        execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("INSERT INTO orders VALUES " + rows);
     }
 
     private void createOrdersAndTrades() throws Exception {
@@ -17057,6 +30719,313 @@ public class LateralJoinTest extends AbstractCairoTest {
                 (4, 3, 40.0, 400.0, '2024-01-01T02:30:00.000000Z'),
                 (5, 3, 50.0, 500.0, '2024-01-01T02:45:00.000000Z')
                 """);
+    }
+
+    // Runs the query 60 times, with the filter on a sub-query that rnd_int() makes NULL in about
+    // half the executions. Each execution returns 1 10 100, the rows of the value 0, or the refunds
+    // that the RIGHT join NULL-extends, the rows of NULL, as NULL >= NULL is true. Both occur.
+    private void assertScalarSubQueryFilterOfEitherValue(String filter) throws Exception {
+        final String sql = "SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE " + filter + ") l ORDER BY 1, 2, 3";
+        sqlExecutionContext.setRandom(new Rnd(42, 4242));
+        int valueCount = 0;
+        int nullCount = 0;
+        try (RecordCursorFactory factory = select(sql)) {
+            for (int i = 0; i < 60; i++) {
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    println(factory, cursor);
+                }
+                if (Chars.equals("id\ttid\trid\n1\t10\t100\n", sink)) {
+                    valueCount++;
+                } else {
+                    TestUtils.assertEquals("execution " + i, "id\ttid\trid\n" + UNMATCHED_REFUNDS, sink);
+                    nullCount++;
+                }
+            }
+        }
+        Assert.assertTrue(filter, valueCount > 0);
+        Assert.assertTrue(filter, nullCount > 0);
+    }
+
+    // Trade 10 matches refund 100 only for o.k = 1. Every other refund, and trade 10 for
+    // o.k = 2, is unmatched for some outer row.
+    private void createCorrelatedRightJoinTables() throws Exception {
+        execute("CREATE TABLE orders (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts)");
+        execute("CREATE TABLE trades (id INT, x INT, ts TIMESTAMP) TIMESTAMP(ts)");
+        execute("CREATE TABLE refunds (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts)");
+        execute("CREATE TABLE xs (k INT, v INT)");
+        execute("INSERT INTO orders VALUES (1, 1, 1::timestamp), (2, 2, 2::timestamp)");
+        execute("INSERT INTO trades VALUES (10, 1, 1::timestamp)");
+        execute("INSERT INTO refunds VALUES (100, 1, 1::timestamp), (101, 2, 2::timestamp)");
+        execute("INSERT INTO xs VALUES (1, 100)");
+    }
+
+    // The rows of a LATERAL query over the tables of createKeyAndComparisonTables().
+    private void assertKeyAndComparison(boolean expectSize, String sql, String expected) throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyAndComparisonTables();
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .expectSize(expectSize)
+                    .returns(expected);
+        });
+    }
+
+    // Per outer row, WHERE a.x = o.x selects a rows 10 and 0 for o.x = 1, row 12 for a NULL o.x, as
+    // = matches NULL to NULL, and row 11 for o.x = 3; a.id > o.x then keeps rows 10 and 11.
+    // s = (SELECT id, k, x FROM b WHERE x = o.x) holds b rows 20 and 21 for o.x = 1, rows 22 and 23
+    // for a NULL o.x and row 24 for o.x = 3. On a.x = s.k, a rows 10 and 0 match b rows 21 and 23,
+    // and a row 11 matches b row 24. c rows 100 to 103 match b rows 21, 22, 20 and 23 by sid.
+    private void createKeyAndComparisonTables() throws Exception {
+        execute("CREATE TABLE o (id INT, x INT)");
+        execute("CREATE TABLE a (id INT, x INT)");
+        execute("CREATE TABLE b (id INT, k INT, x INT)");
+        execute("CREATE TABLE c (id INT, sid INT)");
+        execute("INSERT INTO o VALUES (1, 1), (2, NULL), (3, 3)");
+        execute("INSERT INTO a VALUES (10, 1), (11, 3), (12, NULL), (0, 1)");
+        execute("INSERT INTO b VALUES (20, 5, 1), (21, 1, 1), (22, 7, NULL), (23, 1, NULL), (24, 3, 3)");
+        execute("INSERT INTO c VALUES (100, 21), (101, 22), (102, 20), (103, 23), (104, 99)");
+    }
+
+    // Timestamped rows of a, c and b: c.sid = a.id matches each a row, and the b rows, with keys 3,
+    // 3, 1 and NULL, fall between the a rows in time, so ASOF pairs each a row with other b rows.
+    private void createSpliceKeyRows() throws Exception {
+        execute("INSERT INTO a VALUES (1, 3, 1::timestamp), (2, 1, 3::timestamp), (3, NULL, 6::timestamp)");
+        execute("INSERT INTO c VALUES (100, 1, 1::timestamp), (101, 2, 2::timestamp), (102, 3, 3::timestamp)");
+        execute("INSERT INTO b VALUES (20, 3, 2::timestamp), (21, 3, 4::timestamp), (22, 1, 5::timestamp), (23, NULL, 7::timestamp)");
+    }
+
+    private void createSpliceTables() throws Exception {
+        execute("CREATE TABLE o (id INT, x INT)");
+        execute("CREATE TABLE a (id INT, x INT, ts TIMESTAMP) TIMESTAMP(ts)");
+        execute("CREATE TABLE c (id INT, sid INT, ts TIMESTAMP) TIMESTAMP(ts)");
+        execute("CREATE TABLE b (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts)");
+        execute("INSERT INTO o VALUES (1, 1), (2, NULL), (3, 3)");
+    }
+
+    // t holds, for k = 1, rows (p, 5) at 01:00, (p, 0) at 02:00 and (q, 7) at 04:00, for a NULL k row
+    // (p, 9) at 05:00, and for k = 2 rows (q, 8) at 05:30 and (q, 1) at 06:00. o rows 1 and 2 share
+    // k = 1 with different start times, row 3 has a NULL k.
+    private void createLatestOnKeyTables() throws Exception {
+        execute("CREATE TABLE o (id INT, k INT, start_ts TIMESTAMP)");
+        execute("CREATE TABLE t (s SYMBOL, k INT, v INT, ts TIMESTAMP) TIMESTAMP(ts)");
+        execute("""
+                INSERT INTO o VALUES
+                (1, 1, '2024-01-01T00:00:00.000000Z'),
+                (2, 1, '2024-01-01T03:00:00.000000Z'),
+                (3, NULL, '2024-01-01T00:00:00.000000Z'),
+                (4, 2, '2024-01-01T05:45:00.000000Z')
+                """);
+        execute("""
+                INSERT INTO t VALUES
+                ('p', 1, 5, '2024-01-01T01:00:00.000000Z'),
+                ('p', 1, 0, '2024-01-01T02:00:00.000000Z'),
+                ('q', 1, 7, '2024-01-01T04:00:00.000000Z'),
+                ('p', NULL, 9, '2024-01-01T05:00:00.000000Z'),
+                ('q', 2, 8, '2024-01-01T05:30:00.000000Z'),
+                ('q', 2, 1, '2024-01-01T06:00:00.000000Z')
+                """);
+    }
+
+    // createNullOuterKeyTables() and c, whose rows 100 and 101 match b rows 21 and 22, the rows that
+    // testLateralCorrelatedRightJoinSubQueryWhereKey() returns, by sid.
+    // o.id 1 and 2 match t rows that match u rows, o.id 3 a t row that matches no u row, and the NULL
+    // o.id the t row with a NULL oid, which matches u row 500, as = matches NULL to NULL. u row 400
+    // matches no t row.
+    private void createUnnestBeforeRightJoinTables() throws Exception {
+        execute("CREATE TABLE o (id INT)");
+        execute("CREATE TABLE t (oid INT, v INT, arr DOUBLE[])");
+        execute("CREATE TABLE u (k INT, w INT)");
+        execute("INSERT INTO o VALUES (1), (2), (3), (NULL)");
+        execute("""
+                INSERT INTO t VALUES
+                (1, 10, ARRAY[1.0, 2.0]),
+                (2, 20, ARRAY[3.0]),
+                (2, 21, ARRAY[4.0, 5.0]),
+                (3, 31, ARRAY[7.0]),
+                (NULL, 30, ARRAY[6.0])
+                """);
+        execute("INSERT INTO u VALUES (1, 100), (2, 200), (4, 400), (NULL, 500)");
+    }
+
+    private void createNullOuterKeyAndLaterJoinTables() throws Exception {
+        createNullOuterKeyTables();
+        execute("CREATE TABLE c (id INT, sid INT)");
+        execute("INSERT INTO c VALUES (100, 21), (101, 22), (102, 20), (103, 23)");
+    }
+
+    // s = (SELECT id, k, x FROM b WHERE x = o.x) holds b rows 20 and 21 for o.x = 1, rows 22 and
+    // 23 for a NULL o.x, as = matches NULL to NULL, and no row for o.x = 3. On a.x = s.k, a
+    // matches row 21 and row 23.
+    private void createNullOuterKeyTables() throws Exception {
+        execute("CREATE TABLE o (id INT, x INT)");
+        execute("CREATE TABLE a (id INT, x INT)");
+        execute("CREATE TABLE b (id INT, k INT, x INT)");
+        execute("INSERT INTO o VALUES (1, 1), (2, NULL), (3, 3)");
+        execute("INSERT INTO a VALUES (10, 1)");
+        execute("INSERT INTO b VALUES (20, 5, 1), (21, 1, 1), (22, 7, NULL), (23, 1, NULL)");
+    }
+
+    // o.ts is TIMESTAMP, a.ts and a.y are TIMESTAMP_NS, which equal a TIMESTAMP at the same instant.
+    // t holds the ids of a. a2.ts and a2.y are TIMESTAMP. o.ts selects a row 10 and a2 row 12 for
+    // o row 1 (1us), a row 11 and a2 row 13 for o row 2 (5us), and no row for the NULL o.ts of o
+    // row 3.
+    private void createRetypedKeyComparisonTables() throws Exception {
+        execute("CREATE TABLE o (id INT, ts TIMESTAMP)");
+        execute("CREATE TABLE a (id INT, ts TIMESTAMP_NS, y TIMESTAMP_NS)");
+        execute("CREATE TABLE t (id INT)");
+        execute("CREATE TABLE a2 (id INT, ts TIMESTAMP, y TIMESTAMP)");
+        execute("INSERT INTO o VALUES (1, '2024-01-01T00:00:00.000001Z'), (2, '2024-01-01T00:00:00.000005Z'), (3, NULL)");
+        execute("""
+                INSERT INTO a VALUES
+                (10, '2024-01-01T00:00:00.000001000Z', '2024-01-01T00:00:00.000001500Z'),
+                (11, '2024-01-01T00:00:00.000005000Z', '2024-01-01T00:00:00.000007000Z')
+                """);
+        execute("INSERT INTO t VALUES (10), (11)");
+        execute("""
+                INSERT INTO a2 VALUES
+                (12, '2024-01-01T00:00:00.000001Z', '2024-01-01T00:00:00.000002Z'),
+                (13, '2024-01-01T00:00:00.000005Z', '2024-01-01T00:00:00.000005Z')
+                """);
+    }
+
+    // o.ts is TIMESTAMP, a.ts, a.y and b.k are TIMESTAMP_NS. s = (SELECT id, k, ts FROM b WHERE
+    // ts = o.ts) holds b rows 20, 21 and 25 for o row 1 (1us), b row 23 for o row 2 (5us), and b
+    // rows 22 and 24 for the NULL o.ts of o row 3, as = matches NULL to NULL. On a.ts = s.k, b row
+    // 20 (1000ns) matches a rows 10 and 12, b row 25 (1500ns) a row 14, b row 23 (5000ns) a row 11,
+    // and b row 22 (NULL) a row 13; b rows 21 and 24 match no a row. a row 15 (5001ns) equals no
+    // outer value.
+    private void createRetypedKeyTables() throws Exception {
+        execute("CREATE TABLE o (id INT, ts TIMESTAMP)");
+        execute("CREATE TABLE a (id INT, ts TIMESTAMP_NS, y TIMESTAMP_NS)");
+        execute("CREATE TABLE b (id INT, k TIMESTAMP_NS, ts TIMESTAMP)");
+        execute("INSERT INTO o VALUES (1, '2024-01-01T00:00:00.000001Z'), (2, '2024-01-01T00:00:00.000005Z'), (3, NULL)");
+        execute("""
+                INSERT INTO a VALUES
+                (10, '2024-01-01T00:00:00.000001000Z', '2024-01-01T00:00:00.000001500Z'),
+                (11, '2024-01-01T00:00:00.000005000Z', '2024-01-01T00:00:00.000007000Z'),
+                (12, '2024-01-01T00:00:00.000001000Z', '2024-01-01T00:00:00.000003000Z'),
+                (13, NULL, NULL),
+                (14, '2024-01-01T00:00:00.000001500Z', '2024-01-01T00:00:00.000001500Z'),
+                (15, '2024-01-01T00:00:00.000005001Z', '2024-01-01T00:00:00.000005001Z')
+                """);
+        execute("""
+                INSERT INTO b VALUES
+                (20, '2024-01-01T00:00:00.000001000Z', '2024-01-01T00:00:00.000001Z'),
+                (21, '2024-01-01T00:00:00.000009000Z', '2024-01-01T00:00:00.000001Z'),
+                (22, NULL, NULL),
+                (23, '2024-01-01T00:00:00.000005000Z', '2024-01-01T00:00:00.000005Z'),
+                (24, '2024-01-01T00:00:00.000000500Z', NULL),
+                (25, '2024-01-01T00:00:00.000001500Z', '2024-01-01T00:00:00.000001Z')
+                """);
+    }
+
+    // o.s and b.s have the outer key type, a.s and b.k the inner key type, a.y is VARCHAR. s =
+    // (SELECT id, k, s FROM b WHERE s = o.s) holds b rows 20 and 21 for 'b', b row 23 for 'e', and
+    // b rows 22 and 24 for the NULL o.s. On a.s = s.k, b row 20 matches a rows 10 and 12, b row 23
+    // a row 11 and b row 22 a row 13.
+    private void createRetypedStringKeyTables(String outerType, String innerType) throws Exception {
+        execute("CREATE TABLE o (id INT, s " + outerType + ")");
+        execute("CREATE TABLE a (id INT, s " + innerType + ", y VARCHAR)");
+        execute("CREATE TABLE b (id INT, k " + innerType + ", s " + outerType + ")");
+        execute("INSERT INTO o VALUES (1, 'b'), (2, 'e'), (3, NULL)");
+        execute("INSERT INTO a VALUES (10, 'b', 'a'), (11, 'e', 'z'), (12, 'b', 'c'), (13, NULL, NULL)");
+        execute("INSERT INTO b VALUES (20, 'b', 'b'), (21, 'i', 'b'), (22, NULL, NULL), (23, 'e', 'e'), (24, 'a', NULL)");
+    }
+
+    // createCorrelatedRightJoinTables() with NULL keys and ids. The NULL k of order 3 matches the
+    // NULL key of xs, as = matches NULL to NULL. Trades 10 and NULL match refund 100, trade 15,
+    // with a NULL x, matches refund 102, and trade 12 matches no refund.
+    private void createNullableCorrelatedRightJoinTables() throws Exception {
+        createCorrelatedRightJoinTables();
+        execute("INSERT INTO orders VALUES (3, NULL, 3::timestamp)");
+        execute("INSERT INTO trades VALUES (15, NULL, 2::timestamp), (NULL, 1, 3::timestamp), (12, 3, 4::timestamp)");
+        execute("INSERT INTO refunds VALUES (102, NULL, 3::timestamp)");
+        execute("INSERT INTO xs VALUES (NULL, 200)");
+    }
+
+    // Refund 2 matches no trade, so a FULL or RIGHT join of trades and refunds
+    // keeps it as an unmatched row with NULL trade columns.
+    private void createOrdersTradesRefundsAndXs() throws Exception {
+        execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("CREATE TABLE refunds (order_id INT, amount DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("CREATE TABLE xs (k INT, v INT)");
+        execute("""
+                INSERT INTO orders VALUES
+                (1, '2024-01-01T00:00:00.000000Z'),
+                (2, '2024-01-01T01:00:00.000000Z')
+                """);
+        execute("""
+                INSERT INTO trades VALUES
+                (1, 10.0, '2024-01-01T00:10:00.000000Z'),
+                (1, 20.0, '2024-01-01T00:20:00.000000Z')
+                """);
+        execute("INSERT INTO refunds VALUES (2, 5.0, '2024-01-01T01:10:00.000000Z')");
+        execute("INSERT INTO xs VALUES (1, 100)");
+    }
+
+    // For o row 3 (k = 30), LEFT JOIN pairs t row 2 with the p row (2, 30) and counts 1, while
+    // ASOF and LT pick the earlier p row (2, 20) and count 0.
+    private void createOuterRefJoinSlaveTables() throws Exception {
+        execute("CREATE TABLE o (ok INT, k INT, v INT)");
+        execute("INSERT INTO o VALUES (1, 10, 1), (2, 20, 2), (3, 30, 2)");
+        execute("CREATE TABLE t (ts TIMESTAMP, id INT, v INT) TIMESTAMP(ts)");
+        execute("""
+                INSERT INTO t VALUES
+                ('2024-01-01T00:00:01.000000Z', 1, 1),
+                ('2024-01-01T00:00:03.000000Z', 2, 2),
+                ('2024-01-01T00:00:05.000000Z', 3, 3)
+                """);
+        execute("CREATE TABLE p (ts TIMESTAMP, id INT, k INT) TIMESTAMP(ts)");
+        execute("""
+                INSERT INTO p VALUES
+                ('2024-01-01T00:00:00.000000Z', 1, 10),
+                ('2024-01-01T00:00:02.000000Z', 2, 20),
+                ('2024-01-01T00:00:04.000000Z', 2, 30),
+                ('2024-01-01T00:00:06.000000Z', 3, 10)
+                """);
+        execute("CREATE TABLE q (id INT, z INT)");
+        execute("INSERT INTO q VALUES (1, 100), (2, 200), (3, 300)");
+    }
+
+    // Trade 10 matches refund 100 for o.k = 1. Refund 101 for o.k = 1, and both refunds for
+    // o.k = 2, match no trade, so the RIGHT join puts false or 0 in the BOOLEAN, BYTE and SHORT
+    // columns of trades, which have no NULL, and NULL in the others.
+    private void createTypedCorrelatedRightJoinTables() throws Exception {
+        execute("CREATE TABLE orders (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts)");
+        execute("CREATE TABLE trades (id INT, x INT, s SHORT, b BYTE, f BOOLEAN, d DOUBLE, ip IPv4, sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts)");
+        execute("CREATE TABLE refunds (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts)");
+        execute("INSERT INTO orders VALUES (1, 1, 1::timestamp), (2, 2, 2::timestamp)");
+        execute("INSERT INTO trades VALUES (10, 1, 10, 10, true, 10.0, '1.1.1.1', 'abc', 1::timestamp)");
+        execute("INSERT INTO refunds VALUES (100, 1, 1::timestamp), (101, 2, 2::timestamp)");
+    }
+
+    private void createSetOperationTables() throws Exception {
+        execute("CREATE TABLE o (id INT, k INT)");
+        execute("INSERT INTO o VALUES (1, 1), (2, 2), (3, 3), (4, NULL)");
+        execute("CREATE TABLE ol (id INT, k LONG)");
+        execute("INSERT INTO ol VALUES (1, 1), (2, 2), (3, 3), (4, NULL)");
+        execute("CREATE TABLE a (s SYMBOL, x INT)");
+        execute("INSERT INTO a VALUES ('p', 1), ('p', 1), ('q', 2), ('r', 3), ('p', 3), ('q', 3)");
+        execute("CREATE TABLE b (s SYMBOL, y INT)");
+        execute("INSERT INTO b VALUES ('p', 1), ('q', 3), ('p', 3), ('r', 2)");
+        execute("CREATE TABLE c (s SYMBOL, z LONG)");
+        execute("INSERT INTO c VALUES ('p', 2), ('r', 1), ('q', 3)");
+    }
+
+    private void createT0(String rows) throws Exception {
+        execute("CREATE TABLE t0 (a INT)");
+        execute("INSERT INTO t0 VALUES " + rows);
+    }
+
+    private void createT1(String rows) throws Exception {
+        execute("CREATE TABLE t1 (k INT)");
+        execute("INSERT INTO t1 VALUES " + rows);
+    }
+
+    private void createT2(String rows) throws Exception {
+        execute("CREATE TABLE t2 (x INT)");
+        execute("INSERT INTO t2 VALUES " + rows);
     }
 
     // 30m buckets per order: 1 -> 00:00 10, 00:30 20, 01:00 35, 01:30 40, 02:00 50;
@@ -17083,5 +31052,20 @@ public class LateralJoinTest extends AbstractCairoTest {
                 (9, 2, 'buy', 300.0, '2024-01-01T02:05:00.000000Z'),
                 (10, 2, 'sell', 400.0, '2024-01-01T02:35:00.000000Z')
                 """);
+    }
+
+    private void createT3(String rows) throws Exception {
+        execute("CREATE TABLE t3 (k INT)");
+        execute("INSERT INTO t3 VALUES " + rows);
+    }
+
+    private void createTrades(String rows) throws Exception {
+        execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("INSERT INTO trades VALUES " + rows);
+    }
+
+    @FunctionalInterface
+    private interface RandomLateralRowCheck {
+        boolean isKept(int id, int k, long first, long second);
     }
 }

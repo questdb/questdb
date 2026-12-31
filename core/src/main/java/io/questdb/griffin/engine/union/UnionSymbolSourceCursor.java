@@ -27,7 +27,6 @@ package io.questdb.griffin.engine.union;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
-import io.questdb.griffin.engine.functions.SymbolFunction;
 import org.jetbrains.annotations.Nullable;
 
 interface UnionSymbolSourceCursor {
@@ -49,13 +48,14 @@ interface UnionSymbolSourceCursor {
     static SymbolTable keyValueSymbolTable(RecordCursor cursor, int columnIndex) {
         try {
             SymbolTable symbolTable = cursor.getSymbolTable(columnIndex);
-            if (symbolTable instanceof SymbolFunction symbolFunction) {
-                final StaticSymbolTable staticSymbolTable = symbolFunction.getStaticSymbolTable();
-                if (staticSymbolTable != null) {
-                    symbolTable = staticSymbolTable;
-                }
+            if (symbolTable == null) {
+                return null;
             }
-            return symbolTable != null && symbolTable.supportsKeyValueAccess() ? symbolTable : null;
+            final StaticSymbolTable staticSymbolTable = symbolTable.getStaticSymbolTable();
+            if (staticSymbolTable != null) {
+                symbolTable = staticSymbolTable;
+            }
+            return symbolTable.supportsKeyValueAccess() ? symbolTable : null;
         } catch (UnsupportedOperationException ignored) {
             // Dynamic expressions and cursors without symbol tables use text fallback.
             return null;

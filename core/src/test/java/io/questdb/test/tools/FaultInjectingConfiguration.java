@@ -30,6 +30,8 @@ import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.concurrent.atomic.AtomicInteger;
+
 /**
  * A configuration that throws a {@link FaultInjectedException} out of one getter. Tests use it to fail
  * a constructor at a chosen point of a factory's construction: each {@link FaultMethod} names a getter
@@ -46,6 +48,7 @@ import org.jetbrains.annotations.Nullable;
 public class FaultInjectingConfiguration extends CairoConfigurationWrapper {
     private final FaultMethod faultMethod;
     private final Enum<?> faultPoint;
+    private final AtomicInteger remainingSkippedCalls = new AtomicInteger();
     private volatile boolean isArmed;
 
     public FaultInjectingConfiguration(
@@ -75,6 +78,12 @@ public class FaultInjectingConfiguration extends CairoConfigurationWrapper {
     }
 
     @Override
+    public int getPageFrameReduceRowIdListCapacity() {
+        throwIfArmed(FaultMethod.PAGE_FRAME_REDUCE_ROW_ID_LIST_CAPACITY);
+        return super.getPageFrameReduceRowIdListCapacity();
+    }
+
+    @Override
     public int getSqlAsOfJoinLookAhead() {
         throwIfArmed(FaultMethod.SQL_AS_OF_JOIN_LOOK_AHEAD);
         return super.getSqlAsOfJoinLookAhead();
@@ -93,17 +102,51 @@ public class FaultInjectingConfiguration extends CairoConfigurationWrapper {
     }
 
     @Override
+    public long getSqlParquetCacheMemorySize() {
+        throwIfArmed(FaultMethod.SQL_PARQUET_CACHE_MEMORY_SIZE);
+        return super.getSqlParquetCacheMemorySize();
+    }
+
+    @Override
+    public int getSqlSmallMapKeyCapacity() {
+        throwIfArmed(FaultMethod.SQL_SMALL_MAP_KEY_CAPACITY);
+        return super.getSqlSmallMapKeyCapacity();
+    }
+
+    @Override
     public int getSqlSmallPageFrameMinRows() {
         throwIfArmed(FaultMethod.SQL_SMALL_PAGE_FRAME_MIN_ROWS);
         return super.getSqlSmallPageFrameMinRows();
     }
 
+    @Override
+    public long getSqlSortKeyMaxBytes() {
+        throwIfArmed(FaultMethod.SQL_SORT_KEY_MAX_BYTES);
+        return super.getSqlSortKeyMaxBytes();
+    }
+
+    @Override
+    public int getSqlWindowStorePageSize() {
+        throwIfArmed(FaultMethod.SQL_WINDOW_STORE_PAGE_SIZE);
+        return super.getSqlWindowStorePageSize();
+    }
+
     public void setArmed(boolean isArmed) {
+        setArmed(isArmed, 0);
+    }
+
+    /**
+     * Arms the getter to return normally on its first {@code skippedCalls} calls and to throw on every
+     * call after them. A test that sweeps {@code skippedCalls} upward from 0 fails each read of the
+     * getter in turn, and stops once a statement completes: no read is left to fail.
+     */
+    public void setArmed(boolean isArmed, int skippedCalls) {
+        remainingSkippedCalls.set(skippedCalls);
         this.isArmed = isArmed;
     }
 
     private void throwIfArmed(FaultMethod candidate) {
-        if (isArmed && faultMethod == candidate) {
+        if (isArmed && faultMethod == candidate && remainingSkippedCalls.getAndDecrement() <= 0) {
             throw faultPoint != null ? new FaultInjectedException(faultPoint) : new FaultInjectedException();
         }
     }
@@ -124,9 +167,14 @@ public class FaultInjectingConfiguration extends CairoConfigurationWrapper {
          */
         NONE,
         CIRCUIT_BREAKER_CONFIGURATION,
+        PAGE_FRAME_REDUCE_ROW_ID_LIST_CAPACITY,
         SQL_AS_OF_JOIN_LOOK_AHEAD,
         SQL_JIT_BIND_VARS_MEMORY_PAGE_SIZE,
         SQL_PARALLEL_FILTER_PRE_TOUCH_THRESHOLD,
-        SQL_SMALL_PAGE_FRAME_MIN_ROWS
+        SQL_PARQUET_CACHE_MEMORY_SIZE,
+        SQL_SMALL_MAP_KEY_CAPACITY,
+        SQL_SMALL_PAGE_FRAME_MIN_ROWS,
+        SQL_SORT_KEY_MAX_BYTES,
+        SQL_WINDOW_STORE_PAGE_SIZE
     }
 }

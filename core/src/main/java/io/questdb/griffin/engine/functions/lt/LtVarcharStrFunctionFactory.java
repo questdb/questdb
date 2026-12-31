@@ -27,17 +27,18 @@ package io.questdb.griffin.engine.functions.lt;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
+import io.questdb.griffin.engine.functions.ComparisonFunction;
+import io.questdb.griffin.engine.functions.OrderingFunctionFactory;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8s;
 
-public class LtVarcharStrFunctionFactory implements FunctionFactory {
+public class LtVarcharStrFunctionFactory implements OrderingFunctionFactory {
 
     @Override
     public String getSignature() {
@@ -63,16 +64,20 @@ public class LtVarcharStrFunctionFactory implements FunctionFactory {
             CharSequence constValue = a.getStrA(null);
             if (constValue == null) {
                 // a is the VARCHAR-side null, arg=b is STR
+                Misc.free(a);
                 return new LtStrFunctionFactory.StrNullSideFunc(b, true);
             }
+            Misc.free(a);
             return new LtStrFunctionFactory.ConstOnLeftFunc(constValue, b);
         }
         if (!a.isConstant() && b.isConstant()) {
             Utf8Sequence constValue = b.getVarcharA(null);
             if (constValue == null) {
                 // b is the STR-side null, arg=a is VARCHAR
+                Misc.free(b);
                 return new LtVarcharFunctionFactory.VarcharNullSideFunc(a, false);
             }
+            Misc.free(b);
             return new ConstOnRightFunc(a, constValue);
         }
         // This implementation does not handle runtime constant for optimisations.
@@ -80,7 +85,7 @@ public class LtVarcharStrFunctionFactory implements FunctionFactory {
         return new LtStrFunctionFactory.Func(a, b);
     }
 
-    static class ConstOnRightFunc extends NegatableBooleanFunction implements UnaryFunction {
+    static class ConstOnRightFunc extends ComparisonFunction implements UnaryFunction {
         private final Utf8Sequence constant;
         private final Function left;
 
@@ -96,11 +101,7 @@ public class LtVarcharStrFunctionFactory implements FunctionFactory {
 
         @Override
         public boolean getBool(Record rec) {
-            return Utf8s.lessThan(
-                    left.getVarcharA(rec),
-                    constant,
-                    negated
-            );
+            return isComplemented ? !isMatch(rec) : isMatch(rec);
         }
 
         @Override
@@ -113,10 +114,18 @@ public class LtVarcharStrFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
+        protected void toComparisonPlan(PlanSink sink) {
             sink.val(left);
             sink.val(getName());
             sink.val('\'').val(constant).val('\'');
+        }
+
+        private boolean isMatch(Record rec) {
+            return Utf8s.lessThan(
+                    left.getVarcharA(rec),
+                    constant,
+                    negated
+            );
         }
     }
 }

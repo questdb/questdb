@@ -25,17 +25,24 @@
 package io.questdb.griffin.engine.functions.cast;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlKeywords;
+import io.questdb.griffin.engine.functions.NullRejectingFunctionFactory;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Utf8Sequence;
 
-public class CastVarcharToBooleanFunctionFactory implements FunctionFactory {
+public class CastVarcharToBooleanFunctionFactory implements NullRejectingFunctionFactory {
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.BOOLEAN;
+    }
 
     @Override
     public String getSignature() {
@@ -52,8 +59,11 @@ public class CastVarcharToBooleanFunctionFactory implements FunctionFactory {
     ) {
         Function arg = args.getQuick(0);
         if (arg.isConstant()) {
-            return resolveBoolean(arg.getVarcharA(null)) ? BooleanConstant.TRUE : BooleanConstant.FALSE;
+            final Function result = resolveBoolean(arg.getVarcharA(null)) ? BooleanConstant.TRUE : BooleanConstant.FALSE;
+            Misc.freeObjList(args);
+            return result;
         }
+        Misc.free(args.getQuick(1));
         return new Func(arg);
     }
 

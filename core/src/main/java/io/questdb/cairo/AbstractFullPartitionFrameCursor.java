@@ -94,7 +94,18 @@ public abstract class AbstractFullPartitionFrameCursor implements PartitionFrame
 
     @Override
     public long size() {
+        // Declared rows over-count a snapshot whose frames may drop duplicates on decode.
+        return reader.hasInexactRowCount() ? -1 : reader.getLogicalRowCount();
+    }
+
+    @Override
+    public long sizeEstimate() {
         return reader.size();
+    }
+
+    @Override
+    public long sizeUpperBound() {
+        return reader.getLogicalRowCount();
     }
 
     @Override
@@ -115,6 +126,7 @@ public abstract class AbstractFullPartitionFrameCursor implements PartitionFrame
          * The parquet-meta-backed Parquet decoder for table partitions.
          */
         protected ParquetPartitionDecoder parquetMetaDecoder;
+        protected long partitionFrameState;
         /**
          * The partition index.
          */
@@ -136,6 +148,11 @@ public abstract class AbstractFullPartitionFrameCursor implements PartitionFrame
         @Override
         public byte getPartitionFormat() {
             return format;
+        }
+
+        @Override
+        public long getPartitionFrameState() {
+            return partitionFrameState;
         }
 
         @Override

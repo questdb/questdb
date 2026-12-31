@@ -42,6 +42,11 @@ public abstract class AbstractReadOnlySecurityContext extends AbstractPrincipalA
     }
 
     @Override
+    public void authorizeAlterMatView(TableToken tableToken) {
+        throw CairoException.authorization().put("Write permission denied").setCacheable(true);
+    }
+
+    @Override
     public void authorizeAlterMatViewSetRefreshLimit(TableToken tableToken) {
         throw CairoException.authorization().put("Write permission denied").setCacheable(true);
     }
@@ -153,6 +158,12 @@ public abstract class AbstractReadOnlySecurityContext extends AbstractPrincipalA
 
     @Override
     public void authorizeAuditView() {
+        throw CairoException.authorization().put("Write permission denied").setCacheable(true);
+    }
+
+    @Override
+    public void authorizeAutoCreateOwner() {
+        // a read-only context auto-creates nothing, see authorizeTableCreate() and authorizeAlterTableAddColumn()
         throw CairoException.authorization().put("Write permission denied").setCacheable(true);
     }
 

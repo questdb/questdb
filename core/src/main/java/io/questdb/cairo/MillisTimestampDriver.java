@@ -144,6 +144,11 @@ public class MillisTimestampDriver implements TimestampDriver {
     }
 
     @Override
+    public long ceilFrom(long timestamp, int timestampType) {
+        return timestamp == Numbers.LONG_NULL ? timestamp : -Math.floorDiv(-timestamp, unitsPerMilli(timestampType));
+    }
+
+    @Override
     public long ceilYYYY(long timestamp) {
         return Dates.ceilYYYY(timestamp);
     }
@@ -165,6 +170,11 @@ public class MillisTimestampDriver implements TimestampDriver {
             interval.of(lo, hi);
         }
         return interval;
+    }
+
+    @Override
+    public long floorFrom(long timestamp, int timestampType) {
+        return timestamp == Numbers.LONG_NULL ? timestamp : Math.floorDiv(timestamp, unitsPerMilli(timestampType));
     }
 
     @Override
@@ -489,6 +499,11 @@ public class MillisTimestampDriver implements TimestampDriver {
             case YEAR -> Dates::addYears;
             case HOUR -> Dates::addHours;
             case WEEK -> Dates::addWeeks;
+            case MINUTE_5 -> (timestamp, increment) -> Dates.addMinutes(timestamp, increment * 5);
+            case MINUTE_10 -> (timestamp, increment) -> Dates.addMinutes(timestamp, increment * 10);
+            case MINUTE_15 -> (timestamp, increment) -> Dates.addMinutes(timestamp, increment * 15);
+            case MINUTE_20 -> (timestamp, increment) -> Dates.addMinutes(timestamp, increment * 20);
+            case MINUTE_30 -> (timestamp, increment) -> Dates.addMinutes(timestamp, increment * 30);
             default -> null;
         };
     }
@@ -501,6 +516,11 @@ public class MillisTimestampDriver implements TimestampDriver {
             case YEAR -> MillisTimestampDriver::partitionCeilYYYY;
             case HOUR -> MillisTimestampDriver::partitionCeilHH;
             case WEEK -> MillisTimestampDriver::partitionCeilWW;
+            case MINUTE_5 -> MillisTimestampDriver::partitionCeilMI5;
+            case MINUTE_10 -> MillisTimestampDriver::partitionCeilMI10;
+            case MINUTE_15 -> MillisTimestampDriver::partitionCeilMI15;
+            case MINUTE_20 -> MillisTimestampDriver::partitionCeilMI20;
+            case MINUTE_30 -> MillisTimestampDriver::partitionCeilMI30;
             default -> null;
         };
     }
@@ -569,7 +589,7 @@ public class MillisTimestampDriver implements TimestampDriver {
     }
 
     @Override
-    public TimestampFloorWithOffsetMethod getTimestampFloorWithOffsetMethod(char unit) {
+    public TimestampFloorWithOriginMethod getTimestampFloorWithOriginMethod(char unit) {
         throw new UnsupportedOperationException();
     }
 
@@ -1046,6 +1066,11 @@ public class MillisTimestampDriver implements TimestampDriver {
         throw new UnsupportedOperationException();
     }
 
+    @Override
+    public void validateTimestampSampler(long interval, char timeUnit, int position) {
+        throw new UnsupportedOperationException();
+    }
+
     private static long checkTimezoneTail(CharSequence seq, int p, int lim) throws NumericException {
         if (lim == p) {
             return 0;
@@ -1114,6 +1139,32 @@ public class MillisTimestampDriver implements TimestampDriver {
         return Dates.ceilHH(Math.max(millis, 0));
     }
 
+    private static long partitionCeilMI(long millis, int minutes) {
+        final long stride = minutes * Dates.MINUTE_MILLIS;
+        final long m = Math.max(millis, 0);
+        return m - m % stride + stride;
+    }
+
+    private static long partitionCeilMI10(long millis) {
+        return partitionCeilMI(millis, 10);
+    }
+
+    private static long partitionCeilMI15(long millis) {
+        return partitionCeilMI(millis, 15);
+    }
+
+    private static long partitionCeilMI20(long millis) {
+        return partitionCeilMI(millis, 20);
+    }
+
+    private static long partitionCeilMI30(long millis) {
+        return partitionCeilMI(millis, 30);
+    }
+
+    private static long partitionCeilMI5(long millis) {
+        return partitionCeilMI(millis, 5);
+    }
+
     private static long partitionCeilMM(long millis) {
         return Dates.ceilMM(Math.max(millis, 0));
     }
@@ -1124,5 +1175,12 @@ public class MillisTimestampDriver implements TimestampDriver {
 
     private static long partitionCeilYYYY(long millis) {
         return Dates.ceilYYYY(Math.max(millis, 0));
+    }
+
+    private static long unitsPerMilli(int timestampType) {
+        if (ColumnType.isTimestampNano(timestampType)) {
+            return Nanos.MILLI_NANOS;
+        }
+        return ColumnType.isTimestampMicro(timestampType) ? Micros.MILLI_MICROS : 1;
     }
 }

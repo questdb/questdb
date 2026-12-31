@@ -240,7 +240,7 @@ public class HorizonJoinTimeFrameHelperTest extends AbstractTest {
             try (PollingEngine engine = new PollingEngine(root, new State());
                  Map map = newMap(engine);
                  HorizonJoinTimeFrameHelper helper = new HorizonJoinTimeFrameHelper(
-                         engine.getConfiguration(), 64, 1, 131_072, 1_024, 8, filter, new ArrayColumnTypes().add(ColumnType.INT)
+                         engine.getConfiguration(), 64, 1, 131_072, 1_024, 8, filter, new ArrayColumnTypes().add(ColumnType.INT), null
                  )) {
                 // A hit below the cost floor rescans at the next position.
                 helper.of(cursor, null);
@@ -278,7 +278,7 @@ public class HorizonJoinTimeFrameHelperTest extends AbstractTest {
             try (PollingEngine engine = new PollingEngine(root, new State());
                  Map map = newMap(engine);
                  HorizonJoinTimeFrameHelper helper = new HorizonJoinTimeFrameHelper(
-                         engine.getConfiguration(), 64, 1, 131_072, 1_024, 8, filter, new ArrayColumnTypes().add(ColumnType.INT)
+                         engine.getConfiguration(), 64, 1, 131_072, 1_024, 8, filter, new ArrayColumnTypes().add(ColumnType.INT), null
                  )) {
                 helper.of(cursor, null);
                 Assert.assertEquals(10, helper.findKeyedAsOfMatch(8_300, cursor.getRecord(), KEY_SINK, KEY_SINK, map, null, breaker));
@@ -308,7 +308,7 @@ public class HorizonJoinTimeFrameHelperTest extends AbstractTest {
             try (PollingEngine engine = new PollingEngine(root, new State());
                  Map map = newMap(engine);
                  HorizonJoinTimeFrameHelper helper = new HorizonJoinTimeFrameHelper(
-                         engine.getConfiguration(), 64, 1, 131_072, 1_024, 8, filter, new ArrayColumnTypes().add(ColumnType.INT)
+                         engine.getConfiguration(), 64, 1, 131_072, 1_024, 8, filter, new ArrayColumnTypes().add(ColumnType.INT), null
                  )) {
                 helper.of(cursor, null);
                 Assert.assertEquals(0, helper.findKeyedAsOfMatch(Rows.toRowID(2, 100), cursor.getRecord(), KEY_SINK, KEY_SINK, map, null, breaker));
@@ -335,7 +335,7 @@ public class HorizonJoinTimeFrameHelperTest extends AbstractTest {
             try (PollingEngine engine = new PollingEngine(root, state);
                  Map map = newMap(engine);
                  HorizonJoinTimeFrameHelper helper = new HorizonJoinTimeFrameHelper(
-                         engine.getConfiguration(), 64, 1, 131_072, 1_024, 8, filter(trace, true), new ArrayColumnTypes().add(ColumnType.INT)
+                         engine.getConfiguration(), 64, 1, 131_072, 1_024, 8, filter(trace, true), new ArrayColumnTypes().add(ColumnType.INT), null
                  )) {
                 helper.of(cursor, null);
                 Assert.assertEquals(Long.MIN_VALUE, helper.findKeyedAsOfMatch(1000, MISSING_KEY, KEY_SINK, KEY_SINK, map, null, breaker));
@@ -358,7 +358,7 @@ public class HorizonJoinTimeFrameHelperTest extends AbstractTest {
             try (PollingEngine engine = new PollingEngine(root, new State());
                  Map map = newMap(engine);
                  HorizonJoinTimeFrameHelper helper = new HorizonJoinTimeFrameHelper(
-                         engine.getConfiguration(), 64, 1, 131_072, 1_024, 8, filter(trace, true), new ArrayColumnTypes().add(ColumnType.INT)
+                         engine.getConfiguration(), 64, 1, 131_072, 1_024, 8, filter(trace, true), new ArrayColumnTypes().add(ColumnType.INT), null
                  )) {
                 helper.of(cursor, null);
                 Assert.assertEquals(Long.MIN_VALUE, helper.findKeyedAsOfMatch(1000, MISSING_KEY, KEY_SINK, KEY_SINK, map, null, breaker));
@@ -403,7 +403,7 @@ public class HorizonJoinTimeFrameHelperTest extends AbstractTest {
             try (PollingEngine engine = new PollingEngine(root, new State());
                  Map map = newMap(engine);
                  HorizonJoinTimeFrameHelper helper = new HorizonJoinTimeFrameHelper(
-                         engine.getConfiguration(), 64, 1, 131_072, 1_024, 8, filter(trace, true), new ArrayColumnTypes().add(ColumnType.INT)
+                         engine.getConfiguration(), 64, 1, 131_072, 1_024, 8, filter(trace, true), new ArrayColumnTypes().add(ColumnType.INT), null
                  )) {
                 helper.of(cursor, null);
                 Assert.assertEquals(Long.MIN_VALUE, helper.findKeyedAsOfMatch(1000, MISSING_KEY, KEY_SINK, KEY_SINK, map, null, breaker));
@@ -450,7 +450,7 @@ public class HorizonJoinTimeFrameHelperTest extends AbstractTest {
             try (PollingEngine engine = new PollingEngine(root, new State());
                  Map map = newMap(engine);
                  HorizonJoinTimeFrameHelper helper = new HorizonJoinTimeFrameHelper(
-                         engine.getConfiguration(), 64, 1, 131_072, 1_024, 8, filter, new ArrayColumnTypes().add(ColumnType.INT)
+                         engine.getConfiguration(), 64, 1, 131_072, 1_024, 8, filter, new ArrayColumnTypes().add(ColumnType.INT), null
                  )) {
                 helper.of(cursor, null);
                 Assert.assertEquals(Long.MIN_VALUE, helper.findKeyedAsOfMatch(1000, cursor.getRecord(), KEY_SINK, KEY_SINK, map, null, breaker));
@@ -658,6 +658,34 @@ public class HorizonJoinTimeFrameHelperTest extends AbstractTest {
         });
     }
 
+    @Test
+    public void testSeekToEmptyFrameFindsEarlierRow() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            State state = new State();
+            Trace trace = new Trace();
+            // Frame 0 holds timestamps 0..255, frame 1 decodes empty, as dedup on read can leave
+            // a frame, and frame 2 holds 20_000..20_255. A seek to the gap lands on frame 1.
+            Cursor cursor = new Cursor(trace, 256, 0, 256);
+            cursor.seekIndex = 1;
+            try (PollingEngine engine = new PollingEngine(root, state);
+                 TracingBreaker breaker = new TracingBreaker(engine, state, trace, 2048)) {
+                breaker.resetTimer();
+                HorizonJoinTimeFrameHelper helper = helper(cursor, null, 64);
+                Assert.assertEquals(255, helper.findAsOfRow(15_000, breaker));
+                Assert.assertEquals(Rows.toRowID(2, 0), helper.findAsOfRow(20_000, breaker));
+                // A fresh walk to the gap, and one past the empty frame's estimate.
+                helper.toTop();
+                Assert.assertEquals(255, helper.findAsOfRow(19_999, breaker));
+                // With no row before the empty frame, nothing matches below frame 2.
+                cursor = new Cursor(trace, 0, 0, 256);
+                cursor.seekIndex = 1;
+                helper = helper(cursor, null, 64);
+                Assert.assertEquals(Long.MIN_VALUE, helper.findAsOfRow(15_000, breaker));
+                Assert.assertEquals(Rows.toRowID(2, 5), helper.findAsOfRow(20_005, breaker));
+            }
+        });
+    }
+
     private static void assertFrameBranch(PollingEngine engine, State state, int branch, int throttle, boolean isCancel) {
         Trace trace = new Trace();
         Cursor cursor = new Cursor(trace, branch == 3 ? 0 : 1, 0, 0, 0, 0, 0, 0, 0, 0, 1);
@@ -795,7 +823,7 @@ public class HorizonJoinTimeFrameHelperTest extends AbstractTest {
     }
 
     private static HorizonJoinTimeFrameHelper helper(Cursor cursor, Function filter, long lookahead) {
-        HorizonJoinTimeFrameHelper helper = new HorizonJoinTimeFrameHelper(null, lookahead, 1, 0, 0, 1, filter, null);
+        HorizonJoinTimeFrameHelper helper = new HorizonJoinTimeFrameHelper(null, lookahead, 1, 0, 0, 1, filter, null, null);
         helper.of(cursor, null);
         return helper;
     }

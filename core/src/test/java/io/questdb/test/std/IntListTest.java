@@ -80,6 +80,29 @@ public class IntListTest {
     }
 
     @Test
+    public void testClearAndTrim() {
+        final IntList list = new IntList(4);
+        for (int i = 0; i < 1_000; i++) {
+            list.add(i);
+        }
+        final int capacity = list.capacity();
+        list.clearAndTrim(capacity);
+        Assert.assertEquals(0, list.size());
+        Assert.assertEquals(capacity, list.capacity());
+        for (int i = 0; i < 1_000; i++) {
+            list.add(i);
+        }
+        list.clearAndTrim(capacity - 1);
+        Assert.assertEquals(0, list.size());
+        Assert.assertEquals(4, list.capacity());
+        list.add(7);
+        list.add(8);
+        Assert.assertEquals(2, list.size());
+        Assert.assertEquals(7, list.getQuick(0));
+        Assert.assertEquals(8, list.getQuick(1));
+    }
+
+    @Test
     public void testEquals() {
         final IntList list1 = new IntList();
         list1.add(1);
@@ -758,6 +781,62 @@ public class IntListTest {
             // Compare first elements of consecutive groups - should be in ascending order
             Assert.assertTrue("Groups should be sorted in ascending order",
                     list.getQuick(baseIndex) <= list.getQuick(nextBaseIndex));
+        }
+    }
+
+    @Test
+    public void testTakePeakSize() {
+        final IntList list = new IntList();
+        Assert.assertEquals(0, list.takePeakSize());
+        addValues(list, 10);
+        Assert.assertEquals(10, list.takePeakSize());
+        Assert.assertEquals(10, list.takePeakSize());
+        list.clear();
+        Assert.assertEquals(10, list.takePeakSize());
+        Assert.assertEquals(0, list.takePeakSize());
+
+        addValues(list, 9);
+        list.clear(4);
+        Assert.assertEquals(9, list.takePeakSize());
+        Assert.assertEquals(0, list.takePeakSize());
+
+        addValues(list, 8);
+        list.removeIndex(0);
+        Assert.assertEquals(8, list.takePeakSize());
+        list.remove(5);
+        Assert.assertEquals(7, list.takePeakSize());
+        list.setPos(2);
+        Assert.assertEquals(6, list.takePeakSize());
+        Assert.assertEquals(2, list.takePeakSize());
+
+        addValues(list, 5);
+        list.setAll(3, 0);
+        Assert.assertEquals(7, list.takePeakSize());
+        Assert.assertEquals(3, list.takePeakSize());
+
+        addValues(list, 3);
+        list.restoreInitialCapacity();
+        Assert.assertEquals(6, list.takePeakSize());
+        Assert.assertEquals(0, list.takePeakSize());
+    }
+
+    @Test
+    public void testTakePeakSizeCountsSortStack() {
+        final IntList list = new IntList();
+        for (int i = 5; i > 0; i--) {
+            list.add(i);
+        }
+        list.sortGroups(1);
+        Assert.assertEquals(1, list.getQuick(0));
+        Assert.assertEquals(5, list.getQuick(4));
+        Assert.assertTrue(list.capacity() > 2 * list.size());
+        Assert.assertEquals(list.capacity(), list.takePeakSize());
+        Assert.assertEquals(5, list.takePeakSize());
+    }
+
+    private static void addValues(IntList list, int count) {
+        for (int i = 0; i < count; i++) {
+            list.add(i);
         }
     }
 

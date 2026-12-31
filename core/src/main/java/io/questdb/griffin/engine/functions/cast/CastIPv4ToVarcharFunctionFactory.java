@@ -25,17 +25,24 @@
 package io.questdb.griffin.engine.functions.cast;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.VarcharConstant;
 import io.questdb.std.*;
-import io.questdb.std.str.StringSink;
+import io.questdb.std.IntList;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8StringSink;
+import org.jetbrains.annotations.Nullable;
 
 public class CastIPv4ToVarcharFunctionFactory implements FunctionFactory {
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.VARCHAR;
+    }
 
     @Override
     public String getSignature() {
@@ -52,11 +59,21 @@ public class CastIPv4ToVarcharFunctionFactory implements FunctionFactory {
     ) {
         Function ipv4Func = args.getQuick(0);
         if (ipv4Func.isConstant()) {
-            StringSink sink = Misc.getThreadLocalSink();
-            Numbers.intToIPv4Sink(sink, ipv4Func.getIPv4(null));
-            return new VarcharConstant(Chars.toString(sink));
+            final Function result = VarcharConstant.fromValue(toVarchar(ipv4Func.getIPv4(null), Misc.getThreadLocalUtf8Sink()));
+            Misc.freeObjList(args);
+            return result;
         }
+        Misc.free(args.getQuick(1));
         return new Func(args.getQuick(0));
+    }
+
+    public static @Nullable Utf8Sequence toVarchar(int value, Utf8StringSink sink) {
+        if (value == Numbers.IPv4_NULL) {
+            return null;
+        }
+        sink.clear();
+        Numbers.intToIPv4Sink(sink, value);
+        return sink;
     }
 
     public static class Func extends AbstractCastToVarcharFunction {
@@ -69,24 +86,12 @@ public class CastIPv4ToVarcharFunctionFactory implements FunctionFactory {
 
         @Override
         public Utf8Sequence getVarcharA(Record rec) {
-            final int value = arg.getIPv4(rec);
-            if (value != Numbers.IPv4_NULL) {
-                sinkA.clear();
-                Numbers.intToIPv4Sink(sinkA, value);
-                return sinkA;
-            }
-            return null;
+            return toVarchar(arg.getIPv4(rec), sinkA);
         }
 
         @Override
         public Utf8Sequence getVarcharB(Record rec) {
-            final int value = arg.getIPv4(rec);
-            if (value != Numbers.IPv4_NULL) {
-                sinkB.clear();
-                Numbers.intToIPv4Sink(sinkB, value);
-                return sinkB;
-            }
-            return null;
+            return toVarchar(arg.getIPv4(rec), sinkB);
         }
     }
 }

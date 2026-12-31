@@ -24,6 +24,7 @@
 
 package io.questdb.cairo.sql;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.arr.ArrayView;
@@ -36,6 +37,7 @@ import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Interval;
 import io.questdb.std.Long256;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.Utf8Sequence;
@@ -50,6 +52,7 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
     int COMPLEXITY_CAST = 3;
     int COMPLEXITY_COLUMN = 1;
     int COMPLEXITY_GEO = 30;
+    int COMPLEXITY_HASH = 50;
     int COMPLEXITY_JSON = 80;
     int COMPLEXITY_MAX = 10_000;
     int COMPLEXITY_NONE = 0;
@@ -66,12 +69,64 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
      * Notifies each function in the list that the cursor has closed, so it releases the
      * cursor-scoped state its init() built. The counterpart of
      * {@link #init(ObjList, SymbolTableSource, SqlExecutionContext, Function)}: whoever
-     * initializes a function list owns this call too.
+     * initializes a function list owns this call too. It notifies every function, skipping null
+     * slots, and then rethrows the first failure with the later ones suppressed.
      */
-    static void cursorClosed(ObjList<? extends Function> functions) {
-        for (int i = 0, n = functions.size(); i < n; i++) {
-            functions.getQuick(i).cursorClosed();
+    static void cursorClosed(@Nullable ObjList<? extends Function> functions) {
+        CairoException.rethrowCleanupFailure(cursorClosed(null, functions));
+    }
+
+    /**
+     * Best-effort variant of {@link #cursorClosed(ObjList)} for cleanup paths that keep going past
+     * a failure: it notifies every function in the list, skipping null slots, and folds each
+     * failure into {@code failure}, which it returns.
+     */
+    static Throwable cursorClosed(@Nullable Throwable failure, @Nullable ObjList<? extends Function> functions) {
+        return cursorClosedBestEffort(failure, functions);
+    }
+
+    /**
+     * Best-effort variant of {@link #cursorClosed()} for cleanup paths that keep going past a
+     * failure: it folds a failure of {@code function} into {@code failure} and returns the result.
+     */
+    static Throwable cursorClosed(@Nullable Throwable failure, @Nullable Function function) {
+        return cursorClosedBestEffort(failure, function);
+    }
+
+    /**
+     * Calls {@link #cursorClosed()} on the function while keeping multi-resource cleanup
+     * best-effort: a failure joins the given failure chain instead of propagating, so the rest of
+     * the caller's cleanup still runs. The first failure becomes the primary and later ones attach
+     * to it as suppressed. This is the cursorClosed() counterpart of
+     * {@link Misc#freeBestEffort(Throwable, Closeable)}.
+     */
+    static @Nullable Throwable cursorClosedBestEffort(@Nullable Throwable primary, @Nullable Function function) {
+        if (function == null) {
+            return primary;
         }
+        try {
+            function.cursorClosed();
+            return primary;
+        } catch (Throwable th) {
+            return Misc.foldCleanupFailure(primary, th);
+        }
+    }
+
+    /**
+     * Calls {@link #cursorClosed()} on every non-null function in the list, adding failures to the
+     * given chain the way {@link #cursorClosedBestEffort(Throwable, Function)} does, so a failing
+     * function does not keep the later ones from releasing their state.
+     */
+    static @Nullable Throwable cursorClosedBestEffort(
+            @Nullable Throwable primary,
+            @Nullable ObjList<? extends Function> functions
+    ) {
+        if (functions != null) {
+            for (int i = 0, n = functions.size(); i < n; i++) {
+                primary = cursorClosedBestEffort(primary, functions.getQuick(i));
+            }
+        }
+        return primary;
     }
 
     /**
@@ -124,6 +179,15 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
         }
     }
 
+    static void releaseOversizedBuffers(ObjList<? extends Function> functions, long maxBytes) {
+        for (int i = 0, n = functions.size(); i < n; i++) {
+            final Function fn = functions.getQuick(i);
+            if (fn != null) {
+                fn.releaseOversizedBuffers(maxBytes);
+            }
+        }
+    }
+
     default void assignType(int type, BindVariableService bindVariableService) throws SqlException {
         throw new UnsupportedOperationException();
     }
@@ -148,6 +212,16 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
     }
 
     default int getComplexity() {
+        return getOwnComplexity();
+    }
+
+    /**
+     * Returns this node's own per-row execution complexity excluding its children.
+     * Composite functions ({@code UnaryFunction}, {@code BinaryFunction}, etc.) should override
+     * this method rather than {@link #getComplexity()} so per-node cost can be inspected in O(1)
+     * without recomputing or saturating subtree sums.
+     */
+    default int getOwnComplexity() {
         return COMPLEXITY_COLUMN;
     }
 
@@ -170,6 +244,14 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
     char getChar(Record rec);
 
     long getDate(Record rec);
+
+    /**
+     * The first DATE value not before the instant the function spells, given {@code date}, the value {@link #getDate}
+     * read, see {@link #getTimestampCeil}.
+     */
+    default long getDateCeil(long date) {
+        return date;
+    }
 
     /**
      * Sets the raw value of sink (the scale is caller saved).
@@ -304,6 +386,22 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
 
     long getTimestamp(Record rec);
 
+    /**
+     * The first value of the function's TIMESTAMP type that is not before the instant the function spells, given
+     * {@code timestamp}, the value {@link #getTimestamp} read. A function spells a value of its type, which this
+     * returns, unless it converts text a comparison reads, see
+     * {@link io.questdb.griffin.engine.functions.TemporalTextFunctionFactory}: the text may spell an instant between two
+     * values of the type, of which {@link #getTimestamp} reads the one the comparison declares, see
+     * {@link io.questdb.griffin.TemporalReading}, the first value not before the instant for a
+     * {@link io.questdb.griffin.TemporalReading#CEIL CEIL} reading and the last one not after it otherwise, and this
+     * reads the first value not before it, whatever the reading. A comparison that reads both reads this through
+     * {@link io.questdb.cairo.TimestampDriver#ceilOf} after one call of {@link #getTimestamp}, whose instant this
+     * reads, and on every row only of a function that has a ceiling, see {@link #hasCeil}.
+     */
+    default long getTimestampCeil(long timestamp) {
+        return timestamp;
+    }
+
     int getType();
 
     @Nullable
@@ -319,6 +417,17 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
      * @return size of the varchar value or {@link TableUtils#NULL_LEN} in case of NULL
      */
     int getVarcharSize(Record rec);
+
+    /**
+     * Whether the ceiling of the function, see {@link #getTimestampCeil} and {@link #getDateCeil}, may differ from the
+     * value it reads: only the conversion of text a comparison reads other than at its ceiling may spell an instant
+     * between two values of its type, see {@link io.questdb.griffin.engine.functions.TemporalTextFunctionFactory}. A
+     * comparison that reads ceilings decides where it is built which functions it reads one of on every row, so a
+     * column or any other function that has no ceiling costs it no call per row.
+     */
+    default boolean hasCeil() {
+        return false;
+    }
 
     /**
      * Returns true if function is constant, i.e. its value does not require
@@ -337,26 +446,13 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
     }
 
     /**
-     * Performs a best-effort comparison to check if two functions are equivalent.
-     * This is used for optimization purposes to identify duplicate or equivalent expressions.
-     * <p>
-     * Note: A false result does not guarantee that the functions are different - it just means
-     * equivalence could not be determined through this best-effort comparison.
-     *
-     * @param obj the function to compare with
-     * @return true if the functions are definitely equivalent, false if they may or may not be equivalent.
-     */
-    default boolean isEquivalentTo(Function obj) {
-        return this == obj;
-    }
-
-    /**
-     * Returns true if this function is non-deterministic.
+     * Returns true if this function is non-deterministic. Random functions are
+     * non-deterministic by default.
      *
      * @return true if non-deterministic
      */
     default boolean isNonDeterministic() {
-        return false;
+        return isRandom();
     }
 
     default boolean isNullConstant() {
@@ -403,15 +499,16 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
      * runs. Genuinely traversal-unstable functions ({@code rnd_*}, {@code systimestamp()},
      * {@code sysdate()}) re-sample on every call and must report false.
      * <p>
-     * The default derives from {@link #isNonDeterministic()}: deterministic implies stable,
-     * and non-deterministic functions are assumed unstable unless they override this method
-     * with a proof of within-execution stability. Consumers must treat {@code false} as
-     * "stability not proven", never as a licence to re-evaluate.
+     * The default derives from {@link #isNonDeterministic()} and {@link #isRandom()}:
+     * deterministic, non-random functions imply stability, while non-deterministic or random
+     * functions are assumed unstable unless they override this method with a proof of
+     * within-execution stability. Consumers must treat {@code false} as "stability not proven",
+     * never as a licence to re-evaluate.
      *
      * @return true if the value cannot change within a single query execution
      */
     default boolean isStableWithinExecution() {
-        return !isNonDeterministic();
+        return !isNonDeterministic() && !isRandom();
     }
 
     /**
@@ -438,7 +535,25 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
         return getType() == ColumnType.UNDEFINED;
     }
 
+    /**
+     * Marks this function as safe for per-worker clones to share without recompiling its
+     * underlying resource (for example, a sub-query cursor factory). Consumers call this only when
+     * the owner instance evaluates the function during {@code init()} and donates the evaluated
+     * result to worker clones through {@link #offerStateTo(Function)}.
+     */
+    default void markShareableWithWorkers() {
+    }
+
     default void offerStateTo(Function that) {
+    }
+
+    /**
+     * Releases oversized scratch buffers retained by this function and its children whose
+     * capacity exceeds {@code maxBytes}, while keeping initialized execution state and any
+     * bound {@link io.questdb.std.MemoryTracker} attached so subsequent rows and frames
+     * keep running without re-initializing.
+     */
+    default void releaseOversizedBuffers(long maxBytes) {
     }
 
     /**

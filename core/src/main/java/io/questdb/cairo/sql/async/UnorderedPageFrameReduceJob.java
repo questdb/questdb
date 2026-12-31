@@ -35,7 +35,6 @@ import io.questdb.mp.Job;
 import io.questdb.mp.MCSequence;
 import io.questdb.mp.RingQueue;
 import io.questdb.mp.continuation.CancellationBinding;
-import io.questdb.mp.continuation.Fiber;
 import io.questdb.mp.continuation.FiberCancellationSignal;
 import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.std.MemoryTracker;
@@ -160,7 +159,10 @@ public class UnorderedPageFrameReduceJob implements Job, QuietCloseable {
                             .$(", got=").$(taskSequenceId)
                             .I$();
                 } else {
-                    final boolean isFiberSuspendable = SuspensionScope.isFiberMode() && Fiber.isMounted();
+                    final boolean isFiberSuspendable = AbstractPageFrameSequence.isReducerSuspendable(
+                            frameSequence,
+                            stealingFrameSequence
+                    );
                     final SuspensionScope.CarrierScope suspensionScope = isFiberSuspendable
                             ? null
                             : SuspensionScope.scope();
@@ -179,9 +181,12 @@ public class UnorderedPageFrameReduceJob implements Job, QuietCloseable {
                     final long previousSupplementalCancellationSignalGeneration = isFiberSuspendable
                             ? SuspensionScope.getSupplementalCancellationSignalGeneration()
                             : CancellationBinding.NO_GENERATION;
+                    final CancellationBinding.Source previousCancellationSource = isFiberSuspendable
+                            ? SuspensionScope.getCancellationSource()
+                            : null;
                     try {
                         if (isFiberSuspendable) {
-                            frameSequence.enterReducerCancellationScope();
+                            frameSequence.enterReducerCancellationScope(frameSequence == stealingFrameSequence);
                         }
                         if (frameSequence.isActive()) {
                             circuitBreaker.init(frameSequence.getCircuitBreaker());
@@ -196,13 +201,13 @@ public class UnorderedPageFrameReduceJob implements Job, QuietCloseable {
                         }
                     } catch (Throwable th) {
                         if (frameSequence.isReducerFailureReportable(th)) {
+                            frameSequence.setError(th);
                             LOG.error()
                                     .$("reduce error [error=").$(th)
                                     .$(", id=").$(frameSequence.getId())
                                     .$(", frameIndex=").$(frameIndex)
                                     .$(", frameCount=").$(frameSequence.getFrameCount())
                                     .I$();
-                            frameSequence.setError(th);
                         }
                     } finally {
                         try {
@@ -215,6 +220,7 @@ public class UnorderedPageFrameReduceJob implements Job, QuietCloseable {
                                         previousSupplementalCancellationSignal,
                                         previousSupplementalCancellationSignalGeneration
                                 );
+                                SuspensionScope.enterCancellationSource(previousCancellationSource);
                             } else {
                                 SuspensionScope.restoreMode(suspensionScope, previousMode);
                             }
@@ -223,7 +229,7 @@ public class UnorderedPageFrameReduceJob implements Job, QuietCloseable {
                                 MemoryTracker.detachResourceMemoryCurrentThread();
                             } finally {
                                 try {
-                                    frameSequence.getDoneLatch().countDown();
+                                    frameSequence.onQueuedFrameDone(frameIndex);
                                 } finally {
                                     if (dispatcher != null) {
                                         dispatcher.signalProgress(frameSequence);

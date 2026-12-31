@@ -28,20 +28,25 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ListColumnFilter;
 import io.questdb.cairo.Reopenable;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.WindowSPI;
 import io.questdb.griffin.PlanSink;
-import io.questdb.griffin.SqlCodeGenerator;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.orderby.RecordComparatorCompiler;
 import io.questdb.griffin.engine.table.SubsampleAlgorithm;
+import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.engine.window.WindowFunction;
-import io.questdb.griffin.model.ExpressionNode;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
@@ -118,7 +123,7 @@ class BucketSelectWindowFunction extends BaseWindowFunction implements Reopenabl
     private long lastTs;
     @Nullable
     private MemoryTracker memoryTracker;
-    private ObjList<ExpressionNode> orderBy;
+    private ObjList<CharSequence> orderBy;
     // pass1 (count) and pass2 (pass2Ordinal/selIdx) are two separate traversals of the same
     // partition. CachedWindowRecordCursorFactory must replay the SAME WindowSortBuffer order
     // for both passes, or these counters (and the buffer positions stashed in `selected`) desync
@@ -168,6 +173,66 @@ class BucketSelectWindowFunction extends BaseWindowFunction implements Reopenabl
     // reject anything not convertible to LONG or with a non-integer tag, and validate a CONSTANT
     // target at compile time. A bind-variable target is range-validated per execution in init();
     // see there. Returns the resolved constant value, or 0 (unused placeholder) for a bind variable.
+    // Validates the shared m4/minmax/lttb window context, value column type, and target argument.
+    static void validateBindWindow(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            WindowContext windowContext,
+            String name,
+            boolean supportNullsDesc
+    ) throws SqlException {
+        windowContext.validate(position, supportNullsDesc);
+
+        if (!windowContext.isOrdered()) {
+            throw SqlException.$(position, name).put("() requires ORDER BY");
+        }
+
+        if (windowContext.getOrderByScanDirection() == RecordCursorFactory.SCAN_DIRECTION_BACKWARD) {
+            throw SqlException.$(position, name).put("() requires ascending ORDER BY");
+        }
+
+        if (!windowContext.isDefaultFrame()) {
+            throw SqlException.$(position, name).put("() does not support framing; remove ROWS/RANGE clause");
+        }
+
+        if (windowContext.isPartitioned()) {
+            throw SqlException.$(position, name).put("() does not support PARTITION BY");
+        }
+
+        final int valueType = args.getQuick(1).getDataType();
+        final short valueTag = ColumnType.tagOf(valueType);
+        if (valueTag != ColumnType.DOUBLE && valueTag != ColumnType.FLOAT
+                && valueTag != ColumnType.INT && valueTag != ColumnType.LONG
+                && valueTag != ColumnType.SHORT && valueTag != ColumnType.BYTE) {
+            throw SqlException.$(argPositions.getQuick(1), "numeric column expected, got: ")
+                    .put(ColumnType.nameOf(valueType));
+        }
+
+        final BoundExpression targetArg = args.getQuick(2);
+        final int targetPosition = argPositions.getQuick(2);
+        if (!targetArg.isConstantOrRuntimeConstant()) {
+            throw SqlException.$(targetPosition, "target must be a constant or bind variable");
+        }
+        final int targetType = AbstractWindowFunctionFactory.validateRuntimeConstantType(
+                targetArg,
+                ColumnType.LONG,
+                "target point count must be an integer",
+                targetPosition
+        );
+        final short targetTypeTag = ColumnType.tagOf(targetType);
+        if (targetTypeTag != ColumnType.INT && targetTypeTag != ColumnType.LONG
+                && targetTypeTag != ColumnType.SHORT && targetTypeTag != ColumnType.BYTE) {
+            throw SqlException.$(targetPosition, "integer expected for target point count");
+        }
+        if (targetArg.isConstant()) {
+            AbstractWindowFunctionFactory.validateTarget(
+                    ((ConstantExpression) targetArg).getLong(),
+                    targetPosition
+            );
+        }
+    }
+
     static long coerceAndValidateConstantTarget(Function targetArg, int targetPosition, SqlExecutionContext sqlExecutionContext) throws SqlException {
         AbstractWindowFunctionFactory.coerceRuntimeConstantType(targetArg, ColumnType.LONG, sqlExecutionContext, "target point count must be an integer", targetPosition);
         final short targetTypeTag = ColumnType.tagOf(targetArg.getType());
@@ -325,11 +390,14 @@ class BucketSelectWindowFunction extends BaseWindowFunction implements Reopenabl
 
     @Override
     public void initRecordComparator(
-            SqlCodeGenerator sqlGenerator,
+            BytecodeAssembler asm,
+            RecordComparatorCompiler comparatorCompiler,
+            ListColumnFilter columnFilter,
             RecordMetadata metadata,
             ArrayColumnTypes chainTypes,
             IntList orderIndices,
-            ObjList<ExpressionNode> orderBy,
+            IntList orderPositions,
+            ObjList<CharSequence> orderBy,
             IntList orderByDirection
     ) throws SqlException {
         // Compile-time half of the ascending-order contract: reject a window ORDER BY that

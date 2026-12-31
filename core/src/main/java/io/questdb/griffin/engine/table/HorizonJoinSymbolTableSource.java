@@ -24,19 +24,23 @@
 
 package io.questdb.griffin.engine.table;
 
+import io.questdb.cairo.sql.NullIncludingSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.std.ObjList;
 
 /**
  * Symbol table source for HORIZON JOIN queries that routes symbol table lookups
  * to the correct source (master, sequence, or slave) based on column mappings.
  * <p>
  * Column indices in the combined metadata (baseMetadata) are mapped to their
- * source factories using the columnSources and columnIndices arrays.
+ * source factories using the columnSources and columnIndices arrays. A slave column holds NULL for a horizon that no
+ * slave row precedes, so its symbol table reports that it contains NULL.
  */
 class HorizonJoinSymbolTableSource implements SymbolTableSource {
     private final int[] columnIndices;
     private final int[] columnSources;
+    private final ObjList<NullIncludingSymbolTable> nullSymbolTables = new ObjList<>(0);
     private SymbolTableSource masterSource;
     private SymbolTableSource slaveSource;
 
@@ -51,7 +55,8 @@ class HorizonJoinSymbolTableSource implements SymbolTableSource {
         int sourceColumnIndex = columnIndices[columnIndex];
         return switch (source) {
             case HorizonJoinRecord.SOURCE_MASTER -> masterSource.getSymbolTable(sourceColumnIndex);
-            case HorizonJoinRecord.SOURCE_SLAVE -> slaveSource.getSymbolTable(sourceColumnIndex);
+            case HorizonJoinRecord.SOURCE_SLAVE ->
+                    NullIncludingSymbolTable.wrapBorrowed(slaveSource.getSymbolTable(sourceColumnIndex), columnIndex, nullSymbolTables);
             // Sequence source (long_sequence) doesn't have symbols
             default -> null;
         };
@@ -63,7 +68,8 @@ class HorizonJoinSymbolTableSource implements SymbolTableSource {
         int sourceColumnIndex = columnIndices[columnIndex];
         return switch (source) {
             case HorizonJoinRecord.SOURCE_MASTER -> masterSource.newSymbolTable(sourceColumnIndex);
-            case HorizonJoinRecord.SOURCE_SLAVE -> slaveSource.newSymbolTable(sourceColumnIndex);
+            case HorizonJoinRecord.SOURCE_SLAVE ->
+                    NullIncludingSymbolTable.wrapOwned(slaveSource.newSymbolTable(sourceColumnIndex));
             // Sequence source (long_sequence) doesn't have symbols
             default -> null;
         };

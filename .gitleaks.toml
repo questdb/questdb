@@ -9,3 +9,9 @@ useDefault = true
   paths = [
     '''(^|/)src/test/''',
   ]
+
+[[rules]]
+id = "generic-api-key"
+  [[rules.allowlists]]
+  description = "Java enum constant compared with the keyShape field in SortKeyEncoder"
+  regexes = ['''^\QKeyShape.FIXED8\E$''']

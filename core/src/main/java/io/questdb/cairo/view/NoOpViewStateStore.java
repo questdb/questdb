@@ -26,6 +26,7 @@ package io.questdb.cairo.view;
 
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.std.Numbers;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
@@ -39,11 +40,34 @@ public class NoOpViewStateStore implements ViewStateStore {
     }
 
     @Override
+    public void createViewState(ViewDefinition viewDefinition, boolean isAwaitingInitialCompile) {
+    }
+
+    @Override
     public void createViewState(ViewDefinition viewDefinition, @Nullable RecordMetadata metadata) {
     }
 
     @Override
     public void enqueueCompile(@NotNull TableToken viewToken) {
+    }
+
+    @Override
+    public void enqueueDueCompileBusyRetries() {
+    }
+
+    @Override
+    public void finishCompileRun() {
+    }
+
+    // no compiler consumes this store's queue, so no compile run ever runs
+    @Override
+    public long getCompileRunActivity() {
+        return 0;
+    }
+
+    @Override
+    public long getCompileRunOfThread(long threadId) {
+        return 0;
     }
 
     @Override
@@ -53,6 +77,16 @@ public class NoOpViewStateStore implements ViewStateStore {
 
     @Override
     public void removeViewState(TableToken viewToken) {
+    }
+
+    // the store keeps no view state, so no view gets a retry
+    @Override
+    public long scheduleCompileBusyRetry(@NotNull TableToken viewToken, long updateTimestamp) {
+        return Numbers.LONG_NULL;
+    }
+
+    @Override
+    public void startCompileRun() {
     }
 
     @Override

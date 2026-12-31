@@ -1608,18 +1608,20 @@ public class ParquetTest extends AbstractTest {
                 assertMinMaxRange(chunks, 5, NUMERIC_MIN, NUMERIC_MAX);
                 // a_long
                 assertMinMaxRange(chunks, 6, (long) NUMERIC_MIN, (long) NUMERIC_MAX);
+                // parquet-mr reads a float or double minimum of 0.0 back as -0.0 (PARQUET-1222), and rnd_float()
+                // returns 0.0 once in 2^24 values
                 // a_float
-                assertMinMaxRange(chunks, 7, 0.0f, 1.0f);
+                assertMinMaxRange(chunks, 7, -0.0f, 1.0f);
                 // a_double
-                assertMinMaxRange(chunks, 8, 0.0d, 1.0d);
+                assertMinMaxRange(chunks, 8, -0.0d, 1.0d);
                 // an_int_top (index 36 after adding 6 decimal columns)
                 assertMinMaxRange(chunks, 36, NUMERIC_MIN, NUMERIC_MAX);
                 // a_long_top (index 37)
                 assertMinMaxRange(chunks, 37, (long) NUMERIC_MIN, (long) NUMERIC_MAX);
                 // a_float_top (index 38)
-                assertMinMaxRange(chunks, 38, 0.0f, 1.0f);
+                assertMinMaxRange(chunks, 38, -0.0f, 1.0f);
                 // a_double_top (index 39)
-                assertMinMaxRange(chunks, 39, 0.0d, 1.0d);
+                assertMinMaxRange(chunks, 39, -0.0d, 1.0d);
             }
             Assert.assertEquals(rowCount, rows);
         }

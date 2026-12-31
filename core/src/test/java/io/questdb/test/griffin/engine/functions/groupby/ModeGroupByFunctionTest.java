@@ -24,7 +24,28 @@
 
 package io.questdb.test.griffin.engine.functions.groupby;
 
+import io.questdb.cairo.ArrayColumnTypes;
+import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.griffin.engine.functions.DoubleFunction;
+import io.questdb.griffin.engine.functions.LongFunction;
+import io.questdb.griffin.engine.functions.StrFunction;
+import io.questdb.griffin.engine.functions.SymbolFunction;
+import io.questdb.griffin.engine.functions.VarcharFunction;
+import io.questdb.griffin.engine.functions.groupby.ModeDoubleGroupByFunction;
+import io.questdb.griffin.engine.functions.groupby.ModeLongGroupByFunction;
+import io.questdb.griffin.engine.functions.groupby.ModeStringGroupByFunction;
+import io.questdb.griffin.engine.functions.groupby.ModeSymbolGroupByFunction;
+import io.questdb.griffin.engine.functions.groupby.ModeVarcharGroupByFunction;
+import io.questdb.griffin.engine.groupby.FastGroupByAllocator;
+import io.questdb.griffin.engine.groupby.GroupByAllocator;
+import io.questdb.griffin.engine.groupby.SimpleMapValue;
+import io.questdb.std.str.Utf8Sequence;
+import io.questdb.std.str.Utf8String;
+import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.TestRecord;
+import org.junit.Assert;
 import org.junit.Test;
 
 /**
@@ -360,5 +381,123 @@ public class ModeGroupByFunctionTest extends AbstractCairoTest {
                         Engineering\t85
                         Sales\t75
                         """);
+    }
+
+    @Test
+    public void testModeSetEmptyAllowsComputeNext() throws Exception {
+        assertMemoryLeak(() -> {
+            final Record record = new TestRecord();
+            final Utf8String utf8Val = new Utf8String("hello");
+            try (
+                    GroupByAllocator allocator = new FastGroupByAllocator(1024, 1024 * 1024);
+                    SimpleMapValue value = new SimpleMapValue(1)
+            ) {
+                // ModeLongGroupByFunction
+                ModeLongGroupByFunction modeLong = new ModeLongGroupByFunction(configuration, new LongFunction() {
+                    @Override
+                    public long getLong(Record rec) {
+                        return 42L;
+                    }
+                });
+                modeLong.initValueTypes(new ArrayColumnTypes());
+                modeLong.setAllocator(allocator);
+                modeLong.setEmpty(value);
+                Assert.assertEquals(0L, value.getLong(0));
+                modeLong.computeNext(value, record, 0);
+                Assert.assertEquals(42L, modeLong.getLong(value));
+
+                // ModeDoubleGroupByFunction
+                ModeDoubleGroupByFunction modeDouble = new ModeDoubleGroupByFunction(configuration, new DoubleFunction() {
+                    @Override
+                    public double getDouble(Record rec) {
+                        return 3.5;
+                    }
+                });
+                modeDouble.initValueTypes(new ArrayColumnTypes());
+                modeDouble.setAllocator(allocator);
+                modeDouble.setEmpty(value);
+                Assert.assertEquals(0L, value.getLong(0));
+                modeDouble.computeNext(value, record, 0);
+                Assert.assertEquals(3.5, modeDouble.getDouble(value), 0.0);
+
+                // ModeStringGroupByFunction
+                ModeStringGroupByFunction modeStr = new ModeStringGroupByFunction(configuration, new StrFunction() {
+                    @Override
+                    public CharSequence getStrA(Record rec) {
+                        return "world";
+                    }
+
+                    @Override
+                    public CharSequence getStrB(Record rec) {
+                        return "world";
+                    }
+                });
+                modeStr.initValueTypes(new ArrayColumnTypes());
+                modeStr.setAllocator(allocator);
+                modeStr.setEmpty(value);
+                Assert.assertEquals(0L, value.getLong(0));
+                modeStr.computeNext(value, record, 0);
+                Assert.assertEquals("world", modeStr.getStrA(value).toString());
+
+                // ModeVarcharGroupByFunction
+                ModeVarcharGroupByFunction modeVarchar = new ModeVarcharGroupByFunction(configuration, new VarcharFunction() {
+                    @Override
+                    public Utf8Sequence getVarcharA(Record rec) {
+                        return utf8Val;
+                    }
+
+                    @Override
+                    public Utf8Sequence getVarcharB(Record rec) {
+                        return utf8Val;
+                    }
+                });
+                modeVarchar.initValueTypes(new ArrayColumnTypes());
+                modeVarchar.setAllocator(allocator);
+                modeVarchar.setEmpty(value);
+                Assert.assertEquals(0L, value.getLong(0));
+                modeVarchar.computeNext(value, record, 0);
+                Assert.assertTrue(Utf8s.equals(utf8Val, modeVarchar.getVarcharA(value)));
+
+                // ModeSymbolGroupByFunction
+                ModeSymbolGroupByFunction modeSym = new ModeSymbolGroupByFunction(configuration, new SymbolFunction() {
+                    @Override
+                    public int getInt(Record rec) {
+                        return 7;
+                    }
+
+                    @Override
+                    public boolean isSymbolTableStatic() {
+                        return true;
+                    }
+
+                    @Override
+                    public CharSequence getSymbol(Record rec) {
+                        return "sym7";
+                    }
+
+                    @Override
+                    public CharSequence getSymbolB(Record rec) {
+                        return "sym7";
+                    }
+
+                    @Override
+                    public CharSequence valueBOf(int key) {
+                        return key == 7 ? "sym7" : null;
+                    }
+
+                    @Override
+                    public CharSequence valueOf(int key) {
+                        return key == 7 ? "sym7" : null;
+                    }
+                });
+                modeSym.initValueTypes(new ArrayColumnTypes());
+                modeSym.setAllocator(allocator);
+                modeSym.setEmpty(value);
+                Assert.assertEquals(0L, value.getLong(0));
+                modeSym.computeNext(value, record, 0);
+                Assert.assertEquals(7, modeSym.getInt(value));
+                Assert.assertNotEquals(SymbolTable.VALUE_IS_NULL, modeSym.getInt(value));
+            }
+        });
     }
 }

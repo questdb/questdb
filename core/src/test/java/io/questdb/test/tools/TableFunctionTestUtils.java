@@ -50,7 +50,7 @@ import org.junit.Assert;
  * <p>
  * This is the fixture for the cursor-factory OWNERSHIP tests: the optimiser instantiates a table
  * function while parsing the FROM clause and holds it in flight until code generation takes it over
- * ({@code SqlCodeGenerator#generateFunctionQuery}), so every compile path that throws in between has to
+ * ({@code TableFunctionSources#takeFactory}), so every compile path that throws in between has to
  * close it exactly once -- a miss leaks, a double close is a use-after-free. The counter deliberately
  * counts every {@code close()} call rather than every effective release, because the guard in
  * {@code AbstractRecordCursorFactory} swallows repeated closes and would hide the double close these
@@ -119,6 +119,38 @@ public final class TableFunctionTestUtils {
         }));
         Assert.assertNull(engine.getFunctionFactoryCache().getFactories().get(functionName));
         engine.getFunctionFactoryCache().getFactories().put(functionName, descriptors);
+    }
+
+    /**
+     * Registers {@code pass_cursor(C)}, a table function that returns the rows of its cursor argument, a sub-query
+     * binding compiles.
+     */
+    public static void registerPassCursor(CairoEngine engine) throws SqlException {
+        final ObjList<FunctionFactoryDescriptor> descriptors = new ObjList<>();
+        descriptors.add(new FunctionFactoryDescriptor(new FunctionFactory() {
+            @Override
+            public String getSignature() {
+                return "pass_cursor(C)";
+            }
+
+            @Override
+            public boolean isCursor() {
+                return true;
+            }
+
+            @Override
+            public Function newInstance(
+                    int position,
+                    ObjList<Function> args,
+                    IntList argPositions,
+                    CairoConfiguration configuration,
+                    SqlExecutionContext executionContext
+            ) {
+                return args.getQuick(0);
+            }
+        }));
+        Assert.assertNull(engine.getFunctionFactoryCache().getFactories().get("pass_cursor"));
+        engine.getFunctionFactoryCache().getFactories().put("pass_cursor", descriptors);
     }
 
     public static void unregister(CairoEngine engine, String functionName) {

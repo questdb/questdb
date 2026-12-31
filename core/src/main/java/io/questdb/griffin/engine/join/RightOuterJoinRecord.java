@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.join;
 
 import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.RecordCursor;
 
 public class RightOuterJoinRecord extends JoinRecord {
     protected final Record nullRecord;
@@ -33,6 +34,15 @@ public class RightOuterJoinRecord extends JoinRecord {
     public RightOuterJoinRecord(int split, Record nullRecord) {
         super(split);
         this.nullRecord = nullRecord;
+    }
+
+    /**
+     * The record of a cursor over a RIGHT or FULL join, read directly or through a filter.
+     */
+    static RightOuterJoinRecord ofCursor(RecordCursor cursor) {
+        final Record record = cursor.getRecord();
+        assert record instanceof RightOuterJoinRecord : "the cursor reads no RIGHT or FULL join";
+        return (RightOuterJoinRecord) record;
     }
 
     public void of(Record master, Record slave) {

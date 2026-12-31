@@ -89,13 +89,14 @@ public class MatViewRefreshRetryTest extends AbstractCairoTest {
                             price_1h\tvalid
                             """);
 
+            // 56 batch commits, after the view state event that persists the base table id at the first refresh
             assertQuery("select count() from wal_transactions('price_1h')")
                     .noLeakCheck()
                     .expectSize()
                     .noRandomAccess()
                     .returns("""
                             count
-                            56
+                            57
                             """);
         });
     }
@@ -134,8 +135,8 @@ public class MatViewRefreshRetryTest extends AbstractCairoTest {
 
             execute(
                     "create materialized view price_1h as (" +
-                            "  select ts, sym, avg(price) as avg_price from base_price sample by 10s" +
-                            ") partition by hour"
+                            "  select ts, sym, avg(price) as avg_price from base_price sample by 1d" +
+                            ") partition by day"
             );
 
             // Set RSS limit, so that the refresh will fail due to OOM.

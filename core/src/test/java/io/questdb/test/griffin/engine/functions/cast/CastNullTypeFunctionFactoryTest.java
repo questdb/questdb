@@ -24,8 +24,16 @@
 
 package io.questdb.test.griffin.engine.functions.cast;
 
+import io.questdb.cairo.ColumnType;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.cast.CastNullTypeFunctionFactory;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.TypeExpression;
+import io.questdb.std.IntList;
+import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.griffin.TestBindCallContext;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -42,6 +50,50 @@ public class CastNullTypeFunctionFactoryTest extends AbstractCairoTest {
     public void testCastNullToNonexistentTypeShouldFail() throws Exception {
         assertQuery("cast(null as NON_EXISTING_TYPE)")
                 .fails(13, "unsupported cast");
+    }
+
+    @Test
+    public void testResultTypeAgreesWithBoundNull() throws SqlException {
+        final CastNullTypeFunctionFactory factory = new CastNullTypeFunctionFactory();
+        final TestBindCallContext bindContext = new TestBindCallContext(engine, sqlExecutionContext);
+        final int[][] targetAndResult = {
+                {ColumnType.REGCLASS, ColumnType.NULL},
+                {ColumnType.REGPROCEDURE, ColumnType.NULL},
+                {ColumnType.ARRAY_STRING, ColumnType.NULL},
+                {ColumnType.UNDEFINED, ColumnType.NULL},
+                {ColumnType.INT, ColumnType.INT},
+                {ColumnType.VARCHAR, ColumnType.VARCHAR},
+                {ColumnType.getGeoHashTypeWithBits(5), ColumnType.getGeoHashTypeWithBits(5)},
+                {ColumnType.getDecimalType(18, 2), ColumnType.getDecimalType(18, 2)},
+                {ColumnType.encodeArrayType(ColumnType.DOUBLE, 2), ColumnType.encodeArrayType(ColumnType.DOUBLE, 2)}
+        };
+        final ObjList<BoundExpression> args = new ObjList<>();
+        final IntList argPositions = new IntList();
+        final IntList argTypes = new IntList();
+        for (int[] pair : targetAndResult) {
+            final int target = pair[0];
+            final int expected = pair[1];
+            args.clear();
+            args.add(ConstantExpression.FACTORY.newInstance().ofNullOfType(ColumnType.NULL, 5));
+            args.add(TypeExpression.FACTORY.newInstance().of(target, 13));
+            argPositions.clear();
+            argPositions.add(5);
+            argPositions.add(13);
+            argTypes.clear();
+            argTypes.add(ColumnType.NULL);
+            argTypes.add(target);
+            final String name = ColumnType.nameOf(target);
+            Assert.assertEquals(name, expected, factory.getResultType(argTypes));
+            Assert.assertEquals(name, expected, factory.resolveResultType(0, args, argPositions, configuration, bindContext));
+            final BoundExpression bound = factory.bindCall(0, args, argPositions, configuration, bindContext);
+            if (ColumnType.isArray(target)) {
+                Assert.assertNull(name, bound);
+            } else {
+                Assert.assertNotNull(name, bound);
+                Assert.assertEquals(name, expected, bound.getDataType());
+                Assert.assertTrue(name, ((ConstantExpression) bound).isNull());
+            }
+        }
     }
 
     @Test

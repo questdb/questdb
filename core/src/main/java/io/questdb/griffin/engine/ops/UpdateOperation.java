@@ -31,25 +31,29 @@ import io.questdb.cairo.sql.AsyncWriterCommand;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.wal.MetadataService;
+import io.questdb.griffin.QueryRegistry;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Chars;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.tasks.TableWriterTask;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static io.questdb.tasks.TableWriterTask.CMD_UPDATE_TABLE;
 
 public class UpdateOperation extends AbstractOperation {
-    public static final String MAT_VIEW_INVALIDATION_REASON = "update operation";
+    public static final String LIVE_VIEW_INVALIDATION_REASON = "update operation";
     public static final int SENDER_CLOSED_INCREMENT = 7;
     public static final int WRITER_CLOSED_INCREMENT = 10;
     public static final int FULLY_CLOSED_STATE = WRITER_CLOSED_INCREMENT + SENDER_CLOSED_INCREMENT;
     private final AtomicInteger closeState = new AtomicInteger();
     private final ObjList<CharSequence> updateColumnNames = new ObjList<>();
     private SqlExecutionCircuitBreaker circuitBreaker = SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
+    private RecordCursorFactory clientPlan;
     private boolean executingAsync;
     private RecordCursorFactory factory;
     private volatile boolean requesterTimeout;
@@ -61,7 +65,25 @@ public class UpdateOperation extends AbstractOperation {
             int tableNamePosition,
             @NotNull ObjList<CharSequence> updateColumnNames
     ) {
+        this(tableToken, tableId, tableVersion, tableNamePosition, updateColumnNames, null);
+    }
+
+    /**
+     * An UPDATE of a WAL table, which the WAL records as SQL text and its bind variables.
+     *
+     * @param clientPlan the plan the client compiled for the statement, over no rows, which the operation adopts;
+     *                   null when the operation carries none; see {@link #validate()}
+     */
+    public UpdateOperation(
+            @NotNull TableToken tableToken,
+            int tableId,
+            long tableVersion,
+            int tableNamePosition,
+            @NotNull ObjList<CharSequence> updateColumnNames,
+            @Nullable RecordCursorFactory clientPlan
+    ) {
         this(tableToken, tableId, tableVersion, tableNamePosition, null, updateColumnNames);
+        this.clientPlan = clientPlan;
     }
 
     public UpdateOperation(
@@ -102,6 +124,7 @@ public class UpdateOperation extends AbstractOperation {
 
     @Override
     public void close() {
+        clientPlan = Misc.free(clientPlan);
         requesterTimeout = true;
         if (!executingAsync || closeState.addAndGet(SENDER_CLOSED_INCREMENT) == FULLY_CLOSED_STATE) {
             factory = Misc.free(factory);
@@ -144,11 +167,6 @@ public class UpdateOperation extends AbstractOperation {
     }
 
     @Override
-    public String matViewInvalidationReason() {
-        return MAT_VIEW_INVALIDATION_REASON;
-    }
-
-    @Override
     public void serialize(TableWriterTask task) {
         super.serialize(task);
         task.setAsyncWriterCommand(this);
@@ -172,6 +190,41 @@ public class UpdateOperation extends AbstractOperation {
         }
 
         circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+    }
+
+    /**
+     * Initializes the functions of the client plan with the values of the caller's bind variables by opening and
+     * closing its cursor, which reads no rows, so a value the statement cannot take fails before the WAL records
+     * the statement for every node to apply. The probe catches the errors functions raise while the cursor opens,
+     * such as text a TIMESTAMP comparison cannot convert; an error a row would raise surfaces only when the WAL
+     * applies the statement. Every scan of the client plan, a sub-query's included, has no rows and takes no reader,
+     * so the probe checks the statement, sub-queries included, as if each table it reads were empty, and only the WAL
+     * apply job reads rows. The open is a {@link SqlExecutionContext#isMetadataProbe() metadata probe}: it hands
+     * nobody rows. As the apply does, the probe runs registered in the query registry and under the simple circuit
+     * breaker, which answers the cancellation of that registration but not the query timeout of the caller's request.
+     * Does nothing without a client plan.
+     */
+    @Override
+    public void validate() {
+        if (clientPlan != null) {
+            final QueryRegistry queryRegistry = sqlExecutionContext.getCairoEngine().getQueryRegistry();
+            final boolean wasMetadataProbe = sqlExecutionContext.isMetadataProbe();
+            long queryId = -1;
+            sqlExecutionContext.setMetadataProbe(true);
+            sqlExecutionContext.setUseSimpleCircuitBreaker(true);
+            try {
+                // The registration binds the simple circuit breaker to the cancellation of this statement; unbound,
+                // the breaker reports the statement cancelled.
+                queryId = queryRegistry.register(getSqlText(), sqlExecutionContext);
+                Misc.free(clientPlan.getCursor(sqlExecutionContext));
+            } catch (SqlException e) {
+                throw CairoException.nonCritical().position(e.getPosition()).put(e.getFlyweightMessage());
+            } finally {
+                sqlExecutionContext.setUseSimpleCircuitBreaker(false);
+                sqlExecutionContext.setMetadataProbe(wasMetadataProbe);
+                queryRegistry.unregister(queryId, sqlExecutionContext);
+            }
+        }
     }
 
     @Override

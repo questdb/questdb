@@ -25,8 +25,10 @@
 package io.questdb.cairo.frm;
 
 import io.questdb.cairo.IndexType;
+import io.questdb.cairo.idx.PostingSealPurgeSink;
 import io.questdb.cairo.vm.api.MemoryCR;
 import io.questdb.std.str.Path;
+import org.jetbrains.annotations.Nullable;
 
 public interface FrameColumnTypePool {
     FrameColumn create(
@@ -39,7 +41,11 @@ public interface FrameColumnTypePool {
             long columnTop,
             int columnIndex,
             boolean init,
-            boolean canWrite
+            boolean canWrite,
+            long currentTableTxn,
+            @Nullable PostingSealPurgeSink postingSealPurgeSink,
+            long partitionTimestamp,
+            long partitionNameTxn
     );
 
     default FrameColumn create(
@@ -64,7 +70,11 @@ public interface FrameColumnTypePool {
                 columnTop,
                 columnIndex,
                 init,
-                canWrite
+                canWrite,
+                -1L,
+                null,
+                Long.MIN_VALUE,
+                -1L
         );
     }
 

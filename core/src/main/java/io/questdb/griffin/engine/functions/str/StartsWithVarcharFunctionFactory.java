@@ -25,24 +25,31 @@
 package io.questdb.griffin.engine.functions.str;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.BooleanFunction;
+import io.questdb.griffin.engine.functions.NullRejectingFunctionFactory;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8s;
 
-public class StartsWithVarcharFunctionFactory implements FunctionFactory {
+public class StartsWithVarcharFunctionFactory implements NullRejectingFunctionFactory {
 
     public static final String NAME = "starts_with";
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.BOOLEAN;
+    }
 
     @Override
     public String getSignature() {
@@ -57,7 +64,9 @@ public class StartsWithVarcharFunctionFactory implements FunctionFactory {
         Function varcharFunc = args.get(0);
         Function prefixFunc = args.get(1);
         if (prefixFunc.isConstant()) {
-            return new ConstFunc(varcharFunc, prefixFunc.getVarcharA(null));
+            final Function result = new ConstFunc(varcharFunc, prefixFunc.getVarcharA(null));
+            Misc.free(prefixFunc);
+            return result;
         }
         return new Func(varcharFunc, prefixFunc);
     }

@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.functions.json;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.MillisTimestampDriver;
@@ -34,8 +35,10 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
@@ -45,6 +48,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.json.SimdJsonNumberType;
+import io.questdb.std.json.SimdJsonParser;
 import io.questdb.std.json.SimdJsonType;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.DirectUtf8Sink;
@@ -53,7 +57,8 @@ import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
-public class JsonExtractFunction implements Function {
+public class JsonExtractFunction implements BinaryFunction {
+    private static final int INITIAL_DEST_SINK_CAPACITY = 128;
     private static final boolean defaultBool = false;
     private final TimestampDriver driver;
     private final Function json;
@@ -75,17 +80,19 @@ public class JsonExtractFunction implements Function {
         this.json = json;
         this.path = path;
         this.maxSize = maxSize;
+        final int initialSinkCapacity = Math.min(INITIAL_DEST_SINK_CAPACITY, maxSize);
         switch (ColumnType.tagOf(targetType)) {
             case ColumnType.IPv4:
             case ColumnType.DATE:
             case ColumnType.TIMESTAMP:
-                // cxx json code will not resize the utf8 sink, so the initial size is its max size
-                stateA = new JsonExtractSupportingState(new DirectUtf8Sink(maxSize, false), false);
+                // C++ extraction caps string copies at INITIAL_DEST_SINK_CAPACITY, which fits
+                // every valid date, timestamp, and IPv4 literal without growing the sink per doc.
+                stateA = new JsonExtractSupportingState(new DirectUtf8Sink(initialSinkCapacity, false), false);
                 stateB = null;
                 break;
             case ColumnType.VARCHAR:
-                stateA = new JsonExtractSupportingState(new DirectUtf8Sink(maxSize, false), true);
-                stateB = new JsonExtractSupportingState(new DirectUtf8Sink(maxSize, false), true);
+                stateA = new JsonExtractSupportingState(new DirectUtf8Sink(initialSinkCapacity, false), true);
+                stateB = new JsonExtractSupportingState(new DirectUtf8Sink(initialSinkCapacity, false), true);
                 break;
             default:
                 stateA = new JsonExtractSupportingState(null, false);
@@ -100,8 +107,7 @@ public class JsonExtractFunction implements Function {
         Misc.free(stateA);
         Misc.free(stateB);
         pointer = Misc.free(pointer);
-        json.close();
-        path.close();
+        CairoException.rethrowCleanupFailure(Misc.freeBestEffort(Misc.freeBestEffort(null, json), path));
     }
 
     @Override
@@ -110,6 +116,9 @@ public class JsonExtractFunction implements Function {
         if (this.stateB != null) {
             this.stateB.deflate();
         }
+        pointer = Misc.free(pointer);
+        json.cursorClosed();
+        path.cursorClosed();
     }
 
     @Override
@@ -147,7 +156,7 @@ public class JsonExtractFunction implements Function {
     }
 
     @Override
-    public int getComplexity() {
+    public int getOwnComplexity() {
         return COMPLEXITY_JSON;
     }
 
@@ -162,6 +171,9 @@ public class JsonExtractFunction implements Function {
         switch (stateA.simdJsonResult.getType()) {
             case SimdJsonType.STRING:
                 assert stateA.destUtf8Sink != null;
+                if (stateA.simdJsonResult.isTruncated()) {
+                    return Numbers.LONG_NULL;
+                }
                 try {
                     return MillisTimestampDriver.INSTANCE.implicitCastVarchar(stateA.destUtf8Sink);
                 } catch (ImplicitCastException e) {
@@ -257,7 +269,9 @@ public class JsonExtractFunction implements Function {
         return switch (stateA.simdJsonResult.getType()) {
             case SimdJsonType.STRING -> {
                 assert stateA.destUtf8Sink != null;
-                yield Numbers.parseIPv4Quiet(stateA.destUtf8Sink.asAsciiCharSequence());
+                yield stateA.simdJsonResult.isTruncated()
+                        ? Numbers.IPv4_NULL
+                        : Numbers.parseIPv4Quiet(stateA.destUtf8Sink.asAsciiCharSequence());
             }
             case SimdJsonType.NUMBER -> {
                 if (stateA.simdJsonResult.getNumberType() == SimdJsonNumberType.SIGNED_INTEGER) {
@@ -288,6 +302,11 @@ public class JsonExtractFunction implements Function {
     @Override
     public @NotNull Interval getInterval(Record rec) {
         throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public Function getLeft() {
+        return json;
     }
 
     @Override
@@ -332,6 +351,11 @@ public class JsonExtractFunction implements Function {
     @Override
     public RecordCursorFactory getRecordCursorFactory() {
         throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public Function getRight() {
+        return path;
     }
 
     @Override
@@ -402,6 +426,9 @@ public class JsonExtractFunction implements Function {
         switch (stateA.simdJsonResult.getType()) {
             case SimdJsonType.STRING:
                 assert stateA.destUtf8Sink != null;
+                if (stateA.simdJsonResult.isTruncated()) {
+                    return Numbers.LONG_NULL;
+                }
                 try {
                     return driver.parseFloorLiteral(stateA.destUtf8Sink);
                 } catch (NumericException e) {
@@ -444,29 +471,89 @@ public class JsonExtractFunction implements Function {
 
     @Override
     public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
-        stateA.reopen();
-        if (stateB != null) {
-            stateB.reopen();
-        }
         json.init(symbolTableSource, executionContext);
         path.init(symbolTableSource, executionContext);
         pointer = Misc.free(pointer);
         pointer = JsonExtractSupportingState.varcharConstantToJsonPointer(path);
+        stateA.init(executionContext);
+        if (stateB != null) {
+            stateB.init(executionContext);
+        }
+    }
+
+    @Override
+    public boolean isConstant() {
+        // 'pointer' is populated in init(), so never constant-fold before init() runs.
+        return false;
+    }
+
+    @Override
+    public boolean isNonDeterministic() {
+        return json.isNonDeterministic() || path.isNonDeterministic();
+    }
+
+    @Override
+    public boolean isRandom() {
+        return json.isRandom() || path.isRandom();
     }
 
     @Override
     public boolean isRuntimeConstant() {
-        // 'path' is frozen into 'pointer' at init(), so per-row variability comes only from 'json'.
-        // Derive the report from 'json' (not the init-populated 'pointer') so it is stable from compile
-        // time on: a per-row column reports false, keeping callers that fold/cache the value once via
+        // 'path' is frozen into 'pointer' at init(), so per-row variability comes only from 'json', and the
+        // value is known once init() has run when 'json' is constant or runtime constant, as the factories
+        // declare. Derive the report from 'json' (not the init-populated 'pointer') so it is stable from
+        // compile time on: a per-row column reports false, keeping callers that fold/cache the value once via
         // getXxx(null) - the runtime-const wrapper and the half-runtime-const eq factories - reading it
         // per row instead of dereferencing a null record.
-        return json.isRuntimeConstant();
+        return json.isConstant() || json.isRuntimeConstant();
+    }
+
+    @Override
+    public boolean isStableWithinExecution() {
+        return json.isStableWithinExecution() && path.isStableWithinExecution();
+    }
+
+    @Override
+    public boolean supportsParallelism() {
+        return json.supportsParallelism() && path.supportsParallelism();
+    }
+
+    @Override
+    public boolean supportsRandomAccess() {
+        return json.supportsRandomAccess() && path.supportsRandomAccess();
+    }
+
+    @Override
+    public void offerStateTo(Function that) {
+        if (that instanceof JsonExtractFunction other) {
+            json.offerStateTo(other.json);
+            path.offerStateTo(other.path);
+        }
+    }
+
+    @Override
+    public boolean isThreadSafe() {
+        return false;
+    }
+
+    @Override
+    public void releaseOversizedBuffers(long maxBytes) {
+        this.stateA.deflateIfOversized(maxBytes);
+        if (this.stateB != null) {
+            this.stateB.deflateIfOversized(maxBytes);
+        }
+        json.releaseOversizedBuffers(maxBytes);
+        path.releaseOversizedBuffers(maxBytes);
     }
 
     @Override
     public boolean shouldMemoize() {
         return true;
+    }
+
+    @Override
+    public void toPlan(PlanSink sink) {
+        sink.val(getName()).val("()");
     }
 
     private long extractLongFromJsonNumber(long res) {
@@ -486,32 +573,38 @@ public class JsonExtractFunction implements Function {
 
     private @Nullable DirectUtf8Sink extractVarchar(Utf8Sequence json, JsonExtractSupportingState state) {
         if (json != null && pointer != null) {
-            assert state.destUtf8Sink != null;
-            state.destUtf8Sink.clear();
+            final int effectiveMaxSize = Math.min(json.size(), maxSize);
+            // Keep SIMDJSON_PADDING tail room when below maxSize so downstream JsonUnnestSource or
+            // nested json_extract() keeps its zero-copy initPaddedJson() fast path without pushing
+            // the power-of-two capacity past maxSize.
+            final int reserveCapacity = effectiveMaxSize <= maxSize - SimdJsonParser.SIMDJSON_PADDING
+                    ? effectiveMaxSize + SimdJsonParser.SIMDJSON_PADDING
+                    : maxSize;
+            final DirectUtf8Sink dest = state.prepareDestUtf8Sink(reserveCapacity);
             state.parser.queryPointerUtf8(
                     state.initPaddedJson(json),
                     pointer,
                     state.simdJsonResult,
-                    state.destUtf8Sink,
-                    maxSize
+                    dest,
+                    effectiveMaxSize
             );
 
             if (state.simdJsonResult.hasValue()) {
-                return state.destUtf8Sink;
+                return dest;
             }
         }
         return null;
     }
 
     private long queryPointerValue(Utf8Sequence jsonInput) {
-        assert stateA.destUtf8Sink != null;
-        stateA.destUtf8Sink.clear();
+        final int effectiveMaxSize = Math.min(Math.min(jsonInput.size(), maxSize), INITIAL_DEST_SINK_CAPACITY);
+        final DirectUtf8Sink dest = stateA.prepareDestUtf8Sink(effectiveMaxSize);
         return stateA.parser.queryPointerValue(
                 stateA.initPaddedJson(jsonInput),
                 pointer,
                 stateA.simdJsonResult,
-                stateA.destUtf8Sink,
-                maxSize
+                dest,
+                effectiveMaxSize
         );
     }
 }

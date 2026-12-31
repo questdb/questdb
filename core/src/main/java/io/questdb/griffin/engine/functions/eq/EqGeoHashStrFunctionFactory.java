@@ -25,18 +25,52 @@
 package io.questdb.griffin.engine.functions.eq;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.BindCallContext;
+import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.cast.CastStrToGeoHashFunctionFactory;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 
-public class EqGeoHashStrFunctionFactory extends EqGeoHashGeoHashFunctionFactory {
+public class EqGeoHashStrFunctionFactory implements FunctionFactory {
+    private static final EqGeoHashGeoHashFunctionFactory GEO_HASH_EQUALITY = new EqGeoHashGeoHashFunctionFactory();
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        if (args.getQuick(1) instanceof ConstantExpression strExpr) {
+            final int geoType = args.getQuick(0).getDataType();
+            final int bits = ColumnType.getGeoHashBits(geoType);
+            final CharSequence str = ColumnType.tagOf(strExpr.getDataType()) == ColumnType.CHAR
+                    ? (strExpr.getCharValue() != 0 ? strExpr.getChars() : null)
+                    : strExpr.getStr();
+            CastStrToGeoHashFunctionFactory.parseGeoHash(str, position, bits);
+        }
+        return null;
+    }
+
     @Override
     public String getSignature() {
         return "=(GS)";
+    }
+
+    @Override
+    public boolean isBoolean() {
+        return true;
     }
 
     @Override
@@ -47,7 +81,13 @@ public class EqGeoHashStrFunctionFactory extends EqGeoHashGeoHashFunctionFactory
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
-        args.set(1, CastStrToGeoHashFunctionFactory.newInstance(position, args.getQuick(0).getType(), args.getQuick(1)));
-        return super.newInstance(position, args, argPositions, configuration, sqlExecutionContext);
+        final Function strFunc = args.getQuick(1);
+        args.set(1, CastStrToGeoHashFunctionFactory.newInstance(position, args.getQuick(0).getType(), strFunc));
+        // a constant string becomes a geohash constant that does not reference strFunc,
+        // and args no longer holds strFunc, so this factory closes it here
+        if (strFunc.isConstant()) {
+            Misc.free(strFunc);
+        }
+        return GEO_HASH_EQUALITY.newInstance(position, args, argPositions, configuration, sqlExecutionContext);
     }
 }

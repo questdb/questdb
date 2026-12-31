@@ -32,13 +32,13 @@ import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.griffin.ExpiryValidationResult;
 import io.questdb.griffin.RecordToRowCopier;
 import io.questdb.griffin.RecordToRowCopierUtils;
 import io.questdb.griffin.SqlCompiler;
-import io.questdb.griffin.ExpiryReadPolicy;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
@@ -132,11 +132,13 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
     // retrying, but never more often than this once the exponential backoff has grown to the cap.
     private static final long FAILURE_BACKOFF_CAP_MICROS = 600_000_000L;
     private static final long GLOBAL_CHECK_INTERVAL_MICROS = 1_000_000L;
-    private static final Log LOG = LogFactory.getLog(RowExpiryCleanupJob.class);
+    // Tests swap this logger via reflection through LogFactory.enableGuaranteedLogging().
+    @SuppressWarnings("FieldMayBeFinal")
+    private static Log LOG = LogFactory.getLog(RowExpiryCleanupJob.class);
     private static final long NO_LAST_RUN = Long.MIN_VALUE;
     private final BytecodeAssembler asm = new BytecodeAssembler();
     private final MicrosecondClock clock;
-    private final EntityColumnFilter columnFilter = new EntityColumnFilter();
+    private final ListColumnFilter columnFilter = new ListColumnFilter();
     // Per-tick snapshot of policied objects, collected under the metadata-cache read lock and then
     // processed AFTER the lock is released (never hold the cache lock during cleanup).
     private final LongList discoveredCleanupIntervals = new LongList();
@@ -157,10 +159,13 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
     private final LongList partitionRowCounts = new LongList();
     // SKIP verdicts kept across sweeps for policies the job checks by counting rows.
     private final RowExpirySkipVerdictCache skipVerdictCache;
+    private long cleanupFailureCount;
+    private long fenceDeferralCount;
     private long lastExpiryPolicyVersion = -1;
     private long nextDiscoveryDeadlineMicros = NO_LAST_RUN;
     private long policyDiscoveryCount;
     private long scalarPartitionScanCount;
+    private long schemaChangeDeferralCount;
     private boolean isLastCleanupDeferred;
     private boolean isLastCleanupFailed;
     private SqlExecutionContextImpl sqlExecutionContext;
@@ -197,10 +202,9 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
                 new BindVariableServiceImpl(configuration),
                 null
         );
-        // The cleanup computes survivors from its own authoritative keep-filter; disable the read-time
-        // row-expiry filter on this context so the survivor query is not ALSO wrapped by it (which would
-        // be redundant, and would couple physical deletion to any read-filter change).
-        this.sqlExecutionContext.setExpiryReadPolicy(ExpiryReadPolicy.RAW, null);
+        // The survivor queries read the view through its policy, as every read of the view does, so the
+        // sweep keeps exactly the rows a read shows: one rule decides both, a row value the policy cannot
+        // convert included, which reads as NULL in both.
     }
 
     /**
@@ -406,7 +410,7 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
                 try (SqlCompiler compiler = engine.getSqlCompiler()) {
                     // One classification pass yields both the monotonicity gate and the row-only flag.
                     final ExpiryValidationResult classification =
-                            compiler.validateExpiryPredicateOnMetadata(sqlExecutionContext, metadata, predicate, 0);
+                            compiler.validateExpiryPolicy(sqlExecutionContext, null, metadata, predicate, 0);
                     isCleanupMonotonic = classification.isMonotonic();
                     isPredicateDeterministic = classification.isDeterministic();
                     timestampThreshold = compiler.expiryTimestampThreshold(
@@ -497,12 +501,11 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
         // to its survivors. DROP PARTITION via SQL is NOT used — it is rejected for materialized views ("cannot
         // modify materialized view") and every policied object is a WAL mat view. The survivor count() and
         // SELECT * are compiled ONCE per sweep with $1/$2 bind variables for the partition range and rebound
-        // per partition; both compile lazily, so a pure bounds-wipe sweep compiles neither.
-        final String keepFilter = RowExpiryUtil.buildRowExpiryKeepFilter(predicate);
+        // per partition; both compile lazily, so a pure bounds-wipe sweep compiles neither. They read the
+        // survivors through the policy, which a read of the view applies as its keep-filter.
         final String quotedTable = RowExpiryUtil.quoteIdentifier(tableName);
         final String quotedTimestamp = RowExpiryUtil.quoteIdentifier(timestampColumnName);
-        final String tail = " WHERE (" + keepFilter + ") AND " + quotedTimestamp
-                + " >= $1 AND " + quotedTimestamp + " < $2";
+        final String tail = " WHERE " + quotedTimestamp + " >= $1 AND " + quotedTimestamp + " < $2";
         final String countSql = "SELECT count() FROM " + quotedTable + tail;
         final String selectSql = "SELECT * FROM " + quotedTable + tail;
 
@@ -609,14 +612,27 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
                                 // next partition rebuilds it cleanly (otherwise a non-null factory with a null
                                 // copier would NPE in replacePartition), and the local is freed so it can't leak.
                                 final RecordCursorFactory f = cleanupCompiler.compile(selectSql, sqlExecutionContext).getRecordCursorFactory();
+                                final boolean isSchemaMatching;
                                 try {
-                                    selectTsIndex = f.getMetadata().getColumnIndex(timestampColumnName);
-                                    columnFilter.of(f.getMetadata().getColumnCount());
-                                    survivorCopier = RecordToRowCopierUtils.generateCopier(asm,
-                                            f.getMetadata(), walWriter.getMetadata(), columnFilter, engine.getConfiguration());
+                                    final RecordMetadata fromMeta = f.getMetadata();
+                                    final RecordMetadata writerMeta = walWriter.getMetadata();
+                                    selectTsIndex = fromMeta.getColumnIndex(timestampColumnName);
+                                    isSchemaMatching = buildSurvivorColumnFilter(fromMeta, writerMeta, selectTsIndex);
+                                    if (isSchemaMatching) {
+                                        survivorCopier = RecordToRowCopierUtils.generateCopier(asm,
+                                                fromMeta, writerMeta, columnFilter, engine.getConfiguration());
+                                    }
                                 } catch (Throwable th) {
                                     Misc.free(f);
                                     throw th;
+                                }
+                                if (!isSchemaMatching) {
+                                    Misc.free(f);
+                                    isLastCleanupDeferred = true;
+                                    schemaChangeDeferralCount++;
+                                    LOG.info().$("deferred expired-rows compaction; table schema changed concurrently [table=")
+                                            .$safe(tableName).$(", partitionTs=").$ts(timestampDriver, floorTs).I$();
+                                    break;
                                 }
                                 selectFactory = f;
                             }
@@ -626,6 +642,7 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
                                 isWorkDone = true;
                             } else {
                                 isLastCleanupDeferred = true;
+                                fenceDeferralCount++;
                                 // Fence rejected; every remaining partition would reject too. Stop the sweep
                                 // (replacePartition already logged the deferral); the next sweep re-baselines.
                                 break;
@@ -643,11 +660,14 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
                         break;
                     }
                     // A REPLACE that failed mid-append leaves uncommitted rows in the (reused) writer.
-                    // Free it so those rows are rolled back on close and cannot be committed into the
-                    // NEXT partition's REPLACE_RANGE (which would resurrect them outside the deleted
-                    // range). A fresh writer is acquired on the next REPLACE.
+                    // Free the writer, selectFactory, and survivorCopier so uncommitted rows roll back
+                    // on close and the next partition rebuilds the copier against its fresh writer's
+                    // metadata rather than reusing a stale slot mapping.
+                    selectFactory = Misc.free(selectFactory);
+                    survivorCopier = null;
                     walWriter = Misc.free(walWriter);
                     isLastCleanupFailed = true;
+                    cleanupFailureCount++;
                     LOG.error().$("row-expiry partition cleanup failed [table=").$safe(tableName)
                             .$(", partitionTs=").$ts(timestampDriver, floorTs)
                             .$(", msg=").$safe(th.getMessage())
@@ -689,6 +709,16 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
     }
 
     @TestOnly
+    public long getCleanupFailureCount() {
+        return cleanupFailureCount;
+    }
+
+    @TestOnly
+    public long getFenceDeferralCount() {
+        return fenceDeferralCount;
+    }
+
+    @TestOnly
     public long getPolicyDiscoveryCount() {
         return policyDiscoveryCount;
     }
@@ -696,6 +726,11 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
     @TestOnly
     public long getScalarPartitionScanCount() {
         return scalarPartitionScanCount;
+    }
+
+    @TestOnly
+    public long getSchemaChangeDeferralCount() {
+        return schemaChangeDeferralCount;
     }
 
     @TestOnly
@@ -821,6 +856,7 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
                 }
             } catch (Throwable th) {
                 isLastCleanupFailed = true;
+                cleanupFailureCount++;
                 LOG.error().$("row-expiry cleanup failed [table=").$safe(tableKey)
                         .$(", msg=").$safe(th.getMessage())
                         .I$();
@@ -880,6 +916,24 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
             return ACTION_SKIP;
         }
         return ACTION_UNKNOWN;
+    }
+
+    private boolean buildSurvivorColumnFilter(RecordMetadata fromMeta, RecordMetadata writerMeta, int selectTsIndex) {
+        final int fromColCount = fromMeta.getColumnCount();
+        if (fromColCount != TableUtils.compressColumnCount(writerMeta)) {
+            return false;
+        }
+        columnFilter.clear();
+        for (int c = 0; c < fromColCount; c++) {
+            final int writerIdx = writerMeta.getColumnIndexQuiet(fromMeta.getColumnName(c));
+            if (writerIdx < 0 || writerMeta.getColumnType(writerIdx) != fromMeta.getColumnType(c)) {
+                return false;
+            }
+            // ListColumnFilter stores 1-based column indices.
+            columnFilter.add(writerIdx + 1);
+        }
+        assert columnFilter.getColumnIndexFactored(selectTsIndex) == writerMeta.getTimestampIndex();
+        return true;
     }
 
     private int classifyPartition(

@@ -24,10 +24,12 @@
 
 package io.questdb.cairo;
 
+import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordMetadata;
-import io.questdb.std.IntList;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.Plannable;
+import io.questdb.griffin.engine.functions.SymbolFunction;
+import io.questdb.std.IntList;
 import org.jetbrains.annotations.Nullable;
 
 public class TableColumnMetadata implements Plannable {
@@ -163,6 +165,68 @@ public class TableColumnMetadata implements Plannable {
         this.originalWriterIndex = originalWriterIndex >= 0 ? originalWriterIndex : writerIndex;
     }
 
+    /**
+     * A copy of column {@code index} of {@code metadata} named {@code name}, which a metadata owner that changes its
+     * columns in place cannot change. The copy describes the column to the factory that reads it, so it leaves out the
+     * columns a covering index of the column covers, which only table metadata lists. It keeps the storage identity of
+     * the column, so a Parquet export of a scan that renames a table column keeps the table's field id for it.
+     */
+    public static TableColumnMetadata copyOf(RecordMetadata metadata, int index, String name) {
+        final TableColumnMetadata source = metadata.getColumnMetadata(index);
+        final TableColumnMetadata copy = new TableColumnMetadata(
+                name,
+                metadata.getColumnType(index),
+                metadata.getColumnIndexType(index),
+                metadata.getIndexValueBlockCapacity(index),
+                metadata.isSymbolTableStatic(index),
+                metadata.getMetadata(index),
+                source.getWriterIndex(),
+                source.isDedupKeyFlag(),
+                source.getReplacingIndex(),
+                source.isSymbolCacheFlag(),
+                source.getSymbolCapacity(),
+                source.getOriginalWriterIndex()
+        );
+        copy.setParquetEncodingConfig(source.getParquetEncodingConfig());
+        return copy;
+    }
+
+    /**
+     * The column a factory computes with {@code function}, named {@code name}: the type, the static symbol table and
+     * the nested metadata of the function, no index, and the default PARQUET(...) setting of the type.
+     */
+    public static TableColumnMetadata ofFunction(String name, Function function) {
+        return new TableColumnMetadata(name, function.getType(), IndexType.NONE, 0,
+                function instanceof SymbolFunction symbol && symbol.isSymbolTableStatic(), function.getMetadata());
+    }
+
+    /**
+     * The column {@code source} as a factory that passes it through describes it, named {@code name}. It keeps what a
+     * reader of the column sees: the type, the index, the symbol table, the nested metadata and the PARQUET(...)
+     * setting. It leaves out the storage identity of a table column, such as the writer index and the dedup flag, which
+     * the output of a factory does not have: a Parquet export takes the writer index of a column for its field id.
+     */
+    public static TableColumnMetadata passThroughOf(TableColumnMetadata source, String name) {
+        return passThroughOf(source, name, source.getColumnType(), source.isSymbolTableStatic());
+    }
+
+    /**
+     * {@link #passThroughOf(TableColumnMetadata, String)}, with the type and the static symbol table flag the factory
+     * reads the column with.
+     */
+    public static TableColumnMetadata passThroughOf(TableColumnMetadata source, String name, int columnType, boolean isSymbolTableStatic) {
+        final TableColumnMetadata copy = new TableColumnMetadata(
+                name,
+                columnType,
+                source.getIndexType(),
+                source.getIndexValueBlockCapacity(),
+                isSymbolTableStatic,
+                source.getMetadata()
+        );
+        copy.setParquetEncodingConfig(source.getParquetEncodingConfig());
+        return copy;
+    }
+
     public String getColumnName() {
         return columnName;
     }
@@ -230,6 +294,14 @@ public class TableColumnMetadata implements Plannable {
 
     public boolean isSymbolTableStatic() {
         return symbolTableStatic;
+    }
+
+    /**
+     * Whether ALTER COLUMN TYPE re-keyed the column, so its writer index differs from the writer index of the column
+     * it replaced.
+     */
+    public boolean isTypeConverted() {
+        return writerIndex != originalWriterIndex;
     }
 
     public void markDeleted() {

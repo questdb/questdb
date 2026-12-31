@@ -68,7 +68,9 @@ import org.jetbrains.annotations.Nullable;
  * <p>
  * Inherited {@link #getPageAddress(int)} is also overridden to throw: filter and non-filter
  * columns use different indices, so a single raw page address has no consistent meaning here.
- * Callers must read column data through the record's typed getters.
+ * Callers must read column data through the record's typed getters, or use
+ * {@link #getBatchPageAddress(int, long, long, long)} for a contiguous slice addressed by both
+ * the absolute and compacted start indices.
  * <p>
  * For scenarios requiring full random access over an unfiltered frame, use
  * {@link PageFrameMemoryRecord} instead.
@@ -117,6 +119,19 @@ public class PageFrameFilteredMemoryRecord extends PageFrameMemoryRecord {
     @Override
     public double getArrayDouble1d2d(int columnIndex, int columnType, int idx0, int idx1) {
         return getArrayDouble1d2d0(columnIndex, columnType, idx0, idx1, getRowIndex(columnIndex));
+    }
+
+    @Override
+    public long getBatchPageAddress(int columnIndex, long rowIndex, long compactedRowIndex, long valueSize) {
+        if (needsLazyConversion(columnIndex)) {
+            return 0;
+        }
+        final long pageAddress = pageAddresses.get(columnOffset + columnIndex);
+        if (pageAddress == 0) {
+            return 0;
+        }
+        final long startIndex = filteredColumns.get(columnIndex) ? rowIndex : compactedRowIndex;
+        return pageAddress + startIndex * valueSize;
     }
 
     @Override
@@ -425,7 +440,8 @@ public class PageFrameFilteredMemoryRecord extends PageFrameMemoryRecord {
      *                                       consistent indexing: filter columns hold full unfiltered data addressed
      *                                       by the absolute row index, while non-filter columns hold compacted data
      *                                       addressed by the compacted index. Read column data via the record's
-     *                                       typed getters instead.
+     *                                       typed getters or {@link #getBatchPageAddress(int, long, long, long)}
+     *                                       instead.
      */
     @Override
     public long getPageAddress(int columnIndex) {

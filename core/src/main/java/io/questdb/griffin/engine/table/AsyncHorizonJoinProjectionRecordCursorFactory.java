@@ -29,7 +29,6 @@ import io.questdb.cairo.AbstractRecordCursorFactory;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
-import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.PageFrameMemory;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
@@ -46,8 +45,6 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.join.JoinRecordMetadata;
-import io.questdb.jit.CompiledFilter;
-import io.questdb.mp.SCSequence;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -56,8 +53,6 @@ import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
-import static io.questdb.griffin.engine.table.AsyncFilterUtils.applyCompiledFilter;
-import static io.questdb.griffin.engine.table.AsyncFilterUtils.applyFilter;
 
 /**
  * Parallel HORIZON JOIN without aggregation: one output row per master row and offset.
@@ -74,21 +69,15 @@ import static io.questdb.griffin.engine.table.AsyncFilterUtils.applyFilter;
  * page frames to fit; the owner thread matches the rest of a larger (Parquet) frame itself.
  * <p>
  * The native frames shrink as the slots per master row, offsets times slaves, grow, down to the
- * floor of {@link #MIN_FRAME_BUDGET_DIVISOR}. The code generator picks this factory for at most
- * {@link #MAX_SLOTS_PER_MASTER_ROW} slots and the serial {@link HorizonJoinProjectionRecordCursorFactory}
- * past that, unless the master lacks the random access the serial factory needs, as a covering
- * index scan does.
+ * floor of {@link #MIN_FRAME_BUDGET_DIVISOR}. The planner picks this factory for at most
+ * {@link io.questdb.griffin.plan.logical.PlanToFactoryRules#MAX_HORIZON_SLOTS_PER_MASTER_ROW} slots and the serial
+ * {@link HorizonJoinProjectionRecordCursorFactory} past that, unless the master lacks the random
+ * access the serial factory needs, as a covering index scan does. Within the cap, the task budget
+ * of {@code cairo.sql.page.frame.max.rows} divided by the slots, 10,000 rows or more at the default
+ * of 1,000,000, covers a frame of that floor. Above the cap, the frames of a master without random
+ * access shrink with the task budget.
  */
 public class AsyncHorizonJoinProjectionRecordCursorFactory extends AbstractRecordCursorFactory {
-    /**
-     * The most slots per master row, offsets times slaves, for which the code generator picks this
-     * factory over a master with random access. Within the cap, the task budget of
-     * {@code cairo.sql.page.frame.max.rows} divided by the slots, 10,000 rows or more at the
-     * default of 1,000,000, covers a frame of the floor that {@link #MIN_FRAME_BUDGET_DIVISOR}
-     * sets. A master without random access, such as a covering index scan, keeps this factory
-     * above the cap, as the class javadoc says, and its frames shrink with the task budget there.
-     */
-    public static final int MAX_SLOTS_PER_MASTER_ROW = 100;
     private static final PageFrameReducer FILTER_AND_MATCH = AsyncHorizonJoinProjectionRecordCursorFactory::filterAndMatch;
     private static final PageFrameReducer MATCH = AsyncHorizonJoinProjectionRecordCursorFactory::match;
     /**
@@ -103,7 +92,6 @@ public class AsyncHorizonJoinProjectionRecordCursorFactory extends AbstractRecor
      * each task 10 times the rows to share one epoch between.
      */
     private static final int MIN_FRAME_BUDGET_DIVISOR = 10;
-    private final SCSequence collectSubSeq = new SCSequence();
     private final MasterFrameSource masterFrameSource = new MasterFrameSource();
     private final int offsetCount;
     private final int pageFrameMaxRows;
@@ -170,7 +158,7 @@ public class AsyncHorizonJoinProjectionRecordCursorFactory extends AbstractRecor
                     resources,
                     workerCount
             );
-            final boolean isFiltered = atom.isFiltered();
+            final boolean isFiltered = atom.getMasterFilter().getFilter(-1) != null;
             // The frame sequence adopts the atom, freeing it on its own constructor failure.
             this.frameSequence = new PageFrameSequence<>(
                     engine,
@@ -197,20 +185,13 @@ public class AsyncHorizonJoinProjectionRecordCursorFactory extends AbstractRecor
                     columnSources,
                     columnIndexes,
                     isFiltered,
-                    configuration.getSqlParallelFilterDispatchLimit()
+                    configuration.getSqlParallelFilterDispatchLimit(),
+                    workerCount
             );
         } catch (Throwable th) {
             Misc.free(this, th);
             throw th;
         }
-    }
-
-    /**
-     * Returns whether a projection with the given numbers of offsets and slaves stays within
-     * {@link #MAX_SLOTS_PER_MASTER_ROW}.
-     */
-    public static boolean isWithinSlotCap(int offsetCount, int slaveCount) {
-        return (long) offsetCount * slaveCount <= MAX_SLOTS_PER_MASTER_ROW;
     }
 
     @Override
@@ -238,6 +219,15 @@ public class AsyncHorizonJoinProjectionRecordCursorFactory extends AbstractRecor
         }
     }
 
+    /**
+     * Returns the number of page frame tasks that the open cursor may keep in flight when it
+     * fetches its next frame.
+     */
+    @TestOnly
+    public int getDispatchLimit() {
+        return cursor.getDispatchLimit();
+    }
+
     @Override
     public int getScanDirection() {
         // Rows follow the master in ascending timestamp order, one row per offset.
@@ -255,23 +245,18 @@ public class AsyncHorizonJoinProjectionRecordCursorFactory extends AbstractRecor
         sink.meta("workers").val(workerCount);
         sink.meta("offsets").val(offsetCount);
         final AsyncHorizonJoinProjectionAtom atom = frameSequence.getAtom();
-        final Function filter = atom.getFilter(-1);
-        if (filter != null) {
-            sink.attr("filter").val(filter, masterFactory);
-        }
+        sink.optAttr("filter", atom.getMasterFilter().getFilter(-1), masterFactory);
         sink.child(masterFactory);
         for (int i = 0, n = slaveFactories.size(); i < n; i++) {
-            final Function slaveFilter = slaveStates.getQuick(i).getFilter();
-            if (slaveFilter != null) {
-                sink.attr("slave filter").val(slaveFilter, slaveFactories.getQuick(i));
-            }
+            sink.optAttr("keyCheck", slaveStates.getQuick(i).getKeyCheck(), masterFactory);
+            sink.optAttr("slave filter", slaveStates.getQuick(i).getFilter(), slaveFactories.getQuick(i));
             sink.child(slaveFactories.getQuick(i));
         }
     }
 
     @Override
     public boolean usesCompiledFilter() {
-        return frameSequence.getAtom().getCompiledFilter() != null;
+        return frameSequence.getAtom().getMasterFilter().getCompiledFilter() != null;
     }
 
     @Override
@@ -297,7 +282,7 @@ public class AsyncHorizonJoinProjectionRecordCursorFactory extends AbstractRecor
             @NotNull SqlExecutionCircuitBreaker circuitBreaker,
             @Nullable PageFrameSequence<?> stealingFrameSequence
     ) {
-        final long frameRowCount = task.getFrameRowCount();
+        long frameRowCount = task.getFrameRowCount();
         assert frameRowCount > 0;
         final PageFrameSequence<AsyncHorizonJoinProjectionAtom> frameSequence = task.getFrameSequence(AsyncHorizonJoinProjectionAtom.class);
         final AsyncHorizonJoinProjectionAtom atom = frameSequence.getAtom();
@@ -306,46 +291,28 @@ public class AsyncHorizonJoinProjectionRecordCursorFactory extends AbstractRecor
 
         final boolean isOwner = stealingFrameSequence != null && stealingFrameSequence == frameSequence;
         final int slotId = atom.maybeAcquire(workerId, isOwner, circuitBreaker);
+        final AsyncFilter masterFilter = atom.getMasterFilter();
         // populateFrameMemory() decodes the frame and can throw, so it sits inside the try that
         // releases the slot, see PerWorkerLocks.acquireSlot().
         try {
             final boolean isParquetFrame = task.isParquetFrame();
             final boolean isCountOnly = task.isCountOnly();
-            final boolean isLateMaterialization = atom.shouldUseLateMaterialization(slotId, isParquetFrame, isCountOnly);
+            final boolean isLateMaterialization = masterFilter.shouldUseLateMaterialization(slotId, isParquetFrame, isCountOnly);
             final PageFrameMemory frameMemory = isLateMaterialization
-                    ? task.populateFrameMemory(atom.getFilterUsedColumnIndexes())
+                    ? task.populateFrameMemory(masterFilter.getFilterUsedColumnIndexes())
                     : task.populateFrameMemory();
+            // A frame whose row count is inexact reports its decoded count once populated.
+            frameRowCount = task.getFrameRowCount();
             record.init(frameMemory);
 
-            final CompiledFilter compiledFilter = atom.getCompiledFilter();
-            if (compiledFilter == null || frameMemory.hasColumnTops() || frameMemory.hasColumnTypeCasts()) {
-                applyFilter(atom.getFilter(slotId), rows, record, frameRowCount);
-            } else {
-                applyCompiledFilter(
-                        compiledFilter,
-                        atom.getBindVarMemory(),
-                        atom.getBindVarFunctions(),
-                        frameMemory,
-                        frameSequence.getPageFrameAddressCache(),
-                        task.getDataAddresses(),
-                        task.getAuxAddresses(),
-                        rows,
-                        frameRowCount
-                );
-            }
-
-            final long filteredRowCount = rows.size();
-            task.setFilteredRowCount(filteredRowCount);
-            if (isParquetFrame) {
-                atom.getSelectivityStats(slotId).update(filteredRowCount, frameRowCount);
-            }
+            final long filteredRowCount = masterFilter.filterFrame(slotId, record, task);
             if (filteredRowCount == 0 || isCountOnly) {
                 return;
             }
 
             // Decode the remaining columns before the slots extend the list: the call reads the
             // filtered row indexes, which occupy the whole list until then.
-            if (isLateMaterialization && task.populateRemainingColumns(atom.getFilterUsedColumnIndexes(), rows, true)) {
+            if (isLateMaterialization && task.populateRemainingColumns(masterFilter.getFilterUsedColumnIndexes(), rows, true)) {
                 record.init(frameMemory);
             }
             final long matchedRowCount = Math.min(filteredRowCount, atom.getMaxTaskRows());
@@ -374,16 +341,17 @@ public class AsyncHorizonJoinProjectionRecordCursorFactory extends AbstractRecor
             @NotNull SqlExecutionCircuitBreaker circuitBreaker,
             @Nullable PageFrameSequence<?> stealingFrameSequence
     ) {
-        final long frameRowCount = task.getFrameRowCount();
+        long frameRowCount = task.getFrameRowCount();
         assert frameRowCount > 0;
         final PageFrameSequence<AsyncHorizonJoinProjectionAtom> frameSequence = task.getFrameSequence(AsyncHorizonJoinProjectionAtom.class);
         final AsyncHorizonJoinProjectionAtom atom = frameSequence.getAtom();
         final DirectLongList rows = task.getFilteredRows();
         rows.clear();
-        task.setFilteredRowCount(frameRowCount);
-        if (task.isCountOnly()) {
+        // A frame whose row count is inexact must be decoded to be counted.
+        if (task.isCountOnly() && task.isFrameRowCountExact()) {
             // Without a filter every row counts; the owner thread never asks for this, but the
             // answer is cheap either way.
+            task.setFilteredRowCount(frameRowCount);
             return;
         }
 
@@ -391,6 +359,12 @@ public class AsyncHorizonJoinProjectionRecordCursorFactory extends AbstractRecor
         final int slotId = atom.maybeAcquire(workerId, isOwner, circuitBreaker);
         try {
             final PageFrameMemory frameMemory = task.populateFrameMemory();
+            // A frame whose row count is inexact reports its decoded count once populated.
+            frameRowCount = task.getFrameRowCount();
+            task.setFilteredRowCount(frameRowCount);
+            if (task.isCountOnly() || frameRowCount == 0) {
+                return;
+            }
             record.init(frameMemory);
             final long matchedRowCount = Math.min(frameRowCount, atom.getMaxTaskRows());
             final long slotCount = matchedRowCount * atom.getSlotsPerRow();
@@ -414,7 +388,7 @@ public class AsyncHorizonJoinProjectionRecordCursorFactory extends AbstractRecor
     private PageFrameSequence<AsyncHorizonJoinProjectionAtom> execute(SqlExecutionContext executionContext) throws SqlException {
         // The frame sequence opens the master's page frame cursor through masterFrameSource,
         // which sizes the master frames.
-        return frameSequence.of(masterFrameSource, executionContext, collectSubSeq, ORDER_ASC);
+        return frameSequence.of(masterFrameSource, executionContext, null, ORDER_ASC);
     }
 
     /**

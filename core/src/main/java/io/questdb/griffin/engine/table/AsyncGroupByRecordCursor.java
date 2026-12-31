@@ -27,6 +27,7 @@ package io.questdb.griffin.engine.table;
 import io.questdb.MessageBus;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.map.Map;
 import io.questdb.cairo.map.MapRecordCursor;
 import io.questdb.cairo.map.ShardedMapCursor;
@@ -43,6 +44,7 @@ import io.questdb.cairo.sql.async.UnorderedPageFrameSequence;
 import io.questdb.cairo.sql.async.WorkStealingStrategy;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.SharedCursorHandover;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.groupby.GroupByLongTopKJob;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
@@ -58,6 +60,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.tasks.GroupByLongTopKTask;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -77,6 +80,7 @@ class AsyncGroupByRecordCursor implements RecordCursor {
     private final VirtualRecord recordB;
     private final ObjList<Function> recordFunctions;
     private final ShardedMapCursor shardedCursor = new ShardedMapCursor();
+    private final SharedCursorHandover handover = new SharedCursorHandover();
     private SqlExecutionCircuitBreaker circuitBreaker;
     private UnorderedPageFrameSequence<AsyncGroupByAtom> frameSequence;
     private boolean isDataMapBuilt;
@@ -112,16 +116,8 @@ class AsyncGroupByRecordCursor implements RecordCursor {
 
     @Override
     public void close() {
-        if (isOpen) {
-            try {
-                if (frameSequence != null) {
-                    frameSequence.await();
-                    frameSequence.reset();
-                }
-            } finally {
-                mapCursor = Misc.free(mapCursor);
-                isOpen = false;
-            }
+        if (handover.releasePrimary()) {
+            closeUnderlying();
         }
     }
 
@@ -150,14 +146,7 @@ class AsyncGroupByRecordCursor implements RecordCursor {
     public void longTopK(DirectLongLongSortedList list, int columnIndex) {
         buildMapConditionally();
         final Function recordFunction = recordFunctions.getQuick(columnIndex);
-        // Only run in parallel when the function is thread-safe. This is a simplified check that won't
-        // pass for functions like count(varchar), but it's good enough for now since it'll pass for
-        // count() and count() over a fixed-size column.
-        //
-        // Later on, we can introduce a special method for GroupByFunction that will stand for aggregation
-        // thread-safety (the current value of the isThreadSafe() flag) while the isThreadSafe() flag
-        // will stand for read thread-safety, just like for non-GROUP BY functions.
-        if (recordFunction.isThreadSafe() && mapCursor == shardedCursor && mapCursor.size() > configuration.getGroupByParallelTopKThreshold()) {
+        if (mapCursor == shardedCursor && mapCursor.size() > configuration.getGroupByParallelTopKThreshold() && frameSequence.getAtom().supportsParallelLongTopK(recordFunction)) {
             parallelLongTopK(list, recordFunction);
         } else {
             mapCursor.longTopK(list, recordFunction);
@@ -237,6 +226,7 @@ class AsyncGroupByRecordCursor implements RecordCursor {
         isDataMapBuilt = true;
     }
 
+    // The owner thread reads through longFunc; a worker reads through its own copy when the atom holds one.
     private void parallelLongTopK(DirectLongLongSortedList destList, Function longFunc) {
         postAggregationCircuitBreaker.reset();
         postAggregationStartedCounter.set(0);
@@ -392,6 +382,37 @@ class AsyncGroupByRecordCursor implements RecordCursor {
         }
     }
 
+    void closeUnderlying() {
+        CairoException.rethrowCleanupFailure(closeUnderlyingBestEffort(null));
+    }
+
+    @Nullable Throwable closeUnderlyingBestEffort(@Nullable Throwable failure) {
+        if (isOpen) {
+            isOpen = false;
+            isDataMapBuilt = false;
+            if (frameSequence != null) {
+                try {
+                    frameSequence.await();
+                    frameSequence.reset();
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailure(failure, th);
+                }
+            }
+            final MapRecordCursor mapCursor = this.mapCursor;
+            this.mapCursor = null;
+            ownerMap = null;
+            shards = null;
+            failure = Misc.freeBestEffort(failure, mapCursor);
+            failure = Function.cursorClosedBestEffort(failure, nonGroupByFunctions);
+        }
+        return failure;
+    }
+
+    @Nullable Throwable forceCloseBestEffort(@Nullable Throwable failure) {
+        handover.clear();
+        return closeUnderlyingBestEffort(failure);
+    }
+
     MapRecordCursor initSharedMapCursor(ShardedMapCursor reusableSharded, MapRecordCursor cachedNonSharded) {
         final AsyncGroupByAtom atom = frameSequence.getAtom();
         if (atom.isSharded()) {
@@ -403,6 +424,17 @@ class AsyncGroupByRecordCursor implements RecordCursor {
         } else {
             return ownerMap.newCursor();
         }
+    }
+
+    boolean isOpen() {
+        return isOpen;
+    }
+
+    /**
+     * The hand-over of this cursor when a shared cursor opens it before the factory hands it out.
+     */
+    SharedCursorHandover getHandover() {
+        return handover;
     }
 
     void longTopK(DirectLongLongSortedList list, Function recordFunction, MapRecordCursor sharedMapCursor) {

@@ -160,6 +160,15 @@ final class ProjectingRecordCursor implements RecordCursor {
     }
 
     /**
+     * Releases the cursor-scoped state the projection's functions built in {@link #of}. The
+     * refresh job calls it through {@link LiveViewCompiledPlan#cursorClosed()} when its turn
+     * ends, and the next {@link #of} initializes the functions again.
+     */
+    void cursorClosed() {
+        Function.cursorClosed(functions);
+    }
+
+    /**
      * Binds this cursor to {@code base} and re-initialises the projection's functions
      * against it. Deliberately does not rewind: the refresh path skips already-folded
      * rows on the cursor underneath it after the whole chain is built, and a rewind here

@@ -44,7 +44,7 @@ import org.jetbrains.annotations.NotNull;
  * Iterates on slave factory in outer loop and on master factory in inner loop
  * and returns all row pairs matching filter plus all unmatched rows from slave factory.
  */
-public class NestedLoopRightJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory {
+public class NestedLoopRightJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory implements RightOuterJoinRecordSource {
     private NestedLoopRightRecordCursor cursor;
     private Function filter;
 
@@ -58,7 +58,12 @@ public class NestedLoopRightJoinRecordCursorFactory extends AbstractJoinRecordCu
     ) {
         super(metadata, null, masterFactory, slaveFactory);
         this.filter = filter;
-        this.cursor = new NestedLoopRightRecordCursor(columnSplit, filter, nullRecord);
+        try {
+            this.cursor = new NestedLoopRightRecordCursor(columnSplit, filter, nullRecord);
+        } catch (Throwable th) {
+            Misc.free(this, th);
+            throw th;
+        }
     }
 
     @Override
@@ -80,6 +85,11 @@ public class NestedLoopRightJoinRecordCursorFactory extends AbstractJoinRecordCu
             Misc.free(slaveCursor);
             throw ex;
         }
+    }
+
+    @Override
+    public RightOuterJoinRecord getRightOuterJoinRecord() {
+        return (RightOuterJoinRecord) cursor.getRecord();
     }
 
     @Override
@@ -112,13 +122,15 @@ public class NestedLoopRightJoinRecordCursorFactory extends AbstractJoinRecordCu
         final Function filter = this.filter;
         this.filter = null;
         Throwable failure = closeJoinOwnersBestEffort();
-        failure = Misc.freeBestEffort(failure, filter);
+        // the cursor releases the filter's cursor state on close, so it closes before the filter
         failure = Misc.freeBestEffort(failure, cursor);
+        failure = Misc.freeBestEffort(failure, filter);
         CairoException.rethrowCleanupFailure(failure);
     }
 
     private static class NestedLoopRightRecordCursor extends AbstractJoinCursor {
         private final Function filter;
+        private final JoinSymbolTableSource filterSymbolTableSource;
         private final RightOuterJoinRecord record;
         private SqlExecutionCircuitBreaker circuitBreaker;
         private boolean isMatch;
@@ -129,12 +141,27 @@ public class NestedLoopRightJoinRecordCursorFactory extends AbstractJoinRecordCu
             super(columnSplit);
             this.record = new RightOuterJoinRecord(columnSplit, nullRecord);
             this.filter = filter;
+            this.filterSymbolTableSource = new JoinSymbolTableSource(columnSplit);
             this.isMatch = false;
+        }
+
+        @Override
+        public void close() {
+            try {
+                super.close();
+            } finally {
+                filter.cursorClosed();
+            }
         }
 
         @Override
         public Record getRecord() {
             return record;
+        }
+
+        @Override
+        protected boolean isMasterNullExtended() {
+            return true;
         }
 
         @Override
@@ -192,12 +219,17 @@ public class NestedLoopRightJoinRecordCursorFactory extends AbstractJoinRecordCu
         }
 
         void of(RecordCursor masterCursor, RecordCursor slaveCursor, SqlExecutionContext executionContext) throws SqlException {
-            this.masterCursor = masterCursor;
-            this.slaveCursor = slaveCursor;
-            filter.init(this, executionContext);
+            // filter.init() resolves symbols through a source over the master/slave cursors. Adopt the
+            // cursors last so an init() throw leaves them unset: the getCursor() catch closes them, and
+            // close() must not close them again after the child factories freed their functions.
+            filterSymbolTableSource.of(masterCursor, slaveCursor);
+            filter.init(filterSymbolTableSource, executionContext);
             record.of(masterCursor.getRecord(), slaveCursor.getRecord());
             isSlaveHasNextPending = true;
+            isMatch = false;
             circuitBreaker = executionContext.getCircuitBreaker();
+            this.masterCursor = masterCursor;
+            this.slaveCursor = slaveCursor;
         }
     }
 }

@@ -174,8 +174,13 @@ public class QwpAckSeqTxnCoverageBlackBoxTest extends AbstractQwpBootstrapTest {
         });
     }
 
+    /**
+     * A frame of two tables joins the commit batch that a frame of one of them opened:
+     * each table commits once, and the ack the real sender consumes names both
+     * commits.
+     */
     @Test
-    public void testBoundaryAndStandaloneFrameReportSeqTxnsToRealSender() throws Exception {
+    public void testMultiTableCommitBatchReportsSeqTxnsToRealSender() throws Exception {
         assertMemoryLeak(() -> {
             try (TestServerMain server = startWithEnvVariables(
                     PropertyKey.QWP_MAX_UNCOMMITTED_ROWS.getEnvVarName(), "1000000")) {
@@ -183,10 +188,13 @@ public class QwpAckSeqTxnCoverageBlackBoxTest extends AbstractQwpBootstrapTest {
                 server.execute("CREATE TABLE boundary_b (val LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
                 final List<byte[]> frames;
                 try (AckTee tee = new AckTee(HTTP_PORT, 0, 2)) {
+                    // schema_mode=off keeps schema lookups off the wire, so the tee's
+                    // first two client frames are the two data frames.
                     try (Sender sender = Sender.builder(Sender.Transport.WEBSOCKET)
                             .address("localhost:" + tee.localPort())
                             .autoFlushRows(0).autoFlushBytes(0)
-                            .autoFlushIntervalMillis(AUTO_FLUSH_INTERVAL_MILLIS).build()) {
+                            .autoFlushIntervalMillis(AUTO_FLUSH_INTERVAL_MILLIS)
+                            .schemaMode(Sender.SchemaMode.OFF).build()) {
                         sender.table("boundary_a").longColumn("val", 1).at(1_000_000L, ChronoUnit.MICROS);
                         sender.flush();
                         sender.table("boundary_a").longColumn("val", 2).at(2_000_000L, ChronoUnit.MICROS);
@@ -201,7 +209,7 @@ public class QwpAckSeqTxnCoverageBlackBoxTest extends AbstractQwpBootstrapTest {
                 }
                 TestUtils.assertEventually(() -> server.assertSql("SELECT val FROM boundary_a", "val\n1\n2\n"));
                 TestUtils.assertEventually(() -> server.assertSql("SELECT val FROM boundary_b", "val\n3\n"));
-                server.assertSql("SELECT sequencerTxn FROM wal_tables() WHERE name = 'boundary_a'", "sequencerTxn\n2\n");
+                server.assertSql("SELECT sequencerTxn FROM wal_tables() WHERE name = 'boundary_a'", "sequencerTxn\n1\n");
                 server.assertSql("SELECT sequencerTxn FROM wal_tables() WHERE name = 'boundary_b'", "sequencerTxn\n1\n");
                 long aTxn = -1;
                 long bTxn = -1;
@@ -221,7 +229,7 @@ public class QwpAckSeqTxnCoverageBlackBoxTest extends AbstractQwpBootstrapTest {
                     }
                 }
                 Assert.assertEquals(1, lastAck);
-                Assert.assertEquals(2, aTxn);
+                Assert.assertEquals(1, aTxn);
                 Assert.assertEquals(1, bTxn);
             }
         });
@@ -270,10 +278,10 @@ public class QwpAckSeqTxnCoverageBlackBoxTest extends AbstractQwpBootstrapTest {
     }
 
     /**
-     * A frame that joins a commit batch and fails on its own value is NACKed only
-     * after the batch's earlier frames are committed and acked: the appender
-     * cancels the bad block, the batch is intact, and the server commits it before
-     * answering the bad frame with its own status.
+     * A frame that would join a commit batch and fails on its own value is NACKed only
+     * after the batch's earlier frames are committed and acked: the appender cancels the
+     * bad frame's block, the batch commits as it stands, once, and the server then
+     * answers the bad frame with its own status.
      */
     @Test
     public void testBadValueInCommitBatchIsNackedAfterEarlierFramesAreAcked() throws Exception {
@@ -283,7 +291,9 @@ public class QwpAckSeqTxnCoverageBlackBoxTest extends AbstractQwpBootstrapTest {
                 final List<SenderError> errors = new CopyOnWriteArrayList<>();
                 // The tee hands the server the connection's first three frames in one write.
                 // They share one schema, so the second and third join the first's commit
-                // batch, and the third fails on its own value while joining.
+                // batch, and the third fails on its own value while joining. schema_mode=off
+                // ships the bad UUID text to the server, which a schema-aware sender would
+                // refuse locally, and keeps schema lookups out of the coalesced frames.
                 try (AckTee tee = new AckTee(HTTP_PORT, 0, 3)) {
                     final Sender sender = Sender.builder(Sender.Transport.WEBSOCKET)
                             .address("localhost:" + tee.localPort())
@@ -292,6 +302,7 @@ public class QwpAckSeqTxnCoverageBlackBoxTest extends AbstractQwpBootstrapTest {
                             .autoFlushIntervalMillis(AUTO_FLUSH_INTERVAL_MILLIS)
                             .closeFlushTimeoutMillis(CLOSE_FLUSH_TIMEOUT_MILLIS)
                             .errorHandler(errors::add)
+                            .schemaMode(Sender.SchemaMode.OFF)
                             .build();
                     try {
                         sender.table("u").stringColumn("id", "11111111-1111-1111-1111-111111111111").at(1_000_000L, ChronoUnit.MICROS);
@@ -323,7 +334,7 @@ public class QwpAckSeqTxnCoverageBlackBoxTest extends AbstractQwpBootstrapTest {
                         "SELECT count() FROM wal_tables() WHERE writerTxn < sequencerTxn", "count\n0\n"));
                 server.assertSql("SELECT id FROM u",
                         "id\n11111111-1111-1111-1111-111111111111\n22222222-2222-2222-2222-222222222222\n");
-                // One commit for both: the second frame joined the first's batch.
+                // One commit: the batch of the first two frames commits once.
                 server.assertSql("SELECT sequencerTxn FROM wal_tables() WHERE name = 'u'", "sequencerTxn\n1\n");
             }
         });
@@ -520,14 +531,15 @@ public class QwpAckSeqTxnCoverageBlackBoxTest extends AbstractQwpBootstrapTest {
     }
 
     // Parses one server frame payload; readFrom copies what it keeps, so the native
-    // copy is freed before the caller reads the response.
+    // copy is freed before the caller reads the response. The real sender negotiates
+    // schema support, so its acks may carry schema feedback.
     private static boolean readResponse(WebSocketResponse response, byte[] payload) {
         final long ptr = Unsafe.malloc(payload.length, MemoryTag.NATIVE_DEFAULT);
         try {
             for (int i = 0; i < payload.length; i++) {
                 Unsafe.putByte(ptr + i, payload[i]);
             }
-            return response.readFrom(ptr, payload.length);
+            return response.readFrom(ptr, payload.length, true);
         } finally {
             Unsafe.free(ptr, payload.length, MemoryTag.NATIVE_DEFAULT);
         }

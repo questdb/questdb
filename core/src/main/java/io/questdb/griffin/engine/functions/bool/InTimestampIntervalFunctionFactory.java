@@ -30,23 +30,33 @@ import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
+import io.questdb.griffin.engine.functions.NullRejectingFunctionFactory;
 import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.std.IntList;
 import io.questdb.std.Interval;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 
-public class InTimestampIntervalFunctionFactory implements FunctionFactory {
+public class InTimestampIntervalFunctionFactory implements NullRejectingFunctionFactory {
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.BOOLEAN;
+    }
 
     @Override
     public String getSignature() {
         return "in(NΔ)";
+    }
+
+    @Override
+    public boolean isMembershipTest() {
+        return true;
     }
 
     @Override
@@ -69,7 +79,7 @@ public class InTimestampIntervalFunctionFactory implements FunctionFactory {
         public Func(Function left, Function right) {
             this.left = left;
             this.right = right;
-            leftTimestampType = ColumnType.getHigherPrecisionTimestampType(ColumnType.getTimestampType(left.getType()), ColumnType.TIMESTAMP_MICRO);
+            leftTimestampType = ColumnType.getImplicitTimestampType(left.getType());
             timestampDriver = ColumnType.getTimestampDriver(leftTimestampType);
         }
 

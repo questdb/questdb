@@ -168,7 +168,9 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
         }
 
         path.trimTo(plimit).concat(tableToken.getDirName()).concat(SEQ_DIR).concat(META_FILE_NAME);
-        long seqMetaFd = ff.openRO(path.$());
+        long seqMetaFd = configuration.getBypassWalFdCache()
+                ? ff.openRONoCache(path.$())
+                : ff.openRO(path.$());
         if (seqMetaFd == -1) {
             LOG.error().$("cannot open seq meta file, assume table is being dropped [path=").$(path).I$();
             return true;

@@ -69,6 +69,7 @@ public class FixedOffsetIntervalIteratorTest extends AbstractIntervalIteratorTes
         iterator.of(
                 sampler,
                 0,
+                0,
                 null,
                 timestampDriver.parseFloorLiteral("2024-03-03T01:01:00.000000Z"),
                 timestampDriver.parseFloorLiteral("2024-03-04T01:01:00.000000Z"),
@@ -85,6 +86,36 @@ public class FixedOffsetIntervalIteratorTest extends AbstractIntervalIteratorTes
     }
 
     @Test
+    public void testBucketFloor() throws Exception {
+        // Daily buckets WITH OFFSET '09:00': a timestamp's bucket starts at the latest 09:00 at or before it.
+        final FixedOffsetIntervalIterator iterator = new FixedOffsetIntervalIterator();
+        final TimestampSampler sampler = TimestampSamplerFactory.getInstance(timestampDriver, 1, 'd', 0);
+        iterator.of(
+                sampler,
+                timestampDriver.fromHours(9),
+                0,
+                null,
+                timestampDriver.parseFloorLiteral("2024-03-16T00:00:00.000000Z"),
+                timestampDriver.parseFloorLiteral("2024-03-19T00:00:00.000000Z"),
+                1
+        );
+        final String[][] floors = {
+                {"2024-03-16T00:00:00.000000Z", "2024-03-15T09:00:00.000000Z"},
+                {"2024-03-17T08:59:59.999999Z", "2024-03-16T09:00:00.000000Z"},
+                {"2024-03-17T09:00:00.000000Z", "2024-03-17T09:00:00.000000Z"},
+                {"2024-03-18T00:00:00.000000Z", "2024-03-17T09:00:00.000000Z"},
+                {"2024-03-18T23:59:59.999999Z", "2024-03-18T09:00:00.000000Z"}
+        };
+        for (String[] floor : floors) {
+            Assert.assertEquals(
+                    floor[0],
+                    timestampDriver.parseFloorLiteral(floor[1]),
+                    iterator.bucketFloor(timestampDriver.parseFloorLiteral(floor[0]))
+            );
+        }
+    }
+
+    @Test
     public void testFixedOffset() throws SqlException {
         final FixedOffsetIntervalIterator iterator = new FixedOffsetIntervalIterator();
         final TimestampSampler sampler = TimestampSamplerFactory.getInstance(timestampDriver, 1, 'd', 0);
@@ -92,16 +123,18 @@ public class FixedOffsetIntervalIteratorTest extends AbstractIntervalIteratorTes
         iterator.of(
                 sampler,
                 offset,
+                0,
                 null,
                 0,
                 timestampDriver.fromDays(7) - 1,
                 1
         );
 
-        Assert.assertEquals(offset, iterator.getMinTimestamp());
+        // the first row (0) falls into the bucket that starts a day before the offset
+        Assert.assertEquals(offset - timestampDriver.fromDays(1), iterator.getMinTimestamp());
         Assert.assertEquals(offset + timestampDriver.fromDays(7), iterator.getMaxTimestamp());
 
-        for (int i = 0; i < 7; i++) {
+        for (int i = -1; i < 7; i++) {
             Assert.assertTrue(iterator.next());
             Assert.assertEquals(offset + timestampDriver.fromDays(i), iterator.getTimestampLo());
             Assert.assertEquals(offset + timestampDriver.fromDays(i + 1), iterator.getTimestampHi());
@@ -156,7 +189,7 @@ public class FixedOffsetIntervalIteratorTest extends AbstractIntervalIteratorTes
 
         // match
         intervals.add(minTs, maxTs);
-        iterator.of(sampler, 0, intervals, minTs, maxTs, 1);
+        iterator.of(sampler, 0, 0, intervals, minTs, maxTs, 1);
         for (int i = 0; i < 3; i++) {
             Assert.assertTrue(iterator.next());
             Assert.assertEquals(timestampDriver.fromDays(i), iterator.getTimestampLo());
@@ -167,13 +200,13 @@ public class FixedOffsetIntervalIteratorTest extends AbstractIntervalIteratorTes
         // to the left
         intervals.clear();
         intervals.add(-2L, -1L);
-        iterator.of(sampler, 0, intervals, minTs, maxTs, 1);
+        iterator.of(sampler, 0, 0, intervals, minTs, maxTs, 1);
         Assert.assertFalse(iterator.next());
 
         // to the left with intersection
         intervals.clear();
         intervals.add(-2L, 0L);
-        iterator.of(sampler, 0, intervals, minTs, maxTs, 1);
+        iterator.of(sampler, 0, 0, intervals, minTs, maxTs, 1);
         Assert.assertTrue(iterator.next());
         Assert.assertEquals(0, iterator.getTimestampLo());
         Assert.assertEquals(timestampDriver.fromDays(1), iterator.getTimestampHi());
@@ -182,13 +215,13 @@ public class FixedOffsetIntervalIteratorTest extends AbstractIntervalIteratorTes
         // to the right
         intervals.clear();
         intervals.add(maxTs + 1, maxTs + 2);
-        iterator.of(sampler, 0, intervals, minTs, maxTs, 1);
+        iterator.of(sampler, 0, 0, intervals, minTs, maxTs, 1);
         Assert.assertFalse(iterator.next());
 
         // to the right with intersection
         intervals.clear();
         intervals.add(maxTs, maxTs + 2);
-        iterator.of(sampler, 0, intervals, minTs, maxTs, 1);
+        iterator.of(sampler, 0, 0, intervals, minTs, maxTs, 1);
         Assert.assertTrue(iterator.next());
         Assert.assertEquals(timestampDriver.fromDays(2), iterator.getTimestampLo());
         Assert.assertEquals(timestampDriver.fromDays(3), iterator.getTimestampHi());
@@ -197,7 +230,7 @@ public class FixedOffsetIntervalIteratorTest extends AbstractIntervalIteratorTes
         // middle
         intervals.clear();
         intervals.add(timestampDriver.fromDays(1) + 1, timestampDriver.fromDays(2) - 1);
-        iterator.of(sampler, 0, intervals, minTs, maxTs, 1);
+        iterator.of(sampler, 0, 0, intervals, minTs, maxTs, 1);
         Assert.assertTrue(iterator.next());
         Assert.assertEquals(timestampDriver.fromDays(1), iterator.getTimestampLo());
         Assert.assertEquals(timestampDriver.fromDays(2), iterator.getTimestampHi());
@@ -210,6 +243,7 @@ public class FixedOffsetIntervalIteratorTest extends AbstractIntervalIteratorTes
         final TimestampSampler sampler = TimestampSamplerFactory.getInstance(timestampDriver, 1, 'd', 0);
         iterator.of(
                 sampler,
+                0,
                 0,
                 new LongList(),
                 0,
@@ -230,7 +264,7 @@ public class FixedOffsetIntervalIteratorTest extends AbstractIntervalIteratorTes
         final LongList intervals = new LongList();
 
         intervals.add(0, timestampDriver.fromDays(1) - 1);
-        iterator.of(sampler, 0, intervals, 0, timestampDriver.fromDays(3) - 1, 1);
+        iterator.of(sampler, 0, 0, intervals, 0, timestampDriver.fromDays(3) - 1, 1);
 
         Assert.assertTrue(iterator.next());
         Assert.assertEquals(0, iterator.getTimestampLo());
@@ -254,6 +288,7 @@ public class FixedOffsetIntervalIteratorTest extends AbstractIntervalIteratorTes
         iterator.of(
                 sampler,
                 -timestampDriver.fromHours(3),
+                0,
                 null,
                 timestampDriver.parseFloorLiteral("2024-01-15T00:00:00.000000Z"),
                 timestampDriver.parseFloorLiteral("2024-05-20T00:00:00.000000Z"),
@@ -277,6 +312,7 @@ public class FixedOffsetIntervalIteratorTest extends AbstractIntervalIteratorTes
         iterator.of(
                 sampler,
                 -timestampDriver.fromHours(3),
+                0,
                 null,
                 timestampDriver.parseFloorLiteral("2024-01-15T00:00:00.000000Z"),
                 timestampDriver.parseFloorLiteral("2024-05-20T00:00:00.000000Z"),
@@ -290,6 +326,91 @@ public class FixedOffsetIntervalIteratorTest extends AbstractIntervalIteratorTes
         expectedBounds.add(timestampDriver.parseFloorLiteral("2024-04-30T21:00:00.000000Z"));
         expectedBounds.add(timestampDriver.parseFloorLiteral("2024-05-31T21:00:00.000000Z"));
         assertSteps(iterator, expectedBounds);
+    }
+
+    @Test
+    public void testFuzzPerCluster() throws SqlException {
+        final Rnd rnd = TestUtils.generateRandom(LOG);
+        for (int i = 0; i < 200; i++) {
+            testFuzzPerCluster(
+                    rnd,
+                    null,
+                    timestampDriver.parseFloorLiteral("2024-03-03T12:01:01.000000Z"),
+                    timestampDriver.parseFloorLiteral("2024-03-20T12:01:01.000000Z")
+            );
+        }
+    }
+
+    @Test
+    public void testStepGroupCapsAtIntervalCeilAcrossGap() throws SqlException {
+        // Two day-wide intervals [0h, 24h) and [48h, 72h) with a 10 one-hour-bucket step.
+        // Without the cap the third step-group would run from 20h to 30h and its replace range
+        // would delete view rows in [24h, 30h); the cap ends it at the first interval's bucket
+        // ceiling, 24h, so no step-group spans the gap [24h, 48h).
+        final FixedOffsetIntervalIterator iterator = new FixedOffsetIntervalIterator();
+        final TimestampSampler sampler = TimestampSamplerFactory.getInstance(timestampDriver, 1, 'h', 0);
+
+        final LongList intervals = new LongList();
+        intervals.add(timestampDriver.fromHours(0), timestampDriver.fromHours(24) - 1);
+        intervals.add(timestampDriver.fromHours(48), timestampDriver.fromHours(72) - 1);
+
+        final LongList stepPerCluster = new LongList();
+        stepPerCluster.add(10L);
+        stepPerCluster.add(10L);
+
+        iterator.of(
+                sampler,
+                0,
+                0,
+                intervals,
+                timestampDriver.fromHours(0),
+                timestampDriver.fromHours(72) - 1,
+                stepPerCluster
+        );
+
+        final LongList expected = new LongList();
+        expected.add(timestampDriver.fromHours(0), timestampDriver.fromHours(10));
+        expected.add(timestampDriver.fromHours(10), timestampDriver.fromHours(20));
+        expected.add(timestampDriver.fromHours(20), timestampDriver.fromHours(24)); // capped, not 30h
+        expected.add(timestampDriver.fromHours(48), timestampDriver.fromHours(58));
+        expected.add(timestampDriver.fromHours(58), timestampDriver.fromHours(68));
+        expected.add(timestampDriver.fromHours(68), timestampDriver.fromHours(72));
+        assertStepGroups(iterator, expected);
+    }
+
+    @Test
+    public void testStepGroupDoesNotRecomputeSharedBucketTwice() throws SqlException {
+        // Two intervals meet inside the same 1-day bucket (day 0); a far third interval (day 5)
+        // keeps the iteration going past that bucket. With an overshooting 3-day step the first
+        // step-group ends at day 0's bucket ceiling (day 1), so the day-0 bucket -- shared by both
+        // intervals -- is emitted once, not recomputed for the second interval.
+        final FixedOffsetIntervalIterator iterator = new FixedOffsetIntervalIterator();
+        final TimestampSampler sampler = TimestampSamplerFactory.getInstance(timestampDriver, 1, 'd', 0);
+
+        final LongList intervals = new LongList();
+        intervals.add(timestampDriver.fromDays(0) + timestampDriver.fromHours(1), timestampDriver.fromDays(0) + timestampDriver.fromHours(5));
+        intervals.add(timestampDriver.fromDays(0) + timestampDriver.fromHours(14), timestampDriver.fromDays(0) + timestampDriver.fromHours(20));
+        intervals.add(timestampDriver.fromDays(5), timestampDriver.fromDays(5) + timestampDriver.fromHours(5));
+
+        final LongList stepPerCluster = new LongList();
+        stepPerCluster.add(3L);
+        stepPerCluster.add(3L);
+        stepPerCluster.add(1L);
+
+        iterator.of(
+                sampler,
+                0,
+                0,
+                intervals,
+                timestampDriver.fromDays(0) + timestampDriver.fromHours(1),
+                timestampDriver.fromDays(5) + timestampDriver.fromHours(5),
+                stepPerCluster
+        );
+
+        final LongList expected = new LongList();
+        expected.add(timestampDriver.fromDays(0), timestampDriver.fromDays(1)); // both day-0 intervals, once
+        expected.add(timestampDriver.fromDays(5), timestampDriver.fromDays(6));
+        assertStepGroups(iterator, expected);
     }
 
     @Test
@@ -317,7 +438,7 @@ public class FixedOffsetIntervalIteratorTest extends AbstractIntervalIteratorTes
         stepPerCluster.add(1L);
         stepPerCluster.add(3L);
 
-        iterator.of(sampler, 0, intervals, narrowLo, wideHi, stepPerCluster);
+        iterator.of(sampler, 0, 0, intervals, narrowLo, wideHi, stepPerCluster);
 
         Assert.assertTrue(iterator.next());
         Assert.assertEquals(timestampDriver.fromDays(1), iterator.getTimestampLo());
@@ -357,7 +478,7 @@ public class FixedOffsetIntervalIteratorTest extends AbstractIntervalIteratorTes
         stepPerCluster.add(2L);
         stepPerCluster.add(1L);
 
-        iterator.of(sampler, 0, intervals, c0Lo, c2Hi, stepPerCluster);
+        iterator.of(sampler, 0, 0, intervals, c0Lo, c2Hi, stepPerCluster);
 
         Assert.assertTrue(iterator.next());
         Assert.assertEquals(timestampDriver.fromDays(1), iterator.getTimestampLo());
@@ -381,6 +502,7 @@ public class FixedOffsetIntervalIteratorTest extends AbstractIntervalIteratorTes
         iterator.of(
                 sampler,
                 0,
+                0,
                 null,
                 0,
                 timestampDriver.fromDays(7) - 1,
@@ -399,6 +521,50 @@ public class FixedOffsetIntervalIteratorTest extends AbstractIntervalIteratorTes
     }
 
     @Test
+    public void testWeeksInFixedZone() throws Exception {
+        // '+02:00' starts weeks on the local Monday, at 22:00Z on Sunday, and WITH OFFSET '02:00' on the local
+        // Thursday at 02:00, which is the Thursday's start in UTC
+        final FixedOffsetIntervalIterator iterator = new FixedOffsetIntervalIterator();
+        final TimestampSampler sampler = TimestampSamplerFactory.getInstance(timestampDriver, 1, 'w', 0);
+        final long zoneOffset = timestampDriver.fromHours(2);
+        iterator.of(
+                sampler,
+                0,
+                zoneOffset,
+                null,
+                timestampDriver.parseFloorLiteral("2024-01-07T21:59:59.999999Z"),
+                timestampDriver.parseFloorLiteral("2024-01-15T12:00:00.000000Z"),
+                1
+        );
+        final LongList expectedBounds = new LongList();
+        expectedBounds.add(timestampDriver.parseFloorLiteral("2023-12-31T22:00:00.000000Z"));
+        expectedBounds.add(timestampDriver.parseFloorLiteral("2024-01-07T22:00:00.000000Z"));
+        expectedBounds.add(timestampDriver.parseFloorLiteral("2024-01-14T22:00:00.000000Z"));
+        expectedBounds.add(timestampDriver.parseFloorLiteral("2024-01-21T22:00:00.000000Z"));
+        assertSteps(iterator, expectedBounds);
+        Assert.assertEquals(
+                timestampDriver.parseFloorLiteral("2024-01-07T22:00:00.000000Z"),
+                iterator.bucketFloor(timestampDriver.parseFloorLiteral("2024-01-07T22:00:00.000000Z"))
+        );
+
+        iterator.of(
+                sampler,
+                zoneOffset,
+                zoneOffset,
+                null,
+                timestampDriver.parseFloorLiteral("2024-01-10T23:59:59.999999Z"),
+                timestampDriver.parseFloorLiteral("2024-01-18T00:00:00.000000Z"),
+                1
+        );
+        expectedBounds.clear();
+        expectedBounds.add(timestampDriver.parseFloorLiteral("2024-01-04T00:00:00.000000Z"));
+        expectedBounds.add(timestampDriver.parseFloorLiteral("2024-01-11T00:00:00.000000Z"));
+        expectedBounds.add(timestampDriver.parseFloorLiteral("2024-01-18T00:00:00.000000Z"));
+        expectedBounds.add(timestampDriver.parseFloorLiteral("2024-01-25T00:00:00.000000Z"));
+        assertSteps(iterator, expectedBounds);
+    }
+
+    @Test
     public void testYearNegativeOffset() throws Exception {
         // a 1y view with a negative offset starts each bucket 1h before its year
         final FixedOffsetIntervalIterator iterator = new FixedOffsetIntervalIterator();
@@ -406,6 +572,7 @@ public class FixedOffsetIntervalIteratorTest extends AbstractIntervalIteratorTes
         iterator.of(
                 sampler,
                 -timestampDriver.fromHours(1),
+                0,
                 null,
                 timestampDriver.parseFloorLiteral("2021-06-01T00:00:00.000000Z"),
                 timestampDriver.parseFloorLiteral("2024-03-01T00:00:00.000000Z"),
@@ -426,6 +593,27 @@ public class FixedOffsetIntervalIteratorTest extends AbstractIntervalIteratorTes
             TimestampSampler sampler,
             @Nullable TimeZoneRules ignored,
             long offset,
+            LongList intervals,
+            long minTs,
+            long maxTs,
+            LongList stepPerInterval
+    ) {
+        return new FixedOffsetIntervalIterator().of(
+                sampler,
+                offset,
+                0,
+                intervals,
+                minTs,
+                maxTs,
+                stepPerInterval
+        );
+    }
+
+    @Override
+    protected SampleByIntervalIterator createIterator(
+            TimestampSampler sampler,
+            @Nullable TimeZoneRules ignored,
+            long offset,
             @Nullable LongList intervals,
             long minTs,
             long maxTs,
@@ -434,6 +622,7 @@ public class FixedOffsetIntervalIteratorTest extends AbstractIntervalIteratorTes
         return new FixedOffsetIntervalIterator().of(
                 sampler,
                 offset,
+                0,
                 intervals,
                 minTs,
                 maxTs,

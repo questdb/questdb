@@ -25,6 +25,8 @@
 package io.questdb.griffin.engine.groupby;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.std.Numbers;
+import io.questdb.std.datetime.CommonUtils;
 import io.questdb.std.datetime.nanotime.Nanos;
 import io.questdb.std.str.CharSink;
 import org.jetbrains.annotations.NotNull;
@@ -32,7 +34,10 @@ import org.jetbrains.annotations.NotNull;
 public class WeekTimestampNanosSampler implements TimestampSampler {
     private final long bucket;
     private final int stepWeeks;
-    private long start;
+    // the Monday 1969-12-29 of the time zone the calendar's weeks follow, in UTC
+    private long calendarOrigin = Nanos.WEEK_ORIGIN;
+    // the origin of the grid, LONG_NULL for the calendar's Monday weeks
+    private long origin = Numbers.LONG_NULL;
 
     public WeekTimestampNanosSampler(int stepWeeks) {
         this.stepWeeks = stepWeeks;
@@ -56,6 +61,10 @@ public class WeekTimestampNanosSampler implements TimestampSampler {
 
     @Override
     public long nextTimestamp(long timestamp) {
+        // the bucket after the NULL bucket, which starts below the smallest timestamp, starts at the first grid line
+        if (timestamp == Numbers.LONG_NULL) {
+            return round(Long.MIN_VALUE + bucket);
+        }
         try {
             return Math.addExact(timestamp, bucket);
         } catch (ArithmeticException e) {
@@ -65,6 +74,9 @@ public class WeekTimestampNanosSampler implements TimestampSampler {
 
     @Override
     public long nextTimestamp(long timestamp, long numSteps) {
+        if (timestamp == Numbers.LONG_NULL && numSteps > 0) {
+            return nextTimestamp(nextTimestamp(timestamp), numSteps - 1);
+        }
         try {
             return Math.addExact(timestamp, Math.multiplyExact(numSteps, bucket));
         } catch (ArithmeticException e) {
@@ -74,22 +86,38 @@ public class WeekTimestampNanosSampler implements TimestampSampler {
 
     @Override
     public long previousTimestamp(long timestamp) {
-        return timestamp - bucket;
+        return CommonUtils.floorWithRemainder(timestamp, bucket);
     }
 
     @Override
     public long round(long value) {
-        return Nanos.floorWW(value, stepWeeks, start);
+        return CommonUtils.floorFromOrigin(value, bucket, calendarOrigin, origin);
     }
 
+    /**
+     * Aligns the weeks to the calendar offset: a zero offset keeps the calendar's Monday, and any other anchors the
+     * weeks at the epoch shifted by the offset.
+     */
     @Override
     public void setOffset(long timestamp) {
-        this.start = timestamp;
+        setOffset(timestamp, 0);
+    }
+
+    /**
+     * Aligns the weeks to the calendar offset in the local time of a time zone that runs {@code zoneOffset} ahead of
+     * UTC: a zero offset starts them on the local Monday, and any other anchors them at the local epoch shifted by the
+     * offset.
+     */
+    @Override
+    public void setOffset(long offset, long zoneOffset) {
+        final long localOrigin = CommonUtils.originFromOffset(offset);
+        this.origin = localOrigin != Numbers.LONG_NULL ? localOrigin - zoneOffset : Numbers.LONG_NULL;
+        this.calendarOrigin = Nanos.WEEK_ORIGIN - zoneOffset;
     }
 
     @Override
     public void setStart(long timestamp) {
-        this.start = timestamp;
+        this.origin = timestamp;
     }
 
     @Override

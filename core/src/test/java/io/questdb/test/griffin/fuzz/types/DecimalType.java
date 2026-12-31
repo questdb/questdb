@@ -54,6 +54,10 @@ public final class DecimalType implements FuzzColumnType {
         return "DECIMAL(" + precision + ", " + scale + ")";
     }
 
+    public int getIntegerDigits() {
+        return precision - scale;
+    }
+
     @Override
     public ColumnKind getKind() {
         return ColumnKind.DECIMAL;

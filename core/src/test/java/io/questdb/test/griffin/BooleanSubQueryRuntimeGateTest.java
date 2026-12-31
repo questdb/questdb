@@ -25,6 +25,7 @@
 package io.questdb.test.griffin;
 
 import io.questdb.cairo.AbstractRecordCursorFactory;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameCursor;
@@ -32,6 +33,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.table.RuntimeConstGateRecordCursorFactory;
@@ -113,6 +115,124 @@ public class BooleanSubQueryRuntimeGateTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRuntimeConstGateDoesNotAdvertiseReversePageFrameScan() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            execute("""
+                    CREATE TABLE t_rev AS (
+                        SELECT x::INT v, (to_timestamp('2024-01-01', 'yyyy-MM-dd') + (x - 1) * 60_000_000L) ts
+                        FROM long_sequence(120)
+                    ) TIMESTAMP(ts) PARTITION BY HOUR
+                    """);
+
+            // LimitRecordCursorFactory calls base.getCursor() and then base.getPageFrameCursor() when
+            // supportsReversePageFrameScan() is true. RuntimeConstGateRecordCursorFactory evaluates its
+            // filter on each open (single-open-per-execution contract), so it must report false to avoid
+            // evaluating scalar subqueries twice or flipping volatile gates mid-execution.
+            bindVariableService.setBoolean(0, true);
+            try (RecordCursorFactory ascFactory = select(
+                    "SELECT v, ts FROM t_rev WHERE ts BETWEEN '2024-01-01T00:10:00' AND '2024-01-01T01:40:00' AND $1::boolean LIMIT -2"
+            )) {
+                final RecordCursorFactory gate = findFactory(ascFactory, RuntimeConstGateRecordCursorFactory.class);
+                Assert.assertNotNull("deterministic runtime-const WHERE must gate", gate);
+                Assert.assertFalse("gate must not advertise reverse page-frame scan", gate.supportsReversePageFrameScan());
+
+                assertQueryResult(ascFactory, """
+                        v\tts
+                        100\t2024-01-01T01:39:00.000000Z
+                        101\t2024-01-01T01:40:00.000000Z
+                        """);
+                bindVariableService.setBoolean(0, false);
+                assertRowCount(0, ascFactory);
+                bindVariableService.setBoolean(0, true);
+                assertQueryResult(ascFactory, """
+                        v\tts
+                        100\t2024-01-01T01:39:00.000000Z
+                        101\t2024-01-01T01:40:00.000000Z
+                        """);
+            }
+
+            try (RecordCursorFactory descFactory = select(
+                    "SELECT v, ts FROM t_rev WHERE ts BETWEEN '2024-01-01T00:10:00' AND '2024-01-01T01:40:00' AND $1::boolean ORDER BY ts DESC LIMIT -2"
+            )) {
+                final RecordCursorFactory gate = findFactory(descFactory, RuntimeConstGateRecordCursorFactory.class);
+                Assert.assertNotNull(gate);
+                Assert.assertFalse(gate.supportsReversePageFrameScan());
+                assertQueryResult(descFactory, """
+                        v\tts
+                        12\t2024-01-01T00:11:00.000000Z
+                        11\t2024-01-01T00:10:00.000000Z
+                        """);
+                bindVariableService.setBoolean(0, false);
+                assertRowCount(0, descFactory);
+            }
+
+            try (RecordCursorFactory nonDetFactory = select(
+                    "SELECT v, ts FROM t_rev WHERE ts BETWEEN '2024-01-01T00:10:00' AND '2024-01-01T01:40:00' AND (SELECT rnd_boolean()) LIMIT -2"
+            )) {
+                final RecordCursorFactory gate = findFactory(nonDetFactory, RuntimeConstGateRecordCursorFactory.class);
+                Assert.assertNotNull("volatile boolean scalar subquery WHERE must gate", gate);
+                Assert.assertFalse("volatile gate must not advertise reverse page-frame scan", gate.supportsReversePageFrameScan());
+            }
+        });
+    }
+
+    private void assertQueryResult(RecordCursorFactory factory, String expected) throws Exception {
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            sink.clear();
+            println(factory.getMetadata(), cursor);
+            TestUtils.assertEquals(expected, sink);
+        }
+    }
+
+    @Test
+    public void testBareBindVarIsBooleanPredicate() throws Exception {
+        // a predicate admits only a BOOLEAN, so a bind variable that is the whole WHERE or ON clause has that type
+        assertMemoryLeak(() -> {
+            createTables();
+            execute("INSERT INTO t VALUES ('2018-01-02T00:00:00.000000Z', 2, 'b')");
+            // the rows with the variable set to true, and those with it set to false
+            final String[][] cases = {
+                    {"SELECT v FROM t WHERE $1", "v\n1\n2\n", "v\n"},
+                    {"SELECT count() c FROM t WHERE $1", "c\n2\n", "c\n0\n"},
+                    {"SELECT a.v, b.v FROM t a JOIN t b ON $1 ORDER BY 1, 2", "v\tv1\n1\t1\n1\t2\n2\t1\n2\t2\n", "v\tv1\n"},
+                    {"SELECT a.v, b.v FROM t a LEFT JOIN t b ON $1 ORDER BY 1, 2", "v\tv1\n1\t1\n1\t2\n2\t1\n2\t2\n", "v\tv1\n1\tnull\n2\tnull\n"},
+                    {"SELECT a.v, b.v FROM t a RIGHT JOIN t b ON $1 ORDER BY 1, 2", "v\tv1\n1\t1\n1\t2\n2\t1\n2\t2\n", "v\tv1\nnull\t1\nnull\t2\n"},
+                    {"SELECT a.v, b.v FROM t a FULL JOIN t b ON $1 ORDER BY 1, 2", "v\tv1\n1\t1\n1\t2\n2\t1\n2\t2\n", "v\tv1\nnull\t1\nnull\t2\n1\tnull\n2\tnull\n"}
+            };
+            for (String[] testCase : cases) {
+                bindVariableService.clear();
+                try (RecordCursorFactory factory = select(testCase[0])) {
+                    Assert.assertEquals(testCase[0], ColumnType.BOOLEAN, bindVariableService.getFunction(0).getType());
+                    for (int i = 0; i < 2; i++) {
+                        bindVariableService.setBoolean(0, true);
+                        assertQueryResult(factory, testCase[1]);
+                        bindVariableService.setBoolean(0, false);
+                        assertQueryResult(factory, testCase[2]);
+                        bindVariableService.setStr(0, "true");
+                        assertQueryResult(factory, testCase[1]);
+                        // a BOOLEAN holds no NULL: it reads false
+                        bindVariableService.setStr(0, null);
+                        assertQueryResult(factory, testCase[2]);
+                    }
+                    try {
+                        bindVariableService.setLong(0, 1);
+                        Assert.fail(testCase[0]);
+                    } catch (SqlException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "bind variable at 0 is defined as BOOLEAN and cannot accept LONG");
+                    }
+                }
+                // a variable whose type the client set before the query compiles keeps it, and none but BOOLEAN is a predicate
+                for (int type : new int[]{ColumnType.LONG, ColumnType.DOUBLE, ColumnType.STRING, ColumnType.VARCHAR, ColumnType.TIMESTAMP}) {
+                    bindVariableService.clear();
+                    bindVariableService.define(0, type, 0);
+                    assertExceptionNoLeakCheck(testCase[0], testCase[0].indexOf("$1"), "boolean expression expected");
+                }
+            }
+        });
+    }
+
+    @Test
     public void testBindVarBooleanReEvaluatedPerExecution() throws Exception {
         // A single compiled gate factory must re-read the runtime constant on every open: a false
         // bind value yields no rows, a true bind value yields all rows, proving the value is never
@@ -158,8 +278,9 @@ public class BooleanSubQueryRuntimeGateTest extends AbstractCairoTest {
         // the whole predicate non-constant, so the gate must NOT apply (guards against over-gating).
         assertMemoryLeak(() -> {
             createTables();
-            printSql("explain select * from t where now() > '2000-01-01T00:00:00.000000Z' and v = 1");
-            TestUtils.assertContains(sink, "Async Filter");
+            assertQuery("select * from t where now() > '2000-01-01T00:00:00.000000Z' and v = 1")
+                    .noLeakCheck()
+                    .assertsPlanContaining("Async JIT Filter");
         });
     }
 
@@ -169,8 +290,9 @@ public class BooleanSubQueryRuntimeGateTest extends AbstractCairoTest {
         // must NOT apply and the async per-row filter is retained.
         assertMemoryLeak(() -> {
             createTables();
-            printSql("explain select * from t where v = 1 and (select b from x_false limit 1)");
-            TestUtils.assertContains(sink, "Async Filter");
+            assertQuery("select * from t where v = 1 and (select b from x_false limit 1)")
+                    .noLeakCheck()
+                    .assertsPlanContaining("Async JIT Filter");
             printSql("explain select * from t where v = 5 or (select b from x_true limit 1)");
             TestUtils.assertContains(sink, "Async Filter");
         });
@@ -261,7 +383,7 @@ public class BooleanSubQueryRuntimeGateTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createBigTable();
             RecordCursorFactory base = select("select * from big");
-            try (RuntimeConstGateRecordCursorFactory gate = new RuntimeConstGateRecordCursorFactory(base, new ConstBoolFilter(false), null)) {
+            try (RuntimeConstGateRecordCursorFactory gate = new RuntimeConstGateRecordCursorFactory(base, new ConstBoolFilter(false))) {
                 Assert.assertTrue("base must support page frames", base.supportsPageFrameCursor());
                 Assert.assertTrue("gate must keep the base page-frame capability", gate.supportsPageFrameCursor());
                 try (PageFrameCursor cursor = gate.getPageFrameCursor(sqlExecutionContext, ORDER_ANY)) {
@@ -288,8 +410,9 @@ public class BooleanSubQueryRuntimeGateTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTables();
             OpenCountingRecordCursorFactory base = new OpenCountingRecordCursorFactory(select("select * from t"));
-            try (RuntimeConstGateRecordCursorFactory gate = new RuntimeConstGateRecordCursorFactory(base, new ConstBoolFilter(false), null)) {
+            try (RuntimeConstGateRecordCursorFactory gate = new RuntimeConstGateRecordCursorFactory(base, new ConstBoolFilter(false))) {
                 try (RecordCursor cursor = gate.getCursor(sqlExecutionContext)) {
+                    Assert.assertTrue("a parent may skip the rows of the gate", cursor.isKnownEmpty());
                     Assert.assertFalse("false predicate must yield no rows", cursor.hasNext());
                 }
                 Assert.assertEquals("base must not be opened when the predicate is false", 0, base.openCount);
@@ -410,12 +533,11 @@ public class BooleanSubQueryRuntimeGateTest extends AbstractCairoTest {
 
     @Test
     public void testJoinConstWholeSubQueryGates() throws Exception {
-        // A join whose whole constant WHERE is a runtime constant (boolean sub-query) is routed to
-        // the last join model's postJoinWhereClause by SqlOptimiser.mergeConstIntoPostJoinWhereClause.
-        // generateJoins now compiles that post-join filter once and, because the whole filter is a
+        // A join whose whole constant WHERE is a runtime constant (boolean sub-query) becomes a
+        // post-join filter. JoinFactoryGenerator compiles that filter once and, because the whole filter is a
         // runtime constant, gates the join output behind RuntimeConstGateRecordCursorFactory instead
         // of applying a serial/async per-row filter: false returns empty without scanning the join,
-        // true delegates to it. This is the join analogue of the single-table generateFilter0 gate.
+        // true delegates to it. This is the join analogue of the single-table FilterFactoryGenerator gate.
         assertMemoryLeak(() -> {
             createJoinTables();
             createTables();
@@ -611,7 +733,7 @@ public class BooleanSubQueryRuntimeGateTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createBigTable();
             RecordCursorFactory base = select("select * from big");
-            try (RuntimeConstGateRecordCursorFactory gate = new RuntimeConstGateRecordCursorFactory(base, new ConstBoolFilter(true), null)) {
+            try (RuntimeConstGateRecordCursorFactory gate = new RuntimeConstGateRecordCursorFactory(base, new ConstBoolFilter(true))) {
                 Assert.assertTrue("base must support page frames", base.supportsPageFrameCursor());
                 Assert.assertTrue("gate must keep the base page-frame capability", gate.supportsPageFrameCursor());
                 try (PageFrameCursor cursor = gate.getPageFrameCursor(sqlExecutionContext, ORDER_ANY)) {
@@ -674,7 +796,7 @@ public class BooleanSubQueryRuntimeGateTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTables();
             OpenCountingRecordCursorFactory base = new OpenCountingRecordCursorFactory(select("select * from t"));
-            try (RuntimeConstGateRecordCursorFactory gate = new RuntimeConstGateRecordCursorFactory(base, new ConstBoolFilter(true), null)) {
+            try (RuntimeConstGateRecordCursorFactory gate = new RuntimeConstGateRecordCursorFactory(base, new ConstBoolFilter(true))) {
                 int rows = 0;
                 try (RecordCursor cursor = gate.getCursor(sqlExecutionContext)) {
                     while (cursor.hasNext()) {

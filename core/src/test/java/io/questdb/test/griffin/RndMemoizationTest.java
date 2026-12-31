@@ -402,13 +402,13 @@ public class RndMemoizationTest extends AbstractCairoTest {
     @Test
     public void testRndLong256() throws Exception {
         allowFunctionMemoization();
-        assertQuery("select rnd_long256() l, l - l from long_sequence(3)")
+        assertQuery("select rnd_long256() l, l::string s from long_sequence(3)")
                 .noLeakCheck()
                 .returnsOnce("""
-                        l\tcolumn
-                        0x9f9b2131d49fcd1d6b8139815c50d3410010cde812ce60ee0010a928bb8b9650\t0
-                        0xb5b2159a23565217965d4c984f0ffa8a7bcd48d8c77aa65572a215ba0462ad15\t0
-                        0x322a2198864beb14797fa69eb8fec6cce8beef38cd7bb3d8db2d34586f6275fa\t0
+                        l\ts
+                        0x9f9b2131d49fcd1d6b8139815c50d3410010cde812ce60ee0010a928bb8b9650\t0x9f9b2131d49fcd1d6b8139815c50d3410010cde812ce60ee0010a928bb8b9650
+                        0xb5b2159a23565217965d4c984f0ffa8a7bcd48d8c77aa65572a215ba0462ad15\t0xb5b2159a23565217965d4c984f0ffa8a7bcd48d8c77aa65572a215ba0462ad15
+                        0x322a2198864beb14797fa69eb8fec6cce8beef38cd7bb3d8db2d34586f6275fa\t0x322a2198864beb14797fa69eb8fec6cce8beef38cd7bb3d8db2d34586f6275fa
                         """);
     }
 
@@ -549,15 +549,116 @@ public class RndMemoizationTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRndDateAndTimestampBounds() throws Exception {
+        assertMemoryLeak(() -> {
+            assertQuery("""
+                    SELECT
+                        count() c,
+                        min(v) >= 10_000_000_000_000_000L::timestamp_ns lo_ok,
+                        max(v) <= 20_000_000_000_000_000L::timestamp_ns hi_ok
+                    FROM (SELECT rnd_timestamp_ns(10_000_000_000_000_000L, 20_000_000_000_000_000L, 0) v FROM long_sequence(20))""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            c\tlo_ok\thi_ok
+                            20\ttrue\ttrue
+                            """);
+
+            assertQuery("""
+                    SELECT
+                        count() c,
+                        min(v) >= 1000L::timestamp_ns lo_ok,
+                        max(v) <= '1970-01-01T00:00:00.000500000Z'::timestamp_ns hi_ok
+                    FROM (SELECT rnd_timestamp_ns(1000L, '1970-01-01T00:00:00.000500000Z'::timestamp_ns, 0) v FROM long_sequence(20))""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            c\tlo_ok\thi_ok
+                            20\ttrue\ttrue
+                            """);
+
+            assertQuery("""
+                    SELECT
+                        count() c,
+                        min(v) >= '2024-01-01T00:00:00.000000000Z'::timestamp_ns lo_ok,
+                        max(v) <= '2024-01-02T00:00:00.000000000Z'::timestamp_ns hi_ok
+                    FROM (SELECT rnd_timestamp_ns('2024-01-01'::date, '2024-01-02'::date, 0) v FROM long_sequence(20))""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            c\tlo_ok\thi_ok
+                            20\ttrue\ttrue
+                            """);
+
+            assertQuery("""
+                    SELECT
+                        count() c,
+                        min(v) >= '2024-01-01T00:00:00.000000000Z'::timestamp_ns lo_ok,
+                        max(v) <= '2024-01-01T00:00:01.000000000Z'::timestamp_ns hi_ok
+                    FROM (SELECT rnd_timestamp_ns('2024-01-01'::date, '2024-01-01T00:00:01.000000000Z'::timestamp_ns, 0) v FROM long_sequence(20))""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            c\tlo_ok\thi_ok
+                            20\ttrue\ttrue
+                            """);
+
+            assertQuery("""
+                    SELECT
+                        count() c,
+                        min(v) >= '2024-01-01T00:00:00.000000Z'::timestamp lo_ok,
+                        max(v) <= '2024-01-02T00:00:00.000000Z'::timestamp hi_ok
+                    FROM (SELECT rnd_timestamp('2024-01-01'::date, '2024-01-02'::date, 0) v FROM long_sequence(20))""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            c\tlo_ok\thi_ok
+                            20\ttrue\ttrue
+                            """);
+
+            assertQuery("""
+                    SELECT
+                        count() c,
+                        sum(CASE WHEN v > (-3_000_000_000L)::date THEN 1 ELSE 0 END) above
+                    FROM (SELECT rnd_date(null::int, -3_000_000_000L, 0) v FROM long_sequence(20))""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            c\tabove
+                            20\t0
+                            """);
+
+            assertQuery("SELECT rnd_timestamp_ns(600_000L, '1970-01-01T00:00:00.000500000Z'::timestamp_ns, 0) FROM long_sequence(1)")
+                    .noLeakCheck()
+                    .fails(7, "invalid range");
+            assertQuery("SELECT rnd_timestamp_ns('2024-01-02'::date, '2024-01-01T00:00:00.000000000Z'::timestamp_ns, 0) FROM long_sequence(1)")
+                    .noLeakCheck()
+                    .fails(7, "invalid range");
+            assertQuery("SELECT rnd_timestamp_ns(-3_000_000_000L, null::int, 0) FROM long_sequence(1)")
+                    .noLeakCheck()
+                    .fails(7, "invalid range");
+            assertQuery("SELECT rnd_date(-3_000_000_000L, null::int, 0) FROM long_sequence(1)")
+                    .noLeakCheck()
+                    .fails(7, "invalid range");
+        });
+    }
+
+    @Test
     public void testTimestampSequenceNoRandomAccess() throws Exception {
         assertQuery("select timestamp_sequence(0, 1000000000) + 42 ts, ts + 1 from long_sequence(3);")
                 .noRandomAccess()
                 .expectSize()
                 .returns("""
                         ts\tcolumn
-                        1970-01-01T00:00:00.000042Z\t1970-01-01T00:16:40.000043Z
-                        1970-01-01T00:33:20.000042Z\t1970-01-01T00:50:00.000043Z
-                        1970-01-01T01:06:40.000042Z\t1970-01-01T01:23:20.000043Z
+                        1970-01-01T00:00:00.000042Z\t1970-01-01T00:00:00.000043Z
+                        1970-01-01T00:16:40.000042Z\t1970-01-01T00:16:40.000043Z
+                        1970-01-01T00:33:20.000042Z\t1970-01-01T00:33:20.000043Z
                         """);
     }
 }

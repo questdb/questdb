@@ -161,7 +161,7 @@ public class GroupByLongTopKJob extends AbstractQueueConsumerJob<GroupByLongTopK
                 if (!circuitBreaker.checkIfTrippedOrYield()) {
                     final Map shard = atom.getDestShards().getQuick(shardIndex);
                     final DirectLongLongSortedList list = atom.getLongTopKList(slotId, order, limit);
-                    shard.getCursor().longTopK(list, longFunc);
+                    shard.getCursor().longTopK(list, atom.getLongTopKFunction(slotId, longFunc));
                 }
             } finally {
                 atom.release(slotId);

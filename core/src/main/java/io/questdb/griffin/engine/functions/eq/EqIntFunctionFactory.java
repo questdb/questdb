@@ -27,12 +27,12 @@ package io.questdb.griffin.engine.functions.eq;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.EqualityFunctionFactory;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 
-public class EqIntFunctionFactory implements FunctionFactory {
+public class EqIntFunctionFactory implements EqualityFunctionFactory {
     @Override
     public String getSignature() {
         return "=(II)";

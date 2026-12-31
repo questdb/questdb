@@ -15,6 +15,12 @@ Log statements may span multiple lines:
             .$("`, fd=").$(executionContext.getRequestFd())
             .I$();                                 // OK
 
+A chain may also start with a level method that takes the logger, as the
+methods of LiveViewEvent do:
+
+    LiveViewEvent.TIMELINE_RESTORED.info(LOG).$("restored").$();   // OK
+    LiveViewEvent.TIMELINE_RESTORED.info(LOG).$("restored");        // BAD
+
 Tests that deliberately leave a chain unterminated (e.g. to exercise
 abandoned-record detection) can suppress the check for one statement by
 putting the SUPPRESS_MARKER comment on any line of that statement:
@@ -46,10 +52,21 @@ LOG_LEVELS = (
 
 _levels_alt = "|".join(LOG_LEVELS)
 
+# Names a logger goes by. A LiveViewEvent level method takes the logger as its
+# only argument, so a chain also starts with LiveViewEvent.TIMELINE_RESTORED.info(LOG)
+# or event.error(log.log).
+LOGGER_NAMES = ("LOG", "log", "logger")
+
+_loggers_alt = "|".join(LOGGER_NAMES)
+
 # Matches any call to a log-level method:  .info()  .errorW()  .advisory()  etc.
-# This catches LOG.info(), log.info(), bootstrap.getLog().info(), and similar.
+# This catches LOG.info(), log.info(), bootstrap.getLog().info(), and similar,
+# and a level method that takes the logger, optionally qualified:
+# LiveViewEvent.TIMELINE_RESTORED.info(LOG), event.error(log.log). Only a
+# logger's name counts as the argument, so that CairoException.critical(errno)
+# and other methods of the same names do not start a chain.
 LOG_START_RE = re.compile(
-    rf"\.(?:{_levels_alt})\(\)"
+    rf"\.(?:{_levels_alt})\((?:\s*(?:\w+\s*\.\s*)*(?:{_loggers_alt})\s*)?\)"
 )
 
 # Comment marker that exempts a single log statement from the check.

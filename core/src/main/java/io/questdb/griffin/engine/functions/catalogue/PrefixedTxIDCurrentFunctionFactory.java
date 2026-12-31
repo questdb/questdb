@@ -27,6 +27,11 @@ package io.questdb.griffin.engine.functions.catalogue;
 public class PrefixedTxIDCurrentFunctionFactory extends TxIDCurrentFunctionFactory {
 
     @Override
+    public Constness getConstness() {
+        return Constness.ROW;
+    }
+
+    @Override
     public String getSignature() {
         return "pg_catalog.txid_current()";
     }

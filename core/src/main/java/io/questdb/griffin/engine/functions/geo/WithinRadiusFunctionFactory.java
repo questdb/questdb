@@ -25,19 +25,25 @@
 package io.questdb.griffin.engine.functions.geo;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
-import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
-import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.BooleanFunction;
+import io.questdb.griffin.engine.functions.MultiArgFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Returns true if point (x, y) is within radius distance of (center_x, center_y), inclusive.
@@ -56,6 +62,27 @@ import io.questdb.std.ObjList;
 public class WithinRadiusFunctionFactory implements FunctionFactory {
     // Threshold for NaN detection: values with (bits & 0x7FFFFFFFFFFFFFFF) > this are NaN
     private static final long INF_BITS = 0x7FF0000000000000L;
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        if (args.getQuick(2) instanceof ConstantExpression centerXExpr
+                && args.getQuick(3) instanceof ConstantExpression centerYExpr
+                && args.getQuick(4) instanceof ConstantExpression radiusExpr) {
+            final double centerX = centerXExpr.getDouble();
+            final double centerY = centerYExpr.getDouble();
+            final double radius = radiusExpr.getDouble();
+            if (Numbers.isNull(centerX) || Numbers.isNull(centerY) || Numbers.isNull(radius) || radius < 0) {
+                return bindContext.nextConstant().ofBoolean(false, position);
+            }
+        }
+        return null;
+    }
 
     @Override
     public String getSignature() {
@@ -89,10 +116,14 @@ public class WithinRadiusFunctionFactory implements FunctionFactory {
 
             // Check for NaN or negative radius - if invalid, always return false
             if (Numbers.isNull(centerX) || Numbers.isNull(centerY) || Numbers.isNull(radius) || radius < 0) {
+                Misc.freeObjList(args);
                 return BooleanConstant.FALSE;
             }
 
             final double radiusSq = radius * radius;
+            Misc.free(centerXFunc);
+            Misc.free(centerYFunc);
+            Misc.free(radiusFunc);
             return new ConstRadiusGeoWithinRadiusFunction(xFunc, yFunc, centerX, centerY, radius, radiusSq);
         }
 
@@ -123,7 +154,7 @@ public class WithinRadiusFunctionFactory implements FunctionFactory {
      * Optimized function for the common case where center and radius are constant.
      * Pre-validates inputs at construction and stores radiusSq.
      */
-    private static class ConstRadiusGeoWithinRadiusFunction extends BooleanFunction {
+    private static class ConstRadiusGeoWithinRadiusFunction extends BooleanFunction implements BinaryFunction {
         private final double centerX;
         private final double centerY;
         private final double radius;
@@ -148,82 +179,23 @@ public class WithinRadiusFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public void close() {
-            Misc.free(xFunc);
-            Misc.free(yFunc);
-        }
-
-        @Override
-        public void cursorClosed() {
-            xFunc.cursorClosed();
-            yFunc.cursorClosed();
-        }
-
-        @Override
         public boolean getBool(Record rec) {
             return isWithinRadius(xFunc.getDouble(rec), yFunc.getDouble(rec), centerX, centerY, radiusSq);
         }
 
         @Override
-        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
-            xFunc.init(symbolTableSource, executionContext);
-            yFunc.init(symbolTableSource, executionContext);
+        public Function getLeft() {
+            return xFunc;
         }
 
         @Override
-        public boolean isConstant() {
-            return xFunc.isConstant() && yFunc.isConstant();
+        public String getName() {
+            return "within_radius";
         }
 
         @Override
-        public boolean isEquivalentTo(Function other) {
-            if (this == other) {
-                return true;
-            }
-            if (other instanceof ConstRadiusGeoWithinRadiusFunction that) {
-                return centerX == that.centerX
-                        && centerY == that.centerY
-                        && radius == that.radius
-                        && xFunc.isEquivalentTo(that.xFunc)
-                        && yFunc.isEquivalentTo(that.yFunc);
-            }
-            return false;
-        }
-
-        @Override
-        public boolean isNonDeterministic() {
-            return xFunc.isNonDeterministic() || yFunc.isNonDeterministic();
-        }
-
-        @Override
-        public boolean isRandom() {
-            return xFunc.isRandom() || yFunc.isRandom();
-        }
-
-        @Override
-        public boolean isRuntimeConstant() {
-            return (xFunc.isConstant() || xFunc.isRuntimeConstant())
-                    && (yFunc.isConstant() || yFunc.isRuntimeConstant());
-        }
-
-        @Override
-        public boolean isThreadSafe() {
-            return xFunc.isThreadSafe() && yFunc.isThreadSafe();
-        }
-
-        @Override
-        public boolean shouldMemoize() {
-            return xFunc.shouldMemoize() || yFunc.shouldMemoize();
-        }
-
-        @Override
-        public boolean supportsParallelism() {
-            return xFunc.supportsParallelism() && yFunc.supportsParallelism();
-        }
-
-        @Override
-        public boolean supportsRandomAccess() {
-            return xFunc.supportsRandomAccess() && yFunc.supportsRandomAccess();
+        public Function getRight() {
+            return yFunc;
         }
 
         @Override
@@ -235,15 +207,10 @@ public class WithinRadiusFunctionFactory implements FunctionFactory {
                     .val(centerY).val(',')
                     .val(radius).val(')');
         }
-
-        @Override
-        public void toTop() {
-            xFunc.toTop();
-            yFunc.toTop();
-        }
     }
 
-    private static class GeoWithinRadiusFunction extends BooleanFunction {
+    private static class GeoWithinRadiusFunction extends BooleanFunction implements MultiArgFunction {
+        private final ObjList<Function> args;
         private final Function centerXFunc;
         private final Function centerYFunc;
         private final Function radiusFunc;
@@ -262,24 +229,17 @@ public class WithinRadiusFunctionFactory implements FunctionFactory {
             this.centerXFunc = centerXFunc;
             this.centerYFunc = centerYFunc;
             this.radiusFunc = radiusFunc;
+            this.args = new ObjList<>(5);
+            this.args.add(xFunc);
+            this.args.add(yFunc);
+            this.args.add(centerXFunc);
+            this.args.add(centerYFunc);
+            this.args.add(radiusFunc);
         }
 
         @Override
-        public void close() {
-            Misc.free(xFunc);
-            Misc.free(yFunc);
-            Misc.free(centerXFunc);
-            Misc.free(centerYFunc);
-            Misc.free(radiusFunc);
-        }
-
-        @Override
-        public void cursorClosed() {
-            xFunc.cursorClosed();
-            yFunc.cursorClosed();
-            centerXFunc.cursorClosed();
-            centerYFunc.cursorClosed();
-            radiusFunc.cursorClosed();
+        public ObjList<Function> args() {
+            return args;
         }
 
         @Override
@@ -299,99 +259,8 @@ public class WithinRadiusFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
-            xFunc.init(symbolTableSource, executionContext);
-            yFunc.init(symbolTableSource, executionContext);
-            centerXFunc.init(symbolTableSource, executionContext);
-            centerYFunc.init(symbolTableSource, executionContext);
-            radiusFunc.init(symbolTableSource, executionContext);
-        }
-
-        @Override
-        public boolean isConstant() {
-            return xFunc.isConstant()
-                    && yFunc.isConstant()
-                    && centerXFunc.isConstant()
-                    && centerYFunc.isConstant()
-                    && radiusFunc.isConstant();
-        }
-
-        @Override
-        public boolean isEquivalentTo(Function other) {
-            if (this == other) {
-                return true;
-            }
-            if (other instanceof GeoWithinRadiusFunction that) {
-                return xFunc.isEquivalentTo(that.xFunc)
-                        && yFunc.isEquivalentTo(that.yFunc)
-                        && centerXFunc.isEquivalentTo(that.centerXFunc)
-                        && centerYFunc.isEquivalentTo(that.centerYFunc)
-                        && radiusFunc.isEquivalentTo(that.radiusFunc);
-            }
-            return false;
-        }
-
-        @Override
-        public boolean isNonDeterministic() {
-            return xFunc.isNonDeterministic()
-                    || yFunc.isNonDeterministic()
-                    || centerXFunc.isNonDeterministic()
-                    || centerYFunc.isNonDeterministic()
-                    || radiusFunc.isNonDeterministic();
-        }
-
-        @Override
-        public boolean isRandom() {
-            return xFunc.isRandom()
-                    || yFunc.isRandom()
-                    || centerXFunc.isRandom()
-                    || centerYFunc.isRandom()
-                    || radiusFunc.isRandom();
-        }
-
-        @Override
-        public boolean isRuntimeConstant() {
-            return (xFunc.isConstant() || xFunc.isRuntimeConstant())
-                    && (yFunc.isConstant() || yFunc.isRuntimeConstant())
-                    && (centerXFunc.isConstant() || centerXFunc.isRuntimeConstant())
-                    && (centerYFunc.isConstant() || centerYFunc.isRuntimeConstant())
-                    && (radiusFunc.isConstant() || radiusFunc.isRuntimeConstant());
-        }
-
-        @Override
-        public boolean isThreadSafe() {
-            return xFunc.isThreadSafe()
-                    && yFunc.isThreadSafe()
-                    && centerXFunc.isThreadSafe()
-                    && centerYFunc.isThreadSafe()
-                    && radiusFunc.isThreadSafe();
-        }
-
-        @Override
-        public boolean shouldMemoize() {
-            return xFunc.shouldMemoize()
-                    || yFunc.shouldMemoize()
-                    || centerXFunc.shouldMemoize()
-                    || centerYFunc.shouldMemoize()
-                    || radiusFunc.shouldMemoize();
-        }
-
-        @Override
-        public boolean supportsParallelism() {
-            return xFunc.supportsParallelism()
-                    && yFunc.supportsParallelism()
-                    && centerXFunc.supportsParallelism()
-                    && centerYFunc.supportsParallelism()
-                    && radiusFunc.supportsParallelism();
-        }
-
-        @Override
-        public boolean supportsRandomAccess() {
-            return xFunc.supportsRandomAccess()
-                    && yFunc.supportsRandomAccess()
-                    && centerXFunc.supportsRandomAccess()
-                    && centerYFunc.supportsRandomAccess()
-                    && radiusFunc.supportsRandomAccess();
+        public String getName() {
+            return "within_radius";
         }
 
         @Override
@@ -402,15 +271,6 @@ public class WithinRadiusFunctionFactory implements FunctionFactory {
                     .val(centerXFunc).val(',')
                     .val(centerYFunc).val(',')
                     .val(radiusFunc).val(')');
-        }
-
-        @Override
-        public void toTop() {
-            xFunc.toTop();
-            yFunc.toTop();
-            centerXFunc.toTop();
-            centerYFunc.toTop();
-            radiusFunc.toTop();
         }
     }
 }

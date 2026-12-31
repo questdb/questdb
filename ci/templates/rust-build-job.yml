@@ -32,6 +32,10 @@ parameters:
   - name: condition
     type: string
     default: succeeded()
+  # Also save the library to the cache entry the PR test legs read (qdbr-cache.yml).
+  - name: savesLegCache
+    type: boolean
+    default: false
 
 jobs:
   - job: ${{ parameters.name }}
@@ -54,6 +58,8 @@ jobs:
         displayName: "Assert agent architecture"
       - script: python3 .github/prepare_rust_env.py --export-cargo-install-env --match core/rust/qdbr/rust-toolchain.toml
         displayName: "Ensure Rust is installed"
+      - ${{ if eq(parameters.savesLegCache, true) }}:
+          - template: qdbr-cache.yml
       - ${{ if eq(parameters.isHosted, true) }}:
           - task: Cache@2
             displayName: "Cache .cargo/registry"
@@ -82,6 +88,15 @@ jobs:
             # sccache's client gives its server 10 seconds to start by default; a
             # cold hosted macOS agent exceeded that once (macwin build 272495).
             SCCACHE_STARTUP_TIMEOUT: "60"
+      # The cache task saves this folder when the job ends, unless the key already has an entry.
+      - ${{ if eq(parameters.savesLegCache, true) }}:
+          - bash: |
+              set -eu
+              mkdir -p "$(Pipeline.Workspace)/qdbr-cache"
+              if [ ! -e "$(Pipeline.Workspace)/qdbr-cache/${{ parameters.libName }}" ]; then
+                cp "qdbr-native/${{ parameters.libName }}" "$(Pipeline.Workspace)/qdbr-cache/"
+              fi
+            displayName: "Hand the Rust library to the cache"
       - task: PublishPipelineArtifact@1
         displayName: "Publish Rust library"
         inputs:

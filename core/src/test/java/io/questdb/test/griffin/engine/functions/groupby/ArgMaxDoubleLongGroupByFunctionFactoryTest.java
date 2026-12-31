@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin.engine.functions.groupby;
 
+import io.questdb.PropertyKey;
 import io.questdb.mp.WorkerPool;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
@@ -65,33 +66,36 @@ public class ArgMaxDoubleLongGroupByFunctionFactoryTest extends AbstractCairoTes
 
     @Test
     public void testArgMaxParallelChunky() throws Exception {
-        execute("create table tab as (select rnd_symbol('A','B','C','D','E') sym, rnd_double() value, rnd_long() key from long_sequence(2000000))");
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 1_000);
+        execute("create table tab as (select rnd_symbol('A','B','C','D','E') sym, rnd_double() value, rnd_long() key from long_sequence(20_000))");
         try (WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)))) {
             TestUtils.execute(pool, (engine, _, sqlExecutionContext) -> {
                 String sql = "select sym, arg_max(value, key) from tab group by sym order by sym";
-                TestUtils.assertSqlCursors(engine, sqlExecutionContext, sql, sql, LOG);
+                TestUtils.assertSqlCursors(engine, sqlExecutionContext, ArgMinMaxTestUtils.ARG_MAX_ORACLE, sql, LOG);
             }, configuration, LOG);
         }
     }
 
     @Test
     public void testArgMaxParallelMergeNullDestValidSrc() throws Exception {
-        execute("create table tab as (select rnd_symbol('A','B','C','D','E') sym, rnd_double() value, case when x <= 1000000 then null else rnd_long() end key from long_sequence(2000000))");
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 1_000);
+        execute("create table tab as (select rnd_symbol('A','B','C','D','E') sym, rnd_double() value, case when x <= 10_000 then null else rnd_long() end key from long_sequence(20_000))");
         try (WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)))) {
             TestUtils.execute(pool, (engine, _, sqlExecutionContext) -> {
                 String sql = "select sym, arg_max(value, key) from tab group by sym order by sym";
-                TestUtils.assertSqlCursors(engine, sqlExecutionContext, sql, sql, LOG);
+                TestUtils.assertSqlCursors(engine, sqlExecutionContext, ArgMinMaxTestUtils.ARG_MAX_ORACLE, sql, LOG);
             }, configuration, LOG);
         }
     }
 
     @Test
     public void testArgMaxParallelWithNullKeys() throws Exception {
-        execute("create table tab as (select rnd_symbol('A','B','C','D','E') sym, rnd_double() value, case when x % 2 = 0 then null else rnd_long() end key from long_sequence(2000000))");
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 1_000);
+        execute("create table tab as (select rnd_symbol('A','B','C','D','E') sym, rnd_double() value, case when x % 2 = 0 then null else rnd_long() end key from long_sequence(20_000))");
         try (WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)))) {
             TestUtils.execute(pool, (engine, _, sqlExecutionContext) -> {
                 String sql = "select sym, arg_max(value, key) from tab group by sym order by sym";
-                TestUtils.assertSqlCursors(engine, sqlExecutionContext, sql, sql, LOG);
+                TestUtils.assertSqlCursors(engine, sqlExecutionContext, ArgMinMaxTestUtils.ARG_MAX_ORACLE, sql, LOG);
             }, configuration, LOG);
         }
     }
@@ -107,6 +111,14 @@ public class ArgMaxDoubleLongGroupByFunctionFactoryTest extends AbstractCairoTes
                 .noRandomAccess()
                 .expectSize()
                 .returns("arg_max\n20.5\n");
+    }
+
+    @Test
+    public void testArgMaxUntypedNullValue() throws Exception {
+        assertQuery("select arg_max(null, x) from long_sequence(3)")
+                .noRandomAccess()
+                .expectSize()
+                .returns("arg_max\nnull\n");
     }
 
     @Test

@@ -44,6 +44,11 @@ public class StrColumnTest extends AbstractFunctionFactoryTest {
     protected FunctionFactory getFunctionFactory() {
         return new FunctionFactory() {
             @Override
+            public Constness getConstness() {
+                return Constness.ARGUMENTS;
+            }
+
+            @Override
             public String getSignature() {
                 return "x(S)";
             }

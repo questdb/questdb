@@ -25,17 +25,24 @@
 package io.questdb.griffin.engine.functions.cast;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.VarcharConstant;
 import io.questdb.std.*;
-import io.questdb.std.str.StringSink;
+import io.questdb.std.IntList;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8StringSink;
+import org.jetbrains.annotations.Nullable;
 
 public class CastLongToVarcharFunctionFactory implements FunctionFactory {
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.VARCHAR;
+    }
 
     @Override
     public String getSignature() {
@@ -52,11 +59,21 @@ public class CastLongToVarcharFunctionFactory implements FunctionFactory {
     ) {
         Function func = args.getQuick(0);
         if (func.isConstant()) {
-            StringSink sink = Misc.getThreadLocalSink();
-            sink.put(func.getLong(null));
-            return new VarcharConstant(Chars.toString(sink));
+            final Function result = VarcharConstant.fromValue(toVarchar(func.getLong(null), Misc.getThreadLocalUtf8Sink()));
+            Misc.freeObjList(args);
+            return result;
         }
+        Misc.free(args.getQuick(1));
         return new Func(args.getQuick(0));
+    }
+
+    public static @Nullable Utf8Sequence toVarchar(long value, Utf8StringSink sink) {
+        if (value == Numbers.LONG_NULL) {
+            return null;
+        }
+        sink.clear();
+        sink.put(value);
+        return sink;
     }
 
     public static class Func extends AbstractCastToVarcharFunction {
@@ -69,24 +86,12 @@ public class CastLongToVarcharFunctionFactory implements FunctionFactory {
 
         @Override
         public Utf8Sequence getVarcharA(Record rec) {
-            final long value = arg.getLong(rec);
-            if (value != Numbers.LONG_NULL) {
-                sinkA.clear();
-                sinkA.put(value);
-                return sinkA;
-            }
-            return null;
+            return toVarchar(arg.getLong(rec), sinkA);
         }
 
         @Override
         public Utf8Sequence getVarcharB(Record rec) {
-            final long value = arg.getLong(rec);
-            if (value != Numbers.LONG_NULL) {
-                sinkB.clear();
-                sinkB.put(value);
-                return sinkB;
-            }
-            return null;
+            return toVarchar(arg.getLong(rec), sinkB);
         }
     }
 }

@@ -26,15 +26,20 @@ package io.questdb.griffin.engine.functions.str;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
-import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.BindCallContext;
+import io.questdb.griffin.FallibleFunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.TernaryFunction;
 import io.questdb.griffin.engine.functions.VarcharFunction;
 import io.questdb.griffin.engine.functions.constants.VarcharConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8Sink;
@@ -42,9 +47,51 @@ import io.questdb.std.str.Utf8StringSink;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
-public class ReplaceVarcharFunctionFactory implements FunctionFactory {
+public class ReplaceVarcharFunctionFactory implements FallibleFunctionFactory {
 
     private static final String SIGNATURE = "replace(ØØØ)";
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        if (args.getQuick(2) instanceof ConstantExpression replaceWith && replaceWith.getUtf8() == null) {
+            return bindContext.nullConstant(ColumnType.VARCHAR, position);
+        }
+        if (args.getQuick(1) instanceof ConstantExpression lookFor) {
+            final Utf8Sequence lf = lookFor.getUtf8();
+            if (lf == null) {
+                return bindContext.nullConstant(ColumnType.VARCHAR, position);
+            }
+            if (lf.size() == 0) {
+                return args.getQuick(0);
+            }
+        }
+        if (args.getQuick(0) instanceof ConstantExpression value && value.getUtf8() == null) {
+            return bindContext.nullConstant(ColumnType.VARCHAR, position);
+        }
+        return null;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return argTypes.getQuick(0) == ColumnType.VARCHAR ? ColumnType.VARCHAR : ColumnType.UNDEFINED;
+    }
+
+    @Override
+    public int resolveResultType(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        return ColumnType.VARCHAR;
+    }
 
     @Override
     public String getSignature() {
@@ -58,28 +105,35 @@ public class ReplaceVarcharFunctionFactory implements FunctionFactory {
     ) {
         final Function replaceWith = args.getQuick(2);
         if (replaceWith.isConstant() && replaceWith.getVarcharSize(null) < 0) {
+            CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, args));
             return VarcharConstant.NULL;
         }
         final Function lookFor = args.getQuick(1);
+        final Function value = args.getQuick(0);
         if (lookFor.isConstant()) {
             if (lookFor.getVarcharSize(null) < 0) {
+                CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, args));
                 return VarcharConstant.NULL;
             } else if (lookFor.getVarcharSize(null) == 0) {
+                args.setQuick(1, null);
+                Misc.free(lookFor);
+                args.setQuick(2, null);
+                Misc.free(replaceWith);
                 return args.getQuick(0);
             }
         }
 
         final int maxSize = configuration.getStrFunctionMaxBufferLength();
-        final Function value = args.getQuick(0);
         if (value.isConstant()) {
             final Utf8Sequence valueValue = value.getVarcharA(null);
             if (valueValue == null) {
-                return value;
+                CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, args));
+                return VarcharConstant.NULL;
             }
 
             if (lookFor.isConstant() && replaceWith.isConstant()) {
                 try {
-                    return new VarcharConstant(
+                    final VarcharConstant result = VarcharConstant.fromValue(
                             replace(
                                     valueValue,
                                     lookFor.getVarcharA(null),
@@ -87,6 +141,8 @@ public class ReplaceVarcharFunctionFactory implements FunctionFactory {
                                     new Utf8StringSink(4),
                                     maxSize
                             ));
+                    Misc.freeObjList(args);
+                    return result;
                 } catch (CairoException e) {
                     // We can get an exception if the output string exceeds the size limit.
                     // However, factory.newInstance() shouldn't throw it, so ignore the exception
@@ -178,6 +234,11 @@ public class ReplaceVarcharFunctionFactory implements FunctionFactory {
         @Override
         public Function getCenter() {
             return lookFor;
+        }
+
+        @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_GEO;
         }
 
         @Override

@@ -360,7 +360,12 @@ public class CopyExportContext {
         final CairoEngine engine = executionContext.getCairoEngine();
         CompiledQuery selectQuery;
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            selectQuery = compiler.compile(selectText, executionContext);
+            executionContext.pushTimestampRequiredFlag(partitionBy != -1 && partitionBy != PartitionBy.NONE);
+            try {
+                selectQuery = compiler.compile(selectText, executionContext);
+            } finally {
+                executionContext.popTimestampRequiredFlag();
+            }
             if (selectQuery.getType() != CompiledQuery.SELECT) {
                 selectQuery.closeAllButSelect();
                 throw SqlException.$(0, "Copy command only accepts SELECT queries");
@@ -380,7 +385,11 @@ public class CopyExportContext {
                 );
                 createOp.setTableKind(TableUtils.TABLE_KIND_TEMP_PARQUET_EXPORT);
                 createOp.setBatchSize(engine.getConfiguration().getParquetExportBatchSize());
-                createOp.validateAndUpdateMetadataFromSelect(rcf.getMetadata(), rcf.getScanDirection());
+                createOp.validateAndUpdateMetadataFromSelect(
+                        rcf.getMetadata(),
+                        rcf.getScanDirection(),
+                        engine.getConfiguration().getMaxFileNameLength()
+                );
                 CopyExportRequestTask.validateBloomFilterColumns(bloomFilterColumns, rcf.getMetadata(), bloomFilterColumnsPosition - tableOrSelectTextPos);
             }
         } catch (SqlException ex) {

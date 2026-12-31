@@ -200,11 +200,11 @@ public class PostingGenLookup implements Closeable {
         int sbbfNumBlocks = readSbbfNumBlocks(valueMem, genFileOffset, genDataSize);
         int minKey = active.genMinKeys.getQuick(gen);
         int maxKey = active.genMaxKeys.getQuick(gen);
-        int keyRange = maxKey - minKey + 1;
+        long keyRange = (long) maxKey - minKey + 1;
         return genFileOffset + genDataSize
                 - PostingIndexUtils.SPARSE_SBBF_NUM_BLOCKS_FOOTER_SIZE
                 - (long) sbbfNumBlocks * SplitBlockBloomFilter.BLOCK_SIZE
-                - (long) (keyRange + 2) * Integer.BYTES;
+                - (keyRange + 2) * Integer.BYTES;
     }
 
     public long getGenTxnAtSeal(int gen) {

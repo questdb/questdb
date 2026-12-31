@@ -26,45 +26,77 @@ package io.questdb.cairo;
 
 import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.PartitionFrame;
+import io.questdb.cairo.sql.PartitionFrameState;
 import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 
 public class FullBwdPartitionFrameCursor extends AbstractFullPartitionFrameCursor {
 
     @Override
     public void calculateSize(RecordCursor.Counter counter) {
+        calculateSize(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER, counter);
+    }
+
+    @Override
+    public void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, RecordCursor.Counter counter) {
+        final SqlExecutionCircuitBreaker cb = circuitBreaker != null
+                ? circuitBreaker
+                : SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
+        // Metadata counts exact partitions without opening them, including size-0 partitions
+        // that have no directory; only inexact windows decode their timestamps and dedup keys.
         while (partitionIndex > -1) {
-            // Skip empty partitions without opening them, exactly as next() and the interval cursors
-            // do. A size-0 partition (e.g. one a backup left out of the restore) has no directory on
-            // disk, so openPartition() would throw "partition does not exist" instead of contributing
-            // 0 rows.
-            if (reader.getPartitionRowCountFromMetadata(partitionIndex) > 0) {
-                final long hi = reader.openPartition(partitionIndex);
-                if (hi > 0) {
-                    counter.add(hi);
-                }
-            }
+            cb.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+            counter.add(reader.getResolvedPartitionRowCount(partitionIndex, cb));
             partitionIndex--;
         }
     }
 
     @Override
+    public long getFrameCountUpperBound() {
+        return Math.max(0, partitionIndex + 1);
+    }
+
+    @Override
     public PartitionFrame next(long skipTarget) {
+        return next(skipTarget, false);
+    }
+
+    @Override
+    public PartitionFrame next(long skipTarget, boolean isParquetRowGroupFilterActive) {
         while (partitionIndex > -1) {
             final long hi = reader.getPartitionRowCountFromMetadata(partitionIndex);
-            if (hi < 1) {
+            final boolean hasDelta = reader.getTxFile().getPartitionHasDelta(partitionIndex);
+            if (hi < 1 && !hasDelta) {
                 // this partition is missing, skip
                 partitionIndex--;
             } else {
                 frame.partitionIndex = partitionIndex;
                 frame.rowLo = 0;
                 frame.rowHi = hi;
-                if (hi <= skipTarget) {
-                    // Skip-only skeleton: drop any prior nextSlow()'s decoder ref
-                    // so it can't reach PageFrameAddressCache as a stale pointer.
-                    frame.format = PartitionFormat.NATIVE;
-                    frame.parquetMetaDecoder = null;
-                    partitionIndex--;
-                    return frame;
+                if (!hasDelta) {
+                    if (hi <= skipTarget
+                            && (!isParquetRowGroupFilterActive || !reader.getTxFile().isPartitionParquet(partitionIndex))) {
+                        // Skip-only skeleton: drop any prior nextSlow()'s state view.
+                        frame.format = PartitionFormat.NATIVE;
+                        frame.parquetMetaDecoder = null;
+                        frame.partitionFrameState = 0;
+                        partitionIndex--;
+                        return frame;
+                    }
+                } else if (skipTarget > 0 && !isParquetRowGroupFilterActive) {
+                    final long exactRows = reader.getExactDeltaPartitionRowCount(partitionIndex);
+                    if (exactRows >= 0 && exactRows <= skipTarget) {
+                        if (exactRows == 0) {
+                            partitionIndex--;
+                            continue;
+                        }
+                        frame.rowHi = exactRows;
+                        frame.format = PartitionFormat.NATIVE;
+                        frame.parquetMetaDecoder = null;
+                        frame.partitionFrameState = 0;
+                        partitionIndex--;
+                        return frame;
+                    }
                 }
                 return nextSlow();
             }
@@ -95,6 +127,15 @@ public class FullBwdPartitionFrameCursor extends AbstractFullPartitionFrameCurso
         partitionIndex--;
 
         final byte format = reader.getPartitionFormat(frame.partitionIndex);
+        final boolean hasDelta = reader.getTxFile().getPartitionHasDelta(frame.partitionIndex);
+        frame.partitionFrameState = 0;
+        if (hasDelta) {
+            final long state = reader.getOrOpenPartitionFrameState(frame.partitionIndex);
+            if (state != 0 && PartitionFrameState.hasCustomFrames(state)) {
+                frame.partitionFrameState = state;
+                frame.rowHi = PartitionFrameState.getLogicalPartitionRowCount(state);
+            }
+        }
         if (format == PartitionFormat.PARQUET) {
             frame.parquetMetaDecoder = reader.getAndInitParquetPartitionDecoder(frame.partitionIndex);
             frame.format = PartitionFormat.PARQUET;

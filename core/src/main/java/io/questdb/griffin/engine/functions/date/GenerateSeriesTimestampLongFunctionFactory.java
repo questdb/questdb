@@ -40,11 +40,15 @@ public class GenerateSeriesTimestampLongFunctionFactory implements FunctionFacto
         return "generate_series(NNL)";
     }
 
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.CURSOR;
+    }
+
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) throws SqlException {
         Function arg = args.getQuick(0);
         Function arg1 = args.getQuick(1);
-        int timestampType = ColumnType.getHigherPrecisionTimestampType(ColumnType.getTimestampType(arg1.getType()), ColumnType.getTimestampType(arg.getType()));
-        timestampType = ColumnType.getHigherPrecisionTimestampType(timestampType, ColumnType.TIMESTAMP_MICRO);
+        int timestampType = ColumnType.getImplicitTimestampType(arg1.getType(), arg.getType());
         return new CursorFunction(new GenerateSeriesTimestampRecordCursorFactory(timestampType, arg, arg1, args.getQuick(2), argPositions));
     }
 }

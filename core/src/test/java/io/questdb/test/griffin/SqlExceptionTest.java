@@ -50,6 +50,23 @@ public class SqlExceptionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFactoryFailureCauseResetsOnFlyweightReuse() {
+        SqlException.setFlyweightReusedForTesting(true);
+        try {
+            final IllegalStateException failure = new IllegalStateException("broken");
+            final SqlException factoryFailure = SqlException.factoryFailure(17, failure);
+            Assert.assertSame(failure, factoryFailure.getCause());
+            TestUtils.assertEquals("[17] exception in function factory: broken", factoryFailure.getMessage());
+
+            final SqlException other = SqlException.$(23, "rejected");
+            Assert.assertSame(factoryFailure, other);
+            Assert.assertNull(other.getCause());
+        } finally {
+            SqlException.setFlyweightReusedForTesting(false);
+        }
+    }
+
+    @Test
     public void testParserErr() {
         TestUtils.assertEquals(
                 "[17] found [tok=')', len=1] expected ',', or 'colName'",
@@ -91,20 +108,52 @@ public class SqlExceptionTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testTableBusyFlagResetsOnFlyweightReuse() throws Exception {
+    public void testTableBusyFlagResetsOnFlyweightReuse() {
+        // -ea makes position() allocate fresh exceptions; force the production flyweight reuse
+        // to verify that it clears the flag before the next throw.
+        SqlException.setFlyweightReusedForTesting(true);
+        try {
+            final SqlException busy = SqlException.position(17);
+            busy.setTableBusy(true);
+            Assert.assertTrue(busy.isTableBusy());
+
+            final SqlException other = SqlException.position(23);
+            Assert.assertSame(busy, other);
+            Assert.assertFalse(other.isTableBusy());
+        } finally {
+            SqlException.setFlyweightReusedForTesting(false);
+        }
+    }
+
+    @Test
+    public void testTableLockedFlagDoesNotChangeSqlError() {
+        final SqlException exception = SqlException.$(17, "table is locked: x").setTableLocked(true);
+        Assert.assertTrue(exception.isTableLocked());
+        Assert.assertFalse(exception.isTableBusy());
+        Assert.assertEquals(0, exception.getErrorCode());
+        Assert.assertEquals(17, exception.getPosition());
+        TestUtils.assertEquals("[17] table is locked: x", exception.getMessage());
+        TestUtils.assertEquals("[17]: table is locked: x", exception);
+
+        exception.setTableLocked(false);
+        Assert.assertFalse(exception.isTableLocked());
+    }
+
+    @Test
+    public void testTableLockedFlagResetsOnFlyweightReuse() throws Exception {
         // -ea makes position() allocate fresh exceptions. Load just SqlException without assertions
         // to verify that its production flyweight clears the flag before the next throw.
         final Class<?> exceptionClass = TestUtils.loadSqlExceptionWithAssertionsDisabled();
         Assert.assertFalse(exceptionClass.desiredAssertionStatus());
         final Method position = exceptionClass.getMethod("position", int.class);
-        final Method isTableBusy = exceptionClass.getMethod("isTableBusy");
-        final Object busy = position.invoke(null, 17);
-        exceptionClass.getMethod("setTableBusy", boolean.class).invoke(busy, true);
-        Assert.assertEquals(true, isTableBusy.invoke(busy));
+        final Method isTableLocked = exceptionClass.getMethod("isTableLocked");
+        final Object locked = position.invoke(null, 17);
+        exceptionClass.getMethod("setTableLocked", boolean.class).invoke(locked, true);
+        Assert.assertEquals(true, isTableLocked.invoke(locked));
 
         final Object other = position.invoke(null, 23);
-        Assert.assertSame(busy, other);
-        Assert.assertEquals(false, isTableBusy.invoke(other));
+        Assert.assertSame(locked, other);
+        Assert.assertEquals(false, isTableLocked.invoke(other));
     }
 
     @Test

@@ -51,9 +51,10 @@ import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.ops.CreateViewOperationBuilder;
 import io.questdb.griffin.model.ExecutionModel;
 import io.questdb.griffin.model.ExpressionNode;
-import io.questdb.griffin.model.IQueryModel;
+import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.model.ViewAuditModel;
 import io.questdb.griffin.model.WindowExpression;
+import io.questdb.griffin.plan.logical.Subquery;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -61,6 +62,7 @@ import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.Nullable;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -101,9 +103,9 @@ public class ViewAuditTest extends AbstractCairoTest {
     public static void setUpStatic() throws Exception {
         // Enterprise reads a plan's audits off the model the plan is generated from, in its
         // override of generateSelectOneShot(), and it installs that compiler through the engine.
-        // So every compiler the engine pools is one, the one PIVOT borrows to run its
-        // FOR ... IN (SELECT ...) sub-query included. This installs a compiler that looks at the
-        // same model in the same place.
+        // So every compiler the engine pools is one, and the plan of a PIVOT's
+        // FOR ... IN (SELECT ...) sub-query passes through the same override. This installs a
+        // compiler that looks at the same model in the same place.
         AbstractCairoTest.engineFactory = conf -> new CairoEngine(conf) {
             @Override
             public SqlCompilerFactory getSqlCompilerFactory() {
@@ -157,9 +159,10 @@ public class ViewAuditTest extends AbstractCairoTest {
             writeDefinitionFile(viewToken, audited);
 
             final IntList types = blockTypes(viewToken);
-            assertEquals(2, types.size());
+            assertEquals(3, types.size());
             assertEquals(ViewDefinition.VIEW_DEFINITION_FORMAT_MSG_TYPE, types.getQuick(0));
-            assertEquals(ViewDefinition.VIEW_DEFINITION_FORMAT_EXTRA_MSG_TYPE, types.getQuick(1));
+            assertEquals(ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION_MSG_TYPE, types.getQuick(1));
+            assertEquals(ViewDefinition.VIEW_DEFINITION_FORMAT_EXTRA_MSG_TYPE, types.getQuick(2));
         });
     }
 
@@ -321,8 +324,8 @@ public class ViewAuditTest extends AbstractCairoTest {
             markViewAudited("v");
             // Defining a second view over an audited one is a read of it: rows leave the audited
             // view either way, and the statement that copies them out is the one that has to say
-            // so. The column-type probe CREATE VIEW runs over its own body is a different thing
-            // and is suppressed separately - see isMetadataProbe.
+            // so. CREATE VIEW itself opens no cursor of its body, see
+            // testViewStatementsOpenNoCursorOfTheirSelect().
             assertRecordsOneAuditOf("v", "CREATE VIEW v2 AS (SELECT s FROM v)");
         });
     }
@@ -409,6 +412,9 @@ public class ViewAuditTest extends AbstractCairoTest {
             assertFalse(readBack.isAudited());
             assertEquals("SELECT s FROM t", readBack.getViewSql());
             assertEquals(3L, readBack.getSeqTxn());
+            // nor a version block, whose sub-queries read their tables as the reader
+            assertEquals(ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION_INITIAL, readBack.getFormatVersion());
+            assertFalse(readBack.hasSubQueryReads());
         });
     }
 
@@ -522,14 +528,12 @@ public class ViewAuditTest extends AbstractCairoTest {
             execute("CREATE TABLE trades (ts TIMESTAMP, s SYMBOL, price DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
             drainWalQueue();
 
-            // Each statement opens a cursor over its SELECT only to check it, and hands nobody a
+            // The statement opens a cursor over its SELECT only to check it, and hands nobody a
             // row, so Enterprise must not record a read of v at that open. A statement that runs
-            // inside an outer probe hands the flag back raised, not clear.
+            // inside an outer probe hands the flag back raised, not clear. The view statements
+            // open no cursor of their SELECT, see testViewStatementsOpenNoCursorOfTheirSelect().
             for (boolean isOuterMetadataProbe : new boolean[]{false, true}) {
                 final String suffix = isOuterMetadataProbe ? "_outer" : "";
-                assertCursorOpenIsAMetadataProbe("CREATE VIEW v_probe" + suffix + " AS (SELECT s FROM v)", isOuterMetadataProbe);
-                drainWalAndViewQueues();
-                assertCursorOpenIsAMetadataProbe("ALTER VIEW v_probe" + suffix + " AS (SELECT s FROM v WHERE s != 'z')", isOuterMetadataProbe);
                 assertCursorOpenIsAMetadataProbe(
                         "CREATE MATERIALIZED VIEW mv_probe" + suffix + """
                                  AS (
@@ -547,14 +551,12 @@ public class ViewAuditTest extends AbstractCairoTest {
             createBaseTableAndView();
             markViewAudited("v");
             execute("CREATE TABLE trades (ts TIMESTAMP, s SYMBOL, price DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            execute("CREATE VIEW v_plain AS (SELECT s FROM t)");
             drainWalAndViewQueues();
 
+            // the view statements open no cursor to fail, see testViewStatementsOpenNoCursorOfTheirSelect()
             auditedPlanCursorOpens = new ObjList<>();
             isAuditedPlanCursorOpenRefused = true;
             try {
-                assertFailedCursorOpenClearsTheProbe("CREATE VIEW v_refused AS (SELECT s FROM v)");
-                assertFailedCursorOpenClearsTheProbe("ALTER VIEW v_plain AS (SELECT s FROM v)");
                 assertFailedCursorOpenClearsTheProbe("""
                         CREATE MATERIALIZED VIEW mv_refused AS (
                             SELECT ts, max(price) price FROM trades WHERE s IN (SELECT s FROM v) SAMPLE BY 1d
@@ -565,10 +567,8 @@ public class ViewAuditTest extends AbstractCairoTest {
                 sqlExecutionContext.setMetadataProbe(false);
             }
 
-            // None of the statements got past the failed open.
-            assertNull(engine.getTableTokenIfExists("v_refused"));
+            // the statement did not get past the failed open
             assertNull(engine.getTableTokenIfExists("mv_refused"));
-            assertEquals("SELECT s FROM t", engine.getViewGraph().getViewDefinition(engine.getTableTokenIfExists("v_plain")).getViewSql());
         });
     }
 
@@ -583,18 +583,18 @@ public class ViewAuditTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testNonAuditedViewWritesOnlyTheDefinitionBlock() throws Exception {
+    public void testNonAuditedViewWritesNoExtraBlock() throws Exception {
         assertMemoryLeak(() -> {
             createBaseTableAndView();
             final TableToken viewToken = engine.getTableTokenIfExists("v");
 
-            // A view nobody asked to audit writes exactly what it wrote before auditing existed,
-            // so rolling back to a build without this feature is a non-event for it. Only a view
-            // that opted in carries the extra block, and only that view loses the flag if an
-            // older build rewrites its definition.
+            // Only a view that opted in carries the extra block, and only that view loses the flag if an older build
+            // rewrites its definition. Every definition this build records carries the version block, which an older
+            // build skips.
             final IntList types = blockTypes(viewToken);
-            assertEquals(1, types.size());
+            assertEquals(2, types.size());
             assertEquals(ViewDefinition.VIEW_DEFINITION_FORMAT_MSG_TYPE, types.getQuick(0));
+            assertEquals(ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION_MSG_TYPE, types.getQuick(1));
         });
     }
 
@@ -775,7 +775,7 @@ public class ViewAuditTest extends AbstractCairoTest {
             assertCompileTimePlansRecordAuditsOf("EXPLAIN " + pivot, "v_audited");
             assertCompileTimePlansRecordAuditsOf("UPDATE dest SET aapl = 1 FROM (" + pivot + ") p WHERE dest.symbol = p.symbol", "v_audited");
             assertCompileTimePlansRecordAuditsOf("UPDATE dest SET aapl = 1 WHERE aapl < (SELECT count() FROM (" + pivot + "))", "v_audited");
-            // CREATE TABLE AS SELECT optimises its query when it runs: the sub-query's plan
+            // CREATE TABLE AS SELECT compiles its query when it runs: the sub-query's plan
             // first, then the plan that feeds the new table.
             assertExecutedPlansRecordAuditsOf("CREATE TABLE copy AS (" + pivot + ")", "v_audited", "v_audited");
             // A view compiles its body when it is created, and the sub-query runs then.
@@ -788,8 +788,8 @@ public class ViewAuditTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createPivotTablesAndAuditedView();
             // Enterprise refuses a plan whose audit it cannot build, after the plan generated: it
-            // frees the plan and throws. For the sub-query's plan that happens inside the
-            // optimiser, which has to come out of it clean, with the borrowed compiler returned.
+            // frees the plan and throws. For the sub-query's plan that happens while the statement
+            // binds, which has to come out of it clean.
             final String sql = "SELECT * FROM long_sequence(2) PIVOT (count() FOR x IN (SELECT DISTINCT price::LONG FROM v_audited))";
             isAuditedPlanRefused = true;
             try {
@@ -881,7 +881,7 @@ public class ViewAuditTest extends AbstractCairoTest {
             assertRecordsAuditsOf("WITH c AS (SELECT DISTINCT symbol FROM v_audited) SELECT * FROM c", "v_audited");
             assertRecordsAuditsOf("WITH c AS (SELECT DISTINCT symbol FROM v_audited) SELECT * FROM pub", "v_audited");
             // The reads an audited view shadows inside a definition stay shadowed for the
-            // statement, however the optimiser folds the definition's model into its plan.
+            // statement, however binding and the optimiser fold the definition into its plan.
             createAuditedView("v_cover", "SELECT DISTINCT symbol FROM v_audited");
             assertRecordsAuditsOf("WITH c AS (SELECT symbol FROM v_cover) SELECT * FROM c", "v_cover");
             assertRecordsAuditsOf("WITH c AS (SELECT symbol FROM v_cover) SELECT symbol FROM c WHERE symbol = 'AAPL'", "v_cover");
@@ -1082,8 +1082,8 @@ public class ViewAuditTest extends AbstractCairoTest {
     public void testReadsLeaveAWindowValuedAuditedParameterAsDeclared() throws Exception {
         assertMemoryLeak(() -> {
             // An audited parameter may hold a window function, and the record keeps the
-            // declaration's own value rather than a copy. Each read of the parameter names and
-            // optimises a copy of the window, so the recorded one comes through as declared. The
+            // declaration's own value rather than a copy. Each read of the parameter names a
+            // copy of the window, so the recorded one comes through as declared. The
             // reads used to share the declared window, which left it under a read's alias.
             execute("""
                     CREATE VIEW v_win AS (
@@ -1395,9 +1395,8 @@ public class ViewAuditTest extends AbstractCairoTest {
     public void testViewCompilerReadsAuditedViewsAsABackgroundJob() throws Exception {
         assertMemoryLeak(() -> {
             createPivotTablesAndAuditedView();
-            // The view reads a WAL table: a non-WAL ALTER TABLE ADD COLUMN queues no recompile of
-            // the views that read the table, but ApplyWal2TableJob queues one when it applies the
-            // column change.
+            // The view reads a WAL table: ApplyWal2TableJob queues the recompile of the views that
+            // read the table when it applies the column change.
             execute("CREATE TABLE pub_wal (symbol SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
             execute("""
                     INSERT INTO pub_wal VALUES
@@ -1441,6 +1440,70 @@ public class ViewAuditTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testViewStatementsOpenNoCursorOfTheirSelect() throws Exception {
+        assertMemoryLeak(() -> {
+            createBaseTableAndView();
+            markViewAudited("v");
+            execute("CREATE VIEW v_altered AS (SELECT s FROM t)");
+            drainWalAndViewQueues();
+
+            // A view statement checks the reads of its SELECT by name and opens no cursor of its plan, which
+            // would do the work of the open, such as ranking every value of the symbol that a sub-query under an
+            // aggregate is ordered by. Every cursor open fails, so a statement that opened one would fail.
+            final String[] statements = {
+                    // an aggregate over a sub-query ordered by a symbol, an order a read of the view keeps
+                    "CREATE VIEW v_sorted AS (SELECT s, count() c FROM (SELECT * FROM v ORDER BY s))",
+                    // CREATE VIEW compiles the SELECT once more for the metadata of the view
+                    "CREATE VIEW IF NOT EXISTS v_window AS (SELECT s, count() OVER () c FROM (SELECT * FROM v ORDER BY s))",
+                    "CREATE OR REPLACE VIEW v_replaced AS (SELECT s FROM v)",
+                    // CREATE OR REPLACE VIEW of an existing view alters it
+                    "CREATE OR REPLACE VIEW v_replaced AS (SELECT s FROM v WHERE s != 'z')",
+                    "ALTER VIEW v_altered AS (SELECT s, count() c FROM (SELECT * FROM v ORDER BY s))"
+            };
+            auditedPlanCursorOpens = new ObjList<>();
+            isAuditedPlanCursorOpenRefused = true;
+            try {
+                for (String sql : statements) {
+                    execute(sql);
+                    assertEquals("wrong audited plan cursor opens for [" + sql + "]", "", join(auditedPlanCursorOpens));
+                }
+            } finally {
+                isAuditedPlanCursorOpenRefused = false;
+                auditedPlanCursorOpens = null;
+            }
+            drainWalAndViewQueues();
+
+            for (String viewName : new String[]{"v_sorted", "v_altered"}) {
+                assertQuery("SELECT * FROM " + viewName + " ORDER BY s")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                s\tc
+                                a\t1
+                                b\t1
+                                """);
+            }
+            assertQuery("SELECT * FROM v_window ORDER BY s")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            s\tc
+                            a\t2
+                            b\t2
+                            """);
+            assertQuery("SELECT * FROM v_replaced ORDER BY s")
+                    .noLeakCheck()
+                    .returns("""
+                            s
+                            a
+                            b
+                            """);
+            final ViewDefinition replaced = engine.getViewGraph().getViewDefinition(engine.getTableTokenIfExists("v_replaced"));
+            assertEquals("SELECT s FROM v WHERE s != 'z'", replaced.getViewSql());
+        });
+    }
+
+    @Test
     public void testWalApplyReadsAuditedViewsAsABackgroundJob() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (s SYMBOL, l LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
@@ -1452,15 +1515,16 @@ public class ViewAuditTest extends AbstractCairoTest {
             // A WAL table's UPDATE reads no table but the one it writes, so the view reads t.
             createAuditedView("v", "SELECT s, l FROM t");
 
-            // The principal's UPDATE of a WAL table only sequences the statement: its plan closes
-            // unopened. ApplyWal2TableJob compiles the statement again and runs it under the root
+            // The principal's UPDATE of a WAL table only sequences the statement: it opens its plan,
+            // which reads no rows, as a metadata probe to check the statement's values, which records
+            // no read. ApplyWal2TableJob compiles the statement again and runs it under the root
             // context, once on every node that applies the WAL. The statement was the principal's,
             // but the re-execution is not, so the context has to say it belongs to a job, or
             // Enterprise records the read on every node.
             auditedPlanCursorOpens = new ObjList<>();
             try {
                 execute("UPDATE t SET l = 42 WHERE l < (SELECT count() FROM v)");
-                assertAuditedPlanCursorOpens();
+                assertAuditedPlanCursorOpens("SqlExecutionContextImpl isBackgroundJob=false isMetadataProbe=true");
                 drainWalQueue();
                 assertAuditedPlanCursorOpens("WalApplySqlExecutionContext isBackgroundJob=true isMetadataProbe=false");
             } finally {
@@ -1561,7 +1625,7 @@ public class ViewAuditTest extends AbstractCairoTest {
     private static void assertRecordsAuditsOf(String sql, String... viewNames) throws Exception {
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
             final ExecutionModel model = compiler.generateExecutionModel(sql, sqlExecutionContext);
-            final IQueryModel queryModel = readModelOf(model);
+            final QueryModel queryModel = readModelOf(model);
             assertNotNull("no query model for [" + sql + "]", queryModel);
             final ObjList<ViewAuditModel> audits = queryModel.getViewAudits();
             final ObjList<String> actual = new ObjList<>();
@@ -1662,7 +1726,7 @@ public class ViewAuditTest extends AbstractCairoTest {
                     param.put(", ");
                 }
                 orderBy.getQuick(i).toSink(param);
-                if (window.getOrderByDirection().getQuick(i) == IQueryModel.ORDER_DIRECTION_DESCENDING) {
+                if (window.getOrderByDirection().getQuick(i) == QueryModel.ORDER_DIRECTION_DESCENDING) {
                     param.put(" DESC");
                 }
             }
@@ -1755,8 +1819,8 @@ public class ViewAuditTest extends AbstractCairoTest {
      * the model Enterprise takes the audits from. An UPDATE compiles its nested model: the top one
      * only carries the SET expressions.
      */
-    private static IQueryModel readModelOf(ExecutionModel model) {
-        final IQueryModel queryModel = model.getQueryModel();
+    private static QueryModel readModelOf(ExecutionModel model) {
+        final QueryModel queryModel = model.getQueryModel();
         return model.getModelType() == ExecutionModel.UPDATE ? queryModel.getNestedModel() : queryModel;
     }
 
@@ -1769,7 +1833,7 @@ public class ViewAuditTest extends AbstractCairoTest {
         final ViewGraph viewGraph = engine.getViewGraph();
         final ViewDefinition current = viewGraph.getViewDefinition(viewToken);
         final ViewDefinition audited = new ViewDefinition();
-        audited.init(viewToken, viewSql, current.getDependencies(), current.getSeqTxn(), true);
+        audited.init(viewToken, viewSql, current.getDependencies(), current.getFormatVersion(), current.getSeqTxn(), true);
         viewGraph.removeView(viewToken);
         assertTrue(viewGraph.addView(audited));
     }
@@ -1883,12 +1947,13 @@ public class ViewAuditTest extends AbstractCairoTest {
 
         @Override
         protected RecordCursorFactory generateSelectOneShot(
-                IQueryModel selectQueryModel,
+                QueryModel selectQueryModel,
+                @Nullable Subquery subquery,
                 SqlExecutionContext executionContext,
                 boolean generateProgressLogger
         ) throws SqlException {
             // Enterprise generates the plan first too, and wraps only a plan that generated.
-            final RecordCursorFactory factory = super.generateSelectOneShot(selectQueryModel, executionContext, generateProgressLogger);
+            final RecordCursorFactory factory = super.generateSelectOneShot(selectQueryModel, subquery, executionContext, generateProgressLogger);
             final ObjList<ViewAuditModel> audits = selectQueryModel.getViewAudits();
             if (isAuditedPlanRefused && audits.size() > 0) {
                 Misc.free(factory);

@@ -232,6 +232,23 @@ public class UuidTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testConstantPlan() throws Exception {
+        // EXPLAIN prints a UUID constant as the query prints it
+        assertMemoryLeak(() -> assertQuery("SELECT '11111111-2222-3333-4444-555555555555'::uuid u, NULL::uuid n FROM long_sequence(1)")
+                .noLeakCheck()
+                .withPlan("""
+                        VirtualRecord
+                          functions: [11111111-2222-3333-4444-555555555555,null]
+                            long_sequence count: 1
+                        """)
+                .expectSize()
+                .returns("""
+                        u\tn
+                        11111111-2222-3333-4444-555555555555\t
+                        """));
+    }
+
+    @Test
     public void testCopyVarcharToUuid() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table x (i INT, u VARCHAR)");

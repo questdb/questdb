@@ -9,6 +9,8 @@ import org.jetbrains.annotations.Nullable;
 
 import java.io.File;
 import java.io.IOException;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Modifier;
 import java.net.URI;
 import java.net.URL;
 import java.nio.file.FileSystems;
@@ -17,8 +19,10 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.jar.JarFile;
-import java.lang.reflect.Modifier;
 import java.util.zip.ZipFile;
 
 // This class loads Function Factories using reflection
@@ -34,6 +38,14 @@ import java.util.zip.ZipFile;
 // Loading when QuestDB runs as a JAR file
 // Loading when QuestDB runs as a directory, that happens when running tests from maven, IDEs
 public class FunctionFactoryScanner {
+    private static final Set<String> listedFactoryClassNames = ConcurrentHashMap.newKeySet();
+
+    /**
+     * Whether a function list file that {@link #sort} loaded names the factory's class.
+     */
+    public static boolean isListed(FunctionFactory factory) {
+        return listedFactoryClassNames.contains(factory.getClass().getName());
+    }
 
     public static void scan(ArrayList<FunctionFactory> functionFactories, String packageName, String functionListFileName, Class<?> clazz, String moduleName, @Nullable Log log) {
         try {
@@ -79,17 +91,9 @@ public class FunctionFactoryScanner {
             }
 
 
-            var orderMap = new CharSequenceIntHashMap();
-            loadFunctionOrderMap(functionListFileName, classLoader, orderMap);
             // Function factories sometimes have conflict and have to be loaded in a specific order
             // For example RndSymbolFunctionFactory has to be before RndSymbolListFunctionFactory
-            if (initialSize > 0) {
-                functionFactories
-                        .subList(initialSize, functionFactories.size())
-                        .sort((f1, f2) -> compareFactories(f1, f2, orderMap));
-            } else {
-                functionFactories.sort((f1, f2) -> compareFactories(f1, f2, orderMap));
-            }
+            sort(functionFactories.subList(initialSize, functionFactories.size()), functionListFileName, classLoader);
 
             if (log != null) {
                 log.advisory().$("loaded ").$(functionFactories.size() - initialSize).$(" functions").$();
@@ -99,10 +103,27 @@ public class FunctionFactoryScanner {
         }
     }
 
+    /**
+     * Orders the factories as the function list file lists them, then the unlisted ones by descending signature
+     * length and by class name, so that the order never depends on the order the classes were found in.
+     * {@link OverloadResolver} keeps this order between two equally good overloads when the file lists either of
+     * them, and otherwise prefers the one that converts the leading arguments least.
+     */
+    public static void sort(List<FunctionFactory> factories, String functionListFileName, ClassLoader classLoader) {
+        final CharSequenceIntHashMap orderMap = new CharSequenceIntHashMap();
+        loadFunctionOrderMap(functionListFileName, classLoader, orderMap);
+        for (int i = 0, n = factories.size(); i < n; i++) {
+            final String className = factories.get(i).getClass().getName();
+            if (orderMap.keyIndex(className) < 0) {
+                listedFactoryClassNames.add(className);
+            }
+        }
+        factories.sort((f1, f2) -> compareFactories(f1, f2, orderMap));
+    }
+
     private static int compareFactories(FunctionFactory f1, FunctionFactory f2, CharSequenceIntHashMap orderMap) {
-        int o1 = getOrder(f1, orderMap);
-        int o2 = getOrder(f2, orderMap);
-        return Integer.compare(o1, o2);
+        final int order = Integer.compare(getOrder(f1, orderMap), getOrder(f2, orderMap));
+        return order != 0 ? order : f1.getClass().getName().compareTo(f2.getClass().getName());
     }
 
     private static void findAllClassesFromModules(ArrayList<FunctionFactory> factories, String packageName, ClassLoader classLoader, String moduleName, @Nullable Log log) {
@@ -163,8 +184,12 @@ public class FunctionFactoryScanner {
 
         if (FunctionFactory.class.isAssignableFrom(clazz) && !Modifier.isAbstract(clazz.getModifiers())) {
             try {
-                // Instantiate the class and add to the list
-                return (FunctionFactory) clazz.getDeclaredConstructor().newInstance();
+                final Constructor<?> constructor = clazz.getDeclaredConstructor();
+                if (!Modifier.isPublic(constructor.getModifiers())) {
+                    // the engine builds the factory itself, as it does GuardedFilterFunctionFactory, and SQL cannot call it
+                    return null;
+                }
+                return (FunctionFactory) constructor.newInstance();
             } catch (NoSuchMethodException e) {
                 // It's ok, not a function factory but a wrapper
             } catch (Exception e) {

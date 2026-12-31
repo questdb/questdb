@@ -33,18 +33,17 @@ import io.questdb.cairo.sql.ArrayFunction;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
-import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlUtil;
+import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.GroupByFunction;
-import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.histogram.org.HdrHistogram.PackedDoubleHistogram;
 
-public class MultiApproxPercentileDoublePackedGroupByFunction extends ArrayFunction implements UnaryFunction, GroupByFunction {
+public class MultiApproxPercentileDoublePackedGroupByFunction extends ArrayFunction implements BinaryFunction, GroupByFunction {
     private final Function exprFunc;
     private final Function percentileFunc;
     private final int percentilesPos;
@@ -77,9 +76,8 @@ public class MultiApproxPercentileDoublePackedGroupByFunction extends ArrayFunct
 
     @Override
     public void close() {
-        Misc.free(exprFunc);
-        Misc.free(percentileFunc);
         Misc.free(out);
+        BinaryFunction.super.close();
     }
 
     @Override
@@ -110,8 +108,8 @@ public class MultiApproxPercentileDoublePackedGroupByFunction extends ArrayFunct
     }
 
     @Override
-    public Function getArg() {
-        return exprFunc;
+    public void cursorClosedShared() {
+        percentileFunc.cursorClosed();
     }
 
     @Override
@@ -148,8 +146,18 @@ public class MultiApproxPercentileDoublePackedGroupByFunction extends ArrayFunct
     }
 
     @Override
+    public Function getLeft() {
+        return exprFunc;
+    }
+
+    @Override
     public String getName() {
         return "approx_percentile";
+    }
+
+    @Override
+    public Function getRight() {
+        return percentileFunc;
     }
 
     @Override
@@ -163,10 +171,13 @@ public class MultiApproxPercentileDoublePackedGroupByFunction extends ArrayFunct
     }
 
     @Override
-    public void init(SymbolTableSource symbolTableSource, SqlExecutionContext sqlExecutionContext) throws SqlException {
-        super.init(symbolTableSource, sqlExecutionContext);
-        exprFunc.init(symbolTableSource, sqlExecutionContext);
-        percentileFunc.init(symbolTableSource, sqlExecutionContext);
+    public void initShared(
+            GroupByFunction primary,
+            SymbolTableSource symbolTableSource,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        ((MultiApproxPercentileDoublePackedGroupByFunction) primary).percentileFunc.offerStateTo(percentileFunc);
+        percentileFunc.init(symbolTableSource, executionContext);
     }
 
     @Override
@@ -213,7 +224,7 @@ public class MultiApproxPercentileDoublePackedGroupByFunction extends ArrayFunct
     }
 
     @Override
-    public void toPlan(PlanSink sink) {
-        sink.val("approx_percentile(").val(exprFunc).val(',').val(percentileFunc).val(')');
+    public void toTopShared() {
+        percentileFunc.toTop();
     }
 }

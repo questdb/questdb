@@ -51,7 +51,7 @@ import static io.questdb.cairo.wal.seq.TableSequencer.NO_TXN;
  * <p>
  * This class extends {@link WalWriterBase} to reuse common WAL infrastructure (segment
  * management, locking, sequencer integration) while providing view-specific operations
- * through {@link #replaceViewDefinition(String, LowerCaseCharSequenceObjHashMap)}.
+ * through {@link #replaceViewDefinition(String, LowerCaseCharSequenceObjHashMap, int)}.
  */
 public class ViewWalWriter extends WalWriterBase {
     private static final Log LOG = LogFactory.getLog(ViewWalWriter.class);
@@ -87,16 +87,20 @@ public class ViewWalWriter extends WalWriterBase {
         }
     }
 
+    /**
+     * @param formatVersion the format version of the definition, see {@code ViewDefinition.getFormatVersion()}
+     */
     public long replaceViewDefinition(
             @NotNull String viewSql,
-            @NotNull LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies
+            @NotNull LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies,
+            int formatVersion
     ) {
         try {
             if (rollSegmentOnNextRow) {
                 rollSegment();
                 rollSegmentOnNextRow = false;
             }
-            lastSegmentTxn = events.appendViewDefinition(viewSql, dependencies);
+            lastSegmentTxn = events.appendViewDefinition(viewSql, dependencies, formatVersion);
             syncIfRequired();
 
             final long seqTxn = getSequencerTxn();
@@ -146,12 +150,21 @@ public class ViewWalWriter extends WalWriterBase {
     private void doClose(boolean truncate) {
         if (open) {
             open = false;
+            Throwable closeError = null;
             if (events != null) {
-                events.close(truncate, Vm.TRUNCATE_TO_POINTER);
+                try {
+                    events.close(truncate, Vm.TRUNCATE_TO_POINTER);
+                } catch (Throwable th) {
+                    closeError = th;
+                }
             }
 
             if (minSegmentLocked > -1) {
-                notifySegmentClosure(lastSegmentTxn, minSegmentLocked);
+                try {
+                    notifySegmentClosure(lastSegmentTxn, minSegmentLocked);
+                } catch (Throwable th) {
+                    closeError = closeError != null ? closeError : th;
+                }
                 minSegmentLocked = -1;
             }
 
@@ -162,7 +175,13 @@ public class ViewWalWriter extends WalWriterBase {
                 LOG.info().$("closed [view=").$(tableToken).I$();
             }
             // must happen after the WAL lock is released
-            notifyWalClosure();
+            try {
+                notifyWalClosure();
+            } catch (Throwable th) {
+                closeError = closeError != null ? closeError : th;
+            }
+            sequencer.handleDataSyncFailure(closeError);
+            CairoException.rethrowCleanupFailure(closeError);
         }
     }
 

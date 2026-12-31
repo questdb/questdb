@@ -53,6 +53,16 @@ public class PgPostmasterStartTimeFunctionFactory implements FunctionFactory {
     };
 
     @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.TIMESTAMP_MICRO;
+    }
+
+    @Override
+    public Constness getConstness() {
+        return Constness.ROW;
+    }
+
+    @Override
     public String getSignature() {
         return SIGNATURE;
     }

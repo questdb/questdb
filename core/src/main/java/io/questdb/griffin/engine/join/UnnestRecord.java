@@ -377,15 +377,15 @@ public class UnnestRecord implements Record {
         return sources.getQuick(srcIdx).getVarcharSize(srcCol, arrayIndex);
     }
 
-    int getSplit() {
+    public int getSplit() {
         return split;
     }
 
-    void of(Record baseRecord) {
+    public void of(Record baseRecord) {
         this.baseRecord = baseRecord;
     }
 
-    void setArrayIndex(int arrayIndex) {
+    public void setArrayIndex(int arrayIndex) {
         this.arrayIndex = arrayIndex;
     }
 }

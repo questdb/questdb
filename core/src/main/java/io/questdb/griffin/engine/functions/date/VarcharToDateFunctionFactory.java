@@ -25,15 +25,20 @@
 package io.questdb.griffin.engine.functions.date;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.DateFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
@@ -41,8 +46,30 @@ import io.questdb.std.datetime.DateFormat;
 import io.questdb.std.datetime.DateLocale;
 import io.questdb.std.datetime.millitime.DateFormatFactory;
 import io.questdb.std.str.Utf8Sequence;
+import org.jetbrains.annotations.Nullable;
 
 public class VarcharToDateFunctionFactory implements FunctionFactory {
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final CharSequence pattern = ((ConstantExpression) args.getQuick(1)).getStr();
+        if (pattern == null) {
+            throw SqlException.$(argPositions.getQuick(1), "pattern is required");
+        }
+        DateFormatFactory.INSTANCE.get(pattern);
+        return null;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.DATE;
+    }
 
     @Override
     public String getSignature() {
@@ -59,8 +86,10 @@ public class VarcharToDateFunctionFactory implements FunctionFactory {
         DateLocale defaultDateLocale = configuration.getDefaultDateLocale();
         final DateFormat dateFormat = DateFormatFactory.INSTANCE.get(pattern);
         if (VarcharDateFunctionUtils.isAsciiOnlyPattern(pattern)) {
+            Misc.free(args.getQuick(1));
             return new ToAsciiDateFunction(arg, dateFormat, defaultDateLocale, pattern);
         }
+        Misc.free(args.getQuick(1));
         return new ToUtf8DateFunction(arg, dateFormat, defaultDateLocale, pattern);
     }
 
@@ -81,6 +110,11 @@ public class VarcharToDateFunctionFactory implements FunctionFactory {
         @Override
         public Function getArg() {
             return arg;
+        }
+
+        @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_STRING_OP;
         }
 
         @Override

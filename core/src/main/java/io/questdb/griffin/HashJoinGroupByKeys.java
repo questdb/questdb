@@ -25,17 +25,19 @@
 package io.questdb.griffin;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.griffin.plan.logical.HashJoinAggregation;
 import io.questdb.std.BitSet;
 import io.questdb.std.IntList;
+import io.questdb.std.Mutable;
 
 /**
  * The reconciled equality keys of one fused hash join, in the order the key sinks stage them.
- * {@link HashJoinGroupByCandidate} fills this from the analysed base tables, so the column
- * indexes address those tables until {@link HashJoinGroupByMetadata} compiles them against the
- * actual inputs. The class holds plain values and borrows nothing, so a cursor factory may keep it.
+ * Operator planning fills this with bound column ids on the {@link HashJoinAggregation} it records, and
+ * {@link HashJoinGroupByMetadata} resolves them against the compiled inputs. The class holds plain values and
+ * borrows nothing.
  * <p>
  * {@link #add(int, int, int, int)} applies the reconciliation rule that
- * {@code SqlCodeGenerator.processJoinContext()} and the horizon join share, so a pair this class
+ * ordinary hash joins and horizon joins share, so a pair this class
  * rejects is the pair the ordinary plan rejects with "join column type mismatch". The sink flags
  * are indexed by key position rather than by column, which keeps the two sides apart and lets
  * {@link HashJoinGroupByMetadata} turn them into the per-column bit sets that
@@ -45,10 +47,9 @@ import io.questdb.std.IntList;
  * Every other shape stages its key through a {@link io.questdb.cairo.RecordSink} into a map.
  * A SYMBOL pair compares as ints either way: the probe translates its symbol key into the
  * build's domain, so the pair reconciles to {@link ColumnType#SYMBOL} and neither side writes
- * its text. That is what {@code SqlCodeGenerator.convertSymbolJoinKeysToInt()} does for the
- * ordinary hash join whenever both symbol tables are static, which the planner also requires.
+ * its text, as ordinary hash joins do when both symbol tables are static.
  */
-public final class HashJoinGroupByKeys {
+public final class HashJoinGroupByKeys implements Mutable {
     private final IntList buildColumns = new IntList();
     private final BitSet buildStringAsVarchar = new BitSet();
     private final BitSet buildTimestampAsNanos = new BitSet();
@@ -63,7 +64,7 @@ public final class HashJoinGroupByKeys {
     /**
      * Key types a {@link io.questdb.cairo.RecordSink} stages and the maps store. The join keys and
      * the fused GROUP BY's own grouping expressions both answer to this set, which is wider than
-     * {@link HashJoinGroupByCandidate#isSupportedValueType(int)}, the build payload set, because a key
+     * {@link HashJoinGroupByMetadata#isSupportedValueType(int)}, the build payload set, because a key
      * reaches a map and never the row heap. BINARY and ARRAY keys keep the ordinary plan, which
      * joins and groups them itself.
      */
@@ -121,14 +122,12 @@ public final class HashJoinGroupByKeys {
             symbolAsString.set(key);
         } else if (probeType != buildType) {
             // Both are timestamps of different units, the one pair the gate above still admits;
-            // the coarser side widens to nanos. Two STRING keys fall through to the branch below.
-            type = ColumnType.TIMESTAMP_NANO;
-            if (!ColumnType.isTimestampNano(probeType)) {
-                probeTimestampAsNanos.set(key);
-            }
-            if (!ColumnType.isTimestampNano(buildType)) {
-                buildTimestampAsNanos.set(key);
-            }
+            // both sides encode as canonical 8-byte micros (TIMESTAMP) with disjoint sentinels so
+            // out-of-range TIMESTAMP and sub-microsecond TIMESTAMP_NS never falsely match.
+            // Two STRING keys fall through to the branch below.
+            type = ColumnType.TIMESTAMP;
+            probeTimestampAsNanos.set(key);
+            buildTimestampAsNanos.set(key);
         } else {
             type = probeType;
         }
@@ -138,6 +137,20 @@ public final class HashJoinGroupByKeys {
         buildTypes.add(buildType);
         types.add(type);
         return !hasEncodingConflict(key);
+    }
+
+    @Override
+    public void clear() {
+        buildColumns.clear();
+        buildStringAsVarchar.clear();
+        buildTimestampAsNanos.clear();
+        buildTypes.clear();
+        probeColumns.clear();
+        probeStringAsVarchar.clear();
+        probeTimestampAsNanos.clear();
+        probeTypes.clear();
+        symbolAsString.clear();
+        types.clear();
     }
 
     public int getBuildColumn(int key) {
@@ -183,7 +196,8 @@ public final class HashJoinGroupByKeys {
     }
 
     /**
-     * The build side writes its TIMESTAMP key in nanos, because the probe side is in nanos.
+     * The build side encodes its timestamp key into the canonical 8-byte microsecond mixed-unit
+     * key, because the probe side uses the other timestamp unit.
      */
     public boolean isBuildTimestampAsNanos(int key) {
         return buildTimestampAsNanos.get(key);
@@ -204,7 +218,8 @@ public final class HashJoinGroupByKeys {
     }
 
     /**
-     * The probe side writes its TIMESTAMP key in nanos, because the build side is in nanos.
+     * The probe side encodes its timestamp key into the canonical 8-byte microsecond mixed-unit
+     * key, because the build side uses the other timestamp unit.
      */
     public boolean isProbeTimestampAsNanos(int key) {
         return probeTimestampAsNanos.get(key);

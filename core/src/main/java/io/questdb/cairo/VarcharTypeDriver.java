@@ -750,6 +750,35 @@ public class VarcharTypeDriver implements ColumnTypeDriver {
     }
 
     @Override
+    public void rewindAppendPosition(long pos, MemoryMA auxMem, MemoryMA dataMem) {
+        // The data vector goes back to where the row starts in it, so that the bytes of the cancelled row do not
+        // stay in the file between the rows: the aux entry of the row holds that offset when the row wrote it, and
+        // the end of the entry before it does otherwise.
+        final long auxOffset = getAuxVectorOffset(pos);
+        final long dataOffset;
+        if (auxMem.getAppendOffset() > auxOffset) {
+            // a jump back, to the page that holds the entry the row wrote
+            auxMem.jumpTo(auxOffset);
+            dataOffset = getDataOffset(auxMem.getAppendAddress());
+        } else if (pos > 0) {
+            // The row wrote no aux entry, but a put that failed can still have written data. Read the entry before
+            // without jumping into auxMem: it can sit unmapped after a partition-switch cancel or at a page end.
+            assert auxMem.getAppendOffset() == auxOffset;
+            final long entryAddr = auxMem.map(auxOffset - VARCHAR_AUX_WIDTH_BYTES, VARCHAR_AUX_WIDTH_BYTES);
+            dataOffset = entryAddr != 0
+                    ? getDataVectorSize(entryAddr)
+                    : getDataVectorSizeAtFromFd(auxMem.getFilesFacade(), auxMem.getFd(), pos - 1);
+        } else {
+            // the first row of the column
+            assert auxMem.getAppendOffset() == 0;
+            dataOffset = 0;
+        }
+        if (dataMem.getAppendOffset() != dataOffset) {
+            dataMem.jumpTo(dataOffset);
+        }
+    }
+
+    @Override
     public long setAppendAuxMemAppendPosition(MemoryMA auxMem, MemoryMA dataMem, int columnType, long rowCount) {
         if (rowCount > 0) {
             auxMem.jumpTo(VARCHAR_AUX_WIDTH_BYTES * (rowCount - HEADER_FLAG_INLINED));

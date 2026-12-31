@@ -37,8 +37,11 @@ import io.questdb.cutlass.qwp.server.QwpUdpReceiverConfiguration;
 import io.questdb.griffin.SqlException;
 import io.questdb.network.Net;
 import io.questdb.std.Os;
+import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -50,6 +53,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 @RunWith(Parameterized.class)
 public class QwpUdpInsertTest extends AbstractCairoTest {
@@ -1875,6 +1879,59 @@ public class QwpUdpInsertTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testUdpSegmentRollFailureOnIdleTableHeals() throws Exception {
+        // A failed segment roll distresses the cached writer while it holds no rows.
+        // The next lookup evicts it, so only two datagrams are lost.
+        setProperty(PropertyKey.CAIRO_WAL_SEGMENT_ROLLOVER_ROW_COUNT, 1);
+        final AtomicBoolean isMkdirsFailing = new AtomicBoolean();
+        ff = new TestFilesFacadeImpl() {
+            @Override
+            public int mkdirs(Path path, int mode) {
+                if (Utf8s.containsAscii(path, "udp_roll_fail") && isMkdirsFailing.compareAndSet(true, false)) {
+                    return -1;
+                }
+                return super.mkdirs(path, mode);
+            }
+        };
+        assertMemoryLeak(() -> {
+            try (QwpUdpReceiver receiver = receiverFactory.create(LOW_COMMIT_RATE_CONF, engine)) {
+                // Datagram 1 creates the table and commits; the commit fills the
+                // one-row segment, so the writer rolls it on its next row.
+                sendRollFailRow(receiver, 1);
+                Assert.assertEquals(1, receiver.getCachedTableCount());
+                final long parseErrorsBefore = receiver.getDroppedParseErrorCount();
+                final long staleBefore = receiver.getDroppedStaleTableCount();
+
+                // Datagram 2 fails the segment roll and distresses the writer.
+                isMkdirsFailing.set(true);
+                sendRollFailRow(receiver, 2);
+                Assert.assertFalse("test setup: the segment roll must fail", isMkdirsFailing.get());
+                Assert.assertEquals(parseErrorsBefore + 1, receiver.getDroppedParseErrorCount());
+
+                // Datagram 3 finds the distressed writer: the lookup evicts it
+                // and refuses the datagram.
+                sendRollFailRow(receiver, 3);
+                Assert.assertEquals(staleBefore + 1, receiver.getDroppedStaleTableCount());
+                Assert.assertEquals(0, receiver.getCachedTableCount());
+
+                // Datagram 4 lands through a fresh writer.
+                sendRollFailRow(receiver, 4);
+                Assert.assertEquals(parseErrorsBefore + 1, receiver.getDroppedParseErrorCount());
+                Assert.assertEquals(staleBefore + 1, receiver.getDroppedStaleTableCount());
+            }
+            drainWalQueue();
+            assertQuery("SELECT v FROM udp_roll_fail")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            v
+                            1
+                            4
+                            """);
+        });
+    }
+
+    @Test
     public void testUdpStaleTableWithBufferedRowsDropsDatagramAndHeals() throws Exception {
         // M4: end-to-end through processDatagram. A datagram buffers rows for a
         // table that is then DROPped WITHOUT a commit, so the cached TUD still
@@ -1961,6 +2018,52 @@ public class QwpUdpInsertTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testViewBlockOutsideFrozenZoneDropsOnlyItsDatagram() throws Exception {
+        // A view block in the managed zone is refused as it appends: the receiver drops its datagram from that block
+        // on and counts it. The datagram's earlier blocks and the other datagrams' rows stay buffered and commit, the
+        // view's frozen-zone rows included.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base_price (price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base_price VALUES (1.0, '2024-09-10T09:10'), (2.0, '2024-09-10T12:00')");
+            execute("CREATE MATERIALIZED VIEW v AS (SELECT last(price) price, ts FROM base_price SAMPLE BY 1h)");
+            drainWalAndMatViewQueues();
+            // base max 12:00 and the limit put the boundary bucket floor at 11:00
+            execute("ALTER MATERIALIZED VIEW v SET REFRESH LIMIT 1 HOUR");
+            execute("CREATE TABLE t (val LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            drainWalAndMatViewQueues();
+            Assert.assertTrue(engine.isBackfillableMatView(engine.verifyTableName("v")));
+            try (QwpUdpReceiver receiver = receiverFactory.create(RCVR_CONF, engine)) {
+                final long parseErrorsBefore = receiver.getDroppedParseErrorCount();
+                try (QwpUdpSender sender = newSender()) {
+                    sender.table("v").doubleColumn("price", 7.0).at(parseFloorPartialTimestamp("2024-09-10T08:00"), ChronoUnit.MICROS);
+                    sender.flush();
+                }
+                drainReceiver(receiver, 1);
+                try (QwpUdpSender sender = newSender()) {
+                    sender.table("t").longColumn("val", 1).at(parseFloorPartialTimestamp("2024-09-10T00:00"), ChronoUnit.MICROS);
+                    sender.table("v").doubleColumn("price", 95.0).at(parseFloorPartialTimestamp("2024-09-10T12:45"), ChronoUnit.MICROS);
+                    sender.flush();
+                }
+                final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+                while (receiver.getDroppedParseErrorCount() == parseErrorsBefore && System.nanoTime() < deadline) {
+                    receiver.runSerially();
+                    Os.pause();
+                }
+                Assert.assertEquals(parseErrorsBefore + 1, receiver.getDroppedParseErrorCount());
+                Assert.assertEquals(2, receiver.getCachedTableCount());
+            }
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT val FROM t").noLeakCheck().expectSize().returns("val\n1\n");
+            assertQuery("v").noLeakCheck().timestamp("ts").expectSize().returns("""
+                    price\tts
+                    7.0\t2024-09-10T08:00:00.000000Z
+                    1.0\t2024-09-10T09:00:00.000000Z
+                    2.0\t2024-09-10T12:00:00.000000Z
+                    """);
+        });
+    }
+
     private static double[][][] cube() {
         return new double[][][]{
                 {
@@ -2025,6 +2128,14 @@ public class QwpUdpInsertTest extends AbstractCairoTest {
                 "timeout: receiver cached " + receiver.getCachedTableCount() + " tables, expected " + minCachedTables,
                 receiver.getCachedTableCount() >= minCachedTables
         );
+    }
+
+    private static void sendRollFailRow(QwpUdpReceiver receiver, long value) {
+        try (QwpUdpSender sender = newSender()) {
+            sender.table("udp_roll_fail").longColumn("v", value).at(value * 1_000_000L, ChronoUnit.MICROS);
+            sender.flush();
+        }
+        drainReceiver(receiver);
     }
 
     private static QwpUdpSender newSender(int maxDatagramSize) {

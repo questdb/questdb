@@ -25,13 +25,15 @@
 package io.questdb.griffin.engine.functions.eq;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.SymbolMapReaderImpl;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.StaticSymbolTable;
+import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.EqualityFunctionFactory;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.std.DirectIntIntHashMap;
 import io.questdb.std.IntList;
@@ -39,8 +41,10 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
-public class EqSymFunctionFactory implements FunctionFactory {
+public class EqSymFunctionFactory implements EqualityFunctionFactory {
 
     @Override
     public String getSignature() {
@@ -77,6 +81,7 @@ public class EqSymFunctionFactory implements FunctionFactory {
         // Lookup hash table for lazy matching key caching
         private final DirectIntIntHashMap lookupCache;
         private StaticSymbolTable leftTable;
+        private SymbolTable leftView;
         private StaticSymbolTable rightTable;
 
         public Func(Function left, Function right) {
@@ -87,8 +92,9 @@ public class EqSymFunctionFactory implements FunctionFactory {
 
         @Override
         public void close() {
-            super.close();
             Misc.free(lookupCache);
+            leftView = Misc.freeIfCloseable(leftView);
+            super.close();
         }
 
         @Override
@@ -118,7 +124,7 @@ public class EqSymFunctionFactory implements FunctionFactory {
             if (index < 0) {
                 matchingRightKey = lookupCache.valueAt(index);
             } else {
-                final CharSequence leftSym = leftTable.valueOf(leftKey);
+                final CharSequence leftSym = leftView != null ? leftView.valueOfOnce(leftKey) : leftTable.valueOf(leftKey);
                 matchingRightKey = rightTable.keyOf(leftSym);
                 lookupCache.putAt(index, leftKey + 1, matchingRightKey);
             }
@@ -126,10 +132,22 @@ public class EqSymFunctionFactory implements FunctionFactory {
             return negated != (rightKey == matchingRightKey);
         }
 
+        /**
+         * Returns the view that this function reads left values through.
+         */
+        @TestOnly
+        public @Nullable SymbolTable getLeftView() {
+            return leftView;
+        }
+
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             super.init(symbolTableSource, executionContext);
             this.leftTable = ((SymbolFunction) left).getStaticSymbolTable();
+            if (!SymbolMapReaderImpl.isViewOfSameReader(leftView, leftTable)) {
+                leftView = Misc.freeIfCloseable(leftView);
+                leftView = ((SymbolFunction) left).newSymbolTable();
+            }
             this.rightTable = ((SymbolFunction) right).getStaticSymbolTable();
             lookupCache.restoreInitialCapacity();
         }
