@@ -119,7 +119,8 @@ final class AggregateInputOrder {
                 }
                 if (requiredTimestampId >= 0
                         && sort.getOutput().getTimestampColumnId() == requiredTimestampId
-                        && sort.getChild().getOutput().getTimestampColumnId() != requiredTimestampId) {
+                        && (sort.getChild().getOutput().getTimestampColumnId() != requiredTimestampId
+                        || !TimeOrder.isInTimestampOrder(sort.getChild(), sort.getDirections().getQuick(0)))) {
                     return plan;
                 }
                 return removeAggregateInputOrder(sort.getChild(), isBatch, requiredTimestampId, isCountOnly);

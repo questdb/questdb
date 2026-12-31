@@ -26,7 +26,9 @@
 package io.questdb.griffin.optimiser;
 
 import io.questdb.griffin.plan.logical.BottomUpPlanVisitor;
+import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.DistinctPlan;
+import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
@@ -40,6 +42,7 @@ import io.questdb.griffin.plan.logical.LatestByPlan;
 import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
+import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ReadPlan;
@@ -152,6 +155,85 @@ final class TimeOrder implements OptimiserPass {
     }
 
     /**
+     * Whether {@code plan} genuinely produces its designated timestamp in {@code direction} without relying solely on
+     * a {@code TIMESTAMP()} clause or an opposite-direction sort. Used before physical planning decides algorithms.
+     */
+    static boolean isInTimestampOrder(LogicalPlan plan, SortDirection direction) {
+        int timestampId = plan.getOutput().getTimestampColumnId();
+        while (timestampId >= 0 && plan.getOutput().getColumnIndexById(timestampId) >= 0) {
+            switch (plan) {
+                case ScanPlan scan -> {
+                    return timestampId == scan.getNativeTimestampColumnId()
+                            && scan.getScanDirection() == direction;
+                }
+                case FunctionSourcePlan source -> {
+                    final int index = source.getOutput().getColumnIndexById(timestampId);
+                    return source.getRecordName() == null
+                            && source.getOrderedColumnIndex() >= 0
+                            && source.getSourceColumnIndexes().getQuick(index) == source.getOrderedColumnIndex()
+                            && source.getScanDirection() == PhysicalProperties.ScanDirection.of(direction);
+                }
+                case SortPlan sort -> {
+                    return !sort.hasNullPlacement()
+                            && sort.getColumnIds().size() > 0
+                            && sort.getColumnIds().getQuick(0) == timestampId
+                            && sort.getDirections().getQuick(0) == direction;
+                }
+                case ProjectPlan project -> {
+                    if (project.hasUpdateConversions()) {
+                        return false;
+                    }
+                    final int index = project.getOutput().getColumnIndexById(timestampId);
+                    if (index >= 0 && project.getExpressions().getQuick(index) instanceof ColumnExpression column
+                            && (column.isCast() || column.getDataType() != project.getOutput().getColumnType(index))) {
+                        return false;
+                    }
+                    timestampId = LogicalPlans.orderSourceColumnId(project, timestampId);
+                    plan = project.getChild();
+                }
+                case FilterPlan _, LimitPlan _, DistinctPlan _, WindowPlan _ -> plan = plan.inputAt(0);
+                case HorizonJoinPlan horizon -> plan = horizon.getMaster();
+                case WindowJoinPlan join -> plan = join.getMaster();
+                case SampleByPlan sample -> {
+                    return direction == SortDirection.ASCENDING && timestampId == sample.getOutput().getTimestampColumnId();
+                }
+                case FillPlan fill -> {
+                    return direction == SortDirection.ASCENDING && timestampId == fill.getTimestampColumnId();
+                }
+                case LatestByPlan latest -> {
+                    if (!latest.isTimestampOrderInherited()) {
+                        return false;
+                    }
+                    plan = latest.getChild();
+                }
+                case JoinPlan join -> {
+                    final ObjList<JoinInput> steps = LogicalPlans.orderedSteps(join);
+                    for (int i = 1, n = steps.size(); i < n; i++) {
+                        final JoinInput step = steps.getQuick(i);
+                        if (step.getJoinType().isMasterNulling() || step.isMasterOrderLost()
+                                || step.isMasterBuildHinted() || step.getMarkoutTimestampColumnId() >= 0) {
+                            return false;
+                        }
+                    }
+                    plan = steps.getQuick(0).getInput();
+                }
+                case SetOperationPlan operation -> {
+                    if (operation.getOperation().isUnion() || operation.isCastRequired()) {
+                        return false;
+                    }
+                    final int index = operation.getOutput().getColumnIndexById(timestampId);
+                    plan = operation.getLeft();
+                    timestampId = plan.getOutput().getColumnId(index);
+                }
+                default -> {
+                    return false;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
      * Whether the rows of the plan have the order of its timestamp whatever the plans of its scans will be. Operator
      * planning proves more, see {@link io.questdb.griffin.plan.logical.PhysicalProperties#orderOf}.
      */
@@ -169,7 +251,8 @@ final class TimeOrder implements OptimiserPass {
                     return !sort.hasNullPlacement() && sort.getColumnIds().getQuick(0) == timestampId && sort.getDirections().getQuick(0) == SortDirection.ASCENDING;
                 }
                 case ProjectPlan project -> {
-                    if (LogicalPlans.projectedSourceColumnId(project, timestampId) != project.getChild().getOutput().getTimestampColumnId()) {
+                    final int sourceId = unchangedSourceColumnId(project, timestampId);
+                    if (sourceId < 0 || sourceId != project.getChild().getOutput().getTimestampColumnId()) {
                         return false;
                     }
                     plan = project.getChild();
@@ -182,6 +265,27 @@ final class TimeOrder implements OptimiserPass {
                 }
             }
         }
+    }
+
+    private static int unchangedSourceColumnId(ProjectPlan project, int columnId) {
+        final OutputSchema output = project.getOutput();
+        final OutputSchema input = project.getChild().getOutput();
+        final int count = output.getColumnCount();
+        for (int steps = 0; steps < count; steps++) {
+            final int index = output.getColumnIndexById(columnId);
+            if (index < 0 || !(project.getExpressions().getQuick(index) instanceof ColumnExpression column)
+                    || column.isCast()
+                    || column.getDataType() != output.getColumnType(index)) {
+                return -1;
+            }
+            columnId = column.getColumnId();
+            final int nextIndex = output.getColumnIndexById(columnId);
+            if (nextIndex < 0 || nextIndex == index) {
+                final int inputIndex = input.getColumnIndexById(columnId);
+                return inputIndex >= 0 && input.getColumnType(inputIndex) == column.getDataType() ? columnId : -1;
+            }
+        }
+        return -1;
     }
 
     /**

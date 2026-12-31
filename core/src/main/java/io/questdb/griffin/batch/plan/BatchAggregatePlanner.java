@@ -297,10 +297,11 @@ public final class BatchAggregatePlanner {
         }
         groups.getOutput().copyFrom(output);
         final int timestampIndex = PhysicalProperties.timestampIndex(plan);
+        final boolean isBackward = PhysicalProperties.orderOf(plan.getChild(), timestampIndex, OrderProof.NONE) == PhysicalProperties.ScanDirection.BACKWARD;
         groups.setAlgorithm(AggregatePlan.Algorithm.SERIAL);
-        groups.setStreaming(timestampIndex, false);
+        groups.setStreaming(timestampIndex, isBackward);
         // the groups keep the designated timestamp
-        groups.setRequestedOrder(output.getColumnId(timestampIndex), SortDirection.ASCENDING);
+        groups.setRequestedOrder(output.getColumnId(timestampIndex), isBackward ? SortDirection.DESCENDING : SortDirection.ASCENDING);
         return groups;
     }
 

@@ -345,7 +345,8 @@ public final class LogicalPlans {
                     yield steps.getQuick(inputIndex).getJoinType().isTemporal();
                 }
                 for (int i = 1, n = steps.size(); i < n; i++) {
-                    if (steps.getQuick(i).getJoinType().isTemporal()) {
+                    final JoinInput step = steps.getQuick(i);
+                    if (step.getJoinType().isTemporal() || step.isMarkout()) {
                         yield true;
                     }
                 }
@@ -2338,8 +2339,8 @@ public final class LogicalPlans {
      * A fill derives the rows it adds from the buckets before and after them, so it yields the same rows when its input
      * yields the same rows in the same order and its values and bounds are stable.
      */
-    private static int fillStability(FillPlan fill, boolean isParallelGroupByEnabled, IntHashSet readColumnIds, boolean allowTemporalJoins) {
-        return stability(fill.getChild(), isParallelGroupByEnabled, readColumnIds, allowTemporalJoins) == SEQUENCE_STABLE && areStable(fill.getValues())
+    private static int fillStability(FillPlan fill, boolean isParallelGroupByEnabled, IntHashSet readColumnIds, boolean isTemporalJoinAllowed) {
+        return stability(fill.getChild(), isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed) == SEQUENCE_STABLE && areStable(fill.getValues())
                 && isStable(fill.getFrom()) && isStable(fill.getTo()) && isStable(fill.getOffset()) && isStable(fill.getTimezone())
                 ? RESULT_STABLE : 0;
     }
@@ -2365,8 +2366,8 @@ public final class LogicalPlans {
      * see {@link #isOrderIndependentAggregate}. Keyless, it yields one row; keyed, its groups keep the order of their
      * first rows only when it reads the input in sequence, serially.
      */
-    private static int groupingStability(AggregatePlan aggregate, boolean isParallelGroupByEnabled, IntHashSet readColumnIds, boolean allowTemporalJoins) {
-        final int inputStability = stability(aggregate.getChild(), isParallelGroupByEnabled, readColumnIds, allowTemporalJoins);
+    private static int groupingStability(AggregatePlan aggregate, boolean isParallelGroupByEnabled, IntHashSet readColumnIds, boolean isTemporalJoinAllowed) {
+        final int inputStability = stability(aggregate.getChild(), isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed);
         final ObjList<FunctionExpression> aggregates = aggregate.getAggregates();
         final int keyCount = aggregate.getGroupingExpressions().size();
         if (inputStability == 0 || !areStable(aggregate.getGroupingExpressions())
@@ -2425,7 +2426,7 @@ public final class LogicalPlans {
      * {@link #isStableJoinStep stable} and independent of the steps before it. No step proves the order of the rows it
      * joins, and a temporal or UNNEST step depends on that order.
      */
-    private static int joinStability(JoinPlan join, boolean isParallelGroupByEnabled, IntHashSet readColumnIds, boolean allowTemporalJoins) {
+    private static int joinStability(JoinPlan join, boolean isParallelGroupByEnabled, IntHashSet readColumnIds, boolean isTemporalJoinAllowed) {
         if (!areStable(join.getFilterConjuncts())) {
             return 0;
         }
@@ -2434,8 +2435,8 @@ public final class LogicalPlans {
             final JoinInput input = inputs.getQuick(i);
             final JoinKind kind = input.getJoinType();
             if (input.getInput() == null || input.isDependent() || !hasStableConditions(input)
-                    || !(kind.isRelational() || allowTemporalJoins && (kind == JoinKind.ASOF || kind == JoinKind.LT || kind == JoinKind.SPLICE))
-                    || (stability(input.getInput(), isParallelGroupByEnabled, readColumnIds, allowTemporalJoins) & RESULT_STABLE) == 0) {
+                    || !(kind.isRelational() || isTemporalJoinAllowed && (kind == JoinKind.ASOF || kind == JoinKind.LT || kind == JoinKind.SPLICE))
+                    || (stability(input.getInput(), isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed) & RESULT_STABLE) == 0) {
                 return 0;
             }
         }
@@ -2502,8 +2503,8 @@ public final class LogicalPlans {
      * A SAMPLE BY reads its input in timestamp order, so it yields the same rows when its input yields the same rows in
      * the same order and every expression it groups by, aggregates, fills with or buckets by is stable.
      */
-    private static int sampleByStability(SampleByPlan sampleBy, boolean isParallelGroupByEnabled, IntHashSet readColumnIds, boolean allowTemporalJoins) {
-        return stability(sampleBy.getChild(), isParallelGroupByEnabled, readColumnIds, allowTemporalJoins) == SEQUENCE_STABLE
+    private static int sampleByStability(SampleByPlan sampleBy, boolean isParallelGroupByEnabled, IntHashSet readColumnIds, boolean isTemporalJoinAllowed) {
+        return stability(sampleBy.getChild(), isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed) == SEQUENCE_STABLE
                 && areStable(sampleBy.getGroupingExpressions())
                 && areStable(sampleBy.getAggregates())
                 && areStable(sampleBy.getFillValues()) && isStable(sampleBy.getBucket()) && isStable(sampleBy.getFrom())
@@ -2511,32 +2512,32 @@ public final class LogicalPlans {
                 ? RESULT_STABLE : 0;
     }
 
-    private static int stability(LogicalPlan plan, boolean isParallelGroupByEnabled, IntHashSet readColumnIds, boolean allowTemporalJoins) {
+    private static int stability(LogicalPlan plan, boolean isParallelGroupByEnabled, IntHashSet readColumnIds, boolean isTemporalJoinAllowed) {
         return switch (plan) {
             case ScanPlan scan -> scan.getTableToken().isLiveView() ? 0 : SEQUENCE_STABLE;
             case FunctionSourcePlan source -> source.isDeterministic() ? SEQUENCE_STABLE : 0;
             case FilterPlan filter ->
-                    isStable(filter.getPredicate()) ? stability(filter.getChild(), isParallelGroupByEnabled, readColumnIds, allowTemporalJoins) : 0;
+                    isStable(filter.getPredicate()) ? stability(filter.getChild(), isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed) : 0;
             case ProjectPlan project -> areStable(project.getExpressions(), project.getOutput(), 0, readColumnIds)
-                    ? stability(project.getChild(), isParallelGroupByEnabled, readColumnIds, allowTemporalJoins) : 0;
+                    ? stability(project.getChild(), isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed) : 0;
             case SortPlan sort ->
-                    sort.isMarkoutHorizon() ? 0 : stability(sort.getChild(), isParallelGroupByEnabled, readColumnIds, allowTemporalJoins);
+                    sort.isMarkoutHorizon() ? 0 : stability(sort.getChild(), isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed);
             case LimitPlan limit -> isStable(limit.getLo()) && isStable(limit.getHi())
-                    && stability(limit.getChild(), isParallelGroupByEnabled, readColumnIds, allowTemporalJoins) == SEQUENCE_STABLE ? SEQUENCE_STABLE : 0;
-            case AggregatePlan aggregate -> groupingStability(aggregate, isParallelGroupByEnabled, readColumnIds, allowTemporalJoins);
-            case SampleByPlan sampleBy -> sampleByStability(sampleBy, isParallelGroupByEnabled, readColumnIds, allowTemporalJoins);
-            case FillPlan fill -> fillStability(fill, isParallelGroupByEnabled, readColumnIds, allowTemporalJoins);
+                    && stability(limit.getChild(), isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed) == SEQUENCE_STABLE ? SEQUENCE_STABLE : 0;
+            case AggregatePlan aggregate -> groupingStability(aggregate, isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed);
+            case SampleByPlan sampleBy -> sampleByStability(sampleBy, isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed);
+            case FillPlan fill -> fillStability(fill, isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed);
             case LatestByPlan latestBy ->
-                    stability(latestBy.getChild(), isParallelGroupByEnabled, readColumnIds, allowTemporalJoins) == SEQUENCE_STABLE ? RESULT_STABLE : 0;
-            case JoinPlan join -> joinStability(join, isParallelGroupByEnabled, readColumnIds, allowTemporalJoins);
-            case WindowPlan window -> windowStability(window, isParallelGroupByEnabled, readColumnIds, allowTemporalJoins);
+                    stability(latestBy.getChild(), isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed) == SEQUENCE_STABLE ? RESULT_STABLE : 0;
+            case JoinPlan join -> joinStability(join, isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed);
+            case WindowPlan window -> windowStability(window, isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed);
             case DistinctPlan distinct ->
-                    stability(distinct.getChild(), isParallelGroupByEnabled, readColumnIds, allowTemporalJoins) & RESULT_STABLE;
-            case SetOperationPlan operation -> stability(operation.getLeft(), isParallelGroupByEnabled, readColumnIds, allowTemporalJoins)
-                    & stability(operation.getRight(), isParallelGroupByEnabled, readColumnIds, allowTemporalJoins);
+                    stability(distinct.getChild(), isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed) & RESULT_STABLE;
+            case SetOperationPlan operation -> stability(operation.getLeft(), isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed)
+                    & stability(operation.getRight(), isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed);
             case GuardedReadPlan read -> isStable(read.getGuard())
-                    ? stability(read.getFiltered(), isParallelGroupByEnabled, readColumnIds, allowTemporalJoins)
-                      & stability(read.getOpen(), isParallelGroupByEnabled, readColumnIds, allowTemporalJoins) : 0;
+                    ? stability(read.getFiltered(), isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed)
+                      & stability(read.getOpen(), isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed) : 0;
             case DomainReadPlan _, HorizonJoinPlan _, SharedReadPlan _, SourceReadPlan _, WindowJoinPlan _ -> 0;
         };
     }
@@ -2546,8 +2547,8 @@ public final class LogicalPlans {
      * of the input rows, so the window is stable only when its input delivers the same rows in the same order and every
      * read window function and its partition keys are stable.
      */
-    private static int windowStability(WindowPlan window, boolean isParallelGroupByEnabled, IntHashSet readColumnIds, boolean allowTemporalJoins) {
-        final int inputStability = stability(window.getChild(), isParallelGroupByEnabled, readColumnIds, allowTemporalJoins);
+    private static int windowStability(WindowPlan window, boolean isParallelGroupByEnabled, IntHashSet readColumnIds, boolean isTemporalJoinAllowed) {
+        final int inputStability = stability(window.getChild(), isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed);
         boolean isComputing = false;
         for (int i = 0, n = window.getFunctions().size(); i < n; i++) {
             if (readColumnIds == null || readColumnIds.contains(window.getFunctionColumnIds().getQuick(i))) {

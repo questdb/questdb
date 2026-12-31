@@ -782,6 +782,7 @@ final class SubplanSharing implements OptimiserPass {
                                 && src.getInput() instanceof FilterPlan srcFilter
                                 && srcFilter.getLimitCount() == null
                                 && !srcFilter.isMaterialized() && !srcFilter.isNotMaterialized() && !srcFilter.isSharedProducer()
+                                && reads.get(srcFilter) == null
                                 && !LogicalPlans.hasSubquery(srcFilter.getPredicate())) {
                             isChanged |= tryFactorFilterAgainstScalars(srcFilter, postFilter);
                         }
@@ -801,6 +802,7 @@ final class SubplanSharing implements OptimiserPass {
                 || outerFilter.getStage() != null && outerFilter.getStage().isRewritten()
                 || outerFilter.isNotMaterialized()
                 || sharedPlans.contains(outerFilter)
+                || reads.get(outerFilter) != null
                 || !(outerFilter.getChild() instanceof ScanPlan outerScan)
                 || sharedPlans.contains(outerScan)
                 || reads.get(outerScan) != null
@@ -841,11 +843,13 @@ final class SubplanSharing implements OptimiserPass {
                     || innerFilter.isNotMaterialized()
                     || innerFilter.isSharedProducer()
                     || sharedPlans.contains(innerFilter)
+                    || reads.get(innerFilter) != null
                     || LogicalPlans.hasSubquery(innerFilter.getPredicate())
                     || SqlExecutionRequirements.isObserved(innerFilter.getPredicate())
                     || Fallibility.mayFailOnColumnValue(innerFilter.getPredicate())
                     || !(innerFilter.getChild() instanceof ScanPlan innerScan)
                     || sharedPlans.contains(innerScan)
+                    || reads.get(innerScan) != null
                     || innerScan.isNotMaterialized()
                     || innerScan.getTableToken().getTableId() != outerScan.getTableToken().getTableId()
                     || innerScan.getTableToken().isLiveView()

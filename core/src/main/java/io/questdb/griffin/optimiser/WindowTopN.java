@@ -30,6 +30,7 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.WindowLowering;
+import io.questdb.griffin.engine.orderby.SortKeyEncoder;
 import io.questdb.griffin.model.WindowExpression;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
@@ -53,6 +54,7 @@ import io.questdb.griffin.plan.logical.LatestByPlan;
 import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
+import io.questdb.griffin.plan.logical.NullPlacement;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanNodePools;
 import io.questdb.griffin.plan.logical.ProjectPlan;
@@ -137,8 +139,7 @@ final class WindowTopN implements OptimiserPass {
                 || a.getAnchorKind() != b.getAnchorKind()
                 || a.getNullsDescPos() != 0
                 || b.getNullsDescPos() != 0
-                || a.hasNullPlacement()
-                || b.hasNullPlacement()) {
+                || !a.hasSameOrderNullPlacements(b)) {
             return false;
         }
         for (int i = 0, n = a.getOrderByColumnIds().size(); i < n; i++) {
@@ -551,16 +552,19 @@ final class WindowTopN implements OptimiserPass {
         final IntList orderIds = spec.getOrderByColumnIds();
         final ObjList<SortDirection> orderDirs = spec.getOrderByDirections();
         final IntList orderPos = spec.getOrderByPositions();
+        final boolean hasNullPlacement = spec.hasNullPlacement();
         for (int i = 0, n = orderIds.size(); i < n; i++) {
             final int colId = orderIds.getQuick(i);
-            if (colId < 0 || inputSchema.getColumnIndexById(colId) < 0) {
+            final int idx = colId < 0 ? -1 : inputSchema.getColumnIndexById(colId);
+            if (idx < 0 || hasNullPlacement && !SortKeyEncoder.isEncodable(ColumnType.tagOf(inputSchema.getColumnType(idx)))) {
                 return filter;
             }
         }
         final int inputTsColId = inputSchema.getTimestampColumnId();
         final int firstOrderColId = orderIds.getQuick(0);
         final int firstOrderIdx = inputSchema.getColumnIndexById(firstOrderColId);
-        final int sortTsColId = ColumnType.isTimestamp(inputSchema.getColumnType(firstOrderIdx)) ? firstOrderColId : -1;
+        final int sortTsColId = ColumnType.isTimestamp(inputSchema.getColumnType(firstOrderIdx))
+                && spec.getOrderByNullPlacement(0) == null ? firstOrderColId : -1;
         final boolean isPreservingDesignatedTimestamp = sortTsColId == inputTsColId
                 && (inputTsColId < 0 || orderDirs.getQuick(0) == SortDirection.ASCENDING);
         if (isOrderObserved || !isPreservingDesignatedTimestamp && isTimestampRequired) {
@@ -571,6 +575,14 @@ final class WindowTopN implements OptimiserPass {
         sort.getColumnIds().addAll(orderIds);
         sort.getDirections().addAll(orderDirs);
         sort.getKeyPositions().addAll(orderPos);
+        if (hasNullPlacement) {
+            for (int i = 0, n = orderIds.size(); i < n; i++) {
+                final NullPlacement placement = spec.getOrderByNullPlacement(i);
+                if (placement != null) {
+                    sort.setNullPlacement(i, placement);
+                }
+            }
+        }
         sort.deriveOutput();
 
         final LimitPlan limit = planNodes.limits.next().of(
@@ -609,6 +621,7 @@ final class WindowTopN implements OptimiserPass {
     private BoundExpression buildRankThresholdPredicate(
             OutputSchema joinOut,
             OutputSchema inputSchema,
+            WindowSpec spec,
             IntList orderIds,
             ObjList<SortDirection> orderDirs,
             int hasKColId,
@@ -621,9 +634,11 @@ final class WindowTopN implements OptimiserPass {
             final int bId = threshKeyIds.getQuick(i);
             final int type = inputSchema.getColumnType(inputSchema.getColumnIndexById(aId));
             final boolean isDesc = orderDirs.getQuick(i) == SortDirection.DESCENDING;
+            final NullPlacement placement = spec.getOrderByNullPlacement(i);
+            final boolean isNullsFirst = placement != null ? placement == NullPlacement.FIRST : !isDesc;
             final boolean isNullable = isNullableRankKeyType(type);
             if (i == keyCount - 1) {
-                // a <=_ord b (ASC: NULLS FIRST, DESC: NULLS LAST)
+                // a <=_ord b according to (isDesc, isNullsFirst)
                 final BoundExpression cmp = context.bindCall(
                         isDesc ? ">=" : "<=",
                         pos,
@@ -633,16 +648,16 @@ final class WindowTopN implements OptimiserPass {
                 );
                 if (!isNullable) {
                     acc = cmp;
-                } else if (isDesc) {
+                } else if (!isNullsFirst) {
                     final BoundExpression bNull = bindIsNull(bId, type, joinOut, pos);
-                    final BoundExpression aNotNullAndGe = context.getRewriter().combineConjunction(
+                    final BoundExpression aNotNullAndCmp = context.getRewriter().combineConjunction(
                             bindIsNotNull(aId, type, joinOut, pos), cmp, pos);
-                    acc = context.bindCall("or", pos, bNull, aNotNullAndGe, joinOut);
+                    acc = context.bindCall("or", pos, bNull, aNotNullAndCmp, joinOut);
                 } else {
                     final BoundExpression aNull = bindIsNull(aId, type, joinOut, pos);
-                    final BoundExpression bNotNullAndLe = context.getRewriter().combineConjunction(
+                    final BoundExpression bNotNullAndCmp = context.getRewriter().combineConjunction(
                             bindIsNotNull(bId, type, joinOut, pos), cmp, pos);
-                    acc = context.bindCall("or", pos, aNull, bNotNullAndLe, joinOut);
+                    acc = context.bindCall("or", pos, aNull, bNotNullAndCmp, joinOut);
                 }
             } else {
                 // (a <_ord b) OR (a ==_ord b AND acc)
@@ -666,7 +681,7 @@ final class WindowTopN implements OptimiserPass {
                     ltExpr = strictCmp;
                     eqExpr = eqCmp;
                 } else {
-                    ltExpr = isDesc
+                    ltExpr = !isNullsFirst
                             ? context.getRewriter().combineConjunction(
                             bindIsNotNull(aId, type, joinOut, pos),
                             context.bindCall("or", pos, bindIsNull(bId, type, joinOut, pos), strictCmp, joinOut),
@@ -731,7 +746,8 @@ final class WindowTopN implements OptimiserPass {
         final int inputTsColId = inputSchema.getTimestampColumnId();
         final int firstOrderColId = orderIds.getQuick(0);
         final int firstOrderIdx = inputSchema.getColumnIndexById(firstOrderColId);
-        final int sortTsColId = ColumnType.isTimestamp(inputSchema.getColumnType(firstOrderIdx)) ? firstOrderColId : -1;
+        final int sortTsColId = ColumnType.isTimestamp(inputSchema.getColumnType(firstOrderIdx))
+                && spec.getOrderByNullPlacement(0) == null ? firstOrderColId : -1;
         final boolean isPreservingDesignatedTimestamp = sortTsColId == inputTsColId
                 && (inputTsColId < 0 || orderDirs.getQuick(0) == SortDirection.ASCENDING);
         if (isOrderObserved || !isPreservingDesignatedTimestamp && isTimestampRequired) {
@@ -747,6 +763,10 @@ final class WindowTopN implements OptimiserPass {
             threshSort.getColumnIds().add(copiedSchema.getColumnId(srcIdx));
             threshSort.getDirections().add(orderDirs.getQuick(i));
             threshSort.getKeyPositions().add(orderPos.getQuick(i));
+            final NullPlacement placement = spec.getOrderByNullPlacement(i);
+            if (placement != null) {
+                threshSort.setNullPlacement(i, placement);
+            }
         }
         threshSort.deriveOutput();
 
@@ -798,7 +818,7 @@ final class WindowTopN implements OptimiserPass {
         join.addMissingInputColumns();
         LogicalPlans.deriveJoinTimestamps(join);
 
-        final BoundExpression pred = buildRankThresholdPredicate(join.getOutput(), inputSchema, orderIds, orderDirs, hasKColId, pos);
+        final BoundExpression pred = buildRankThresholdPredicate(join.getOutput(), inputSchema, spec, orderIds, orderDirs, hasKColId, pos);
         final FilterPlan preFilter = planNodes.filters.next().of(join, pred, pos);
         preFilter.deriveOutput();
 

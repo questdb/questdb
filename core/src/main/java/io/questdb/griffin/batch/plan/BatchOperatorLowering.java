@@ -944,14 +944,29 @@ public final class BatchOperatorLowering {
     }
 
     /**
-     * How the plan proves that the rows of the input come by the first key of the sort.
+     * How the plan proves that the rows of the input come by the first key of the sort, when that key is an 8-byte
+     * fixed-width type compatible with {@link io.questdb.griffin.batch.kernel.NativeOrderBy#FLAG_IS_PRESORTED}.
      */
     private static PhysicalSortedInput.InputOrder inputOrder(SortPlan sort) {
-        final PhysicalProperties.ScanDirection order = PhysicalProperties.timestampKeyOrder(sort, OrderProof.NONE);
+        if (sort.getNullPlacement(0) != null) {
+            return PhysicalSortedInput.InputOrder.NONE;
+        }
+        final LogicalPlan input = sort.getChild();
+        final int keyIndex = input.getOutput().getColumnIndexById(sort.getColumnIds().getQuick(0));
+        if (keyIndex < 0 || !isPresortedKeyType(input.getOutput().getColumnType(keyIndex))) {
+            return PhysicalSortedInput.InputOrder.NONE;
+        }
+        final PhysicalProperties.ScanDirection order = PhysicalProperties.orderOf(input, keyIndex, OrderProof.NONE);
         if (order == PhysicalProperties.ScanDirection.OTHER) {
             return PhysicalSortedInput.InputOrder.NONE;
         }
-        return order == PhysicalProperties.ScanDirection.of(sort.getDirections().getQuick(0)) ? PhysicalSortedInput.InputOrder.SORTED : PhysicalSortedInput.InputOrder.REVERSED;
+        return order == PhysicalProperties.ScanDirection.of(sort.getDirections().getQuick(0))
+                ? PhysicalSortedInput.InputOrder.SORTED : PhysicalSortedInput.InputOrder.REVERSED;
+    }
+
+    private static boolean isPresortedKeyType(int columnType) {
+        final int tag = ColumnType.tagOf(columnType);
+        return tag == ColumnType.LONG || tag == ColumnType.TIMESTAMP || tag == ColumnType.DATE;
     }
 
     /**

@@ -829,7 +829,9 @@ public final class BatchPlanGenerator {
                     attachLevel4RuntimeFilters(rows, stage);
                 } else if (!isParallel) {
                     break;
-                } else if (stage instanceof AggregatePlan plan && rows.holdsGroups(plan)) {
+                } else if (stage instanceof AggregatePlan plan && rows.holdsGroups(plan)
+                        && !(BatchAggregatePlanner.canStream(plan) && BatchAggregatePlanner.canGroup(plan)
+                        && aggregates.needsSort(plan, false) && !aggregates.needsSort(plan, true))) {
                     rows.addAggregate(plan);
                     attachLevel4RuntimeFilters(rows, plan);
                     if (aggregates.needsSort(plan, false)) {

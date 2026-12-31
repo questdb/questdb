@@ -288,8 +288,14 @@ public final class PhysicalProperties {
             return false;
         }
         final int mark = proof.mark();
+        final LogicalPlan first = join.getOrderedInputs().getQuick(0).getInput();
+        final int firstIndex = first.getOutput().getColumnIndexById(step.getMarkoutTimestampColumnId());
+        if (proof.isRecording()) {
+            proof.addSteps(join, inputIndex);
+        }
         return proof.holds(isMarkoutOffsetOrdered(step, proof)
-                && masterScanDirection(join, inputIndex, proof) == ScanDirection.FORWARD, mark);
+                && masterOrder(join, inputIndex) == Capability.YES
+                && isOrdered(first, firstIndex, ScanDirection.FORWARD, proof), mark);
     }
 
     /**
@@ -542,10 +548,20 @@ public final class PhysicalProperties {
             return -1;
         }
         final int orderIndex = operation.getOutput().getColumnIndexById(operation.getRequestedOrderColumnId());
+        if (orderIndex < 0) {
+            return -1;
+        }
         final LogicalPlan left = operation.getLeft();
         final LogicalPlan right = operation.getRight();
-        return orderIndex >= 0 && orderIndex == timestampIndex(left) && orderIndex == timestampIndex(right)
-                && left.getOutput().getColumnType(orderIndex) == right.getOutput().getColumnType(orderIndex) ? orderIndex : -1;
+        final int leftType = left.getOutput().getColumnType(orderIndex);
+        if (leftType != right.getOutput().getColumnType(orderIndex) || !ColumnType.isTimestamp(leftType)) {
+            return -1;
+        }
+        if (orderIndex == timestampIndex(left) && orderIndex == timestampIndex(right)) {
+            return orderIndex;
+        }
+        final ScanDirection requested = ScanDirection.of(operation.getRequestedOrderDirection());
+        return orderOf(left, orderIndex) == requested && orderOf(right, orderIndex) == requested ? orderIndex : -1;
     }
 
     /**
@@ -1623,6 +1639,7 @@ public final class PhysicalProperties {
         // the keys of a sort on the way that keeps the order of its input, and the steps that these rely on
         int sorted = 0;
         int mark = proof.mark();
+        int sharedReadHops = 0;
         while (keys.isOpen()) {
             final LogicalPlan input;
             keys.begin();
@@ -1725,7 +1742,14 @@ public final class PhysicalProperties {
                         keys.pin(filter.getPredicate(), input);
                     }
                 }
-                case DomainReadPlan _, SharedReadPlan _, SourceReadPlan _ -> {
+                case SharedReadPlan read -> {
+                    if (++sharedReadHops > 64) {
+                        return longer(sorted, keys.end(false), mark, proof);
+                    }
+                    input = read.getTarget();
+                    keys.moveRead(read);
+                }
+                case DomainReadPlan _, SourceReadPlan _ -> {
                     return longer(sorted, keys.end(false), mark, proof);
                 }
             }

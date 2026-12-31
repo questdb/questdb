@@ -989,6 +989,7 @@ final class ColumnPruning implements OptimiserPass {
             final LogicalPlan input = plan.inputAt(i);
             final OutputSchema inputSchema = input.getOutput();
             if (input instanceof ProjectPlan branch && !branch.hasUpdateConversions()
+                    && !branch.hasTimestampDeclaration()
                     && inputSchema.getColumnCount() == output.getColumnCount() && !readsDroppedColumn(branch)) {
                 permuteProjection(branch);
                 continue;

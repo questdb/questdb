@@ -28,6 +28,7 @@ package io.questdb.griffin.plan.logical;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.StorageOrder;
 import io.questdb.std.IntList;
+import io.questdb.std.LongList;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
@@ -115,8 +116,17 @@ public final class StorageOrderProof {
      * {@link #pinnedColumn}.
      */
     public static boolean isPinned(LogicalPlan top, ScanPlan scan, int sourceIndex) {
-        if (isAccessPathDecided(scan) && isPinnedBy(scan.getResidual(), scan, scan, sourceIndex)) {
-            return true;
+        if (isAccessPathDecided(scan)) {
+            if (sourceIndex >= 0 && sourceIndex == scan.getNativeTimestampSourceIndex()
+                    && scan.getIntervalScan() == ScanPlan.IntervalScan.STATIC) {
+                final LongList intervals = scan.getStaticIntervals();
+                if (intervals.size() == 2 && intervals.getQuick(0) == intervals.getQuick(1)) {
+                    return true;
+                }
+            }
+            if (isPinnedBy(scan.getResidual(), scan, scan, sourceIndex)) {
+                return true;
+            }
         }
         for (LogicalPlan plan = top; plan != scan; plan = plan.inputAt(0)) {
             if (plan instanceof FilterPlan filter && isPinnedBy(filter.getPredicate(), filter.getChild(), scan, sourceIndex)) {

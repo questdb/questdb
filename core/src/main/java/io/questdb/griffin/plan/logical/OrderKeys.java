@@ -146,6 +146,35 @@ final class OrderKeys {
     }
 
     /**
+     * Follows the keys from a shared read to its producer target via {@link ReadPlan#getTargetColumnIds()}.
+     */
+    void moveRead(ReadPlan read) {
+        final OutputSchema output = read.getOutput();
+        final OutputSchema targetOutput = read.getTarget().getOutput();
+        final IntList targetIds = read.getTargetColumnIds();
+        for (int i = 0; i < columns.size(); i++) {
+            final int column = columns.getQuick(i);
+            if (column != PINNED) {
+                final int source = targetOutput.getColumnIndexById(targetIds.getQuick(column));
+                if (source < 0 || targetOutput.getColumnType(source) != output.getColumnType(column)) {
+                    columns.setPos(i);
+                    break;
+                }
+                columns.setQuick(i, source);
+            }
+        }
+        int kept = 0;
+        for (int i = 0, n = pinned.size(); i < n; i++) {
+            final int column = pinned.getQuick(i);
+            final int source = targetOutput.getColumnIndexById(targetIds.getQuick(column));
+            if (source >= 0 && targetOutput.getColumnType(source) == output.getColumnType(column)) {
+                pinned.setQuick(kept++, source);
+            }
+        }
+        pinned.setPos(kept);
+    }
+
+    /**
      * Follows the first key that is not pinned, alone, from {@code column} of the plan at hand to {@code source} of its
      * input, -1 for none; a key of another column ends the keys.
      */

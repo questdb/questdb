@@ -180,7 +180,7 @@ final class DeliveryPlanning implements Mutable {
             if (step.getJoinType() == JoinKind.UNNEST) {
                 continue;
             }
-            if (step.getJoinType().isTemporal()) {
+            if (step.getJoinType().isTemporal() || step.isMarkout()) {
                 order = order.or(outputOrder(step.getInput()));
                 continue;
             }
@@ -330,23 +330,25 @@ final class DeliveryPlanning implements Mutable {
         try {
             final ObjList<JoinInput> steps = join.getOrderedInputs();
             final boolean isTemporal = LogicalPlans.consumesInputTimestamp(join, 0);
-            final BatchDelivery probe = isTemporal ? BatchDelivery.ordered("Join").under(null, delivery.isLimited()) : delivery;
+            final BatchDelivery ordered = BatchDelivery.ordered("Join").under(null, delivery.isLimited());
             final BatchDelivery build = BatchDelivery.unordered(HASH_BUILD, "which keeps no order of its rows");
             // the last step that probes with its own input, and so builds the rows of every step before it, or the first input
             int driving = 0;
             for (int i = 1, n = steps.size(); i < n; i++) {
-                if (steps.getQuick(i).getJoinType().isRelational() && JoinStepRules.isRightDriven(steps, i, observedCache)) {
+                final JoinInput step = steps.getQuick(i);
+                if (step.getJoinType().isRelational() && !step.isMarkout() && JoinStepRules.isRightDriven(steps, i, observedCache)) {
                     driving = i;
                 }
             }
-            OutputOrder order = require(steps.getQuick(0).getInput(), driving == 0 ? probe : build);
+            final BatchDelivery probe = driving == 0 && isTemporal ? ordered : delivery;
+            OutputOrder order = require(steps.getQuick(0).getInput(), isTemporal ? ordered : (driving == 0 ? probe : build));
             for (int i = 1, n = steps.size(); i < n; i++) {
                 final JoinInput step = steps.getQuick(i);
                 if (step.getJoinType() == JoinKind.UNNEST) {
                     continue;
                 }
-                if (step.getJoinType().isTemporal()) {
-                    order = order.or(require(step.getInput(), BatchDelivery.ordered("Join").under(null, delivery.isLimited())));
+                if (step.getJoinType().isTemporal() || step.isMarkout()) {
+                    order = order.or(require(step.getInput(), ordered));
                     continue;
                 }
                 switch (JoinStepRules.buildSide(steps, i, observedCache)) {
