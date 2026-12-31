@@ -89,6 +89,11 @@ final class ChunkStorage extends ReadStorage<ChunkWindow> {
     }
 
     @Override
+    protected @Nullable Throwable onBeforeLetGo(@Nullable Throwable failure) {
+        return detachDecoders(failure);
+    }
+
+    @Override
     protected void onPin() {
         while (true) {
             final long cur = heldScanBytes.get();

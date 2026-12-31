@@ -1260,6 +1260,8 @@ final class IoRetainedRows implements RetainedRows {
                     if (isReady && (isWhole ? !storage.window.isReferenced() : heldBytes > maxBytes)) {
                         CairoException.rethrowCleanupFailure(closeStorage(null));
                         measure();
+                    } else if (isReady && isWhole) {
+                        CairoException.rethrowCleanupFailure(storage.detachDecoders(null));
                     }
                     return isReady;
                 }

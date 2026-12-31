@@ -40,7 +40,11 @@ import io.questdb.cairo.read.IoParquetFile;
 import io.questdb.cairo.read.IoPartition;
 import io.questdb.cairo.read.IoTableReader;
 import io.questdb.cairo.read.ParquetFile;
+import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.read.FileWindow;
 import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.table.ParquetFooterCache;
@@ -75,10 +79,12 @@ import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.attribute.FileTime;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -135,7 +141,7 @@ public class ParquetIoCachingAndReuseTest extends AbstractCairoTest {
             final int rgCount = 80;
             final int totalRows = rowsPerRg * rgCount;
             final String fileName = "wide_large_footer_tail.parquet";
-            createWideParquetFile("wide_tail_src", fileName, colCount, totalRows, rowsPerRg);
+            createWideParquetFile("wide_tail_src", fileName, colCount, totalRows, rowsPerRg, 1024, true);
 
             final java.nio.file.Path diskPath = java.nio.file.Path.of(root, fileName);
             final byte[] rawBytes = Files.readAllBytes(diskPath);
@@ -241,12 +247,38 @@ public class ParquetIoCachingAndReuseTest extends AbstractCairoTest {
                     }
                 }
 
-                // 3. Cap boundary (both 0 and smaller than PageIndex span) and metadata-only readFooter
-                //    (outTailMeta == null) behave cleanly without leaks.
+                // 3. Cap boundary (both 0 and smaller than PageIndex span), metadata-only readFooterOnly
+                //    (outTailMeta == null), and uncached ParquetFooterCache opens must skip tail reads cleanly.
                 try (ParquetFileDecoder footerOnly = new ParquetFileDecoder()) {
                     IoParquetFile.readFooterOnly(TestFilesFacadeImpl.INSTANCE, filePath.$(), false, footerOnly);
                     Assert.assertEquals(rgCount, footerOnly.metadata().getRowGroupCount());
                     Assert.assertTrue(footerOnly.hasPageIndex());
+                }
+                final AtomicInteger uncachedReads = new AtomicInteger();
+                final FilesFacade countReadsFf = new TestFilesFacadeImpl() {
+                    @Override
+                    public long read(long fd, long buf, long len, long offset) {
+                        uncachedReads.incrementAndGet();
+                        return super.read(fd, buf, len, offset);
+                    }
+                };
+                final ParquetFooterCache.CachedParquetFile uncachedNull = ParquetFooterCache.openFooter(null, countReadsFf, filePath.$(), false, LOG);
+                try {
+                    Assert.assertEquals("uncached openFooter(null) must read only 64KiB tail + footer (no speculative PageIndex tail)", 2, uncachedReads.get());
+                    Assert.assertEquals(0L, uncachedNull.getCachedTailAddr());
+                    Assert.assertEquals(rgCount, uncachedNull.getDecoder().metadata().getRowGroupCount());
+                } finally {
+                    Assert.assertNull(uncachedNull.release(null));
+                }
+                uncachedReads.set(0);
+                try (ParquetFooterCache disabledCache = new ParquetFooterCache(0)) {
+                    final ParquetFooterCache.CachedParquetFile uncachedDisabled = disabledCache.acquireFooter(countReadsFf, filePath.$(), false, LOG);
+                    try {
+                        Assert.assertEquals("disabled ParquetFooterCache(0) must skip speculative PageIndex tail read", 2, uncachedReads.get());
+                        Assert.assertEquals(0L, uncachedDisabled.getCachedTailAddr());
+                    } finally {
+                        Assert.assertNull(uncachedDisabled.release(null));
+                    }
                 }
                 for (long cap : new long[]{0L, 512L}) {
                     IoParquetFile.setMaxCachedTailBytesForTest(cap);
@@ -339,12 +371,99 @@ public class ParquetIoCachingAndReuseTest extends AbstractCairoTest {
                         mutated.closePath();
                     }
                 }
+
+                // 4b. Large-footer (> 64 KiB) file WITHOUT Page Index (strip ColumnIndex/OffsetIndex
+                //     fields from Thrift FileMetaData): hasPageIndex() == false, hasCachedTail() == false,
+                //     exact SQL results, zero leaks.
+                final String noIndexFileName = "wide_large_footer_no_index.parquet";
+                final java.nio.file.Path noIdxDiskPath = java.nio.file.Path.of(root, noIndexFileName);
+                final byte[] noIdxRaw = stripPageIndexFromParquet(rawBytes);
+                Files.write(noIdxDiskPath, noIdxRaw);
+                final int noIdxFooterLen = ByteBuffer.wrap(noIdxRaw, noIdxRaw.length - 8, 4)
+                        .order(ByteOrder.LITTLE_ENDIAN)
+                        .getInt();
+                Assert.assertTrue("expected no-index Thrift footer > 64 KiB, got " + noIdxFooterLen, noIdxFooterLen > (64 << 10));
+                try (Path noIdxPath = new Path().of(noIdxDiskPath.toString())) {
+                    final IoParquetFile noIdxFile = new IoParquetFile(TestFilesFacadeImpl.INSTANCE, () -> {
+                    });
+                    try {
+                        Assert.assertTrue(noIdxFile.open(noIdxPath, false, null, null));
+                        noIdxFile.checkOpen();
+                        Assert.assertFalse(noIdxFile.getDecoder().hasPageIndex());
+                        Assert.assertFalse(noIdxFile.hasCachedTail());
+                    } finally {
+                        noIdxFile.release();
+                        noIdxFile.closePath();
+                    }
+                }
+
+                // 4c. OOM inside readLargeFooterPageIndexTail(): create a large-footer (> 64 KiB) file whose
+                //     Page Index span is larger than its Thrift footer, then sweep tight RSS limits
+                //     so ofFooter (including FilePageIndex) succeeds while Page Index tail allocation hits OOM and gracefully skips.
+                final String oomFileName = "wide_large_footer_oom_tail.parquet";
+                createWideParquetFile("wide_oom_src", oomFileName, 30, 80 * 300, 300, 512, true);
+                final java.nio.file.Path oomDiskPath = java.nio.file.Path.of(root, oomFileName);
+                final byte[] oomRaw = Files.readAllBytes(oomDiskPath);
+                final int oomFooterLen = ByteBuffer.wrap(oomRaw, oomRaw.length - 8, 4)
+                        .order(ByteOrder.LITTLE_ENDIAN)
+                        .getInt();
+                Assert.assertTrue("expected oom-test Thrift footer > 64 KiB, got " + oomFooterLen, oomFooterLen > (64 << 10));
+                try (Path oomPath = new Path().of(oomDiskPath.toString())) {
+                    final long baselineFooterBytes;
+                    final long fullTailBytes;
+                    final IoParquetFile probe = new IoParquetFile(TestFilesFacadeImpl.INSTANCE, () -> {
+                    });
+                    try {
+                        Assert.assertTrue(probe.open(oomPath, false, null, null));
+                        probe.checkOpen();
+                        Assert.assertTrue(probe.getDecoder().hasPageIndex());
+                        Assert.assertTrue(probe.hasCachedTail());
+                        fullTailBytes = probe.getFooterReadBytes();
+                    } finally {
+                        probe.release();
+                        probe.closePath();
+                    }
+                    try (ParquetFileDecoder footerProbe = new ParquetFileDecoder()) {
+                        final long before = Unsafe.getRssMemUsed();
+                        IoParquetFile.readFooterOnly(TestFilesFacadeImpl.INSTANCE, oomPath.$(), false, footerProbe);
+                        baselineFooterBytes = Math.max(64L << 10, Unsafe.getRssMemUsed() - before);
+                    }
+                    boolean hasObservedOomSkip = false;
+                    final long step = 32L << 10;
+                    final long maxSlack = baselineFooterBytes + fullTailBytes + (2L << 20);
+                    for (long slack = baselineFooterBytes; slack <= maxSlack; slack += step) {
+                        final IoParquetFile oomFile = new IoParquetFile(TestFilesFacadeImpl.INSTANCE, () -> {
+                        });
+                        final long rssBefore = Unsafe.getRssMemUsed();
+                        Unsafe.setRssMemLimit(rssBefore + slack);
+                        try {
+                            Assert.assertTrue(oomFile.open(oomPath, false, null, null));
+                            oomFile.checkOpen();
+                            if (!oomFile.hasCachedTail() && oomFile.getDecoder().hasPageIndex()) {
+                                hasObservedOomSkip = true;
+                                Assert.assertEquals(
+                                        -1,
+                                        oomFile.tryLoadRgIndexBuffersSync(0, filterStubs, offsetCols, 64L << 10, true, tmpRanges, outBufMeta)
+                                );
+                                break;
+                            }
+                        } catch (CairoException e) {
+                            Assert.assertTrue("unexpected non-OOM error during RSS sweep: " + e.getFlyweightMessage(), e.isOutOfMemory());
+                        } finally {
+                            Unsafe.setRssMemLimit(0);
+                            oomFile.release();
+                            oomFile.closePath();
+                        }
+                    }
+                    Assert.assertTrue("expected RSS limit sweep to trigger graceful PageIndex tail OOM skip", hasObservedOomSkip);
+                }
             }
 
             // 5. End-to-end SQL queries across BATCH (mmap, io, direct_io) and LEGACY return identical
             //    exact results on both full scan and page-pruned filtered + ORDER BY LIMIT queries.
             final String fullSql = "SELECT count() c, sum(c0) s0 FROM read_parquet('" + fileName + "')";
             final String fullExpected = "c\ts0\n" + totalRows + "\t" + expectedSumC0 + "\n";
+            final String noIdxFullSql = "SELECT count() c, sum(c0) s0 FROM read_parquet('wide_large_footer_no_index.parquet')";
             final String filteredSql = "SELECT count() c, sum(c0) s0, sum(c" + (colCount - 1) + ") sLast FROM read_parquet('" + fileName + "') WHERE c0 >= 501 AND c0 <= 550";
             final String filteredExpected = "c\ts0\tsLast\n" + expectedFilteredCount + "\t" + expectedFilteredSumC0 + "\t" + expectedFilteredSumLast + "\n";
             final String topKSql = "SELECT c0, c" + (colCount - 1) + " FROM read_parquet('" + fileName + "') WHERE c0 >= 100 AND c0 <= 1900 ORDER BY c0 DESC LIMIT 3";
@@ -369,20 +488,14 @@ public class ParquetIoCachingAndReuseTest extends AbstractCairoTest {
                     for (int m = 0, mn = modes.size(); m < mn; m++) {
                         final String mode = modes.getQuick(m);
                         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
-                        final StringSink sink = new StringSink();
-                        printSql(fullSql, sink);
-                        TestUtils.assertEquals(qe + "/" + mode + " full", fullExpected, sink);
-
-                        sink.clear();
-                        printSql(filteredSql, sink);
-                        TestUtils.assertEquals(qe + "/" + mode + " filtered", filteredExpected, sink);
-
-                        sink.clear();
-                        printSql(topKSql, sink);
-                        TestUtils.assertEquals(qe + "/" + mode + " topK", topKExpected, sink);
+                        assertQuery(fullSql).noLeakCheck().noRandomAccess().expectSize().returns(fullExpected);
+                        assertQuery(noIdxFullSql).noLeakCheck().noRandomAccess().expectSize().returns(fullExpected);
+                        assertQuery(filteredSql).noLeakCheck().noRandomAccess().expectSize().returns(filteredExpected);
+                        assertQuery(topKSql).noLeakCheck().inferRandomAccess().sizeMayVary().returns(topKExpected);
                     }
                 }
             } finally {
+                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
                 sqlExecutionContext.setQueryEngine(prevEngine);
             }
         });
@@ -518,23 +631,69 @@ public class ParquetIoCachingAndReuseTest extends AbstractCairoTest {
                     Assert.assertNull(pf.close());
                 }
 
-                // Fault injection on cold miss: read fails cleanly, leaks nothing, publishes nothing.
+                // Fault injection on cold miss: read fails cleanly, restores partitionPath, leaks nothing, publishes nothing.
                 fdCache.clear();
                 failPmRead.set(true);
                 try {
                     Assert.assertThrows(CairoException.class, () -> pf.readMetadata(partPath, firstPqSize, 0, fdCache, tableDirName, statBuf));
+                    Assert.assertEquals("partitionPath must be restored after fault", firstPartDir.toString(), partPath.toString());
                     Assert.assertEquals(0, fdCache.getParquetMetaSize());
                 } finally {
                     failPmRead.set(false);
                     Assert.assertNull(pf.close());
                 }
 
-                // Recovery after fault succeeds cleanly.
+                // Recovery after fault succeeds cleanly; calling readMetadata repeatedly without close()
+                // defensively releases prior cached/uncached metadata with zero leaks under -ea and -da.
                 try {
                     pf.readMetadata(partPath, firstPqSize, 0, fdCache, tableDirName, statBuf);
                     Assert.assertEquals(200L, pf.getMetadata().getPartitionRowCount());
+                    // Second cached read without intervening close()
+                    pf.readMetadata(partPath, firstPqSize, 0, fdCache, tableDirName, statBuf);
+                    Assert.assertEquals(200L, pf.getMetadata().getPartitionRowCount());
+                    // Uncached read after cached read without intervening close()
+                    try (Path pmFile = new Path().of(firstPartDir.resolve(TableUtils.PARQUET_METADATA_FILE_NAME).toString())) {
+                        pf.readMetadata(pmFile.$(), firstPqSize);
+                        Assert.assertEquals(200L, pf.getMetadata().getPartitionRowCount());
+                        // Cached read after uncached read without intervening close()
+                        pf.readMetadata(partPath, firstPqSize, 0, fdCache, tableDirName, statBuf);
+                        Assert.assertEquals(200L, pf.getMetadata().getPartitionRowCount());
+                    }
                 } finally {
                     Assert.assertNull(pf.close());
+                }
+
+                // In-place _pm MVCC update (O3 append into existing Parquet partition): data.parquet is
+                // appended in-place and _pm updates with a new committedSize, invalidating the stale entry.
+                if (!Os.isWindows()) {
+                    execute("INSERT INTO retained_pq VALUES (99999, 'o3_in_place_update', '2024-01-01T00:00:00.500000Z')");
+                    final long updatedPqSize;
+                    final long updatedNameTxn;
+                    try (TableReader r = getReader("retained_pq")) {
+                        updatedPqSize = r.getTxFile().getPartitionParquetFileSize(0);
+                        updatedNameTxn = r.getTxFile().getPartitionNameTxn(0);
+                    }
+                    final java.nio.file.Path updatedPartDir = updatedNameTxn == -1
+                            ? firstPartDir
+                            : firstPartDir.getParent().resolve("2024-01-01." + updatedNameTxn);
+                    final long missesBeforeO3 = fdCache.getParquetMetaMisses();
+                    final long hitsBeforeO3 = fdCache.getParquetMetaHits();
+                    try (Path updatedPath = new Path().of(updatedPartDir.toString())) {
+                        try {
+                            pf.readMetadata(updatedPath, updatedPqSize, 0, fdCache, tableDirName, statBuf);
+                            Assert.assertEquals(201L, pf.getMetadata().getPartitionRowCount());
+                            Assert.assertEquals("in-place _pm MVCC update must miss cache", missesBeforeO3 + 1, fdCache.getParquetMetaMisses());
+                        } finally {
+                            Assert.assertNull(pf.close());
+                        }
+                        try {
+                            pf.readMetadata(updatedPath, updatedPqSize, 0, fdCache, tableDirName, statBuf);
+                            Assert.assertEquals(201L, pf.getMetadata().getPartitionRowCount());
+                            Assert.assertEquals("subsequent read of updated _pm must hit cache", hitsBeforeO3 + 1, fdCache.getParquetMetaHits());
+                        } finally {
+                            Assert.assertNull(pf.close());
+                        }
+                    }
                 }
             } finally {
                 Unsafe.free(statBuf, ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_DEFAULT);
@@ -543,11 +702,21 @@ public class ParquetIoCachingAndReuseTest extends AbstractCairoTest {
             // 2. End-to-end ORDER BY ... LIMIT query exercising IoRetainedRows.bind() through CairoEngine's IoFdCache.
             final String topKSql = "SELECT id, wide_v FROM retained_pq ORDER BY id DESC LIMIT 5";
             final StringBuilder expectedTopK = new StringBuilder("id\twide_v\n");
-            for (int id = 1200; id >= 1196; id--) {
-                expectedTopK.append(id)
-                        .append("\twide_payload_0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789abcdef_")
-                        .append(id)
-                        .append('\n');
+            if (!Os.isWindows()) {
+                expectedTopK.append("99999\to3_in_place_update\n");
+                for (int id = 1200; id >= 1197; id--) {
+                    expectedTopK.append(id)
+                            .append("\twide_payload_0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789abcdef_")
+                            .append(id)
+                            .append('\n');
+                }
+            } else {
+                for (int id = 1200; id >= 1196; id--) {
+                    expectedTopK.append(id)
+                            .append("\twide_payload_0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789abcdef_")
+                            .append(id)
+                            .append('\n');
+                }
             }
 
             final QueryEngine prevEngine = sqlExecutionContext.getQueryEngine();
@@ -582,7 +751,11 @@ public class ParquetIoCachingAndReuseTest extends AbstractCairoTest {
                             engineCache.getParquetMetaHits() - metaHitsAfterCold >= 10
                     );
                 }
+
+                // Also verify two-pass cursor consistency through assertQuery().returns().
+                assertQuery(topKSql).noLeakCheck().inferRandomAccess().sizeMayVary().returns(expectedTopK.toString());
             } finally {
+                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
                 sqlExecutionContext.setQueryEngine(prevEngine);
             }
         });
@@ -775,6 +948,21 @@ public class ParquetIoCachingAndReuseTest extends AbstractCairoTest {
             execute("INSERT INTO mmap_reuse_pq VALUES (9999, 'tail', '2024-01-10T00:00:00.000000Z')");
             execute("ALTER TABLE mmap_reuse_pq CONVERT PARTITION TO PARQUET LIST '2024-01-01', '2024-01-02'");
 
+            // Second table with a completely different schema (5 columns: INT, DOUBLE, BOOLEAN, SYMBOL, TIMESTAMP)
+            // to verify DecodeContext reuse across different column counts/types and mmap <-> ofExtents switches.
+            execute("""
+                    CREATE TABLE diff_schema_pq AS (
+                        SELECT
+                            x::INT i,
+                            (x * 1.5)::DOUBLE d,
+                            (x % 2 = 0)::BOOLEAN b,
+                            ('sym_' || (x % 5))::SYMBOL s,
+                            ('2024-01-01'::TIMESTAMP + x * 1_000_000L)::TIMESTAMP ts
+                        FROM long_sequence(200)
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""");
+            execute("INSERT INTO diff_schema_pq VALUES (0, 0.0, false, 'tail', '2024-01-10T00:00:00.000000Z')");
+            execute("ALTER TABLE diff_schema_pq CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+
             final String tableDirName = engine.verifyTableName("mmap_reuse_pq").getDirName();
             final java.nio.file.Path tableDir = java.nio.file.Path.of(root, tableDirName);
             final ObjList<java.nio.file.Path> parquetFiles = new ObjList<>(2);
@@ -785,11 +973,12 @@ public class ParquetIoCachingAndReuseTest extends AbstractCairoTest {
             }
             Assert.assertEquals(2, parquetFiles.size());
 
-            // 1. ParquetPartitionDecoder.of(ParquetMetaFileReader, ...) reuses DecodeContext across partitions.
+            // 1. ParquetPartitionDecoder.of(...) reuses DecodeContext across partitions, different
+            //    schemas/types, mmap <-> ofExtents switches, and recovers cleanly after corrupt ZSTD.
             try (
                     ParquetPartitionDecoder decoder = new ParquetPartitionDecoder();
                     RowGroupBuffers buffers = new RowGroupBuffers(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
-                    DirectIntList decodeCols = new DirectIntList(4, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                    DirectIntList decodeCols = new DirectIntList(8, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
                     Path pmPath = new Path()
             ) {
                 decodeCols.add(0);
@@ -822,6 +1011,115 @@ public class ParquetIoCachingAndReuseTest extends AbstractCairoTest {
                         Unsafe.free(pqBuf, pqBytes.length, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
                     }
                 }
+
+                // Switch SAME decoder from mmap of(...) to explicit-IO ofExtents(...) on a DIFFERENT schema!
+                final IntList diffCols = new IntList();
+                diffCols.add(0);
+                diffCols.add(1);
+                diffCols.add(2);
+                diffCols.add(3);
+                diffCols.add(4);
+                try (
+                        FileReadPool diffPool = new FileReadPool(TestFilesFacadeImpl.INSTANCE, 0);
+                        TableReader diffMeta = getReader("diff_schema_pq");
+                        FullPartitionFrameCursorFactory diffFrames = new FullPartitionFrameCursorFactory(
+                                diffMeta.getTableToken(),
+                                diffMeta.getMetadataVersion(),
+                                TestUtils.tableDescriptor(diffMeta.getMetadata()),
+                                PartitionFrameCursorFactory.ORDER_ASC,
+                                null,
+                                false
+                        );
+                        IoTableReader diffIo = new IoTableReader(configuration);
+                        ChunkWindow diffWindow = new ChunkWindow();
+                        ParquetDecodeProgress diffProgress = new ParquetDecodeProgress()
+                ) {
+                    final FileReadQueue diffQueue = diffPool.acquireQueue();
+                    final AbstractPartitionFrameCursorFactory.Snapshot snap = new AbstractPartitionFrameCursorFactory.Snapshot();
+                    diffFrames.setSnapshotColumns(diffCols, true);
+                    diffFrames.setSnapshot(snap);
+                    final TableReader tr = diffFrames.openReader(sqlExecutionContext, diffCols);
+                    try {
+                        diffIo.of(tr, diffCols, false, false, diffQueue);
+                        final IoPartition part = diffIo.acquirePartition(0);
+                        try {
+                            part.checkFiles();
+                            final ParquetMetaFileReader diffPm = part.getParquetFile().getMetadata();
+                            decodeCols.clear();
+                            decodeCols.add(0);
+                            decodeCols.add(ColumnType.INT);
+                            decodeCols.add(1);
+                            decodeCols.add(ColumnType.DOUBLE);
+                            decodeCols.add(2);
+                            decodeCols.add(ColumnType.BOOLEAN);
+                            final IntHashSet diffFileCols = new IntHashSet();
+                            diffFileCols.add(0);
+                            diffFileCols.add(1);
+                            diffFileCols.add(2);
+                            diffWindow.of(diffIo, diffQueue, null, w -> {
+                            });
+                            decoder.ofExtents(diffPm, diffPm.getParquetFileSize(), diffWindow.getExtentsAddress(), 7, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                            diffWindow.open(part, 0, diffFileCols);
+                            readAllMissing(diffWindow, decoder, decodeCols, 0, 0, 100, diffProgress);
+                            Assert.assertEquals(100, decoder.decodeRowGroup(buffers, decodeCols, 0, 0, 100));
+                            Assert.assertEquals("switching mmap -> ofExtents with different schema must reuse DecodeContext", prevCtxPtr, decoder.getDecodeContextPtr());
+                            Assert.assertEquals(1, Unsafe.getInt(buffers.getChunkDataPtr(0)));
+                            Assert.assertEquals(1.5, Unsafe.getDouble(buffers.getChunkDataPtr(1)), 0.0);
+                            Assert.assertEquals(0, Unsafe.getByte(buffers.getChunkDataPtr(2)));
+                        } finally {
+                            decoder.detachForReuse();
+                            diffWindow.detachPartition();
+                            part.release();
+                        }
+                        diffIo.clear();
+                    } finally {
+                        diffQueue.close();
+                        tr.releaseFrameCursor();
+                        Misc.free(snap);
+                    }
+                }
+
+                // Corrupt ZSTD payload decode failure -> rebind to valid partition -> SAME DecodeContext recovers cleanly!
+                decodeCols.clear();
+                decodeCols.add(0);
+                decodeCols.add(ColumnType.LONG);
+                decodeCols.add(1);
+                decodeCols.add(ColumnType.VARCHAR);
+                final java.nio.file.Path validPq = parquetFiles.getQuick(0);
+                final java.nio.file.Path validPm = validPq.resolveSibling(TableUtils.PARQUET_METADATA_FILE_NAME);
+                final byte[] validBytes = Files.readAllBytes(validPq);
+                final long corruptBuf = Unsafe.malloc(validBytes.length, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                final long cleanBuf = Unsafe.malloc(validBytes.length, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                final ParquetFile pfCorrupt = new ParquetFile(TestFilesFacadeImpl.INSTANCE);
+                try {
+                    for (int i = 0; i < validBytes.length; i++) {
+                        Unsafe.putByte(cleanBuf + i, validBytes[i]);
+                        Unsafe.putByte(corruptBuf + i, validBytes[i]);
+                    }
+                    pfCorrupt.readMetadata(pmPath.of(validPm.toString()).$(), validBytes.length);
+                    final long chunkOff = pfCorrupt.getMetadata().getChunkOffset(0, 1);
+                    final long chunkLen = pfCorrupt.getMetadata().getChunkSize(0, 1);
+                    // Corrupt bytes inside the ZSTD-compressed VARCHAR column chunk payload (after page header).
+                    for (long off = chunkOff + Math.min(24L, chunkLen / 2); off < chunkOff + chunkLen; off++) {
+                        Unsafe.putByte(corruptBuf + off, (byte) ~Unsafe.getByte(corruptBuf + off));
+                    }
+                    decoder.of(pfCorrupt.getMetadata(), corruptBuf, validBytes.length, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                    Assert.assertThrows(CairoException.class, () -> decoder.decodeRowGroup(buffers, decodeCols, 0, 0, 100));
+                    Assert.assertEquals("DecodeContext stays intact after decode failure", prevCtxPtr, decoder.getDecodeContextPtr());
+
+                    // Rebind to valid data on the SAME decoder and verify exact recovery!
+                    decoder.of(pfCorrupt.getMetadata(), cleanBuf, validBytes.length, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                    Assert.assertEquals(100, decoder.decodeRowGroup(buffers, decodeCols, 0, 0, 100));
+                    Assert.assertEquals("DecodeContext reused cleanly after decode error", prevCtxPtr, decoder.getDecodeContextPtr());
+                    Assert.assertEquals(1L, Unsafe.getLong(buffers.getChunkDataPtr(0)));
+                    Assert.assertEquals(100L, Unsafe.getLong(buffers.getChunkDataPtr(0) + 99L * Long.BYTES));
+                    decoder.detachForReuse();
+                } finally {
+                    Assert.assertNull(pfCorrupt.close());
+                    Unsafe.free(corruptBuf, validBytes.length, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                    Unsafe.free(cleanBuf, validBytes.length, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                }
+
                 Assert.assertThrows(
                         NullPointerException.class,
                         () -> decoder.of(null, 0, 0, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER)
@@ -829,13 +1127,15 @@ public class ParquetIoCachingAndReuseTest extends AbstractCairoTest {
                 Assert.assertEquals(0L, decoder.getDecodeContextPtr());
             }
 
-            // 2. ParquetFileDecoder.detachForReuse() preserves DecodeContext across ofExtents rebinds.
+            // 2. ParquetFileDecoder.detachForReuse() preserves DecodeContext, clears metadata names,
+            //    and destroys DecodeContext cleanly on invalid ofExtents / of errors under -ea and -da.
             final java.nio.file.Path pq0 = parquetFiles.getQuick(0);
             try (
                     Path filePath = new Path().of(pq0.toString());
                     FileReadPool pool = new FileReadPool(TestFilesFacadeImpl.INSTANCE, 0);
                     ChunkWindow window = new ChunkWindow();
                     ParquetFileDecoder view = new ParquetFileDecoder();
+                    ParquetFileDecoder closedSource = new ParquetFileDecoder();
                     RowGroupBuffers buffers = new RowGroupBuffers(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
                     DirectIntList decodeCols = new DirectIntList(2, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
                     ParquetDecodeProgress progress = new ParquetDecodeProgress()
@@ -855,6 +1155,7 @@ public class ParquetIoCachingAndReuseTest extends AbstractCairoTest {
                         window.of(64L << 10, queue, null, w -> {
                         });
                         view.ofExtents(ioFile.getDecoder(), window.getExtentsAddress(), ioFile.getOpenId());
+                        Assert.assertEquals(3, view.getColumnNameCountForTest());
                         window.open(ioFile, rg, fileCols);
                         progress.forget();
                         final long allocator = Unsafe.getNativeAllocator(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
@@ -876,7 +1177,33 @@ public class ParquetIoCachingAndReuseTest extends AbstractCairoTest {
                         Assert.assertEquals(rg * 100L + 1L, Unsafe.getLong(buffers.getChunkDataPtr(0)));
                         view.detachForReuse();
                         Assert.assertEquals(firstCtx, view.getDecodeContextPtr());
+                        Assert.assertEquals("detachForReuse must clear DirectString columnNames", 0, view.getColumnNameCountForTest());
                     }
+
+                    // Error paths on ofExtents() and of() must destroy retained DecodeContext cleanly under -ea and -da.
+                    Assert.assertThrows(CairoException.class, () -> view.ofExtents(null, window.getExtentsAddress(), 0));
+                    Assert.assertEquals(0L, view.getDecodeContextPtr());
+
+                    // Re-allocate DecodeContext, then test closed source & null extentsAddr & of(null/closed).
+                    view.ofExtents(ioFile.getDecoder(), window.getExtentsAddress(), ioFile.getOpenId());
+                    view.decodeRowGroup(buffers, decodeCols, 1, 0, 100);
+                    Assert.assertNotEquals(0L, view.getDecodeContextPtr());
+                    Assert.assertThrows(CairoException.class, () -> view.ofExtents(closedSource, window.getExtentsAddress(), 0));
+                    Assert.assertEquals(0L, view.getDecodeContextPtr());
+
+                    view.ofExtents(ioFile.getDecoder(), window.getExtentsAddress(), ioFile.getOpenId());
+                    view.decodeRowGroup(buffers, decodeCols, 1, 0, 100);
+                    Assert.assertNotEquals(0L, view.getDecodeContextPtr());
+                    Assert.assertThrows(CairoException.class, () -> view.ofExtents(ioFile.getDecoder(), 0L, 0));
+                    Assert.assertEquals(0L, view.getDecodeContextPtr());
+
+                    view.ofExtents(ioFile.getDecoder(), window.getExtentsAddress(), ioFile.getOpenId());
+                    view.decodeRowGroup(buffers, decodeCols, 1, 0, 100);
+                    Assert.assertNotEquals(0L, view.getDecodeContextPtr());
+                    Assert.assertThrows(CairoException.class, () -> view.of(closedSource));
+                    Assert.assertEquals(0L, view.getDecodeContextPtr());
+                    Assert.assertThrows(CairoException.class, () -> view.of((ParquetFileDecoder) null));
+                    Assert.assertEquals(0L, view.getDecodeContextPtr());
                 } finally {
                     view.close();
                     Assert.assertEquals(0L, view.getDecodeContextPtr());
@@ -1059,25 +1386,191 @@ public class ParquetIoCachingAndReuseTest extends AbstractCairoTest {
             try {
                 sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                 setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
-                final StringSink sink = new StringSink();
-                printSql("SELECT count() c, sum(id) s FROM conc_pq", sink);
-                TestUtils.assertEquals("c\ts\n801\t320400\n", sink);
+                assertQuery("SELECT count() c, sum(id) s FROM conc_pq").noLeakCheck().noRandomAccess().expectSize().returns("c\ts\n801\t320400\n");
 
                 execute("ALTER TABLE conc_pq DROP PARTITION LIST '2024-01-01'");
-                sink.clear();
-                printSql("SELECT count() c, sum(id) s FROM conc_pq", sink);
-                TestUtils.assertEquals("c\ts\n601\t300300\n", sink);
+                assertQuery("SELECT count() c, sum(id) s FROM conc_pq").noLeakCheck().noRandomAccess().expectSize().returns("c\ts\n601\t300300\n");
 
                 execute("ALTER TABLE conc_pq ADD COLUMN extra INT");
-                sink.clear();
-                printSql("SELECT count() c, count(extra) e FROM conc_pq", sink);
-                TestUtils.assertEquals("c\te\n601\t0\n", sink);
+                assertQuery("SELECT count() c, count(extra) e FROM conc_pq").noLeakCheck().noRandomAccess().expectSize().returns("c\te\n601\t0\n");
 
                 execute("TRUNCATE TABLE conc_pq");
-                sink.clear();
-                printSql("SELECT count() c FROM conc_pq", sink);
-                TestUtils.assertEquals("c\n0\n", sink);
+                assertQuery("SELECT count() c FROM conc_pq").noLeakCheck().noRandomAccess().expectSize().returns("c\n0\n");
             } finally {
+                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
+                sqlExecutionContext.setQueryEngine(prevEngine);
+            }
+        });
+    }
+
+    @Test
+    public void testAsyncFileWindowHandOffWithActiveIoFdCacheEviction() throws Exception {
+        final ConcurrentHashMap<Long, Boolean> parquetDataFds = new ConcurrentHashMap<>();
+        final AtomicBoolean isHolding = new AtomicBoolean(false);
+        final AtomicBoolean hasEntered = new AtomicBoolean(false);
+        final CountDownLatch readEntered = new CountDownLatch(1);
+        final CountDownLatch allowReadFinish = new CountDownLatch(1);
+        final FilesFacade heldReadFf = new TestFilesFacadeImpl() {
+            @Override
+            public boolean close(long fd) {
+                parquetDataFds.remove(fd);
+                return super.close(fd);
+            }
+
+            @Override
+            public boolean isCachingSafe() {
+                return true;
+            }
+
+            @Override
+            public long openRO(LPSZ name) {
+                final long fd = super.openRO(name);
+                if (fd >= 0 && Utf8s.endsWithAscii(name, TableUtils.PARQUET_PARTITION_NAME)) {
+                    parquetDataFds.put(fd, Boolean.TRUE);
+                }
+                return fd;
+            }
+
+            @Override
+            public long openRONoCache(LPSZ name) {
+                final long fd = super.openRONoCache(name);
+                if (fd >= 0 && Utf8s.endsWithAscii(name, TableUtils.PARQUET_PARTITION_NAME)) {
+                    parquetDataFds.put(fd, Boolean.TRUE);
+                }
+                return fd;
+            }
+
+            @Override
+            public long read(long fd, long buf, long len, long offset) {
+                if (isHolding.get() && parquetDataFds.containsKey(fd) && hasEntered.compareAndSet(false, true)) {
+                    readEntered.countDown();
+                    try {
+                        allowReadFinish.await(30, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                return super.read(fd, buf, len, offset);
+            }
+        };
+
+        assertMemoryLeak(heldReadFf, () -> {
+            setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+            setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "zstd");
+            execute("""
+                    CREATE TABLE handoff_pq AS (
+                        SELECT
+                            x::LONG id,
+                            ('handoff_zstd_payload_' || x)::VARCHAR v,
+                            ('2024-01-01'::TIMESTAMP + ((x - 1) / 300) * 86_400_000_000L + ((x - 1) % 300) * 1_000_000L)::TIMESTAMP ts
+                        FROM long_sequence(900)
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""");
+            execute("INSERT INTO handoff_pq VALUES (0, 'tail', '2024-01-10T00:00:00.000000Z')");
+            execute("ALTER TABLE handoff_pq CONVERT PARTITION TO PARQUET LIST '2024-01-01', '2024-01-02', '2024-01-03'");
+            execute("ALTER TABLE handoff_pq DROP PARTITION LIST '2024-01-10'");
+
+            final String tableDirName = engine.verifyTableName("handoff_pq").getDirName();
+            final QueryEngine prevEngine = sqlExecutionContext.getQueryEngine();
+            final FileReadPool pool = engine.getFileReadPool();
+            final Object settleLock = new Object();
+            final int[] handOffAndSettle = new int[2];
+            final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine);
+            try (SqlExecutionContextImpl cancellable = new SqlExecutionContextImpl(engine, 2)
+                    .with(sqlExecutionContext.getSecurityContext(), null, null, -1, breaker)) {
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                cancellable.setQueryEngine(QueryEngine.BATCH);
+                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
+
+                // Warm IoFdCache with shared Arc<JniParquetMetaReader> prototypes first.
+                assertQuery("SELECT count() c, sum(id) s FROM handoff_pq")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("c\ts\n900\t405450\n");
+
+                pool.setReleaseObserver(new FileWindow.ReleaseObserver() {
+                    @Override
+                    public void onHandOff(FileWindow window) {
+                        synchronized (settleLock) {
+                            handOffAndSettle[0]++;
+                        }
+                    }
+
+                    @Override
+                    public void onSettled(FileWindow window) {
+                        synchronized (settleLock) {
+                            handOffAndSettle[1]++;
+                            settleLock.notifyAll();
+                        }
+                    }
+                });
+
+                // Block the first data.parquet chunk read on a FileReadPool worker and cancel the query
+                // so ChunkStorage.letGo() hands off the window while reads are in flight.
+                isHolding.set(true);
+                final Thread canceller = new Thread(() -> {
+                    try {
+                        Assert.assertTrue("timed out waiting for data.parquet read to block", readEntered.await(15, TimeUnit.SECONDS));
+                        breaker.cancel();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }, "handoff-canceller");
+                canceller.start();
+                try (RecordCursorFactory factory = select("SELECT id, v FROM handoff_pq ORDER BY v DESC", cancellable)) {
+                    final RecordCursor cursor = factory.getCursor(cancellable);
+                    try {
+                        final CairoException err = Assert.assertThrows(CairoException.class, () -> {
+                            while (cursor.hasNext()) {
+                                Assert.assertNotNull(cursor.getRecord());
+                            }
+                        });
+                        Assert.assertTrue("expected cancellation error", err.isCancellation());
+                    } finally {
+                        // Close the cursor while the read is STILL held in FileReadPool -> triggers async hand-off.
+                        cursor.close();
+                    }
+                    // At least one ChunkWindow is now handed off to in-flight reads.
+                    synchronized (settleLock) {
+                        Assert.assertTrue("expected async FileWindow hand-off", handOffAndSettle[0] > 0);
+                        Assert.assertTrue("handed-off window must still be in flight before release", handOffAndSettle[1] < handOffAndSettle[0]);
+                    }
+
+                    // Evict IoFdCache completely BEFORE FileWindow.settle() runs!
+                    // FileWindow.settle() will free IoPartition's _pm buffer BEFORE calling ChunkStorage.onReadsSettled().
+                    // Because ChunkStorage.onBeforeLetGo() detached PartitionDecoder BEFORE hand-off, no UAF occurs.
+                    engine.getIoFdCache().evictTable(tableDirName);
+                    engine.getIoFdCache().clear();
+                    Assert.assertEquals(0, engine.getIoFdCache().getParquetMetaSize());
+                } finally {
+                    isHolding.set(false);
+                    allowReadFinish.countDown();
+                    canceller.join(10_000);
+                }
+
+                // Wait deterministically for all handed-off windows to finish settling.
+                synchronized (settleLock) {
+                    final long deadline = System.currentTimeMillis() + 15_000L;
+                    while (handOffAndSettle[1] < handOffAndSettle[0]) {
+                        final long left = deadline - System.currentTimeMillis();
+                        Assert.assertTrue("handed-off windows failed to settle", left > 0);
+                        settleLock.wait(left);
+                    }
+                    Assert.assertEquals("all handed-off windows must settle", handOffAndSettle[0], handOffAndSettle[1]);
+                }
+                breaker.reset();
+
+                // Verify table and engine remain completely healthy after async hand-off + eviction.
+                assertQuery("SELECT count() c, sum(id) s FROM handoff_pq")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("c\ts\n900\t405450\n");
+            } finally {
+                pool.setReleaseObserver(null);
+                isHolding.set(false);
+                allowReadFinish.countDown();
+                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
                 sqlExecutionContext.setQueryEngine(prevEngine);
             }
         });
@@ -1108,20 +1601,35 @@ public class ParquetIoCachingAndReuseTest extends AbstractCairoTest {
             String fileName,
             int colCount,
             int totalRows,
-            int rowsPerRg
+            int rowsPerRg,
+            int pageSize,
+            boolean isStatisticsEnabled
     ) throws Exception {
         final StringBuilder ddl = new StringBuilder("CREATE TABLE ").append(tableName).append(" (");
         for (int c = 0; c < colCount; c++) {
-            ddl.append("c").append(c).append(" LONG, ");
+            if (c > 0) {
+                ddl.append(", ");
+            }
+            ddl.append("c").append(c).append(" LONG");
         }
-        ddl.append("ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+        if (isStatisticsEnabled) {
+            ddl.append(", ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+        } else {
+            ddl.append(')');
+        }
         execute(ddl.toString());
 
         final StringBuilder ins = new StringBuilder("INSERT INTO ").append(tableName).append(" SELECT ");
         for (int c = 0; c < colCount; c++) {
-            ins.append("x + ").append(c).append(", ");
+            if (c > 0) {
+                ins.append(", ");
+            }
+            ins.append("x + ").append(c);
         }
-        ins.append("('2024-01-01'::TIMESTAMP + x * 1_000L)::TIMESTAMP FROM long_sequence(").append(totalRows).append(')');
+        if (isStatisticsEnabled) {
+            ins.append(", ('2024-01-01'::TIMESTAMP + x * 1_000L)::TIMESTAMP");
+        }
+        ins.append(" FROM long_sequence(").append(totalRows).append(')');
         execute(ins.toString());
 
         try (
@@ -1134,13 +1642,219 @@ public class ParquetIoCachingAndReuseTest extends AbstractCairoTest {
                     descriptor,
                     outPath,
                     ParquetCompression.packCompressionCodecLevel(ParquetCompression.COMPRESSION_UNCOMPRESSED, 0),
-                    true,
+                    isStatisticsEnabled,
                     false,
                     rowsPerRg,
-                    1024,
+                    pageSize,
                     ParquetVersion.PARQUET_VERSION_V1,
                     0.0
             );
+        }
+    }
+
+    /**
+     * Rewrites a Parquet file's Thrift Compact {@code FileMetaData} omitting {@code ColumnChunk}
+     * Page Index fields (4..7: {@code offset_index_offset/length}, {@code column_index_offset/length}),
+     * keeping all data pages at their original offsets so {@code hasPageIndex()} is {@code false}.
+     */
+    private static byte[] stripPageIndexFromParquet(byte[] fileBytes) {
+        final int footerLen = ByteBuffer.wrap(fileBytes, fileBytes.length - 8, 4)
+                .order(ByteOrder.LITTLE_ENDIAN)
+                .getInt();
+        final int footerStart = fileBytes.length - 8 - footerLen;
+        final int footerEnd = fileBytes.length - 8;
+        final ThriftCursor cur = new ThriftCursor(fileBytes, footerStart, footerEnd);
+        final ByteArrayOutputStream stripped = new ByteArrayOutputStream(footerLen);
+        int lastId = 0;
+        while (true) {
+            final int fieldStart = cur.pos;
+            final int[] fh = cur.readFieldHeader(lastId);
+            if (fh[1] == 0) {
+                stripped.write(0);
+                break;
+            }
+            lastId = fh[0];
+            if (fh[0] == 4 && fh[1] == 9) { // FileMetaData.row_groups: list<RowGroup>
+                final int listHeaderStart = cur.pos;
+                final int[] rgList = cur.readListHeader();
+                stripped.write(fileBytes, fieldStart, cur.pos - fieldStart);
+                Assert.assertEquals(12, rgList[0]);
+                for (int rg = 0; rg < rgList[1]; rg++) {
+                    int rgLast = 0;
+                    while (true) {
+                        final int rgFieldStart = cur.pos;
+                        final int[] rgFh = cur.readFieldHeader(rgLast);
+                        if (rgFh[1] == 0) {
+                            stripped.write(0);
+                            break;
+                        }
+                        rgLast = rgFh[0];
+                        if (rgFh[0] == 1 && rgFh[1] == 9) { // RowGroup.columns: list<ColumnChunk>
+                            final int[] colList = cur.readListHeader();
+                            stripped.write(fileBytes, rgFieldStart, cur.pos - rgFieldStart);
+                            Assert.assertEquals(12, colList[0]);
+                            for (int c = 0; c < colList[1]; c++) {
+                                int colLast = 0;
+                                int prevEmitted = 0;
+                                while (true) {
+                                    final int[] colFh = cur.readFieldHeader(colLast);
+                                    if (colFh[1] == 0) {
+                                        stripped.write(0);
+                                        break;
+                                    }
+                                    colLast = colFh[0];
+                                    final int valStart = cur.pos;
+                                    cur.skipValue(colFh[1]);
+                                    final int valEnd = cur.pos;
+                                    if (colFh[0] >= 4 && colFh[0] <= 7) {
+                                        continue;
+                                    }
+                                    writeThriftFieldHeader(stripped, colFh[0], prevEmitted, colFh[1]);
+                                    stripped.write(fileBytes, valStart, valEnd - valStart);
+                                    prevEmitted = colFh[0];
+                                }
+                            }
+                        } else {
+                            cur.skipValue(rgFh[1]);
+                            stripped.write(fileBytes, rgFieldStart, cur.pos - rgFieldStart);
+                        }
+                    }
+                }
+                Assert.assertTrue(listHeaderStart < cur.pos);
+            } else {
+                cur.skipValue(fh[1]);
+                stripped.write(fileBytes, fieldStart, cur.pos - fieldStart);
+            }
+        }
+        final byte[] newFooter = stripped.toByteArray();
+        final byte[] out = new byte[footerStart + newFooter.length + 8];
+        System.arraycopy(fileBytes, 0, out, 0, footerStart);
+        System.arraycopy(newFooter, 0, out, footerStart, newFooter.length);
+        ByteBuffer.wrap(out, footerStart + newFooter.length, 4).order(ByteOrder.LITTLE_ENDIAN).putInt(newFooter.length);
+        out[out.length - 4] = 'P';
+        out[out.length - 3] = 'A';
+        out[out.length - 2] = 'R';
+        out[out.length - 1] = '1';
+        return out;
+    }
+
+    private static void writeThriftFieldHeader(ByteArrayOutputStream out, int fieldId, int prevId, int type) {
+        final int delta = fieldId - prevId;
+        if (delta > 0 && delta <= 15) {
+            out.write((delta << 4) | (type & 0x0F));
+        } else {
+            out.write(type & 0x0F);
+            long zz = ((long) fieldId << 1) ^ ((long) fieldId >> 63);
+            while ((zz & ~0x7FL) != 0) {
+                out.write((int) ((zz & 0x7FL) | 0x80L));
+                zz >>>= 7;
+            }
+            out.write((int) (zz & 0x7FL));
+        }
+    }
+
+    private static final class ThriftCursor {
+        private final byte[] buf;
+        private final int end;
+        private int pos;
+
+        private ThriftCursor(byte[] buf, int start, int end) {
+            this.buf = buf;
+            this.pos = start;
+            this.end = end;
+        }
+
+        private int[] readFieldHeader(int lastId) {
+            final int b = readU8();
+            if (b == 0) {
+                return new int[]{0, 0};
+            }
+            final int delta = (b >>> 4) & 0x0F;
+            final int type = b & 0x0F;
+            final int id = delta == 0 ? (int) readZigZag() : lastId + delta;
+            return new int[]{id, type};
+        }
+
+        private int[] readListHeader() {
+            final int b = readU8();
+            int size = (b >>> 4) & 0x0F;
+            final int elemType = b & 0x0F;
+            if (size == 15) {
+                size = (int) readVarint();
+            }
+            return new int[]{elemType, size};
+        }
+
+        private int readU8() {
+            Assert.assertTrue("unexpected EOF in Thrift footer", pos < end);
+            return buf[pos++] & 0xFF;
+        }
+
+        private long readVarint() {
+            long result = 0;
+            int shift = 0;
+            while (true) {
+                final int b = readU8();
+                result |= (long) (b & 0x7F) << shift;
+                if ((b & 0x80) == 0) {
+                    return result;
+                }
+                shift += 7;
+            }
+        }
+
+        private long readZigZag() {
+            final long n = readVarint();
+            return (n >>> 1) ^ -(n & 1L);
+        }
+
+        private void skipValue(int type) {
+            switch (type) {
+                case 1, 2 -> {
+                    // compact bool true/false carries value in field header
+                }
+                case 3 -> pos += 1;
+                case 4, 5, 6 -> readVarint();
+                case 7 -> pos += 8;
+                case 8 -> {
+                    final int len = (int) readVarint();
+                    pos += len;
+                }
+                case 9, 10 -> {
+                    final int[] lh = readListHeader();
+                    for (int i = 0; i < lh[1]; i++) {
+                        if (lh[0] == 1 || lh[0] == 2) {
+                            pos += 1;
+                        } else {
+                            skipValue(lh[0]);
+                        }
+                    }
+                }
+                case 11 -> {
+                    final int len = (int) readVarint();
+                    if (len > 0) {
+                        final int kv = readU8();
+                        final int kt = (kv >>> 4) & 0x0F;
+                        final int vt = kv & 0x0F;
+                        for (int i = 0; i < len; i++) {
+                            skipValue(kt);
+                            skipValue(vt);
+                        }
+                    }
+                }
+                case 12 -> {
+                    int last = 0;
+                    while (true) {
+                        final int[] fh = readFieldHeader(last);
+                        if (fh[1] == 0) {
+                            break;
+                        }
+                        last = fh[0];
+                        skipValue(fh[1]);
+                    }
+                }
+                default -> throw new AssertionError("unexpected Thrift compact type: " + type);
+            }
         }
     }
 }

@@ -713,7 +713,7 @@ public final class ParquetFile {
                 readMetadata(partitionPath.concat(metadataFile).$(), committedSize);
                 return;
             }
-            assert metadataAddress == 0 && cachedMeta == null : "metadata already read";
+            releaseExistingMetadata();
             final LPSZ dataPath = partitionPath.concat(TableUtils.PARQUET_PARTITION_NAME).$();
             if (ParquetFooterCache.statFileIdentity(dataPath.ptr(), statBuf) != 0) {
                 readMetadata(partitionPath.trimTo(partitionPathLen).concat(metadataFile).$(), committedSize);
@@ -777,11 +777,7 @@ public final class ParquetFile {
      * {@code committedSize} bytes.
      */
     public void readMetadata(LPSZ file, long committedSize) {
-        assert metadataAddress == 0 : "metadata already read";
-        if (metadataAddress != 0) {
-            metadataAddress = Unsafe.free(metadataAddress, metadataSize, MemoryTag.NATIVE_TABLE_READER);
-            metadataSize = 0;
-        }
+        releaseExistingMetadata();
         final long metadataFd = IoTableReader.open(ff, file, false);
         final long size;
         try {
@@ -1254,6 +1250,20 @@ public final class ParquetFile {
             proto.clear();
             Unsafe.free(bufAddr, bufSize, MemoryTag.NATIVE_TABLE_READER);
             throw th;
+        }
+    }
+
+    private void releaseExistingMetadata() {
+        if (cachedMeta != null) {
+            metadata.clear();
+            cachedMeta.release();
+            cachedMeta = null;
+            metaOwnerCache = null;
+            metadataSize = 0;
+        } else if (metadataAddress != 0) {
+            metadata.clear();
+            metadataAddress = Unsafe.free(metadataAddress, metadataSize, MemoryTag.NATIVE_TABLE_READER);
+            metadataSize = 0;
         }
     }
 

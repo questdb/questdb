@@ -1063,19 +1063,28 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
      * {@code extentsAddr} (see {@link io.questdb.cairo.read.ChunkWindow#getExtentsAddress()}).
      */
     public void ofExtents(ParquetFileDecoder source, long extentsAddr, long fileId) {
-        assert source.ptr != 0;
-        assert extentsAddr != 0;
         resetForRebind();
-        this.owned = false;
-        this.fileAddr = 0;
-        this.fileSize = source.fileSize;
-        this.extentsAddr = extentsAddr;
-        this.prefetchLookaheadRgs = 0;
-        this.fileId = fileId;
-        this.ptr = source.ptr;
-        this.columnsPtr = source.columnsPtr;
-        this.rowGroupSizesPtr = source.rowGroupSizesPtr;
-        this.metadata.of(source.metadata);
+        try {
+            if (source == null || source.ptr == 0) {
+                throw CairoException.critical(0).put("source parquet decoder is closed");
+            }
+            if (extentsAddr == 0) {
+                throw CairoException.critical(0).put("parquet extents address is null");
+            }
+            this.owned = false;
+            this.fileAddr = 0;
+            this.fileSize = source.fileSize;
+            this.extentsAddr = extentsAddr;
+            this.prefetchLookaheadRgs = 0;
+            this.fileId = fileId;
+            this.ptr = source.ptr;
+            this.columnsPtr = source.columnsPtr;
+            this.rowGroupSizesPtr = source.rowGroupSizesPtr;
+            this.metadata.of(source.metadata);
+        } catch (Throwable t) {
+            destroy();
+            throw t;
+        }
     }
 
     /**
@@ -1085,6 +1094,11 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
      */
     public void detachForReuse() {
         resetForRebind();
+    }
+
+    @TestOnly
+    public int getColumnNameCountForTest() {
+        return metadata.columnNames.size();
     }
 
     @TestOnly
@@ -1110,16 +1124,24 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
      */
     public void of(ParquetFileDecoder other) {
         resetForRebind();
-        this.extentsAddr = other.extentsAddr;
-        this.fileAddr = other.fileAddr;
-        this.fileId = other.fileId;
-        this.fileSize = other.fileSize;
-        this.ptr = other.ptr;
-        this.columnsPtr = other.columnsPtr;
-        this.rowGroupSizesPtr = other.rowGroupSizesPtr;
-        this.metadata.of(other.metadata);
-        this.prefetchLookaheadRgs = other.extentsAddr != 0 ? 0 : ParquetPartitionDecoder.DEFAULT_PREFETCH_LOOKAHEAD_RGS;
-        owned = false;
+        try {
+            if (other == null || other.ptr == 0) {
+                throw CairoException.critical(0).put("source parquet decoder is closed");
+            }
+            this.extentsAddr = other.extentsAddr;
+            this.fileAddr = other.fileAddr;
+            this.fileId = other.fileId;
+            this.fileSize = other.fileSize;
+            this.ptr = other.ptr;
+            this.columnsPtr = other.columnsPtr;
+            this.rowGroupSizesPtr = other.rowGroupSizesPtr;
+            this.metadata.of(other.metadata);
+            this.prefetchLookaheadRgs = other.extentsAddr != 0 ? 0 : ParquetPartitionDecoder.DEFAULT_PREFETCH_LOOKAHEAD_RGS;
+            owned = false;
+        } catch (Throwable t) {
+            destroy();
+            throw t;
+        }
     }
 
     public boolean rowGroupColumnHasEncoding(int rowGroupIndex, int columnIndex, int encoding) {
@@ -1435,6 +1457,7 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
         extentsAddr = 0;
         fileId = 0;
         owned = false;
+        metadata.clear();
         isDecodeContextStale = decodeContextPtr != 0;
     }
 
@@ -1558,6 +1581,11 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
 
         public long getUnusedBytes() {
             return Unsafe.getLong(ptr + UNUSED_BYTES_OFFSET);
+        }
+
+        void clear() {
+            columnNames.clear();
+            directStringPool.clear();
         }
 
         private void init() {

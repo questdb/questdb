@@ -276,7 +276,7 @@ public final class ParquetFooterCache implements QuietCloseable {
             }
         }
 
-        final CachedParquetFile fresh = readFooterFromOpenFd(ff, fd, fileSize, isDirect, path, openedIdentity, outStats);
+        final CachedParquetFile fresh = readFooterFromOpenFd(ff, fd, fileSize, isDirect, path, openedIdentity, outStats, true);
         if (!isCacheable || openedIdentity[2] != fileSize) {
             if (isCacheable) {
                 synchronized (this) {
@@ -472,7 +472,10 @@ public final class ParquetFooterCache implements QuietCloseable {
                 fileSize = IoParquetFile.checkFileSize(ff, fd, path);
             }
             final boolean isIdentityAligned = hasBefore && beforeIdentity[2] == fileSize;
-            return readFooterFromOpenFd(ff, fd, fileSize, isDirect, path, isIdentityAligned ? beforeIdentity : null, null);
+            // Skip speculative Page Index tail reads when the caller will not cache this entry
+            // (openedIdentity == null, e.g. compile-time open when cache is disabled or bypassed).
+            final boolean isReadTail = openedIdentity != null;
+            return readFooterFromOpenFd(ff, fd, fileSize, isDirect, path, isIdentityAligned ? beforeIdentity : null, null, isReadTail);
         } finally {
             if (fd != -1) {
                 ff.close(fd);
@@ -487,10 +490,11 @@ public final class ParquetFooterCache implements QuietCloseable {
             boolean isDirect,
             LPSZ path,
             @Nullable long[] beforeIdentity,
-            @Nullable long[] outStats
+            @Nullable long[] outStats,
+            boolean isReadTail
     ) {
         ParquetFileDecoder decoder = null;
-        final long[] tailMeta = new long[5];
+        final long[] tailMeta = isReadTail ? new long[5] : null;
         try {
             decoder = new ParquetFileDecoder();
             IoParquetFile.readFooterFromFd(ff, fd, fileSize, isDirect, path, decoder, outStats, tailMeta);
@@ -502,18 +506,20 @@ public final class ParquetFooterCache implements QuietCloseable {
                     0,
                     fileSize,
                     decoder,
-                    tailMeta[0],
-                    tailMeta[1],
-                    tailMeta[2],
-                    tailMeta[3],
-                    tailMeta[4]
+                    tailMeta != null ? tailMeta[0] : 0,
+                    tailMeta != null ? tailMeta[1] : 0,
+                    tailMeta != null ? tailMeta[2] : 0,
+                    tailMeta != null ? tailMeta[3] : 0,
+                    tailMeta != null ? tailMeta[4] : 0
             );
             decoder = null;
-            tailMeta[0] = 0;
+            if (tailMeta != null) {
+                tailMeta[0] = 0;
+            }
             return file;
         } catch (Throwable th) {
             Misc.freeBestEffort(th, decoder);
-            if (tailMeta[0] != 0) {
+            if (tailMeta != null && tailMeta[0] != 0) {
                 Unsafe.free(tailMeta[0], tailMeta[1], MemoryTag.NATIVE_TABLE_READER);
             }
             throw th;

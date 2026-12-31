@@ -84,6 +84,15 @@ abstract class ReadStorage<W extends FileWindow> extends PooledStorage implement
     }
 
     /**
+     * Hook invoked synchronously on the releasing thread right before {@link FileWindow#release}
+     * hands this storage to any in-flight reads or recycles it. Subclasses override this to
+     * detach native metadata bindings before the underlying file container can be released.
+     */
+    protected @Nullable Throwable onBeforeLetGo(@Nullable Throwable failure) {
+        return failure;
+    }
+
+    /**
      * Frees the memory of the window and keeps the storage, empty, for a later one.
      */
     @Override
@@ -126,6 +135,7 @@ abstract class ReadStorage<W extends FileWindow> extends PooledStorage implement
      * {@link FileWindow#release}. The reads of the window that no thread of the pool has started never run.
      */
     final @Nullable Throwable letGo(@Nullable Throwable failure) {
+        failure = onBeforeLetGo(failure);
         return window.release(this) ? release(failure) : failure;
     }
 

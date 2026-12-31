@@ -641,6 +641,11 @@ public final class IoParquetFile implements ChunkSource {
                     return;
                 }
             }
+        } catch (CairoException e) {
+            if (e.isOutOfMemory()) {
+                return;
+            }
+            throw e;
         }
         if (minLo < 0 || minLo >= maxHi || maxHi > fileSize) {
             return;
@@ -652,7 +657,15 @@ public final class IoParquetFile implements ChunkSource {
             return;
         }
         final long tailRawSize = readLen + slack;
-        long tailRaw = Unsafe.malloc(tailRawSize, MemoryTag.NATIVE_TABLE_READER);
+        long tailRaw;
+        try {
+            tailRaw = Unsafe.malloc(tailRawSize, MemoryTag.NATIVE_TABLE_READER);
+        } catch (CairoException e) {
+            if (e.isOutOfMemory()) {
+                return;
+            }
+            throw e;
+        }
         try {
             final long tailBufAddr = (tailRaw + alignment - 1) & -alignment;
             final long bytesRead = ff.read(fd, tailBufAddr, readLen, alignedLo);

@@ -25,6 +25,7 @@
 package io.questdb.griffin.batch.scan;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypeDriver;
 import io.questdb.cairo.ParquetMetaFileReader;
@@ -198,7 +199,18 @@ final class DeltaBaseReader {
 
     int buildPhase2Views(int rg, int rgRows, DirectLongList survivorLongs, DirectLongList outViews, @Nullable LongList outDictIds, @Nullable MemoryTracker tracker) {
         if (isParquet) {
-            decodeParquet(rg, rgRows, -1, survivorLongs, outViews, outDictIds);
+            Throwable primary = null;
+            try {
+                decodeParquet(rg, rgRows, -1, survivorLongs, outViews, outDictIds);
+            } catch (Throwable th) {
+                primary = th;
+                throw th;
+            } finally {
+                final Throwable err = detachParquetDecoder(primary);
+                if (primary == null) {
+                    CairoException.rethrowCleanupFailure(err);
+                }
+            }
             return PartitionFrameDecoder.REMAINING_BASE_LAYOUT_COMPACT_SURVIVORS;
         }
         if (outDictIds != null) {
@@ -242,6 +254,15 @@ final class DeltaBaseReader {
         }
         dedupSortVersion = ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET;
         buildNativeBaseViews(tsColId, outViews);
+    }
+
+    /**
+     * Detaches the Parquet decoder's metadata binding while keeping {@link #storage}'s window
+     * chunk buffers alive for borrowed downstream batches. Must run before the owning
+     * {@link IoPartition} is released.
+     */
+    @Nullable Throwable detachParquetDecoder(@Nullable Throwable failure) {
+        return storage != null ? storage.detachDecoders(failure) : failure;
     }
 
     long getCapacity() {

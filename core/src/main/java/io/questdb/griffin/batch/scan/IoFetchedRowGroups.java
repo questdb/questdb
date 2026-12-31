@@ -154,8 +154,16 @@ final class IoFetchedRowGroups implements QuietCloseable {
     @Nullable Throwable forget(IoPartition partition, @Nullable Throwable failure) {
         for (int i = held.size() - 1; i >= 0; i--) {
             final RowGroup rowGroup = held.getQuick(i);
-            if (rowGroup.partition == partition && !rowGroup.isWhole) {
-                failure = letGo(rowGroup, failure);
+            if (rowGroup.partition == partition) {
+                if (!rowGroup.isWhole || !rowGroup.isReady) {
+                    failure = letGo(rowGroup, failure);
+                } else {
+                    final ChunkStorage storage = rowGroup.reader.getStorage();
+                    if (storage != null) {
+                        failure = storage.detachDecoders(failure);
+                    }
+                    rowGroup.partition = null;
+                }
             }
         }
         return failure;
@@ -328,6 +336,9 @@ final class IoFetchedRowGroups implements QuietCloseable {
             if (isReady && (isWhole ? !reader.getStorage().window.isReferenced() : heldBytes > maxBytes)) {
                 CairoException.rethrowCleanupFailure(closeStorage(null));
                 measure();
+            } else if (isReady && isWhole) {
+                // Whole row group stays cached only for borrowed chunk buffers; detach metadata bindings now.
+                CairoException.rethrowCleanupFailure(reader.getStorage().detachDecoders(null));
             }
             return isReady;
         }

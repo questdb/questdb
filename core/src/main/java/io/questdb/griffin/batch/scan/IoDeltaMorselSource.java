@@ -875,6 +875,9 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
                             }
                             continue;
                         }
+                        // Dictionary testing is complete for this base-only slice; detach Parquet
+                        // decoder metadata now so currentWindowPin never retains it past partition release.
+                        CairoException.rethrowCleanupFailure(base.detachParquetDecoder(null));
                         if (scan.isServingRowIds()) {
                             final DirectLongList ids = currentWindowPin.acquireBaseOnlyRowIds(sliceLen);
                             final int partIdx = partition.getPartitionIndex();
@@ -890,6 +893,7 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
                     }
                     base.decodeOrBuildViews(windowIndex, Math.toIntExact(baseRows), tsColId, tmpBaseViews, null);
                     currentWindowPin.dedupSortVersion = base.getDedupSortVersion();
+                    CairoException.rethrowCleanupFailure(base.detachParquetDecoder(null));
                     currentWindowPin.refreshCapacity();
                     phase = PHASE_PREPARE_WINDOW;
                 }
@@ -1186,7 +1190,8 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
         if (currentWindowPin != null) {
             final WindowPin prevPin = currentWindowPin;
             currentWindowPin = null;
-            CairoException.rethrowCleanupFailure(prevPin.release(null));
+            final Throwable detachErr = prevPin.detachParquetDecoders(null);
+            CairoException.rethrowCleanupFailure(prevPin.release(detachErr));
         }
         if (baseSliceCursor == baseSliceCursorHi) {
             phase = PHASE_DONE;
@@ -1422,6 +1427,7 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
         if (currentWindowPin != null) {
             final WindowPin pin = currentWindowPin;
             currentWindowPin = null;
+            failure = pin.detachParquetDecoders(failure);
             failure = pin.release(failure);
         }
         if (heldWindowBytes > 0) {
@@ -2061,6 +2067,16 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
         void adoptPhase2Extents(DeltaExtentReads extents) {
             phase2Extents.add(extents);
             refreshCapacity();
+        }
+
+        @Nullable Throwable detachParquetDecoders(@Nullable Throwable failure) {
+            if (phase1Base != null) {
+                failure = phase1Base.detachParquetDecoder(failure);
+            }
+            for (int i = 0, n = phase2Bases.size(); i < n; i++) {
+                failure = phase2Bases.getQuick(i).detachParquetDecoder(failure);
+            }
+            return failure;
         }
 
         @Override
