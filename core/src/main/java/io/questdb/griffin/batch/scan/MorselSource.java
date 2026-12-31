@@ -856,23 +856,28 @@ public final class MorselSource extends MorselReaderBase {
 
     /**
      * Drains up to {@code maxRows} covered rows from a residual Delta {@link SourceRowCursor} under the scan claim
-     * lock into this source's writable storage.
+     * lock into this source's writable storage. Returns true when {@code cursor} holds another hit for the next chunk.
      */
-    void ofDeltaCovered(SourceRowCursor cursor, int maxRows, @Nullable SqlExecutionCircuitBreaker cb) {
+    boolean ofDeltaCovered(SourceRowCursor cursor, int maxRows, boolean isPositioned, @Nullable SqlExecutionCircuitBreaker cb) {
         ensureStoragesOpen();
         storages.ensureWritable();
-        selection = keySelections().covered.drainSourceCursor(cursor, maxRows, cb);
+        final CoveredSelection coveredSelection = keySelections().covered;
+        selection = coveredSelection;
+        return coveredSelection.drainSourceCursor(cursor, maxRows, isPositioned, cb);
     }
 
     /**
      * Drains up to {@code maxRows} latest covered rows from a residual Delta {@link SourceRowCursor} under the scan
-     * claim lock into this source's writable storage.
+     * claim lock into this source's writable storage. Returns true when {@code cursor} holds another hit for the next
+     * chunk and {@code latest} is not complete.
      */
-    void ofDeltaCoveredLatest(SourceRowCursor cursor, int maxRows, @Nullable SqlExecutionCircuitBreaker cb, IndexScan latest) {
+    boolean ofDeltaCoveredLatest(SourceRowCursor cursor, int maxRows, boolean isPositioned, @Nullable SqlExecutionCircuitBreaker cb, IndexScan latest) {
         ensureStoragesOpen();
         storages.ensureWritable();
         final KeySelections ks = keySelections();
-        selection = ks.covered.drainSourceCursorLatest(cursor, maxRows, cb, latest, claimedSerial, ks.latest.predicate() != null);
+        final CoveredSelection coveredSelection = ks.covered;
+        selection = coveredSelection;
+        return coveredSelection.drainSourceCursorLatest(cursor, maxRows, isPositioned, cb, latest, claimedSerial, ks.latest.predicate() != null);
     }
 
     /**

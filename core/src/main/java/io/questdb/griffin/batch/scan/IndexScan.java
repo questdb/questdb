@@ -138,6 +138,7 @@ public final class IndexScan implements QuietCloseable {
     private final ByteList partitionModes = new ByteList(0);
     private final AtomicInteger singleUnitMissing = new AtomicInteger();
     private @Nullable SourceRowCursor activeSourceCursor;
+    private boolean hasActiveSourceRow;
     private int complementSymbolCount = -1;
     private int @Nullable [] deltaKeysScratch;
     private @Nullable long[] heapKeyBits;
@@ -1124,14 +1125,15 @@ public final class IndexScan implements QuietCloseable {
     }
 
     private void closeActiveSourceCursor() {
+        hasActiveSourceRow = false;
         activeSourceCursor = Misc.free(activeSourceCursor);
     }
 
     private boolean claimLatest(PageFrame frame, MorselSource target, @Nullable AbstractPostingIndexReader coveredReader, boolean isDivisible, int maxRows) {
         if (isDeltaCoveredActive && activeSourceCursor != null) {
             final int drainLimit = Math.max(1, Math.min(maxRows, target.getBatchRows()));
-            target.ofDeltaCoveredLatest(activeSourceCursor, drainLimit, openCircuitBreaker, this);
-            final boolean hasMore = !isComplete() && activeSourceCursor.hasNext();
+            final boolean hasMore = target.ofDeltaCoveredLatest(activeSourceCursor, drainLimit, hasActiveSourceRow, openCircuitBreaker, this);
+            hasActiveSourceRow = hasMore;
             if (!hasMore) {
                 closeActiveSourceCursor();
             }
@@ -1175,8 +1177,8 @@ public final class IndexScan implements QuietCloseable {
         }
         if (isDeltaCoveredActive && activeSourceCursor != null) {
             final int drainLimit = Math.max(1, Math.min(maxRows, target.getBatchRows()));
-            target.ofDeltaCovered(activeSourceCursor, drainLimit, openCircuitBreaker);
-            final boolean hasMore = activeSourceCursor.hasNext();
+            final boolean hasMore = target.ofDeltaCovered(activeSourceCursor, drainLimit, hasActiveSourceRow, openCircuitBreaker);
+            hasActiveSourceRow = hasMore;
             if (!hasMore) {
                 closeActiveSourceCursor();
             }
@@ -1782,6 +1784,7 @@ public final class IndexScan implements QuietCloseable {
                 frameMatches = 0;
                 return false;
             }
+            hasActiveSourceRow = true;
             isDeltaCoveredActive = true;
             return true;
         }

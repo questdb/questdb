@@ -127,8 +127,16 @@ final class CoveredSelection extends RowSelection {
     /**
      * Drains up to {@code maxRows} covered rows from a residual Delta {@link SourceRowCursor} under the scan claim
      * lock into this driver's writable storage so downstream stages can process the chunk in parallel.
+     *
+     * @param isPositioned true when {@code sourceCursor} already sits on an unconsumed hit from a prior {@code hasNext()} call
+     * @return true when {@code sourceCursor} has another hit positioned for the next chunk
      */
-    CoveredSelection drainSourceCursor(SourceRowCursor sourceCursor, int maxRows, @Nullable SqlExecutionCircuitBreaker cb) {
+    boolean drainSourceCursor(
+            SourceRowCursor sourceCursor,
+            int maxRows,
+            boolean isPositioned,
+            @Nullable SqlExecutionCircuitBreaker cb
+    ) {
         final MorselSource source = this.source;
         final FrameStorages.FrameStorage storage = source.storages.storage();
         cursor = null;
@@ -142,10 +150,17 @@ final class CoveredSelection extends RowSelection {
         rows.clear();
         final boolean isBackward = source.scan.isRowBackward();
         int count = 0;
-        while (count < maxRows && sourceCursor.hasNext()) {
+        boolean hasRow = isPositioned;
+        boolean isExhausted = false;
+        while (count < maxRows) {
+            if (!hasRow && !sourceCursor.hasNext()) {
+                isExhausted = true;
+                break;
+            }
             if ((count & 255) == 0 && cb != null) {
                 cb.statefulThrowExceptionIfTripped();
             }
+            hasRow = false;
             final long ordinal = sourceCursor.nextOrdinal();
             covered.appendCoveringRow(storage.values, sourceCursor, sourceCursor.getCursorSymbolKey());
             rows.add(isBackward ? Integer.MAX_VALUE - (int) ordinal : (int) ordinal);
@@ -153,17 +168,21 @@ final class CoveredSelection extends RowSelection {
         }
         row = 0;
         rowHi = count;
-        return this;
+        return !isExhausted && (hasRow || sourceCursor.hasNext());
     }
 
     /**
      * Drains up to {@code maxRows} latest covered rows from a backward residual Delta {@link SourceRowCursor} under
      * the scan claim lock. When {@code hasCandidatePredicate} is false, deduplicates keys directly during drain;
      * when true, retains candidate rows for predicate filtering in {@link #next()} outside the claim lock.
+     *
+     * @param isPositioned true when {@code sourceCursor} already sits on an unconsumed hit from a prior {@code hasNext()} call
+     * @return true when {@code sourceCursor} has another hit positioned for the next chunk and {@code latest} is not complete
      */
-    CoveredSelection drainSourceCursorLatest(
+    boolean drainSourceCursorLatest(
             SourceRowCursor sourceCursor,
             int maxRows,
+            boolean isPositioned,
             @Nullable SqlExecutionCircuitBreaker cb,
             IndexScan latest,
             int serial,
@@ -185,10 +204,17 @@ final class CoveredSelection extends RowSelection {
             keyPositions.clear();
         }
         int count = 0;
-        while (count < maxRows && !latest.isComplete() && sourceCursor.hasNext()) {
+        boolean hasRow = isPositioned;
+        boolean isExhausted = false;
+        while (count < maxRows && !latest.isComplete()) {
+            if (!hasRow && !sourceCursor.hasNext()) {
+                isExhausted = true;
+                break;
+            }
             if ((count & 255) == 0 && cb != null) {
                 cb.statefulThrowExceptionIfTripped();
             }
+            hasRow = false;
             final long ordinal = sourceCursor.nextOrdinal();
             final int symbolKey = sourceCursor.getCursorSymbolKey();
             final int pos = latest.findKeyPosition(TableUtils.toIndexKey(symbolKey));
@@ -219,7 +245,7 @@ final class CoveredSelection extends RowSelection {
             deltaLatestSerial = serial;
             deltaLatestCursor = 0;
         }
-        return this;
+        return !isExhausted && !latest.isComplete() && (hasRow || sourceCursor.hasNext());
     }
 
     @Override
