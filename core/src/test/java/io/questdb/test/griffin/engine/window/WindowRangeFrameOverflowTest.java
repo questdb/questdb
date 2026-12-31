@@ -467,9 +467,9 @@ public class WindowRangeFrameOverflowTest extends AbstractCairoTest {
                                     .noLeakCheck()
                                     .fails(sql.indexOf("9_223"), "frame end exceeds maximum supported size of 2147483646");
                         } else if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
-                            // Batch evaluates SQL:2011 RANGE FOLLOWING frames; both Long.MAX_VALUE and
-                            // Long.MAX_VALUE - 1 FOLLOWING must produce the same result without colliding
-                            // with the UNBOUNDED FOLLOWING sentinel.
+                            // Batch evaluates SQL:2011 RANGE FOLLOWING and ROWS FOLLOWING EXCLUDE CURRENT ROW
+                            // frames; both Long.MAX_VALUE and Long.MAX_VALUE - 1 FOLLOWING must produce the
+                            // same result without colliding with the UNBOUNDED FOLLOWING sentinel.
                             final String expected;
                             if (frame.contains("UNBOUNDED PRECEDING")) {
                                 expected = exclusion.isEmpty()

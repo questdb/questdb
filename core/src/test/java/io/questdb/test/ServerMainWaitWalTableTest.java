@@ -1256,6 +1256,7 @@ public class ServerMainWaitWalTableTest extends AbstractBootstrapTest {
             assertMemoryLeak(() -> {
                 resetDbDirectory();
                 try (final ServerMain serverMain = ServerMain.create(root, new HashMap<>() {{
+                    // Batch intentionally leaves requiresLiveWalProgress calls unfolded instead of folding into RuntimeConstFunction during init().
                     put(PropertyKey.CAIRO_SQL_QUERY_ENGINE.getEnvVarName(), QueryEngine.LEGACY.getName());
                     put(PropertyKey.CAIRO_WAL_APPLY_ENABLED.getEnvVarName(), "false");
                     put(PropertyKey.QUERY_TIMEOUT.getEnvVarName(), "120s");
@@ -1852,6 +1853,7 @@ public class ServerMainWaitWalTableTest extends AbstractBootstrapTest {
             assertMemoryLeak(() -> {
                 resetDbDirectory();
                 final Map<String, String> env = new HashMap<>();
+                // Batch intentionally leaves requiresLiveWalProgress calls unfolded instead of folding into RuntimeConstFunction during init().
                 env.put(PropertyKey.CAIRO_SQL_QUERY_ENGINE.getEnvVarName(), QueryEngine.LEGACY.getName());
                 env.put(PropertyKey.CAIRO_WAL_APPLY_ENABLED.getEnvVarName(), "false");
                 env.put(PropertyKey.QUERY_TIMEOUT.getEnvVarName(), "120s");

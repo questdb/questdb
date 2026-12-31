@@ -2598,9 +2598,12 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             final boolean isCarryover = state.isPartialEmitCarryover();
             assert !isCarryover || hasBufferedRows;
             // Settle a pending open before reading symbol tables. Keep the result of the first poll,
-            // including END for an empty query, and drain any carried suffix before polling again.
+            // including END for an empty query, drain any carried suffix before polling again, and
+            // never poll past a satisfied row window once batch 0 has shipped.
+            final boolean shouldPollBatch = !isCarryover && resultBatch != null
+                    && (state.getStreamingBatchSeq() == 0 || state.getRowWindowRemaining() > 0);
             boolean batchReady = false;
-            if (!isCarryover && resultBatch != null) {
+            if (shouldPollBatch) {
                 batchReady = hasBatchRows(resultBatch);
                 while (batchReady && state.getRowWindowToSkip() > 0) {
                     final int skipped = (int) Math.min(state.getRowWindowToSkip(), resultBatch.remaining());
@@ -2695,7 +2698,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                     }
                     batchReady = rowsToAdd > 0 && hasBatchRows(resultBatch);
                 }
-                isCursorExhausted = !dictCapHit && !isCarryover && (rowsToAdd > 0 || (rowsRequested == 0 && !batchReady));
+                isCursorExhausted = !dictCapHit && shouldPollBatch && (rowsToAdd > 0 || (rowsRequested == 0 && !batchReady));
             } else {
                 boolean hasMore = true;
                 while (rowsToAdd > 0 && (hasMore = cursor.hasNext())) {

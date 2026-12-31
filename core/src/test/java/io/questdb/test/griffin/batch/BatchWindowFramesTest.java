@@ -758,6 +758,75 @@ public class BatchWindowFramesTest extends AbstractBatchEngineTest {
     }
 
     @Test
+    public void testNonDesignatedTemporalRangeOffsetLiterals() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE trl (id INT, other_ts TIMESTAMP, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO trl VALUES
+                        (1, '2024-01-01T00:00:00.000000Z', 1, '2024-01-01T00:00:00.000000Z'),
+                        (2, '2024-01-01T01:00:00.000000Z', 2, '2024-01-01T00:01:00.000000Z'),
+                        (3, '2024-01-01T02:30:00.000000Z', 4, '2024-01-01T00:02:00.000000Z'),
+                        (4, '2024-01-01T10:00:00.000000Z', 8, '2024-01-01T00:03:00.000000Z')""");
+
+            withBatchEngine(() -> {
+                final String expectedOneHour = """
+                        id\ts
+                        1\t1.0
+                        2\t3.0
+                        3\t4.0
+                        4\t8.0
+                        """;
+                final String expectedTenHours = """
+                        id\ts
+                        1\t1.0
+                        2\t3.0
+                        3\t7.0
+                        4\t15.0
+                        """;
+                final String expected1000Seconds = """
+                        id\ts
+                        1\t1.0
+                        2\t2.0
+                        3\t4.0
+                        4\t8.0
+                        """;
+                final String[][] validCases = {
+                        {"1::BYTE HOUR", expectedOneHour},
+                        {"1::SHORT HOUR", expectedOneHour},
+                        {"1::INT HOUR", expectedOneHour},
+                        {"1L HOUR", expectedOneHour},
+                        {"'1' HOUR", expectedOneHour},
+                        {"'10' HOUR", expectedTenHours},
+                        {"'10'::VARCHAR HOUR", expectedTenHours},
+                        {"'1_000' SECOND", expected1000Seconds},
+                };
+                for (String[] c : validCases) {
+                    assertBatchQuery(
+                            "SELECT id, sum(v) OVER (ORDER BY other_ts RANGE BETWEEN " + c[0] + " PRECEDING AND CURRENT ROW) s FROM trl ORDER BY id",
+                            c[1]
+                    );
+                }
+
+                // Exact error positions and messages for invalid temporal RANGE offset literals
+                final String[][] invalidCases = {
+                        {"'a' HOUR", "'a'", "integer offset expected for RANGE frame [orderType=TIMESTAMP, offsetType=CHAR]"},
+                        {"'-1' HOUR", "'-1'", "non-negative RANGE frame offset expected"},
+                        {"'-9223372036854775808' HOUR", "'-9223372036854775808'", "integer offset expected for RANGE frame [orderType=TIMESTAMP, offsetType=STRING]"},
+                        {"'' HOUR", "''", "integer offset expected for RANGE frame [orderType=TIMESTAMP, offsetType=STRING]"},
+                        {"' 1 ' HOUR", "' 1 '", "integer offset expected for RANGE frame [orderType=TIMESTAMP, offsetType=STRING]"},
+                        {"'abc' HOUR", "'abc'", "integer offset expected for RANGE frame [orderType=TIMESTAMP, offsetType=STRING]"},
+                        {"1.5 HOUR", "1.5", "integer offset expected for RANGE frame [orderType=TIMESTAMP, offsetType=DOUBLE]"},
+                        {"'1'", "'1'", "integer offset expected for RANGE frame [orderType=TIMESTAMP, offsetType=CHAR]"},
+                };
+                for (String[] c : invalidCases) {
+                    final String sql = "SELECT sum(v) OVER (ORDER BY other_ts RANGE BETWEEN " + c[0] + " PRECEDING AND CURRENT ROW) FROM trl";
+                    assertExceptionNoLeakCheck(sql, sql.indexOf(c[1]), c[2]);
+                }
+            });
+        });
+    }
+
+    @Test
     public void testBatchNthValueIgnoreNullsAllTypesAndFrames() throws Exception {
         assertMemoryLeak(() -> {
             execute("""

@@ -4710,7 +4710,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
     @Test
     public void testFrameFunctionOverRangeIsOnlySupportedOverDesignatedTimestamp() throws Exception {
-        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
+        assertMemoryLeak(() -> {
             // table without designated timestamp
             executeWithRewriteTimestamp("create table nodts(ts #TIMESTAMP, i long, j long, s symbol, d double, c VARCHAR)", timestampType.getTypeName());
 
@@ -4720,63 +4720,56 @@ public class WindowFunctionTest extends AbstractCairoTest {
             for (int i = 0, size = FRAME_FUNCTIONS.size(); i < size; i++) {
                 String func = FRAME_FUNCTIONS.get(i);
                 for (String column : FRAME_FUNCTIONS_PARAMETER_COLUMN_NAME[i]) {
-                    assertQuery("select ts, i, j, #FUNCT_NAME over (order by ts range between 4 preceding and current row) from nodts".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
-                            .noLeakCheck()
-                            .fails(61, "RANGE is supported only for queries ordered by designated timestamp");
+                    withQueryEngine(QueryEngine.LEGACY, () -> {
+                        assertQuery("select ts, i, j, #FUNCT_NAME over (order by ts range between 4 preceding and current row) from nodts".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
+                                .noLeakCheck()
+                                .fails(61, "RANGE is supported only for queries ordered by designated timestamp");
 
-                    assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by ts range between 4 preceding and current row) from nodts".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
-                            .noLeakCheck()
-                            .fails(76, "RANGE is supported only for queries ordered by designated timestamp");
+                        assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by ts range between 4 preceding and current row) from nodts".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
+                                .noLeakCheck()
+                                .fails(76, "RANGE is supported only for queries ordered by designated timestamp");
+                    });
 
-                    final boolean isSimpleLastValue = func.trim().startsWith("last_value(") && !func.contains("ignore nulls");
-                    // BATCH simplifies respect-nulls last_value() ending at CURRENT ROW to a streaming current-row Window;
-                    // other frame functions over nodts timestamp(ts) use Cached Window with backward Table Scan order.
                     assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by ts desc range between 4 preceding and current row) from nodts timestamp(ts)".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
                             .noLeakCheck()
-                            .withBatchPlanContaining(
-                                    isSimpleLastValue
-                                            ? new String[]{"└─Window ", "Table Scan", "nodts", "frame: rows between current row and current row"}
-                                            : new String[]{"Cached Window", "Table Scan", "nodts", "order by: [ts desc]", "2 - order: ts desc"}
-                            )
+                            .withBatchPlanContaining("Cached Window", "Table Scan", "nodts", "order by: [ts desc]", "2 - order: ts desc")
                             .assertsPlanContaining("Frame backward scan on: nodts");
 
-                    assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by j desc range between unbounded preceding and 10 microsecond preceding) ".replace("#FUNCT_NAME", func).replace("#COLUMN", column) +
-                            "from tab order by ts desc")
-                            .noLeakCheck()
-                            .fails(76, "RANGE is supported only for queries ordered by designated timestamp");
+                    withQueryEngine(QueryEngine.LEGACY, () -> {
+                        assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by j desc range between unbounded preceding and 10 microsecond preceding) ".replace("#FUNCT_NAME", func).replace("#COLUMN", column) +
+                                "from tab order by ts desc")
+                                .noLeakCheck()
+                                .fails(76, "RANGE is supported only for queries ordered by designated timestamp");
 
-                    assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by j range 10 microsecond preceding) from tab".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
-                            .noLeakCheck()
-                            .fails(76, "RANGE is supported only for queries ordered by designated timestamp");
+                        assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by j range 10 microsecond preceding) from tab".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
+                                .noLeakCheck()
+                                .fails(76, "RANGE is supported only for queries ordered by designated timestamp");
 
-                    // order by column_number doesn't work with in over clause so 1 is treated as integer constant
-                    assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by 1 range 10 microsecond preceding) from tab".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
-                            .noLeakCheck()
-                            .fails(76, "RANGE is supported only for queries ordered by designated timestamp");
+                        // order by column_number doesn't work with in over clause so 1 is treated as integer constant
+                        assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by 1 range 10 microsecond preceding) from tab".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
+                                .noLeakCheck()
+                                .fails(76, "RANGE is supported only for queries ordered by designated timestamp");
 
-                    assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by ts+i range 10 microsecond preceding) from tab".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
-                            .noLeakCheck()
-                            .fails(78, "RANGE is supported only for queries ordered by designated timestamp");
+                        assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by ts+i range 10 microsecond preceding) from tab".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
+                                .noLeakCheck()
+                                .fails(78, "RANGE is supported only for queries ordered by designated timestamp");
 
-                    assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by otherTs range 10 microsecond preceding) from tab".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
-                            .noLeakCheck()
-                            .fails(76, "RANGE is supported only for queries ordered by designated timestamp");
+                        assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by otherTs range 10 microsecond preceding) from tab".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
+                                .noLeakCheck()
+                                .fails(76, "RANGE is supported only for queries ordered by designated timestamp");
 
-                    assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by ts range 10 microsecond preceding) from tab timestamp(otherTs)".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
-                            .noLeakCheck()
-                            .fails(76, "RANGE is supported only for queries ordered by designated timestamp");
+                        assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by ts range 10 microsecond preceding) from tab timestamp(otherTs)".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
+                                .noLeakCheck()
+                                .fails(76, "RANGE is supported only for queries ordered by designated timestamp");
+                    });
 
                     assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by otherTs desc range 10 microsecond preceding) from tab timestamp(otherTs)".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
                             .noLeakCheck()
-                            .withBatchPlanContaining(
-                                    isSimpleLastValue
-                                            ? new String[]{"└─Window ", "Table Scan", "tab", "frame: rows between current row and current row"}
-                                            : new String[]{"Cached Window", "Table Scan", "tab", "order by: [otherTs desc]", "2 - order: ts desc"}
-                            )
+                            .withBatchPlanContaining("Cached Window", "Table Scan", "tab", "order by: [otherTs desc]", "2 - order: ts desc")
                             .assertsPlanContaining("Frame backward scan on: tab");
                 }
             }
-        }));
+        });
     }
 
     @Test

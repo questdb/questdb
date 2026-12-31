@@ -1073,14 +1073,14 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         return type == ColumnType.NULL
                 || type == ColumnType.UNDEFINED
                 || type == ColumnType.STRING
-                || type == ColumnType.VARCHAR;
+                || ColumnType.isVarchar(type);
     }
 
     private static boolean isSymbolCursorRhsType(int type) {
         return ColumnType.isSymbol(type)
                 || type == ColumnType.NULL
                 || type == ColumnType.STRING
-                || type == ColumnType.VARCHAR;
+                || ColumnType.isVarchar(type);
     }
 
     private static boolean isTimestampConvertible(OutputSchema output, int timestampType) {

@@ -477,6 +477,44 @@ public class InSymbolCursorFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testStringAndVarcharColumnInSymbolCursorInSelect() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (s STRING, v VARCHAR, sym SYMBOL)");
+            execute("INSERT INTO t VALUES ('a', 'a', 'a'), ('b', 'x', 'b'), (NULL, NULL, 'c'), ('z', 'b', NULL)");
+            // Non-WHERE STRING / VARCHAR LHS resolve to InStrFunctionFactory / InVarcharFunctionFactory,
+            // not InSymbolCursorFunctionFactory, and reject a cursor argument with the same error and
+            // position on both engines.
+            assertQuery("SELECT s IN (SELECT sym FROM t) FROM t")
+                    .noLeakCheck()
+                    .fails(13, "constant expected");
+            assertQuery("SELECT v IN (SELECT sym FROM t) FROM t")
+                    .noLeakCheck()
+                    .fails(13, "constant expected");
+            // Casting STRING / VARCHAR LHS to SYMBOL binds InSymbolCursorFunctionFactory on both engines.
+            assertQuery("SELECT s::SYMBOL IN (SELECT sym FROM t WHERE sym IS NOT NULL) s_in, v::SYMBOL IN (SELECT sym FROM t WHERE sym IS NOT NULL) v_in FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            s_in\tv_in
+                            true\ttrue
+                            true\tfalse
+                            false\tfalse
+                            false\ttrue
+                            """);
+            assertQuery("SELECT s::SYMBOL IN (SELECT sym FROM t) s_in, v::SYMBOL IN (SELECT sym FROM t) v_in FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            s_in\tv_in
+                            true\ttrue
+                            true\tfalse
+                            true\ttrue
+                            false\ttrue
+                            """);
+        });
+    }
+
+    @Test
     public void testSymbolColumnInNullInSelect() throws Exception {
         assertQuery("select b in (select null from long_sequence(10)), b from x")
                 .ddl("create table x as (" +
