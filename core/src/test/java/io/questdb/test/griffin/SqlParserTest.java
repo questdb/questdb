@@ -116,6 +116,8 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             
                               0 - columns: [a, b, avg]
                               1 - functions: [avg(c)]
+                                  partition by: [b]
+                                  order by: [ts]
                                   frame: rows between current row and current row
                             """)
                     .assertsPlan("""
@@ -125,9 +127,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                     Row forward scan
                                     Frame forward scan on: xyz
                             """);
-            assertQuery("select a,b, avg(c) over (partition by b order by ts groups between current row and current row) from xyz")
-                    .noLeakCheck()
-                    .fails(12, "function not implemented for given window parameters");
+            if (isBatchEngine()) {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts groups between current row and current row) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Window", "functions: [avg(c)]", "frame: groups between current row and current row")
+                        .returns("a\tb\tavg\n");
+            } else {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts groups between current row and current row) from xyz")
+                        .noLeakCheck()
+                        .fails(12, "function not implemented for given window parameters");
+            }
             assertQuery("select a,b, avg(c) over (partition by b order by ts range between current row and current row) from xyz")
                     .noLeakCheck()
                     .withBatchPlan("""
@@ -163,12 +172,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .withBatchPlanContaining("Cached Window", "functions: [avg(c)]", "partition by: [b]", "frame: rows between current row and 7 following")
                     .assertsPlanContaining("avg(c) over (partition by [b] rows between current row and 7 following)");
-            assertQuery("select a,b, avg(c) over (partition by b order by ts groups between current row and 4+3 following) from xyz")
-                    .noLeakCheck()
-                    .fails(87, "frame end supports _number_ PRECEDING and CURRENT ROW only");
-            assertQuery("select a,b, avg(c) over (partition by b order by ts range between current row and 4+3 following) from xyz")
-                    .noLeakCheck()
-                    .fails(86, "frame end supports _number_ PRECEDING and CURRENT ROW only");
+            if (isBatchEngine()) {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts groups between current row and 4+3 following) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Cached Window", "functions: [avg(c)]", "partition by: [b]", "frame: groups between current row and 7 following")
+                        .returns("a\tb\tavg\n");
+                assertQuery("select a,b, avg(c) over (partition by b order by ts range between current row and 4+3 following) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Cached Window", "functions: [avg(c)]", "partition by: [b]", "frame: range between current row and 7 following")
+                        .returns("a\tb\tavg\n");
+            } else {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts groups between current row and 4+3 following) from xyz")
+                        .noLeakCheck()
+                        .fails(87, "frame end supports _number_ PRECEDING and CURRENT ROW only");
+                assertQuery("select a,b, avg(c) over (partition by b order by ts range between current row and 4+3 following) from xyz")
+                        .noLeakCheck()
+                        .fails(86, "frame end supports _number_ PRECEDING and CURRENT ROW only");
+            }
         });
     }
 
@@ -194,15 +214,30 @@ public class SqlParserTest extends AbstractSqlParserTest {
     public void testACCurrentUnboundedFollowingClause() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE xyz (a INT, b INT, c INT, ts TIMESTAMP) TIMESTAMP(ts)");
-            assertQuery("select a,b, avg(c) over (partition by b order by ts rows between current row and unbounded following) from xyz")
-                    .noLeakCheck()
-                    .fails(91, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
-            assertQuery("select a,b, avg(c) over (partition by b order by ts groups between current row and unbounded following) from xyz")
-                    .noLeakCheck()
-                    .fails(93, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
-            assertQuery("select a,b, avg(c) over (partition by b order by ts range between current row and unbounded following) from xyz")
-                    .noLeakCheck()
-                    .fails(92, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
+            if (isBatchEngine()) {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts rows between current row and unbounded following) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Cached Window", "functions: [avg(c)]", "frame: rows between current row and unbounded following")
+                        .returns("a\tb\tavg\n");
+                assertQuery("select a,b, avg(c) over (partition by b order by ts groups between current row and unbounded following) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Cached Window", "functions: [avg(c)]", "frame: groups between current row and unbounded following")
+                        .returns("a\tb\tavg\n");
+                assertQuery("select a,b, avg(c) over (partition by b order by ts range between current row and unbounded following) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Cached Window", "functions: [avg(c)]", "frame: range between current row and unbounded following")
+                        .returns("a\tb\tavg\n");
+            } else {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts rows between current row and unbounded following) from xyz")
+                        .noLeakCheck()
+                        .fails(91, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
+                assertQuery("select a,b, avg(c) over (partition by b order by ts groups between current row and unbounded following) from xyz")
+                        .noLeakCheck()
+                        .fails(93, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
+                assertQuery("select a,b, avg(c) over (partition by b order by ts range between current row and unbounded following) from xyz")
+                        .noLeakCheck()
+                        .fails(92, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
+            }
         });
     }
 
@@ -219,15 +254,30 @@ public class SqlParserTest extends AbstractSqlParserTest {
     public void testACExprFollowingExprFollowingClause() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE xyz (a INT, b INT, c INT, ts TIMESTAMP) TIMESTAMP(ts)");
-            assertQuery("select a,b, avg(c) over (partition by b order by ts rows between 12 following and 23 following) from xyz")
-                    .noLeakCheck()
-                    .fails(68, "frame start supports UNBOUNDED PRECEDING, _number_ PRECEDING and CURRENT ROW only");
-            assertQuery("select a,b, avg(c) over (partition by b order by ts groups between 12 following and 23 following) from xyz")
-                    .noLeakCheck()
-                    .fails(70, "frame start supports UNBOUNDED PRECEDING, _number_ PRECEDING and CURRENT ROW only");
-            assertQuery("select a,b, avg(c) over (partition by b order by ts range between 12 following and 23 following) from xyz")
-                    .noLeakCheck()
-                    .fails(69, "frame start supports UNBOUNDED PRECEDING, _number_ PRECEDING and CURRENT ROW only");
+            if (isBatchEngine()) {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts rows between 12 following and 23 following) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Cached Window", "functions: [avg(c)]", "frame: rows between 12 following and 23 following")
+                        .returns("a\tb\tavg\n");
+                assertQuery("select a,b, avg(c) over (partition by b order by ts groups between 12 following and 23 following) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Cached Window", "functions: [avg(c)]", "frame: groups between 12 following and 23 following")
+                        .returns("a\tb\tavg\n");
+                assertQuery("select a,b, avg(c) over (partition by b order by ts range between 12 following and 23 following) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Cached Window", "functions: [avg(c)]", "frame: range between 12 following and 23 following")
+                        .returns("a\tb\tavg\n");
+            } else {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts rows between 12 following and 23 following) from xyz")
+                        .noLeakCheck()
+                        .fails(68, "frame start supports UNBOUNDED PRECEDING, _number_ PRECEDING and CURRENT ROW only");
+                assertQuery("select a,b, avg(c) over (partition by b order by ts groups between 12 following and 23 following) from xyz")
+                        .noLeakCheck()
+                        .fails(70, "frame start supports UNBOUNDED PRECEDING, _number_ PRECEDING and CURRENT ROW only");
+                assertQuery("select a,b, avg(c) over (partition by b order by ts range between 12 following and 23 following) from xyz")
+                        .noLeakCheck()
+                        .fails(69, "frame start supports UNBOUNDED PRECEDING, _number_ PRECEDING and CURRENT ROW only");
+            }
         });
     }
 
@@ -235,15 +285,30 @@ public class SqlParserTest extends AbstractSqlParserTest {
     public void testACExprFollowingExprFollowingClauseValid() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE xyz (a INT, b INT, c INT, ts TIMESTAMP) TIMESTAMP(ts)");
-            assertQuery("select a,b, avg(c) over (partition by b order by ts rows between 22 following and 3 following) from xyz")
-                    .noLeakCheck()
-                    .fails(68, "frame start supports UNBOUNDED PRECEDING, _number_ PRECEDING and CURRENT ROW only");
-            assertQuery("select a,b, avg(c) over (partition by b order by ts groups between 22 following and 3 following) from xyz")
-                    .noLeakCheck()
-                    .fails(70, "frame start supports UNBOUNDED PRECEDING, _number_ PRECEDING and CURRENT ROW only");
-            assertQuery("select a,b, avg(c) over (partition by b order by ts range between 22 following and 3 following) from xyz")
-                    .noLeakCheck()
-                    .fails(69, "frame start supports UNBOUNDED PRECEDING, _number_ PRECEDING and CURRENT ROW only");
+            if (isBatchEngine()) {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts rows between 22 following and 3 following) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Projection", "Table Scan")
+                        .returns("a\tb\tavg\n");
+                assertQuery("select a,b, avg(c) over (partition by b order by ts groups between 22 following and 3 following) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Projection", "Table Scan")
+                        .returns("a\tb\tavg\n");
+                assertQuery("select a,b, avg(c) over (partition by b order by ts range between 22 following and 3 following) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Projection", "Table Scan")
+                        .returns("a\tb\tavg\n");
+            } else {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts rows between 22 following and 3 following) from xyz")
+                        .noLeakCheck()
+                        .fails(68, "frame start supports UNBOUNDED PRECEDING, _number_ PRECEDING and CURRENT ROW only");
+                assertQuery("select a,b, avg(c) over (partition by b order by ts groups between 22 following and 3 following) from xyz")
+                        .noLeakCheck()
+                        .fails(70, "frame start supports UNBOUNDED PRECEDING, _number_ PRECEDING and CURRENT ROW only");
+                assertQuery("select a,b, avg(c) over (partition by b order by ts range between 22 following and 3 following) from xyz")
+                        .noLeakCheck()
+                        .fails(69, "frame start supports UNBOUNDED PRECEDING, _number_ PRECEDING and CURRENT ROW only");
+            }
         });
     }
 
@@ -340,9 +405,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                     Row forward scan
                                     Frame forward scan on: xyz
                             """);
-            assertQuery("select a,b, avg(c) over (partition by b order by ts groups between 1 preceding and current row) from xyz")
-                    .noLeakCheck()
-                    .fails(12, "function not implemented for given window parameters");
+            if (isBatchEngine()) {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts groups between 1 preceding and current row) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Window", "functions: [avg(c)]", "frame: groups between 1 preceding and current row")
+                        .returns("a\tb\tavg\n");
+            } else {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts groups between 1 preceding and current row) from xyz")
+                        .noLeakCheck()
+                        .fails(12, "function not implemented for given window parameters");
+            }
             assertQuery("select a,b, avg(c) over (partition by b order by ts range between 1 preceding and current row) from xyz")
                     .noLeakCheck()
                     .withBatchPlan("""
@@ -387,12 +459,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .withBatchPlanContaining("Cached Window", "functions: [avg(c)]", "partition by: [b]", "frame: rows between 10 preceding and 10 following")
                     .assertsPlanContaining("avg(c) over (partition by [b] rows between 10 preceding and 10 following)");
-            assertQuery("select a,b, avg(c) over (partition by b order by ts groups between 10 preceding and 10 following) from xyz")
-                    .noLeakCheck()
-                    .fails(87, "frame end supports _number_ PRECEDING and CURRENT ROW only");
-            assertQuery("select a,b, avg(c) over (partition by b order by ts range between 10 preceding and 10 following) from xyz")
-                    .noLeakCheck()
-                    .fails(86, "frame end supports _number_ PRECEDING and CURRENT ROW only");
+            if (isBatchEngine()) {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts groups between 10 preceding and 10 following) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Cached Window", "functions: [avg(c)]", "partition by: [b]", "frame: groups between 10 preceding and 10 following")
+                        .returns("a\tb\tavg\n");
+                assertQuery("select a,b, avg(c) over (partition by b order by ts range between 10 preceding and 10 following) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Cached Window", "functions: [avg(c)]", "partition by: [b]", "frame: range between 10 preceding and 10 following")
+                        .returns("a\tb\tavg\n");
+            } else {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts groups between 10 preceding and 10 following) from xyz")
+                        .noLeakCheck()
+                        .fails(87, "frame end supports _number_ PRECEDING and CURRENT ROW only");
+                assertQuery("select a,b, avg(c) over (partition by b order by ts range between 10 preceding and 10 following) from xyz")
+                        .noLeakCheck()
+                        .fails(86, "frame end supports _number_ PRECEDING and CURRENT ROW only");
+            }
         });
     }
 
@@ -470,9 +553,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                     Row forward scan
                                     Frame forward scan on: xyz
                             """);
-            assertQuery("select a,b, avg(c) over (partition by b order by ts groups between 28 preceding and 12 preceding) from xyz")
-                    .noLeakCheck()
-                    .fails(12, "function not implemented for given window parameters");
+            if (isBatchEngine()) {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts groups between 28 preceding and 12 preceding) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Window", "functions: [avg(c)]", "frame: groups between 28 preceding and 12 preceding")
+                        .returns("a\tb\tavg\n");
+            } else {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts groups between 28 preceding and 12 preceding) from xyz")
+                        .noLeakCheck()
+                        .fails(12, "function not implemented for given window parameters");
+            }
             assertQuery("select a,b, avg(c) over (partition by b order by ts range between 28 preceding and 12 preceding) from xyz")
                     .noLeakCheck()
                     .withBatchPlan("""
@@ -528,9 +618,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                     Row forward scan
                                     Frame forward scan on: xyz
                             """);
-            assertQuery("select a,b, avg(c) over (partition by b order by ts groups between 20 preceding and 10 preceding) from xyz")
-                    .noLeakCheck()
-                    .fails(12, "function not implemented for given window parameters");
+            if (isBatchEngine()) {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts groups between 20 preceding and 10 preceding) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Window", "functions: [avg(c)]", "frame: groups between 20 preceding and 10 preceding")
+                        .returns("a\tb\tavg\n");
+            } else {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts groups between 20 preceding and 10 preceding) from xyz")
+                        .noLeakCheck()
+                        .fails(12, "function not implemented for given window parameters");
+            }
             assertQuery("select a,b, avg(c) over (partition by b order by ts range between 20 preceding and 10 preceding) from xyz")
                     .noLeakCheck()
                     .withBatchPlan("""
@@ -572,7 +669,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Table Scan | xyz   |       1 |
                             ---------------------------------------
                             
-                              0 - columns: [a, b, NaN AS avg]
+                              0 - columns: [a, b, avg]
                             """)
                     .assertsPlan("""
                             Window
@@ -581,9 +678,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                     Row forward scan
                                     Frame forward scan on: xyz
                             """);
-            assertQuery("select a,b, avg(c) over (partition by b order by ts groups between 10 preceding and 20 preceding) from xyz")
-                    .noLeakCheck()
-                    .fails(12, "function not implemented for given window parameters");
+            if (isBatchEngine()) {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts groups between 10 preceding and 20 preceding) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Projection", "Table Scan")
+                        .returns("a\tb\tavg\n");
+            } else {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts groups between 10 preceding and 20 preceding) from xyz")
+                        .noLeakCheck()
+                        .fails(12, "function not implemented for given window parameters");
+            }
             assertQuery("select a,b, avg(c) over (partition by b order by ts range between 10 preceding and 20 preceding) from xyz")
                     .noLeakCheck()
                     .withBatchPlan("""
@@ -594,7 +698,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Table Scan | xyz   |       1 |
                             ---------------------------------------
                             
-                              0 - columns: [a, b, NaN AS avg]
+                              0 - columns: [a, b, avg]
                             """)
                     .assertsPlan("""
                             Window
@@ -624,7 +728,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -----------------------------------------
                             
                               1 - columns: [a, b, c::DOUBLE]
-                              3 - columns: [a, b, NaN AS avg]
+                              3 - columns: [a, b, avg]
                             """)
                     .assertsPlan("""
                             Union All
@@ -637,9 +741,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                         Row forward scan
                                         Frame forward scan on: xyz
                             """);
-            assertQuery("select a, b, c from xyz union all select a,b, avg(c) over (partition by b order by ts groups between 10 preceding and 20 preceding) from xyz")
-                    .noLeakCheck()
-                    .fails(46, "function not implemented for given window parameters");
+            if (isBatchEngine()) {
+                assertQuery("select a, b, c from xyz union all select a,b, avg(c) over (partition by b order by ts groups between 10 preceding and 20 preceding) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Union All", "Table Scan")
+                        .returns("a\tb\tc\n");
+            } else {
+                assertQuery("select a, b, c from xyz union all select a,b, avg(c) over (partition by b order by ts groups between 10 preceding and 20 preceding) from xyz")
+                        .noLeakCheck()
+                        .fails(46, "function not implemented for given window parameters");
+            }
             assertQuery("select a, b, c from xyz union all select a,b, avg(c) over (partition by b order by ts range between 10 preceding and 20 preceding) from xyz")
                     .noLeakCheck()
                     .withBatchPlan("""
@@ -654,7 +765,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -----------------------------------------
                             
                               1 - columns: [a, b, c::DOUBLE]
-                              3 - columns: [a, b, NaN AS avg]
+                              3 - columns: [a, b, avg]
                             """)
                     .assertsPlan("""
                             Union All
@@ -674,15 +785,30 @@ public class SqlParserTest extends AbstractSqlParserTest {
     public void testACExprPrecedingUnboundedFollowingClause() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE xyz (a INT, b INT, c INT, ts TIMESTAMP) TIMESTAMP(ts)");
-            assertQuery("select a,b, avg(c) over (partition by b order by ts rows between 1/1 preceding and unbounded following) from xyz")
-                    .noLeakCheck()
-                    .fails(93, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
-            assertQuery("select a,b, avg(c) over (partition by b order by ts groups between 1/1 preceding and unbounded following) from xyz")
-                    .noLeakCheck()
-                    .fails(95, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
-            assertQuery("select a,b, avg(c) over (partition by b order by ts range between 1/1 preceding and unbounded following) from xyz")
-                    .noLeakCheck()
-                    .fails(94, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
+            if (isBatchEngine()) {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts rows between 1/1 preceding and unbounded following) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Cached Window", "functions: [avg(c)]", "frame: rows between 1 preceding and unbounded following")
+                        .returns("a\tb\tavg\n");
+                assertQuery("select a,b, avg(c) over (partition by b order by ts groups between 1/1 preceding and unbounded following) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Cached Window", "functions: [avg(c)]", "frame: groups between 1 preceding and unbounded following")
+                        .returns("a\tb\tavg\n");
+                assertQuery("select a,b, avg(c) over (partition by b order by ts range between 1/1 preceding and unbounded following) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Cached Window", "functions: [avg(c)]", "frame: range between 1 preceding and unbounded following")
+                        .returns("a\tb\tavg\n");
+            } else {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts rows between 1/1 preceding and unbounded following) from xyz")
+                        .noLeakCheck()
+                        .fails(93, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
+                assertQuery("select a,b, avg(c) over (partition by b order by ts groups between 1/1 preceding and unbounded following) from xyz")
+                        .noLeakCheck()
+                        .fails(95, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
+                assertQuery("select a,b, avg(c) over (partition by b order by ts range between 1/1 preceding and unbounded following) from xyz")
+                        .noLeakCheck()
+                        .fails(94, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
+            }
         });
     }
 
@@ -690,15 +816,30 @@ public class SqlParserTest extends AbstractSqlParserTest {
     public void testACExprPrecedingUnboundedFollowingExcludeCurrentRowClause() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE xyz (a INT, b INT, c INT, ts TIMESTAMP) TIMESTAMP(ts)");
-            assertQuery("select a,b, avg(c) over (partition by b order by ts rows between 0+1 preceding and unbounded following exclude current row) from xyz")
-                    .noLeakCheck()
-                    .fails(93, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
-            assertQuery("select a,b, avg(c) over (partition by b order by ts groups between 0+1 preceding and unbounded following exclude current row) from xyz")
-                    .noLeakCheck()
-                    .fails(95, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
-            assertQuery("select a,b, avg(c) over (partition by b order by ts range between 0+1 preceding and unbounded following exclude current row) from xyz")
-                    .noLeakCheck()
-                    .fails(94, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
+            if (isBatchEngine()) {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts rows between 0+1 preceding and unbounded following exclude current row) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Cached Window", "functions: [avg(c)]", "exclude current row")
+                        .returns("a\tb\tavg\n");
+                assertQuery("select a,b, avg(c) over (partition by b order by ts groups between 0+1 preceding and unbounded following exclude current row) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Cached Window", "functions: [avg(c)]", "exclude current row")
+                        .returns("a\tb\tavg\n");
+                assertQuery("select a,b, avg(c) over (partition by b order by ts range between 0+1 preceding and unbounded following exclude current row) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Cached Window", "functions: [avg(c)]", "exclude current row")
+                        .returns("a\tb\tavg\n");
+            } else {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts rows between 0+1 preceding and unbounded following exclude current row) from xyz")
+                        .noLeakCheck()
+                        .fails(93, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
+                assertQuery("select a,b, avg(c) over (partition by b order by ts groups between 0+1 preceding and unbounded following exclude current row) from xyz")
+                        .noLeakCheck()
+                        .fails(95, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
+                assertQuery("select a,b, avg(c) over (partition by b order by ts range between 0+1 preceding and unbounded following exclude current row) from xyz")
+                        .noLeakCheck()
+                        .fails(94, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
+            }
         });
     }
 
@@ -715,15 +856,30 @@ public class SqlParserTest extends AbstractSqlParserTest {
     public void testACExprPrecedingUnboundedFollowingExcludeGroupClause() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE xyz (a INT, b INT, c INT, ts TIMESTAMP) TIMESTAMP(ts)");
-            assertQuery("select a,b, avg(c) over (partition by b order by ts rows between 1+0 preceding and unbounded following exclude group) from xyz")
-                    .noLeakCheck()
-                    .fails(93, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
-            assertQuery("select a,b, avg(c) over (partition by b order by ts groups between 1+0 preceding and unbounded following exclude group) from xyz")
-                    .noLeakCheck()
-                    .fails(95, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
-            assertQuery("select a,b, avg(c) over (partition by b order by ts range between 1+0 preceding and unbounded following exclude group) from xyz")
-                    .noLeakCheck()
-                    .fails(94, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
+            if (isBatchEngine()) {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts rows between 1+0 preceding and unbounded following exclude group) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Cached Window", "functions: [avg(c)]", "exclude group")
+                        .returns("a\tb\tavg\n");
+                assertQuery("select a,b, avg(c) over (partition by b order by ts groups between 1+0 preceding and unbounded following exclude group) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Cached Window", "functions: [avg(c)]", "exclude group")
+                        .returns("a\tb\tavg\n");
+                assertQuery("select a,b, avg(c) over (partition by b order by ts range between 1+0 preceding and unbounded following exclude group) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Cached Window", "functions: [avg(c)]", "exclude group")
+                        .returns("a\tb\tavg\n");
+            } else {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts rows between 1+0 preceding and unbounded following exclude group) from xyz")
+                        .noLeakCheck()
+                        .fails(93, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
+                assertQuery("select a,b, avg(c) over (partition by b order by ts groups between 1+0 preceding and unbounded following exclude group) from xyz")
+                        .noLeakCheck()
+                        .fails(95, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
+                assertQuery("select a,b, avg(c) over (partition by b order by ts range between 1+0 preceding and unbounded following exclude group) from xyz")
+                        .noLeakCheck()
+                        .fails(94, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
+            }
         });
     }
 
@@ -749,15 +905,30 @@ public class SqlParserTest extends AbstractSqlParserTest {
     public void testACExprPrecedingUnboundedFollowingExcludeNoOthersClause() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE xyz (a INT, b INT, c INT, ts TIMESTAMP) TIMESTAMP(ts)");
-            assertQuery("select a,b, avg(c) over (partition by b order by ts rows between 1+1 preceding and unbounded following exclude no others) from xyz")
-                    .noLeakCheck()
-                    .fails(93, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
-            assertQuery("select a,b, avg(c) over (partition by b order by ts groups between 1+1 preceding and unbounded following exclude no others) from xyz")
-                    .noLeakCheck()
-                    .fails(95, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
-            assertQuery("select a,b, avg(c) over (partition by b order by ts range between 1+1 preceding and unbounded following exclude no others) from xyz")
-                    .noLeakCheck()
-                    .fails(94, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
+            if (isBatchEngine()) {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts rows between 1+1 preceding and unbounded following exclude no others) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Cached Window", "functions: [avg(c)]", "between 2 preceding and unbounded following")
+                        .returns("a\tb\tavg\n");
+                assertQuery("select a,b, avg(c) over (partition by b order by ts groups between 1+1 preceding and unbounded following exclude no others) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Cached Window", "functions: [avg(c)]", "between 2 preceding and unbounded following")
+                        .returns("a\tb\tavg\n");
+                assertQuery("select a,b, avg(c) over (partition by b order by ts range between 1+1 preceding and unbounded following exclude no others) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Cached Window", "functions: [avg(c)]", "between 2 preceding and unbounded following")
+                        .returns("a\tb\tavg\n");
+            } else {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts rows between 1+1 preceding and unbounded following exclude no others) from xyz")
+                        .noLeakCheck()
+                        .fails(93, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
+                assertQuery("select a,b, avg(c) over (partition by b order by ts groups between 1+1 preceding and unbounded following exclude no others) from xyz")
+                        .noLeakCheck()
+                        .fails(95, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
+                assertQuery("select a,b, avg(c) over (partition by b order by ts range between 1+1 preceding and unbounded following exclude no others) from xyz")
+                        .noLeakCheck()
+                        .fails(94, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
+            }
         });
     }
 
@@ -774,15 +945,30 @@ public class SqlParserTest extends AbstractSqlParserTest {
     public void testACExprPrecedingUnboundedFollowingExcludeTiesClause() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE xyz (a INT, b INT, c INT, ts TIMESTAMP) TIMESTAMP(ts)");
-            assertQuery("select a,b, avg(c) over (partition by b order by ts rows between 1/1 preceding and unbounded following exclude ties) from xyz")
-                    .noLeakCheck()
-                    .fails(93, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
-            assertQuery("select a,b, avg(c) over (partition by b order by ts groups between 1/1 preceding and unbounded following exclude ties) from xyz")
-                    .noLeakCheck()
-                    .fails(95, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
-            assertQuery("select a,b, avg(c) over (partition by b order by ts range between 1/1 preceding and unbounded following exclude ties) from xyz")
-                    .noLeakCheck()
-                    .fails(94, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
+            if (isBatchEngine()) {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts rows between 1/1 preceding and unbounded following exclude ties) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Cached Window", "functions: [avg(c)]", "exclude ties")
+                        .returns("a\tb\tavg\n");
+                assertQuery("select a,b, avg(c) over (partition by b order by ts groups between 1/1 preceding and unbounded following exclude ties) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Cached Window", "functions: [avg(c)]", "exclude ties")
+                        .returns("a\tb\tavg\n");
+                assertQuery("select a,b, avg(c) over (partition by b order by ts range between 1/1 preceding and unbounded following exclude ties) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Cached Window", "functions: [avg(c)]", "exclude ties")
+                        .returns("a\tb\tavg\n");
+            } else {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts rows between 1/1 preceding and unbounded following exclude ties) from xyz")
+                        .noLeakCheck()
+                        .fails(93, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
+                assertQuery("select a,b, avg(c) over (partition by b order by ts groups between 1/1 preceding and unbounded following exclude ties) from xyz")
+                        .noLeakCheck()
+                        .fails(95, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
+                assertQuery("select a,b, avg(c) over (partition by b order by ts range between 1/1 preceding and unbounded following exclude ties) from xyz")
+                        .noLeakCheck()
+                        .fails(94, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
+            }
         });
     }
 
@@ -892,9 +1078,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
                         );
 
                 final String query = "select a,b, avg(c) over (partition by b order by ts range between 10 " + units[i] + " preceding and 1 " + units[i] + " following) from xyz";
-                assertQuery(query)
-                        .noLeakCheck()
-                        .fails(query.indexOf("following"), "frame end supports _number_ PRECEDING and CURRENT ROW only");
+                if (isBatchEngine()) {
+                    assertQuery(query)
+                            .noLeakCheck()
+                            .withBatchPlanContaining("Cached Window", "functions: [avg(c)]", "frame: range between " + precedingMicros[i] + " preceding and " + (precedingMicros[i] / 10) + " following")
+                            .returns("a\tb\tavg\n");
+                } else {
+                    assertQuery(query)
+                            .noLeakCheck()
+                            .fails(query.indexOf("following"), "frame end supports _number_ PRECEDING and CURRENT ROW only");
+                }
             }
         });
     }
@@ -947,10 +1140,14 @@ public class SqlParserTest extends AbstractSqlParserTest {
                         .timestamp("ts")
         );
 
+        final String rangeOffsetMsg = isBatchEngine()
+                ? "non-negative RANGE frame offset expected"
+                : "non-negative integer expression expected";
         assertWindowSyntaxError(
                 "select a,b, f(c) over (partition by b order by ts #FRAME between -1 preceding and 1 following) from xyz",
                 65,
                 "non-negative integer expression expected",
+                rangeOffsetMsg,
                 modelOf("xyz")
                         .col("a", ColumnType.INT)
                         .col("b", ColumnType.INT)
@@ -962,6 +1159,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                 "select a,b, f(c) over (partition by b order by ts #FRAME between 1 preceding and -1 following) from xyz",
                 81,
                 "non-negative integer expression expected",
+                rangeOffsetMsg,
                 modelOf("xyz")
                         .col("a", ColumnType.INT)
                         .col("b", ColumnType.INT)
@@ -1002,6 +1200,8 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             
                               0 - columns: [a, b, avg]
                               1 - functions: [avg(c)]
+                                  partition by: [b]
+                                  order by: [ts]
                                   frame: rows between current row and current row
                             """)
                     .assertsPlan("""
@@ -1011,9 +1211,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                     Row forward scan
                                     Frame forward scan on: xyz
                             """);
-            assertQuery("select a,b, avg(c) over (partition by b order by ts groups current row) from xyz")
-                    .noLeakCheck()
-                    .fails(12, "function not implemented for given window parameters");
+            if (isBatchEngine()) {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts groups current row) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Window", "functions: [avg(c)]", "frame: groups between current row and current row")
+                        .returns("a\tb\tavg\n");
+            } else {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts groups current row) from xyz")
+                        .noLeakCheck()
+                        .fails(12, "function not implemented for given window parameters");
+            }
             assertQuery("select a,b, avg(c) over (partition by b order by ts range current row) from xyz")
                     .noLeakCheck()
                     .withBatchPlan("""
@@ -1083,9 +1290,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                     Row forward scan
                                     Frame forward scan on: xyz
                             """);
-            assertQuery("select a,b, avg(c) over (partition by b order by ts groups 12 preceding) from xyz")
-                    .noLeakCheck()
-                    .fails(12, "function not implemented for given window parameters");
+            if (isBatchEngine()) {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts groups 12 preceding) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Window", "functions: [avg(c)]", "frame: groups between 12 preceding and current row")
+                        .returns("a\tb\tavg\n");
+            } else {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts groups 12 preceding) from xyz")
+                        .noLeakCheck()
+                        .fails(12, "function not implemented for given window parameters");
+            }
             assertQuery("select a,b, avg(c) over (partition by b order by ts range 12 preceding) from xyz")
                     .noLeakCheck()
                     .withBatchPlan("""
@@ -1126,9 +1340,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
     public void testACShorthandUnboundedPreceding() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE xyz (a INT, b INT, c INT, ts TIMESTAMP) TIMESTAMP(ts)");
-            assertQuery("select a,b, avg(c) over (partition by b order by ts GROUPS unbounded preceding) from xyz")
-                    .noLeakCheck()
-                    .fails(12, "function not implemented for given window parameters");
+            if (isBatchEngine()) {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts GROUPS unbounded preceding) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Window", "functions: [avg(c)]", "frame: groups between unbounded preceding and current row")
+                        .returns("a\tb\tavg\n");
+            } else {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts GROUPS unbounded preceding) from xyz")
+                        .noLeakCheck()
+                        .fails(12, "function not implemented for given window parameters");
+            }
             assertQuery("select a,b, avg(c) over (partition by b order by ts ROWS unbounded preceding) from xyz")
                     .noLeakCheck()
                     .withBatchPlan("""
@@ -1195,9 +1416,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
     public void testACUnboundedPrecedingCurrentClause() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE xyz (a INT, b INT, c INT, ts TIMESTAMP) TIMESTAMP(ts)");
-            assertQuery("select a,b, avg(c) over (partition by b order by ts GROUPS between unbounded preceding and current row) from xyz")
-                    .noLeakCheck()
-                    .fails(12, "function not implemented for given window parameters");
+            if (isBatchEngine()) {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts GROUPS between unbounded preceding and current row) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Window", "functions: [avg(c)]", "frame: groups between unbounded preceding and current row")
+                        .returns("a\tb\tavg\n");
+            } else {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts GROUPS between unbounded preceding and current row) from xyz")
+                        .noLeakCheck()
+                        .fails(12, "function not implemented for given window parameters");
+            }
             assertQuery("select a,b, avg(c) over (partition by b order by ts ROWS between unbounded preceding and current row) from xyz")
                     .noLeakCheck()
                     .withBatchPlan("""
@@ -1259,12 +1487,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .withBatchPlanContaining("Cached Window", "functions: [avg(c)]", "partition by: [b]", "frame: rows between unbounded preceding and 10 following")
                     .assertsPlanContaining("avg(c) over (partition by [b] rows between unbounded preceding and 10 following)");
-            assertQuery("select a,b, avg(c) over (partition by b order by ts groups between unbounded preceding and 10 following) from xyz")
-                    .noLeakCheck()
-                    .fails(94, "frame end supports _number_ PRECEDING and CURRENT ROW only");
-            assertQuery("select a,b, avg(c) over (partition by b order by ts range between unbounded preceding and 10 following) from xyz")
-                    .noLeakCheck()
-                    .fails(93, "frame end supports _number_ PRECEDING and CURRENT ROW only");
+            if (isBatchEngine()) {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts groups between unbounded preceding and 10 following) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Cached Window", "functions: [avg(c)]", "partition by: [b]", "frame: groups between unbounded preceding and 10 following")
+                        .returns("a\tb\tavg\n");
+                assertQuery("select a,b, avg(c) over (partition by b order by ts range between unbounded preceding and 10 following) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Cached Window", "functions: [avg(c)]", "partition by: [b]", "frame: range between unbounded preceding and 10 following")
+                        .returns("a\tb\tavg\n");
+            } else {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts groups between unbounded preceding and 10 following) from xyz")
+                        .noLeakCheck()
+                        .fails(94, "frame end supports _number_ PRECEDING and CURRENT ROW only");
+                assertQuery("select a,b, avg(c) over (partition by b order by ts range between unbounded preceding and 10 following) from xyz")
+                        .noLeakCheck()
+                        .fails(93, "frame end supports _number_ PRECEDING and CURRENT ROW only");
+            }
         });
     }
 
@@ -1296,9 +1535,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                     Row forward scan
                                     Frame forward scan on: xyz
                             """);
-            assertQuery("select a,b, avg(c) over (partition by b order by ts groups between unbounded preceding and unbounded following) from xyz")
-                    .noLeakCheck()
-                    .fails(12, "function not implemented for given window parameters");
+            if (isBatchEngine()) {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts groups between unbounded preceding and unbounded following) from xyz")
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Cached Window", "functions: [avg(c)]", "frame: groups between unbounded preceding and unbounded following")
+                        .returns("a\tb\tavg\n");
+            } else {
+                assertQuery("select a,b, avg(c) over (partition by b order by ts groups between unbounded preceding and unbounded following) from xyz")
+                        .noLeakCheck()
+                        .fails(12, "function not implemented for given window parameters");
+            }
             assertQuery("select a,b, avg(c) over (partition by b order by ts range between unbounded preceding and unbounded following) from xyz")
                     .noLeakCheck()
                     .withBatchPlan("""
@@ -2006,9 +2252,6 @@ public class SqlParserTest extends AbstractSqlParserTest {
                               0 - columns: [c.customerId, c.ts, e.employeeId, e.ts AS ts1, o.customerId AS customerId1, o.ts AS ts2]
                               1 - condition: c.customerId = o.customerId
                               2 - condition: c.customerId = e.employeeId
-                            
-                            Note
-                              - output ordered by ts
                             """)
                     .assertsPlan("""
                             SelectedRecord
@@ -2116,9 +2359,6 @@ public class SqlParserTest extends AbstractSqlParserTest {
                               2 - filter: e.lastName = 'x' AND e.blah = 'y'
                               3 - condition: c.customerId = e.employeeId
                               5 - columns: ['1' AS blah, lastName, employeeId, timestamp]
-                            
-                            Note
-                              - output ordered by ts
                             """)
                     .assertsPlan("""
                             SelectedRecord
@@ -2173,9 +2413,6 @@ public class SqlParserTest extends AbstractSqlParserTest {
                               2 - filter: e.lastName = 'x' AND e.blah = 'y'
                               3 - condition: c.customerId = e.employeeId
                               5 - columns: ['1' AS blah, lastName, employeeId, timestamp]
-                            
-                            Note
-                              - output ordered by ts
                             """)
                     .assertsPlan("""
                             SelectedRecord
@@ -3457,24 +3694,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
                               2 - condition: t.tag = q.tag
                             """)
                     .assertsPlan("""
-                            VirtualRecord
-                              functions: [case([0L<count,t.price+q.price*count::double])]
-                                Window Fast Join
-                                  vectorized: true
-                                  symbol: t.tag=tag
-                                  window lo: 2 preceding (include prevailing)
-                                  window hi: current row
-                                    AsOf Join Fast
-                                      condition: q.tag=t.tag
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: trades
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: quotes
+                            Window Fast Join
+                              vectorized: false
+                              symbol: t.tag=tag
+                              window lo: 2 preceding (include prevailing)
+                              window hi: current row
+                                AsOf Join Fast
+                                  condition: q.tag=t.tag
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: trades
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: quotes
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: quotes
                             """);
             assertColumnNames("select sum(t.price + q.price) from trades t asof JOIN quotes q on tag window join quotes q1 on tag range between 2 preceding and current row", "sum");
             assertQuery("select sum(t.price + q.price) from trades t WINDOW JOIN quotes q on tag range between 2 preceding and current row inner join quotes q1 on tag")
@@ -7109,13 +7344,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("WITH Test AS (( SELECT timestamp AS ts, amount FROM (  SELECT timestamp, amount FROM trades  WHERE timestamp IN '2024-03-08'  OR timestamp BETWEEN('2024-03-10T08:00:00Z', '2024-03-12') ) timestamp(timestamp))) SELECT ts, sum(amount) FROM Test SAMPLE BY 1d ALIGN TO CALENDAR TIME ZONE 'America/New_York'")
                     .noLeakCheck()
                     .withBatchPlan("""
-                            ------------------------------------------
-                            | Id | Operation      | Table  | Workers |
-                            ------------------------------------------
-                            |  0 | Sample By      |        |       1 |
-                            |  1 | └─Projection   |        |       1 |
-                            |* 2 |   └─Table Scan | trades |       1 |
-                            ------------------------------------------
+                            ---------------------------------------------
+                            | Id | Operation         | Table  | Workers |
+                            ---------------------------------------------
+                            |  0 | Sample By         |        |       1 |
+                            |  1 | └─Projection      |        |       1 |
+                            |* 2 |   └─Interval Scan | trades |       1 |
+                            ---------------------------------------------
                             
                               0 - stride: 1d
                                   keys: [ts]
@@ -7124,7 +7359,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                   timezone: 'America/New_York'
                                   offset: '00:00'
                               1 - columns: [timestamp AS ts, amount]
-                              2 - filter: timestamp IN ('2024-03-08') OR timestamp BETWEEN '2024-03-10T08:00:00Z'::TIMESTAMP AND '2024-03-12'::TIMESTAMP
+                              2 - intervals: timestamp in [2024-03-08, 2024-03-09), [2024-03-10T08:00:00Z, 2024-03-12T00:00:00.000001Z)
                             
                             Note
                               - output ordered by ts
@@ -7134,11 +7369,10 @@ public class SqlParserTest extends AbstractSqlParserTest {
                               fill: none
                               values: [sum(amount)]
                                 SelectedRecord
-                                    Async Filter workers: 1
-                                      filter: (timestamp in [1709856000000000,1709942399999999] or timestamp between 1710057600000000 and 1710201600000000)
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: trades
+                                    PageFrame
+                                        Row forward scan
+                                        Interval forward scan on: trades
+                                          intervals: [("2024-03-08T00:00:00.000000Z","2024-03-08T23:59:59.999999Z"),("2024-03-10T08:00:00.000000Z","2024-03-12T00:00:00.000000Z")]
                             """);
             assertColumnNames("WITH Test AS (( SELECT timestamp AS ts, amount FROM (  SELECT timestamp, amount FROM trades  WHERE timestamp IN '2024-03-08'  OR timestamp BETWEEN('2024-03-10T08:00:00Z', '2024-03-12') ) timestamp(timestamp))) SELECT ts, sum(amount) FROM Test SAMPLE BY 1d ALIGN TO CALENDAR TIME ZONE 'America/New_York'", "ts", "sum");
         });
@@ -9160,22 +9394,41 @@ public class SqlParserTest extends AbstractSqlParserTest {
         // must fail with the positioned function resolution error instead, as it does with
         // alias expressions off.
         setProperty(PropertyKey.CAIRO_SQL_COLUMN_ALIAS_EXPRESSION_ENABLED, "true");
-        assertSyntaxError(
-                "SELECT (SELECT 1)::STRING",
-                17,
-                "there is no matching function `cast` with the argument types: (CURSOR, STRING)"
-        );
-        assertSyntaxError(
-                "SELECT CAST((SELECT 1) AS STRING)",
-                7,
-                "there is no matching function `cast` with the argument types: (CURSOR, STRING)"
-        );
-        assertSyntaxError(
-                "SELECT a, (SELECT 'a')::STRING FROM xyz",
-                22,
-                "there is no matching function `cast` with the argument types: (CURSOR, STRING)",
-                modelOf("xyz").col("a", ColumnType.STRING)
-        );
+        if (isBatchEngine()) {
+            assertSyntaxError(
+                    "SELECT (SELECT 1)::STRING",
+                    8,
+                    "scalar sub-query is not supported inside CAST"
+            );
+            assertSyntaxError(
+                    "SELECT CAST((SELECT 1) AS STRING)",
+                    13,
+                    "scalar sub-query is not supported inside CAST"
+            );
+            assertSyntaxError(
+                    "SELECT a, (SELECT 'a')::STRING FROM xyz",
+                    11,
+                    "scalar sub-query is not supported inside CAST",
+                    modelOf("xyz").col("a", ColumnType.STRING)
+            );
+        } else {
+            assertSyntaxError(
+                    "SELECT (SELECT 1)::STRING",
+                    17,
+                    "there is no matching function `cast` with the argument types: (CURSOR, STRING)"
+            );
+            assertSyntaxError(
+                    "SELECT CAST((SELECT 1) AS STRING)",
+                    7,
+                    "there is no matching function `cast` with the argument types: (CURSOR, STRING)"
+            );
+            assertSyntaxError(
+                    "SELECT a, (SELECT 'a')::STRING FROM xyz",
+                    22,
+                    "there is no matching function `cast` with the argument types: (CURSOR, STRING)",
+                    modelOf("xyz").col("a", ColumnType.STRING)
+            );
+        }
     }
 
     @Test
@@ -9553,7 +9806,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  5 |       │ └─Group By     |           |       1 |
                             |* 6 |       │   └─Table Scan | customers |       1 |
                             |  7 |       └─Hash Build     |           |       1 |
-                            |  8 |         └─Table Scan   | orders    |       1 |
+                            |* 8 |         └─Table Scan   | orders    |       1 |
                             -----------------------------------------------------
                             
                               0 - keys: [customerId]
@@ -9564,6 +9817,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                               5 - keys: [customerId, customerName]
                                   values: [count()]
                               6 - filter: customerId > 400 AND customerId < 1200
+                              8 - filter: o.customerId < 1200 AND o.customerId > 400
                             """)
                     .withPlan("""
                             Encode sort
@@ -9609,7 +9863,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                               4 - keys: [customerId, customerName]
                                   values: [count()]
                               5 - filter: customerId > 400 AND customerId < 1200
-                              7 - filter: o.orderId IS NULL
+                              7 - filter: o.orderId IS NULL AND o.customerId < 1200 AND o.customerId > 400
                             """)
                     .withPlan("""
                             Encode sort
@@ -9647,7 +9901,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  5 |       │ └─Group By     |           |       1 |
                             |* 6 |       │   └─Table Scan | customers |       1 |
                             |  7 |       └─Hash Build     |           |       1 |
-                            |  8 |         └─Table Scan   | orders    |       1 |
+                            |* 8 |         └─Table Scan   | orders    |       1 |
                             -----------------------------------------------------
                             
                               0 - keys: [customerId]
@@ -9658,6 +9912,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                               5 - keys: [customerId, customerName]
                                   values: [count()]
                               6 - filter: customerId > 400 AND customerId < 1200
+                              8 - filter: o.customerId < 1200 AND o.customerId > 400
                             """)
                     .withPlan("""
                             Encode sort
@@ -11989,7 +12244,6 @@ public class SqlParserTest extends AbstractSqlParserTest {
                               0 - limit: 10
                               1 - keys: [c.customerId, o.customerId AS kk]
                                   values: [count()]
-                                  groups: by build row where join keys are unique
                               2 - condition: c.customerId = o.customerId
                               5 - filter: o.customerId IS NULL
                             """)
@@ -14558,9 +14812,6 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             
                                0 - columns: [a.o, a.ts, b.id, c.x, d.y, d.ts AS ts1, e.id AS id1]
                                2 - condition: b.id = e.id
-                            
-                            Note
-                              - output ordered by ts
                             """)
                     .withPlan("""
                             SelectedRecord
@@ -15278,13 +15529,14 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -----------------------------------------------
                             |  0 | Projection       |           |       1 |
                             |* 1 | └─Hash Join      |           |       1 |
-                            |  2 |   ├─Table Scan   | orders    |       1 |
+                            |* 2 |   ├─Table Scan   | orders    |       1 |
                             |  3 |   └─Hash Build   |           |       1 |
                             |* 4 |     └─Table Scan | customers |       1 |
                             -----------------------------------------------
                             
                               0 - columns: [orders.orderId, _xQdbA1.customerId, _xQdbA1.customerName]
                               1 - condition: orders.orderId = _xQdbA1.customerName
+                              2 - filter: orders.orderId ~ 'X'
                               4 - filter: customerName ~ 'X'
                             """)
                     .withPlan("""
@@ -16130,24 +16382,26 @@ public class SqlParserTest extends AbstractSqlParserTest {
                         "select * from x x1 join x x2 on (s)"
         )
                 .withBatchPlan("""
-                        --------------------------------------------------------
-                        | Id | Operation             | Table         | Workers |
-                        --------------------------------------------------------
-                        |  0 | Projection            |               |       1 |
-                        |* 1 | └─Hash Join           |               |       1 |
-                        |  2 |   ├─Projection        |               |       1 |
-                        |  3 |   │ └─Function Scan   | long_sequence |       1 |
-                        |  4 |   └─Hash Build        |               |       1 |
-                        |  5 |     └─Projection      |               |       1 |
-                        |  6 |       └─Function Scan | long_sequence |       1 |
-                        --------------------------------------------------------
+                        ------------------------------------------------------
+                        | Id | Operation           | Table         | Workers |
+                        ------------------------------------------------------
+                        |  0 | Projection          |               |       1 |
+                        |* 1 | └─Hash Join         |               |       1 |
+                        |  2 |   ├─Projection      |               |       1 |
+                        |  3 |   │ └─Function Scan | long_sequence |       1 |
+                        |  4 |   └─Projection      |               |       1 |
+                        |  5 |     └─Function Scan | long_sequence |       1 |
+                        ------------------------------------------------------
                         
                           0 - columns: [x1.a, x1.s, x2.a AS a1, x2.s AS s1]
                           1 - condition: x1.s = x2.s
                           2 - columns: [rnd_int() AS a, rnd_symbol(4, 4, 4, 2) AS s]
                           3 - count: 10
-                          5 - columns: [rnd_int() AS a, rnd_symbol(4, 4, 4, 2) AS s]
-                          6 - count: 10
+                          4 - columns: [rnd_int() AS a, rnd_symbol(4, 4, 4, 2) AS s]
+                          5 - count: 10
+                        
+                        Note
+                          - operation 1 builds the input that reports fewer rows when it executes and probes the other
                         """)
                 .assertsPlan("""
                         SelectedRecord
@@ -16513,6 +16767,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                   timestamp: time
                                   filter: uuid IN ('006cb7c6-e0d5-3fea-87f2-83cf4a75bc28')
                               1 - intervals: time in [-inf, 2021-05-11T14:00:00Z)
+                                  filter: uuid = '006cb7c6-e0d5-3fea-87f2-83cf4a75bc28'
                                   order: time desc
                             
                             Note
@@ -16887,6 +17142,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                   timestamp: time
                                   filter: uuid IN ('006cb7c6-e0d5-3fea-87f2-83cf4a75bc28')
                               1 - intervals: time in [-inf, 2021-05-11T14:00:00Z)
+                                  filter: uuid = '006cb7c6-e0d5-3fea-87f2-83cf4a75bc28'
                                   order: time desc
                             
                             Note
@@ -17708,41 +17964,42 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withBatchPlan("""
-                            ---------------------------------------------------------------
-                            |  Id | Operation                    | Table        | Workers |
-                            ---------------------------------------------------------------
-                            |   0 | Projection                   |              |       1 |
-                            |   1 | └─Cross Join                 |              |       1 |
-                            |   2 |   ├─Projection               |              |       1 |
-                            |*  3 |   │ └─Hash Join              |              |       1 |
-                            |*  4 |   │   ├─Hash Join            |              |       1 |
-                            |*  5 |   │   │ ├─Hash Join          |              |       1 |
-                            |*  6 |   │   │ │ ├─Hash Join        |              |       1 |
-                            |*  7 |   │   │ │ │ ├─Table Scan     | orders       |       1 |
-                            |   8 |   │   │ │ │ └─Hash Build     |              |       1 |
-                            |*  9 |   │   │ │ │   └─Table Scan   | orderDetails |       1 |
-                            |  10 |   │   │ │ └─Hash Build       |              |       1 |
-                            |  11 |   │   │ │   └─Table Scan     | customers    |       1 |
-                            |  12 |   │   │ └─Hash Build         |              |       1 |
-                            |  13 |   │   │   └─Table Scan       | products     |       1 |
-                            |  14 |   │   └─Hash Build           |              |       1 |
-                            |  15 |   │     └─Table Scan         | suppliers    |       1 |
-                            |  16 |   └─Build                    |              |       1 |
-                            |  17 |     └─Projection             |              |       1 |
-                            |* 18 |       └─Hash Join            |              |       1 |
-                            |* 19 |         ├─Hash Join          |              |       1 |
-                            |* 20 |         │ ├─Hash Join        |              |       1 |
-                            |* 21 |         │ │ ├─Hash Join      |              |       1 |
-                            |  22 |         │ │ │ ├─Table Scan   | orders       |       1 |
-                            |  23 |         │ │ │ └─Hash Build   |              |       1 |
-                            |  24 |         │ │ │   └─Table Scan | customers    |       1 |
-                            |  25 |         │ │ └─Hash Build     |              |       1 |
-                            |* 26 |         │ │   └─Table Scan   | orderDetails |       1 |
-                            |  27 |         │ └─Hash Build       |              |       1 |
-                            |  28 |         │   └─Table Scan     | suppliers    |       1 |
-                            |  29 |         └─Hash Build         |              |       1 |
-                            |  30 |           └─Table Scan       | products     |       1 |
-                            ---------------------------------------------------------------
+                            -------------------------------------------------------------------
+                            |  Id | Operation                        | Table        | Workers |
+                            -------------------------------------------------------------------
+                            |   0 | Projection                       |              |       1 |
+                            |   1 | └─Cross Join                     |              |       1 |
+                            |   2 |   ├─Projection                   |              |       1 |
+                            |*  3 |   │ └─Hash Join                  |              |       1 |
+                            |*  4 |   │   ├─Hash Join                |              |       1 |
+                            |*  5 |   │   │ ├─Hash Join              |              |       1 |
+                            |*  6 |   │   │ │ ├─Hash Join            |              |       1 |
+                            |*  7 |   │   │ │ │ ├─Table Scan         | orders       |       1 |
+                            |   8 |   │   │ │ │ └─Hash Build         |              |       1 |
+                            |   9 |   │   │ │ │   └─Shared Result #1 |              |       1 |
+                            |* 10 |   │   │ │ │     └─Table Scan     | orderDetails |       1 |
+                            |  11 |   │   │ │ └─Hash Build           |              |       1 |
+                            |  12 |   │   │ │   └─Table Scan         | customers    |       1 |
+                            |  13 |   │   │ └─Hash Build             |              |       1 |
+                            |  14 |   │   │   └─Table Scan           | products     |       1 |
+                            |  15 |   │   └─Hash Build               |              |       1 |
+                            |  16 |   │     └─Table Scan             | suppliers    |       1 |
+                            |  17 |   └─Build                        |              |       1 |
+                            |  18 |     └─Projection                 |              |       1 |
+                            |* 19 |       └─Hash Join                |              |       1 |
+                            |* 20 |         ├─Hash Join              |              |       1 |
+                            |* 21 |         │ ├─Hash Join            |              |       1 |
+                            |* 22 |         │ │ ├─Hash Join          |              |       1 |
+                            |  23 |         │ │ │ ├─Table Scan       | orders       |       1 |
+                            |  24 |         │ │ │ └─Hash Build       |              |       1 |
+                            |  25 |         │ │ │   └─Table Scan     | customers    |       1 |
+                            |  26 |         │ │ └─Hash Build         |              |       1 |
+                            |  27 |         │ │   └─Shared Read #1   |              |       1 |
+                            |  28 |         │ └─Hash Build           |              |       1 |
+                            |  29 |         │   └─Table Scan         | suppliers    |       1 |
+                            |  30 |         └─Hash Build             |              |       1 |
+                            |  31 |           └─Table Scan           | products     |       1 |
+                            -------------------------------------------------------------------
                             
                                0 - columns: [x.orderId, x.productId, y.orderId AS orderId1, y.customerId, y.customerId1, y.orderId1 AS orderId11, y.productId AS productId1, y.supplier, y.productId1 AS productId11, y.supplier1]
                                2 - columns: [orders.orderId, products.productId]
@@ -17751,13 +18008,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                5 - condition: orders.customerId = customers.customerId
                                6 - condition: orders.customerId = d.orderId
                                7 - filter: orders.orderId = orders.customerId
-                               9 - filter: d.productId = d.orderId
-                              17 - columns: [orders.orderId, orders.customerId, customers.customerId AS customerId1, d.orderId AS orderId1, d.productId, suppliers.supplier, products.productId AS productId1, products.supplier AS supplier1]
-                              18 - condition: suppliers.supplier = products.supplier AND orders.orderId = products.productId
-                              19 - condition: orders.orderId = suppliers.supplier
-                              20 - condition: orders.orderId = d.productId
-                              21 - condition: orders.customerId = customers.customerId
-                              26 - filter: d.orderId = d.productId
+                               9 - rows: handed out to 2 readers
+                              10 - filter: d.productId = d.orderId
+                              18 - columns: [orders.orderId, orders.customerId, customers.customerId AS customerId1, d.orderId AS orderId1, d.productId, suppliers.supplier, products.productId AS productId1, products.supplier AS supplier1]
+                              19 - condition: suppliers.supplier = products.supplier AND orders.orderId = products.productId
+                              20 - condition: orders.orderId = suppliers.supplier
+                              21 - condition: orders.orderId = d.productId
+                              22 - condition: orders.customerId = customers.customerId
                             """)
                     .withPlan("""
                             SelectedRecord
@@ -20590,7 +20847,6 @@ public class SqlParserTest extends AbstractSqlParserTest {
                               0 - limit: 10
                               1 - keys: [c.customerId, o.customerId AS kk]
                                   values: [count()]
-                                  groups: by build row where join keys are unique
                               2 - condition: c.customerId = o.customerId
                               3 - filter: c.customerId = 10
                               5 - filter: o.customerId = 10
@@ -20847,13 +21103,14 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------------
                             |  0 | Projection       |       |       1 |
                             |* 1 | └─Hash Join      |       |       1 |
-                            |  2 |   ├─Table Scan   | l     |       1 |
+                            |* 2 |   ├─Table Scan   | l     |       1 |
                             |  3 |   └─Hash Build   |       |       1 |
                             |* 4 |     └─Table Scan | r     |       1 |
                             -------------------------------------------
                             
                               0 - columns: [l.x, r.y]
                               1 - condition: l.x = r.y
+                              2 - filter: l.x > 0
                               4 - filter: r.y > 0
                             """)
                     .withPlan("""
@@ -21197,22 +21454,24 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "full"))
                     .noLeakCheck()
                     .withBatchPlan("""
-                            ---------------------------------------------------------
-                            | Id | Operation               | Table        | Workers |
-                            ---------------------------------------------------------
-                            |  0 | Sort                    |              |       1 |
-                            |  1 | └─Projection            |              |       1 |
-                            |* 2 |   └─Filter              |              |       1 |
-                            |* 3 |     └─Hash Full Join    |              |       1 |
-                            |  4 |       ├─Function Scan   | pg_class     |       1 |
-                            |  5 |       └─Hash Build      |              |       1 |
-                            |  6 |         └─Function Scan | pg_namespace |       1 |
-                            ---------------------------------------------------------
+                            -------------------------------------------------------
+                            | Id | Operation             | Table        | Workers |
+                            -------------------------------------------------------
+                            |  0 | Sort                  |              |       1 |
+                            |  1 | └─Projection          |              |       1 |
+                            |* 2 |   └─Filter            |              |       1 |
+                            |* 3 |     └─Hash Full Join  |              |       1 |
+                            |  4 |       ├─Function Scan | pg_class     |       1 |
+                            |  5 |       └─Function Scan | pg_namespace |       1 |
+                            -------------------------------------------------------
                             
                               0 - keys: [Schema, Name]
                               1 - columns: [n.nspname AS Schema, c.relname AS Name, switch(c.relkind, 'r', 'table', 'v', 'view', 'm', 'materialized view', 'i', 'index', 'S', 'sequence', 's', 'special', 'f', 'foreign table', 'p', 'table', 'I', 'index') AS Type, 'public' AS Owner]
                               2 - filter: c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f', '') AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_toast'
                               3 - condition: c.relnamespace = n.oid
+                            
+                            Note
+                              - operation 3 builds the input that reports fewer rows when it executes and probes the other
                             """)
                     .withPlan("""
                             Encode sort
@@ -25997,27 +26256,25 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "left"))
                     .noLeakCheck()
                     .withBatchPlan("""
-                            -----------------------------------------------------------
-                            | Id | Operation                 | Table        | Workers |
-                            -----------------------------------------------------------
-                            |  0 | Group By                  |              |       1 |
-                            |  1 | └─Sort                    |              |       1 |
-                            |  2 |   └─Projection            |              |       1 |
-                            |* 3 |     └─Filter              |              |       1 |
-                            |* 4 |       └─Hash Left Join    |              |       1 |
-                            |* 5 |         ├─Filter          |              |       1 |
-                            |  6 |         │ └─Function Scan | pg_class     |       1 |
-                            |  7 |         └─Hash Build      |              |       1 |
-                            |  8 |           └─Function Scan | pg_namespace |       1 |
-                            -----------------------------------------------------------
+                            ---------------------------------------------------------
+                            | Id | Operation               | Table        | Workers |
+                            ---------------------------------------------------------
+                            |  0 | Group By                |              |       1 |
+                            |  1 | └─Projection            |              |       1 |
+                            |* 2 |   └─Filter              |              |       1 |
+                            |* 3 |     └─Hash Left Join    |              |       1 |
+                            |* 4 |       ├─Filter          |              |       1 |
+                            |  5 |       │ └─Function Scan | pg_class     |       1 |
+                            |  6 |       └─Hash Build      |              |       1 |
+                            |  7 |         └─Function Scan | pg_namespace |       1 |
+                            ---------------------------------------------------------
                             
                               0 - keys: [Schema]
                                   values: []
-                              1 - keys: [Schema, Name]
-                              2 - columns: [n.nspname AS Schema, c.relname AS Name]
-                              3 - filter: n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_toast'
-                              4 - condition: c.relnamespace = n.oid
-                              5 - filter: c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f', '')
+                              1 - columns: [n.nspname AS Schema, c.relname AS Name]
+                              2 - filter: n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_toast'
+                              3 - condition: c.relnamespace = n.oid
+                              4 - filter: c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f', '')
                             """)
                     .assertsPlan("""
                             GroupBy vectorized: false
@@ -26036,27 +26293,25 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "right"))
                     .noLeakCheck()
                     .withBatchPlan("""
-                            -------------------------------------------------------------
-                            | Id | Operation                   | Table        | Workers |
-                            -------------------------------------------------------------
-                            |  0 | Group By                    |              |       1 |
-                            |  1 | └─Sort                      |              |       1 |
-                            |  2 |   └─Projection              |              |       1 |
-                            |* 3 |     └─Filter                |              |       1 |
-                            |* 4 |       └─Hash Right Join     |              |       1 |
-                            |  5 |         ├─Function Scan     | pg_class     |       1 |
-                            |  6 |         └─Hash Build        |              |       1 |
-                            |* 7 |           └─Filter          |              |       1 |
-                            |  8 |             └─Function Scan | pg_namespace |       1 |
-                            -------------------------------------------------------------
+                            -----------------------------------------------------------
+                            | Id | Operation                 | Table        | Workers |
+                            -----------------------------------------------------------
+                            |  0 | Group By                  |              |       1 |
+                            |  1 | └─Projection              |              |       1 |
+                            |* 2 |   └─Filter                |              |       1 |
+                            |* 3 |     └─Hash Right Join     |              |       1 |
+                            |  4 |       ├─Function Scan     | pg_class     |       1 |
+                            |  5 |       └─Hash Build        |              |       1 |
+                            |* 6 |         └─Filter          |              |       1 |
+                            |  7 |           └─Function Scan | pg_namespace |       1 |
+                            -----------------------------------------------------------
                             
                               0 - keys: [Schema]
                                   values: []
-                              1 - keys: [Schema, Name]
-                              2 - columns: [n.nspname AS Schema, c.relname AS Name]
-                              3 - filter: c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f', '')
-                              4 - condition: c.relnamespace = n.oid
-                              7 - filter: n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_toast'
+                              1 - columns: [n.nspname AS Schema, c.relname AS Name]
+                              2 - filter: c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f', '')
+                              3 - condition: c.relnamespace = n.oid
+                              6 - filter: n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_toast'
                             """)
                     .assertsPlan("""
                             GroupBy vectorized: false
@@ -26075,25 +26330,25 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "full"))
                     .noLeakCheck()
                     .withBatchPlan("""
-                            -----------------------------------------------------------
-                            | Id | Operation                 | Table        | Workers |
-                            -----------------------------------------------------------
-                            |  0 | Group By                  |              |       1 |
-                            |  1 | └─Sort                    |              |       1 |
-                            |  2 |   └─Projection            |              |       1 |
-                            |* 3 |     └─Filter              |              |       1 |
-                            |* 4 |       └─Hash Full Join    |              |       1 |
-                            |  5 |         ├─Function Scan   | pg_class     |       1 |
-                            |  6 |         └─Hash Build      |              |       1 |
-                            |  7 |           └─Function Scan | pg_namespace |       1 |
-                            -----------------------------------------------------------
+                            -------------------------------------------------------
+                            | Id | Operation             | Table        | Workers |
+                            -------------------------------------------------------
+                            |  0 | Group By              |              |       1 |
+                            |  1 | └─Projection          |              |       1 |
+                            |* 2 |   └─Filter            |              |       1 |
+                            |* 3 |     └─Hash Full Join  |              |       1 |
+                            |  4 |       ├─Function Scan | pg_class     |       1 |
+                            |  5 |       └─Function Scan | pg_namespace |       1 |
+                            -------------------------------------------------------
                             
                               0 - keys: [Schema]
                                   values: []
-                              1 - keys: [Schema, Name]
-                              2 - columns: [n.nspname AS Schema, c.relname AS Name]
-                              3 - filter: c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f', '') AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_toast'
-                              4 - condition: c.relnamespace = n.oid
+                              1 - columns: [n.nspname AS Schema, c.relname AS Name]
+                              2 - filter: c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f', '') AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_toast'
+                              3 - condition: c.relnamespace = n.oid
+                            
+                            Note
+                              - operation 3 builds the input that reports fewer rows when it executes and probes the other
                             """)
                     .assertsPlan("""
                             GroupBy vectorized: false
@@ -31379,21 +31634,25 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select * from trades where ts='2010-01-04' and sym in (select sym from symbols where NOT isNewSymbol);")
                     .noLeakCheck()
                     .withBatchPlan("""
-                            ---------------------------------------------
-                            | Id | Operation        | Table   | Workers |
-                            ---------------------------------------------
-                            |* 0 | Interval Scan    | trades  |       1 |
-                            |  1 | └─Subquery #1    |         |       1 |
-                            |  2 |   └─Projection   |         |       1 |
-                            |* 3 |     └─Table Scan | symbols |       1 |
-                            ---------------------------------------------
+                            -----------------------------------------------
+                            | Id | Operation          | Table   | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection         |         |       1 |
+                            |* 1 | └─Hash Semi Join   |         |       1 |
+                            |* 2 |   ├─Interval Scan  | trades  |       1 |
+                            |  3 |   └─Hash Build     |         |       1 |
+                            |  4 |     └─Projection   |         |       1 |
+                            |* 5 |       └─Table Scan | symbols |       1 |
+                            -----------------------------------------------
                             
-                              0 - intervals: ts in 2010-01-04T00:00:00Z
-                                  filter: sym IN (subquery #1)
-                              2 - columns: [sym]
-                              3 - filter: NOT isNewSymbol
+                              0 - columns: [trades.ts, trades.sym, trades.bid, trades.ask]
+                              1 - condition: trades.sym = _xQdbA1.sym
+                              2 - intervals: ts in 2010-01-04T00:00:00Z
+                              4 - columns: [sym]
+                              5 - filter: NOT isNewSymbol
                             
                             Note
+                              - operation 3 keeps the keys of its rows
                               - output ordered by ts
                             """)
                     .assertsPlan("""
@@ -32078,21 +32337,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("SELECT sum(row_number() OVER () + rank() OVER ()) OVER () FROM x")
                     .noLeakCheck()
                     .withBatchPlan("""
-                            ---------------------------------------------
-                            | Id | Operation          | Table | Workers |
-                            ---------------------------------------------
-                            |  0 | Projection         |       |       1 |
-                            |  1 | └─Cached Window    |       |       1 |
-                            |  2 |   └─Projection     |       |       1 |
-                            |  3 |     └─Window       |       |       1 |
-                            |  4 |       └─Table Scan | x     |       1 |
-                            ---------------------------------------------
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Cached Window  |       |       1 |
+                            |  2 |   └─Window       |       |       1 |
+                            |  3 |     └─Table Scan | x     |       1 |
+                            -------------------------------------------
                             
                               0 - columns: [sum]
                               1 - functions: [sum(row_number + rank)]
                                   frame: range between unbounded preceding and current row
-                              2 - columns: [row_number, 1 AS rank]
-                              3 - functions: [row_number()]
+                              2 - functions: [row_number(), rank()]
                                   frame: range between unbounded preceding and current row
                             """)
                     .assertsPlan("""
@@ -32740,19 +32997,17 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                   values: [sum(price), count(price)]
                             """)
                     .assertsPlan("""
-                            VirtualRecord
-                              functions: [price*count::double+sum]
-                                Async Window Fast Join workers: 1
-                                  vectorized: true
-                                  symbol: tag=tag
-                                  window lo: 2 preceding (include prevailing)
-                                  window hi: current row
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: trades
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: quotes
+                            Async Window Fast Join workers: 1
+                              vectorized: false
+                              symbol: tag=tag
+                              window lo: 2 preceding (include prevailing)
+                              window hi: current row
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: trades
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: quotes
                             """);
             assertQuery("select t.price + 1, sum(q.price) from trades t WINDOW JOIN quotes q on tag range between 2 seconds preceding and current row")
                     .noLeakCheck()
@@ -33005,19 +33260,17 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                   values: [sum(price1), count(price1)]
                             """)
                     .assertsPlan("""
-                            VirtualRecord
-                              functions: [price*count::double+sum]
-                                Async Window Fast Join workers: 1
-                                  vectorized: true
-                                  symbol: tag=tag
-                                  window lo: 2 preceding (include prevailing)
-                                  window hi: current row
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: trades
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: quotes
+                            Async Window Fast Join workers: 1
+                              vectorized: false
+                              symbol: tag=tag
+                              window lo: 2 preceding (include prevailing)
+                              window hi: current row
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: trades
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: quotes
                             """);
             assertQuery("select t.price + 1, sum(q.price) from trades t WINDOW JOIN quotes q on tag")
                     .noLeakCheck()
@@ -33721,6 +33974,10 @@ public class SqlParserTest extends AbstractSqlParserTest {
     }
 
     private void assertWindowSyntaxError(String query, int position, String contains, TableModel... tableModels) throws Exception {
+        assertWindowSyntaxError(query, position, contains, contains, tableModels);
+    }
+
+    private void assertWindowSyntaxError(String query, int position, String contains, String rangeContains, TableModel... tableModels) throws Exception {
         try {
             refreshTablesInBaseEngine();
             assertMemoryLeak(() -> {
@@ -33728,7 +33985,8 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     AbstractCairoTest.create(tableModels[i]);
                 }
                 for (String frameType : frameTypes) {
-                    assertExceptionNoLeakCheck(query.replace("#FRAME", frameType), position, contains, false);
+                    String expected = "range ".equals(frameType) ? rangeContains : contains;
+                    assertExceptionNoLeakCheck(query.replace("#FRAME", frameType), position, expected, false);
                 }
             });
         } finally {

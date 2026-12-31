@@ -51,6 +51,7 @@ import io.questdb.griffin.batch.BatchRuntime;
 import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.batch.PlanAnalysis.Metric;
 import io.questdb.griffin.batch.ResultBatch;
+import io.questdb.griffin.batch.plan.ExplainNode;
 import io.questdb.test.griffin.batch.BatchMetrics;
 import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.LimitRecordCursorFactory;
@@ -1720,10 +1721,17 @@ public class QueryRunner {
      * table, which has no page frames; any other factory below the aggregate, such as a WINDOW JOIN
      * with rows of its own, fails the match.
      */
+    static int factoryAggregateRowsOverEmptyTable(RecordCursorFactory factory, CharSequence plan) {
+        return factoryAggregateRowsOverEmptyTable(factory);
+    }
+
     static int factoryAggregateRowsOverEmptyTable(RecordCursorFactory factory) {
         int aggregateRows = -1;
         boolean isEmptyInputRequired = false;
         for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
+            if (f instanceof BatchRecordCursorFactory batch && aggregateRows == -1) {
+                return batch.getPlan() != null ? batchAggregateRowsOverEmptyTable(batch.getPlan().getExplainRoot()) : -1;
+            }
             if (f instanceof EmptyTableRecordCursorFactory) {
                 return aggregateRows;
             }
@@ -1741,6 +1749,80 @@ public class QueryRunner {
             }
         }
         return -1;
+    }
+
+    private static int batchAggregateRowsOverEmptyTable(@Nullable ExplainNode root) {
+        int aggregateRows = -1;
+        boolean isEmptyInputRequired = false;
+        ExplainNode node = root;
+        while (node != null) {
+            final String op = node.getOperation();
+            if ("Empty Scan".equals(op)) {
+                return aggregateRows;
+            }
+            if ("Group By".equals(op) || "Stream Group By".equals(op) || "Partial Group By".equals(op)) {
+                final String groupingSets = explainDetail(node, "grouping sets");
+                final boolean hasKeys = explainDetail(node, "keys") != null;
+                final int rows;
+                final boolean isGroupingSets;
+                if (groupingSets != null) {
+                    int emptySets = 0;
+                    for (int idx = groupingSets.indexOf("()"); idx >= 0; idx = groupingSets.indexOf("()", idx + 2)) {
+                        emptySets++;
+                    }
+                    rows = emptySets > 0 ? emptySets : -1;
+                    isGroupingSets = true;
+                } else {
+                    rows = hasKeys ? -1 : 1;
+                    isGroupingSets = false;
+                }
+                if (rows > -1) {
+                    if (aggregateRows == -1) {
+                        aggregateRows = rows;
+                        isEmptyInputRequired = isGroupingSets;
+                    } else if (isEmptyInputRequired) {
+                        return -1;
+                    }
+                } else if (aggregateRows == -1) {
+                    return -1;
+                }
+                final String fused = explainDetail(node, "fused");
+                final boolean isFusedHorizon = fused != null && fused.startsWith("FusedHorizonAggregate");
+                if (node.getInputCount() != 1 && !(isFusedHorizon && node.getInputCount() >= 1)) {
+                    return -1;
+                }
+                node = node.getChild(0);
+                continue;
+            }
+            if ("Horizon Join".equals(op) || "FusedHorizonAggregate".equals(op)) {
+                if (aggregateRows == -1 || node.getInputCount() < 1) {
+                    return -1;
+                }
+                node = node.getChild(0);
+                continue;
+            }
+            if ("Projection".equals(op) || "Record Projection".equals(op) || "Filter".equals(op)
+                    || "Limit".equals(op) || "Sort".equals(op) || "Top K".equals(op)
+                    || "Partial Sort".equals(op) || "Partial Top K".equals(op)
+                    || "Sample By".equals(op) || "Fill".equals(op)) {
+                if (node.getInputCount() != 1) {
+                    return -1;
+                }
+                node = node.getChild(0);
+                continue;
+            }
+            return -1;
+        }
+        return -1;
+    }
+
+    private static @Nullable String explainDetail(ExplainNode node, String name) {
+        for (int i = 0, n = node.getDetailCount(); i < n; i++) {
+            if (name.equals(node.getDetailName(i))) {
+                return node.getDetailValue(i);
+            }
+        }
+        return null;
     }
 
     /**
@@ -2914,8 +2996,10 @@ public class QueryRunner {
             }
             isQueryReadExplicitly |= Chars.indexOf(plan, 0, plan.length(), "read: io") >= 0
                     || Chars.indexOf(plan, 0, plan.length(), "read: direct_io") >= 0;
-            return Outcome.ok(rowsRead, Chars.indexOf(plan, 0, plan.length(), "Empty table") >= 0,
-                    factoryAggregateRowsOverEmptyTable(factory), planUsesIndex(plan), usesParquet, isFusedHashJoinPlan(plan),
+            final boolean hasEmptyTable = Chars.indexOf(plan, 0, plan.length(), "Empty table") >= 0
+                    || Chars.indexOf(plan, 0, plan.length(), "Empty Scan") >= 0;
+            return Outcome.ok(rowsRead, hasEmptyTable,
+                    factoryAggregateRowsOverEmptyTable(factory, plan), planUsesIndex(plan), usesParquet, isFusedHashJoinPlan(plan),
                     hasFusedEmptyInnerBuild,
                     Chars.indexOf(plan, 0, plan.length(), "Stream Group By") >= 0,
                     Chars.indexOf(plan, 0, plan.length(), "Hash Full Outer Join") >= 0,

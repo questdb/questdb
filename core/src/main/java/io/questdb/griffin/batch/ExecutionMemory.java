@@ -56,9 +56,10 @@ import java.util.concurrent.atomic.AtomicInteger;
  * that it has then, and the next execution begins with none.
  */
 public final class ExecutionMemory implements QuietCloseable {
-    // with the allocators, which none counts, 64 KiB at most: every operator over one row fits, and most over 1,000 rows. An
-    // operator that does not fit takes its lists again in each execution, which costs a small query more than its rows do
-    public static final int MAX_IDLE_BYTES = 63 * 1024;
+    // with the allocators, paths, and native specs which none counts, 64 KiB at most: every operator over one row fits,
+    // and most over 1,000 rows. An operator that does not fit takes its lists again in each execution, which costs a
+    // small query more than its rows do
+    public static final int MAX_IDLE_BYTES = 60 * 1024;
     // a sub-query ends before the query, which has objects too
     private static final int MAX_SUBQUERY_IDLE_BYTES = MAX_IDLE_BYTES / 4;
     // a limit of this many times what the objects keep, 4 MiB at most, leaves them room to grow another way

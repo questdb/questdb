@@ -24,7 +24,9 @@
 
 package io.questdb.griffin.optimiser;
 
+import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
+import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.WindowLowering;
@@ -35,6 +37,7 @@ import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ComparisonOperator;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.DistinctPlan;
+import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.Fallibility;
 import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
@@ -58,6 +61,7 @@ import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SortDirection;
 import io.questdb.griffin.plan.logical.SortPlan;
+import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.griffin.plan.logical.WindowSpec;
@@ -84,6 +88,11 @@ final class WindowTopN implements OptimiserPass {
     private static final int MAX_RANK_KEY_COLUMNS = 4;
     private static final int MAX_RANK_INPUT_NODES = 16;
     private static final long MAX_TOP_N = 1_000_000L;
+    private static final ExpressionVisitor NO_WITHIN = expression ->
+            expression instanceof FunctionExpression call
+                    && call.getPatternMatch() == FunctionFactory.PatternMatch.GEOHASH_PREFIX
+                    ? TreeWalk.STOP : TreeWalk.CONTINUE;
+    private final CairoConfiguration configuration;
     private final OptimiserContext context;
     private final ObjList<BoundExpression> conjuncts = new ObjList<>();
     private final LogicalPlanCopier copier;
@@ -94,7 +103,8 @@ final class WindowTopN implements OptimiserPass {
     private long extractedLong;
     private boolean hasExtractedExactOne;
 
-    WindowTopN(OptimiserContext context, PlanNodePools planNodes, LogicalPlanCopier copier) {
+    WindowTopN(CairoConfiguration configuration, OptimiserContext context, PlanNodePools planNodes, LogicalPlanCopier copier) {
+        this.configuration = configuration;
         this.context = context;
         this.planNodes = planNodes;
         this.copier = copier;
@@ -222,7 +232,7 @@ final class WindowTopN implements OptimiserPass {
         return best;
     }
 
-    private static boolean hasNonNullNativeTimestampScan(LogicalPlan plan, int tsColId) {
+    private boolean hasNonNullNativeTimestampScan(LogicalPlan plan, int tsColId) {
         if (plan.getOutput().getTimestampColumnId() != tsColId) {
             return false;
         }
@@ -238,7 +248,9 @@ final class WindowTopN implements OptimiserPass {
                 case FilterPlan filter -> {
                     if (Fallibility.mayFailOnColumnValue(filter.getPredicate())
                             || SqlExecutionRequirements.isObserved(filter.getPredicate())
-                            || filter.getPredicate().isVolatile()) {
+                            || filter.getPredicate().isVolatile()
+                            || (configuration.useWithinLatestByOptimisation()
+                            && !LogicalPlans.walkConjuncts(filter.getPredicate(), NO_WITHIN))) {
                         return false;
                     }
                     cur = filter.getChild();

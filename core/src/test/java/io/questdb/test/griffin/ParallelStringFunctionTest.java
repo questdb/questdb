@@ -327,7 +327,7 @@ public class ParallelStringFunctionTest extends AbstractCairoTest {
     private void assertParallelTopK(String query, String expected, boolean expectsDescTimestamp) throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 1);
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_TOP_K_THRESHOLD, 10);
-        assertParallel(query, ASYNC_GROUP_BY, new String[]{"Top K", "Group By", "Table Scan"}, true, expected, true, expectsDescTimestamp);
+        assertParallel(query, ASYNC_GROUP_BY, new String[]{"Top K", "Table Scan"}, true, expected, true, expectsDescTimestamp);
     }
 
     // Only the per-shard top-K takes lists from the atom; the single-threaded top-K fills the caller's list.

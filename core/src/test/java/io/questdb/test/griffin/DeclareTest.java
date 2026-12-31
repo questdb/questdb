@@ -2030,13 +2030,34 @@ public class DeclareTest extends AbstractSqlParserTest {
                         .noLeakCheck()
                         .fails(143, "wrong number of arguments for function `sin`");
                 // Code generation rejects a window's ORDER BY before it generates the sub-query
-                // the ORDER BY reads. With two such windows, each read has a model of its own.
-                assertQuery(declare + "SELECT x, row_number() OVER (ORDER BY x = @q, x) a FROM long_sequence(4)")
-                        .noLeakCheck()
-                        .fails(166, "Invalid column: =");
-                assertQuery(declare + "SELECT x, row_number() OVER (ORDER BY x = @q, x) a, rank() OVER (ORDER BY x = @q, x) b FROM long_sequence(4)")
-                        .noLeakCheck()
-                        .fails(166, "Invalid column: =");
+                // the ORDER BY reads on LEGACY; BATCH evaluates expressions in window ORDER BY.
+                if (isBatchEngine()) {
+                    assertQuery(declare + "SELECT x, row_number() OVER (ORDER BY x = @q, x) a FROM long_sequence(4)")
+                            .noLeakCheck()
+                            .returns("""
+                                    x\ta
+                                    1\t1
+                                    2\t2
+                                    3\t4
+                                    4\t3
+                                    """);
+                    assertQuery(declare + "SELECT x, row_number() OVER (ORDER BY x = @q, x) a, rank() OVER (ORDER BY x = @q, x) b FROM long_sequence(4)")
+                            .noLeakCheck()
+                            .returns("""
+                                    x\ta\tb
+                                    1\t1\t1
+                                    2\t2\t2
+                                    3\t4\t4
+                                    4\t3\t3
+                                    """);
+                } else {
+                    assertQuery(declare + "SELECT x, row_number() OVER (ORDER BY x = @q, x) a FROM long_sequence(4)")
+                            .noLeakCheck()
+                            .fails(166, "Invalid column: =");
+                    assertQuery(declare + "SELECT x, row_number() OVER (ORDER BY x = @q, x) a, rank() OVER (ORDER BY x = @q, x) b FROM long_sequence(4)")
+                            .noLeakCheck()
+                            .fails(166, "Invalid column: =");
+                }
                 // CREATE VIEW and CREATE MATERIALIZED VIEW each compile the body on a path of
                 // their own.
                 assertExceptionNoLeakCheck(
@@ -4552,16 +4573,39 @@ public class DeclareTest extends AbstractSqlParserTest {
             assertQuery("DECLARE @w := ntile(2) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) SELECT x, @w a, @w b FROM long_sequence(3)")
                     .noLeakCheck()
                     .fails(55, "ntile() does not support framing; remove the frame clause");
-            assertQuery("DECLARE @w := sum(x) OVER (ORDER BY x ROWS BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING) SELECT x, @w a, @w b FROM long_sequence(3)")
-                    .noLeakCheck()
-                    .fails(77, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
-            // the exclusion
-            assertQuery("""
-                    DECLARE @w := sum(x) OVER (ORDER BY x ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW)
-                    SELECT x, @w a, @w b FROM long_sequence(3)
-                    """)
-                    .noLeakCheck()
-                    .fails(95, "EXCLUDE CURRENT ROW not supported with UNBOUNDED FOLLOWING frame boundary");
+            if (isBatchEngine()) {
+                // BATCH supports SQL:2011 N PRECEDING AND UNBOUNDED FOLLOWING and EXCLUDE CURRENT ROW.
+                assertQuery("DECLARE @w := sum(x) OVER (ORDER BY x ROWS BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING) SELECT x, @w a, @w b FROM long_sequence(3)")
+                        .noLeakCheck()
+                        .returns("""
+                                x\ta\tb
+                                1\t6.0\t6.0
+                                2\t6.0\t6.0
+                                3\t6.0\t6.0
+                                """);
+                assertQuery("""
+                        DECLARE @w := sum(x) OVER (ORDER BY x ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW)
+                        SELECT x, @w a, @w b FROM long_sequence(3)
+                        """)
+                        .noLeakCheck()
+                        .returns("""
+                                x\ta\tb
+                                1\t5.0\t5.0
+                                2\t4.0\t4.0
+                                3\t3.0\t3.0
+                                """);
+            } else {
+                assertQuery("DECLARE @w := sum(x) OVER (ORDER BY x ROWS BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING) SELECT x, @w a, @w b FROM long_sequence(3)")
+                        .noLeakCheck()
+                        .fails(77, "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
+                // the exclusion
+                assertQuery("""
+                        DECLARE @w := sum(x) OVER (ORDER BY x ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW)
+                        SELECT x, @w a, @w b FROM long_sequence(3)
+                        """)
+                        .noLeakCheck()
+                        .fails(95, "EXCLUDE CURRENT ROW not supported with UNBOUNDED FOLLOWING frame boundary");
+            }
             // the offset of the frame start and of the frame end
             assertQuery("""
                     DECLARE @w := sum(x) OVER (ORDER BY ts RANGE BETWEEN 9_223_372_036_854_775_807 SECOND PRECEDING AND CURRENT ROW)
@@ -4883,12 +4927,21 @@ public class DeclareTest extends AbstractSqlParserTest {
                             x
                             1
                             """);
-            // A sub-query nested in a declared value now gets the error it gets written in place.
+            // A sub-query nested in a declared value gets the LEGACY error written in place; BATCH lifts scalar subqueries.
             execute("CREATE TABLE k (l LONG, ts TIMESTAMP)");
-            assertQuery("DECLARE @v := dateadd('d', -1, (SELECT max(ts) FROM k)) SELECT * FROM k WHERE ts > @v")
-                    .fails(14, "there is no matching function `dateadd` with the argument types: (CHAR, INT, CURSOR)");
-            assertQuery("DECLARE @v := 1 + (SELECT max(l) FROM k) SELECT * FROM k WHERE l = @v")
-                    .fails(16, "there is no matching operator `+` with the argument types: INT + CURSOR");
+            if (isBatchEngine()) {
+                assertQuery("DECLARE @v := dateadd('d', -1, (SELECT max(ts) FROM k)) SELECT * FROM k WHERE ts > @v")
+                        .noLeakCheck()
+                        .returns("l\tts\n");
+                assertQuery("DECLARE @v := 1 + (SELECT max(l) FROM k) SELECT * FROM k WHERE l = @v")
+                        .noLeakCheck()
+                        .returns("l\tts\n");
+            } else {
+                assertQuery("DECLARE @v := dateadd('d', -1, (SELECT max(ts) FROM k)) SELECT * FROM k WHERE ts > @v")
+                        .fails(14, "there is no matching function `dateadd` with the argument types: (CHAR, INT, CURSOR)");
+                assertQuery("DECLARE @v := 1 + (SELECT max(l) FROM k) SELECT * FROM k WHERE l = @v")
+                        .fails(16, "there is no matching operator `+` with the argument types: INT + CURSOR");
+            }
         });
     }
 

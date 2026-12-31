@@ -115,12 +115,11 @@ public class ColumnPurgeLogUpgradeTest extends AbstractCairoTest {
                             | Id | Operation    | Table     | Workers |
                             -------------------------------------------
                             |  0 | Group By     |           |       1 |
-                            |* 1 | └─Frame Scan | t_same_us |       1 |
+                            |* 1 | └─Index Scan | t_same_us |       1 |
                             -------------------------------------------
                             
                               0 - values: [count()]
-                              1 - filter: s = 'a'
-                                  selectivity: at least 100 of 100 sampled rows, threshold 1/4
+                              1 - keys: s = 'a'
                             """)
                     .withPlanContaining("Index")
                     .returns("""

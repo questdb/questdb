@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin.fuzz;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
@@ -38,6 +39,7 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cutlass.parquet.HybridColumnMaterializer;
 import io.questdb.cutlass.parquet.ParquetExportMode;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.columns.SymbolColumn;
@@ -83,7 +85,9 @@ public class ExportSymbolShapeCoverageTest extends AbstractCairoTest {
 
     @Test
     public void testGeneratedQueriesReachSymbolExportPaths() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.toString());
         assertMemoryLeak(() -> {
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
             // The columns of FuzzTableFactory's tables: the join keys sym, k, lk and vk, other columns, and ts last.
             final ObjList<FuzzTable> tables = new ObjList<>();
             for (int t = 0; t < 2; t++) {
@@ -259,7 +263,9 @@ public class ExportSymbolShapeCoverageTest extends AbstractCairoTest {
 
     @Test
     public void testKeyCheckResolvesKeysThroughExportedMaps() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.toString());
         assertMemoryLeak(() -> {
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
             createKeyCheckTable();
             // For a and b, the cursors of these queries serve the table's symbol maps, a SymbolColumn over each map, and
             // a MapSymbolColumn over each map.

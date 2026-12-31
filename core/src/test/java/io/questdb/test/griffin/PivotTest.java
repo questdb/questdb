@@ -527,21 +527,39 @@ public class PivotTest extends AbstractSqlParserTest {
             execute("CREATE VIEW v AS (SELECT * FROM cities)");
             drainWalAndViewQueues();
 
-            assertQuery("SELECT * FROM cities PIVOT (SUM(population) FOR year IN ((SELECT max(year) FROM v)::INT) GROUP BY country)")
-                    .noLeakCheck()
-                    .fails(82, "there is no matching function `cast` with the argument types: (CURSOR, INT)");
-            assertQuery("SELECT * FROM cities PIVOT (SUM(population) FOR year IN (CAST((SELECT max(year) FROM cities) AS INT)) GROUP BY country)")
-                    .noLeakCheck()
-                    .fails(57, "there is no matching function `cast` with the argument types: (CURSOR, INT)");
-            assertQuery("SELECT * FROM cities PIVOT (SUM(population) FOR (SELECT 'NL')::VARCHAR IN ('NL') GROUP BY year)")
-                    .noLeakCheck()
-                    .fails(61, "there is no matching function `cast` with the argument types: (CURSOR, VARCHAR)");
-            assertQuery("SELECT * FROM cities PIVOT (SUM(population) FOR year IN (2000) GROUP BY (SELECT 'NL')::VARCHAR)")
-                    .noLeakCheck()
-                    .fails(85, "there is no matching function `cast` with the argument types: (CURSOR, VARCHAR)");
-            assertQuery("SELECT * FROM cities PIVOT (SUM((SELECT 1)::INT) FOR year IN (2000) GROUP BY country)")
-                    .noLeakCheck()
-                    .fails(42, "there is no matching function `cast` with the argument types: (CURSOR, INT)");
+            if (isBatchEngine()) {
+                assertQuery("SELECT * FROM cities PIVOT (SUM(population) FOR year IN ((SELECT max(year) FROM v)::INT) GROUP BY country)")
+                        .noLeakCheck()
+                        .fails(58, "scalar sub-query is not supported inside CAST");
+                assertQuery("SELECT * FROM cities PIVOT (SUM(population) FOR year IN (CAST((SELECT max(year) FROM cities) AS INT)) GROUP BY country)")
+                        .noLeakCheck()
+                        .fails(63, "scalar sub-query is not supported inside CAST");
+                assertQuery("SELECT * FROM cities PIVOT (SUM(population) FOR (SELECT 'NL')::VARCHAR IN ('NL') GROUP BY year)")
+                        .noLeakCheck()
+                        .fails(49, "scalar sub-query is not supported inside CAST");
+                assertQuery("SELECT * FROM cities PIVOT (SUM(population) FOR year IN (2000) GROUP BY (SELECT 'NL')::VARCHAR)")
+                        .noLeakCheck()
+                        .fails(73, "scalar sub-query is not supported inside CAST");
+                assertQuery("SELECT * FROM cities PIVOT (SUM((SELECT 1)::INT) FOR year IN (2000) GROUP BY country)")
+                        .noLeakCheck()
+                        .fails(33, "scalar sub-query is not supported inside CAST");
+            } else {
+                assertQuery("SELECT * FROM cities PIVOT (SUM(population) FOR year IN ((SELECT max(year) FROM v)::INT) GROUP BY country)")
+                        .noLeakCheck()
+                        .fails(82, "there is no matching function `cast` with the argument types: (CURSOR, INT)");
+                assertQuery("SELECT * FROM cities PIVOT (SUM(population) FOR year IN (CAST((SELECT max(year) FROM cities) AS INT)) GROUP BY country)")
+                        .noLeakCheck()
+                        .fails(57, "there is no matching function `cast` with the argument types: (CURSOR, INT)");
+                assertQuery("SELECT * FROM cities PIVOT (SUM(population) FOR (SELECT 'NL')::VARCHAR IN ('NL') GROUP BY year)")
+                        .noLeakCheck()
+                        .fails(61, "there is no matching function `cast` with the argument types: (CURSOR, VARCHAR)");
+                assertQuery("SELECT * FROM cities PIVOT (SUM(population) FOR year IN (2000) GROUP BY (SELECT 'NL')::VARCHAR)")
+                        .noLeakCheck()
+                        .fails(85, "there is no matching function `cast` with the argument types: (CURSOR, VARCHAR)");
+                assertQuery("SELECT * FROM cities PIVOT (SUM((SELECT 1)::INT) FOR year IN (2000) GROUP BY country)")
+                        .noLeakCheck()
+                        .fails(42, "there is no matching function `cast` with the argument types: (CURSOR, INT)");
+            }
         });
     }
 
@@ -5322,28 +5340,30 @@ public class PivotTest extends AbstractSqlParserTest {
                     .noRandomAccess()
                     .expectSize()
                     .withBatchPlan("""
-                            ---------------------------------------------
-                            | Id | Operation          | Table | Workers |
-                            ---------------------------------------------
-                            |  0 | Group By           |       |       1 |
-                            |  1 | └─Group By         |       |       1 |
-                            |* 2 |   └─Hash Join      |       |       1 |
-                            |  3 |     ├─Latest By    |       |       1 |
-                            |* 4 |     │ └─Table Scan | t     |       1 |
-                            |  5 |     └─Hash Build   |       |       1 |
-                            |* 6 |       └─Table Scan | q     |       1 |
-                            ---------------------------------------------
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Group By             |       |       1 |
+                            |  1 | └─Group By           |       |       1 |
+                            |* 2 |   └─Hash Join        |       |       1 |
+                            |* 3 |     ├─Filter         |       |       1 |
+                            |  4 |     │ └─Latest By    |       |       1 |
+                            |* 5 |     │   └─Table Scan | t     |       1 |
+                            |  6 |     └─Hash Build     |       |       1 |
+                            |* 7 |       └─Table Scan   | q     |       1 |
+                            -----------------------------------------------
                             
                               0 - values: [first_not_null(switch(sym, 'a', sum(px), NaN)) AS a, first_not_null(switch(sym, 'b', sum(px), NaN)) AS b]
                               1 - keys: [q.sym]
                                   values: [sum(q.px) AS sum(px)]
                                   groups: by build row where join keys are unique and far apart
                               2 - condition: t.s = q.sym
-                              3 - keys: [g]
+                              3 - filter: t.s IN ('a', 'b')
+                              4 - keys: [g]
                                   timestamp: ts
-                              4 - filter: t.v > 0
+                              5 - filter: t.v > 0
                                   order: ts desc
-                              6 - filter: q.sym IN ('a', 'b')
+                              7 - filter: q.sym IN ('a', 'b')
                             """)
                     .withPlan("""
                             GroupBy vectorized: false
@@ -5433,31 +5453,26 @@ public class PivotTest extends AbstractSqlParserTest {
                     .noRandomAccess()
                     .expectSize()
                     .withBatchPlan("""
-                            ----------------------------------------------------
-                            | Id | Operation                 | Table | Workers |
-                            ----------------------------------------------------
-                            |  0 | Group By                  |       |       1 |
-                            |  1 | └─Group By                |       |       1 |
-                            |* 2 |   └─FusedHorizonAggregate |       |       1 |
-                            |  3 |     ├─Latest By           |       |       1 |
-                            |* 4 |     │ └─Table Scan        | t     |       1 |
-                            |  5 |     └─Table Scan          | q     |       1 |
-                            ----------------------------------------------------
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Group By           |       |       1 |
+                            |  1 | └─Group By         |       |       1 |
+                            |* 2 |   └─Horizon Join   |       |       1 |
+                            |  3 |     ├─Latest By    |       |       1 |
+                            |* 4 |     │ └─Table Scan | t     |       1 |
+                            |  5 |     └─Table Scan   | q     |       1 |
+                            ---------------------------------------------
                             
                               0 - values: [first_not_null(switch(s, 'a', sum(px), NaN)) AS a, first_not_null(switch(s, 'b', sum(px), NaN)) AS b]
                               1 - keys: [t.s]
                                   values: [sum(q.px) AS sum(px)]
-                                  fused: FusedHorizonAggregate (mode=hash)
-                              2 - mode: hash
-                                  offsets: [0s, 1s]
+                              2 - offsets: [0s, 1s]
                                   condition: t.s = q.sym
                               3 - keys: [g]
                                   timestamp: ts
                               4 - filter: t.s IN ('a', 'b')
                                   order: ts desc
-                            
-                            Note
-                              - operation 2 fuses Horizon Join into Group By
                             """)
                     .withPlan("""
                             GroupBy vectorized: false
@@ -5501,7 +5516,7 @@ public class PivotTest extends AbstractSqlParserTest {
                             |  4 |     │ └─Latest By    |       |       1 |
                             |  5 |     │   └─Table Scan | t     |       1 |
                             |  6 |     └─Hash Build     |       |       1 |
-                            |  7 |       └─Table Scan   | q     |       1 |
+                            |* 7 |       └─Table Scan   | q     |       1 |
                             -----------------------------------------------
                             
                               0 - values: [first_not_null(switch(s, 'a', sum(px), NaN)) AS a, first_not_null(switch(s, 'b', sum(px), NaN)) AS b]
@@ -5512,6 +5527,7 @@ public class PivotTest extends AbstractSqlParserTest {
                               4 - keys: [g]
                                   timestamp: ts
                               5 - order: ts desc
+                              7 - filter: q.sym IN ('a', 'b')
                             """)
                     .withPlan("""
                             GroupBy vectorized: false
@@ -6910,22 +6926,23 @@ public class PivotTest extends AbstractSqlParserTest {
                 .mutateWith(dmlCities)
                 .expectSize()
                 .withBatchPlan("""
-                        --------------------------------------------
-                        | Id | Operation        | Table  | Workers |
-                        --------------------------------------------
-                        |  0 | Top K            |        |       1 |
-                        |  1 | └─Group By       |        |       1 |
-                        |  2 |   └─Group By     |        |       1 |
-                        |* 3 |     └─Table Scan | cities |       1 |
-                        --------------------------------------------
+                        ------------------------------------------
+                        | Id | Operation      | Table  | Workers |
+                        ------------------------------------------
+                        |  0 | Top K          |        |       1 |
+                        |  1 | └─Group By     |        |       1 |
+                        |* 2 |   └─Table Scan | cities |       1 |
+                        ------------------------------------------
                         
                           0 - keys: [country, name]
                               limit: 1
-                          1 - keys: [country, name]
-                              values: [first_not_null(switch(year, 2000, sum, null)) AS 2000_sum, first_not_null(switch(year, 2010, sum, null)) AS 2010_sum, first_not_null(switch(year, 2020, sum, null)) AS 2020_sum]
-                          2 - keys: [country, name, year]
+                              keys: [country, name]
+                          1 - keys: [country, name, year]
                               values: [sum(population)]
-                          3 - filter: year IN (2000, 2010, 2020)
+                          2 - filter: year IN (2000, 2010, 2020)
+                        
+                        Note
+                          - operation 0 fuses partition merge into top-N
                         """)
                 .withPlan("""
                         Encode sort light lo: 1
@@ -7015,22 +7032,23 @@ public class PivotTest extends AbstractSqlParserTest {
                 .mutateWith(dmlCities)
                 .expectSize()
                 .withBatchPlan("""
-                        --------------------------------------------
-                        | Id | Operation        | Table  | Workers |
-                        --------------------------------------------
-                        |  0 | Top K            |        |       1 |
-                        |  1 | └─Group By       |        |       1 |
-                        |  2 |   └─Group By     |        |       1 |
-                        |* 3 |     └─Table Scan | cities |       1 |
-                        --------------------------------------------
+                        ------------------------------------------
+                        | Id | Operation      | Table  | Workers |
+                        ------------------------------------------
+                        |  0 | Top K          |        |       1 |
+                        |  1 | └─Group By     |        |       1 |
+                        |* 2 |   └─Table Scan | cities |       1 |
+                        ------------------------------------------
                         
                           0 - keys: [2000_sum]
                               limit: 1
-                          1 - keys: [country, name]
-                              values: [first_not_null(switch(year, 2000, sum, null)) AS 2000_sum, first_not_null(switch(year, 2010, sum, null)) AS 2010_sum, first_not_null(switch(year, 2020, sum, null)) AS 2020_sum]
-                          2 - keys: [country, name, year]
+                              keys: [country, name]
+                          1 - keys: [country, name, year]
                               values: [sum(population)]
-                          3 - filter: year IN (2000, 2010, 2020)
+                          2 - filter: year IN (2000, 2010, 2020)
+                        
+                        Note
+                          - operation 0 fuses partition merge into top-N
                         """)
                 .withPlan("""
                         Long Top K lo: 1
@@ -7808,24 +7826,25 @@ public class PivotTest extends AbstractSqlParserTest {
                 .mutateWith(dmlCities)
                 .expectSize()
                 .withBatchPlan("""
-                        ----------------------------------------------
-                        | Id | Operation          | Table  | Workers |
-                        ----------------------------------------------
-                        |  0 | Top K              |        |       1 |
-                        |  1 | └─Group By         |        |       1 |
-                        |  2 |   └─Projection     |        |       1 |
-                        |  3 |     └─Group By     |        |       1 |
-                        |* 4 |       └─Table Scan | cities |       1 |
-                        ----------------------------------------------
+                        --------------------------------------------
+                        | Id | Operation        | Table  | Workers |
+                        --------------------------------------------
+                        |  0 | Top K            |        |       1 |
+                        |  1 | └─Projection     |        |       1 |
+                        |  2 |   └─Group By     |        |       1 |
+                        |* 3 |     └─Table Scan | cities |       1 |
+                        --------------------------------------------
                         
                           0 - keys: [country desc]
                               limit: 1
-                          1 - keys: [country]
-                              values: [first_not_null(case(cse, SUM(population), null)) AS 2000_NL_SUM(population), first_not_null(case(cse, AVG(population), NaN)) AS 2000_NL_AVG(population)]
-                          2 - columns: [country, SUM(population), AVG(population), year = 2000 AND country = 'NL' AS cse]
-                          3 - keys: [country, year]
+                              keys: [country]
+                          1 - columns: [country, SUM(population), AVG(population), year = 2000 AND country = 'NL' AS cse]
+                          2 - keys: [country, year]
                               values: [sum(population) AS SUM(population), avg(population) AS AVG(population)]
-                          4 - filter: year IN (2000) AND country IN ('NL')
+                          3 - filter: year IN (2000) AND country IN ('NL')
+                        
+                        Note
+                          - operation 0 fuses partition merge into top-N
                         """)
                 .withPlan("""
                         Encode sort light lo: 1

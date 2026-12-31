@@ -25,6 +25,7 @@
 package io.questdb.griffin.optimiser;
 
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
@@ -78,6 +79,7 @@ import org.jetbrains.annotations.Nullable;
  * each sort and hash build leaves out the columns that only their input itself reads.
  */
 final class ColumnPruning implements OptimiserPass {
+    private static final PlanVisitor NO_SHARED_PRODUCER = plan -> plan.isSharedProducer() ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private final AggregateInputOrder aggregateInputOrder;
     private final IntHashSet aggregateReadIds = new IntHashSet();
     private final ObjList<LogicalPlan> alignedPath;
@@ -459,6 +461,11 @@ final class ColumnPruning implements OptimiserPass {
         if (!isLiftedScalar
                 && !OptimiserPlanChecks.isUniqueOnKeys(step.getInput(), step.getKeys(), join.getOutput(), source, uniqueKeyIds, uniqueNextKeyIds)) {
             return false;
+        }
+        if (isLiftedScalar) {
+            return !isStepReferencedBySourceRead(step)
+                    && step.getInput().walkTopDown(NO_SHARED_PRODUCER)
+                    && !SqlExecutionRequirements.isObservedIncludingSubqueries(step.getInput());
         }
         return !isStepReferencedBySourceRead(step) && OptimiserPlanChecks.isSafeDroppableSubtree(step.getInput());
     }

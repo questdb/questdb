@@ -342,7 +342,7 @@ public class GroupByRewriteTest extends AbstractCairoTest {
                             | Id | Operation          | Table   | Workers |
                             -----------------------------------------------
                             |  0 | Projection         |         |       1 |
-                            |  1 | └─Group By         |         |       1 |
+                            |  1 | └─Stream Group By  |         |       1 |
                             |* 2 |   └─Hash Join      |         |       1 |
                             |  3 |     ├─Table Scan   | trades  |       1 |
                             |  4 |     └─Hash Build   |         |       1 |

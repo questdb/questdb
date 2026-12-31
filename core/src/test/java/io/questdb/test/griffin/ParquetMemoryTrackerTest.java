@@ -207,20 +207,6 @@ public class ParquetMemoryTrackerTest extends AbstractCairoTest {
             execute("CREATE TABLE x_big AS (SELECT rnd_varchar(200, 256, 0) s, x v FROM long_sequence(" + LARGE_ROWS + "))");
             encodeToParquet("x_big", "x_big.parquet");
             final String sql = "SELECT * FROM read_parquet('x_big.parquet')";
-            if (isBatchEngine()) {
-                // BATCH ParquetMorselDecoder streams row groups in budget-bounded row windows, so
-                // 512 KiB succeeds cleanly; tighten below a single column page decode (32 KiB) to
-                // verify read_parquet() decode buffers stay bound to the tracker, then verify recovery.
-                assertBatchStreamsCleanly(sql, LARGE_ROWS);
-                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 32 * 1024L);
-                try {
-                    assertBreach(sql);
-                } finally {
-                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 512 * 1024L);
-                }
-                assertBatchStreamsCleanly(sql, LARGE_ROWS);
-                return;
-            }
             assertBreach(sql);
         });
     }

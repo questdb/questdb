@@ -25,6 +25,7 @@
 package io.questdb.griffin.plan.logical;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.griffin.engine.orderby.SortKeyEncoder;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectFactory;
@@ -122,6 +123,21 @@ public final class SortPlan extends ForwardingPlan {
      */
     public ObjList<NullPlacement> getNullPlacements() {
         return nullPlacements;
+    }
+
+    /**
+     * Whether every key of the sort has a type that {@link SortKeyEncoder} encodes and
+     * {@link io.questdb.griffin.engine.orderby.RecordComparatorCompiler} accepts.
+     */
+    public boolean hasEncodableKeys() {
+        final OutputSchema input = getChild().getOutput();
+        for (int i = 0, n = columnIds.size(); i < n; i++) {
+            final int index = input.getColumnIndexById(columnIds.getQuick(i));
+            if (index >= 0 && !SortKeyEncoder.isEncodable(ColumnType.tagOf(input.getColumnType(index)))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**

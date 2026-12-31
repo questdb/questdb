@@ -167,8 +167,9 @@ public class UseWindowHintTest extends AbstractBatchPlanTest {
             // the table of the query is one of its sub-queries
             assertWindows("SELECT " + HINT + "f.id, q.a FROM (SELECT id, k, i FROM fact) f JOIN (SELECT " + QUERY + "k, avg(i) a FROM fact WHERE k < 4 GROUP BY k) q"
                     + " ON q.k = f.k ORDER BY f.id", 1);
-            assertIgnored("SELECT " + HINT + "f.id, q.a FROM (SELECT id, k + g e, i FROM fact) f JOIN (SELECT " + QUERY + "e, avg(i) a FROM (SELECT k + g e, i FROM fact)"
-                    + " GROUP BY e HAVING e < 4) q ON q.e = f.e ORDER BY f.id", OTHER_CONDITION);
+            // AbstractBatchPlanTest always plans on BATCH, where the expr-group join now rewrites to a window.
+            assertWindows("SELECT " + HINT + "f.id, q.a FROM (SELECT id, k + g e, i FROM fact) f JOIN (SELECT " + QUERY + "e, avg(i) a FROM (SELECT k + g e, i FROM fact)"
+                    + " GROUP BY e HAVING e < 4) q ON q.e = f.e ORDER BY f.id", 1);
             assertIgnored(names + " AND x.k + x.g > 3) q ON q.name = d.name AND q.k = f.k ORDER BY f.id, d.w", OTHER_CONDITION);
             assertIgnored(select.replace("GROUP BY k", "WHERE k <> 5 AND 1.0m / (k - 5) <> 3.0m") + ") q ON q.k = f.k ORDER BY f.id", FALLIBLE_CONDITION);
             assertIgnored(select.replace(" JOIN ", " LEFT JOIN ").replace("GROUP BY k", "WHERE k < 5") + ") q ON q.k = f.k ORDER BY f.id", OTHER_CONDITION);

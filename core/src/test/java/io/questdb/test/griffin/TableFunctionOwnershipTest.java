@@ -1095,19 +1095,20 @@ public class TableFunctionOwnershipTest extends AbstractCairoTest {
                 assertQuery("SELECT a, c FROM " + SUB_QUERIES)
                         .noLeakCheck()
                         .withBatchPlan("""
-                                ----------------------------------------------------
-                                | Id | Operation         | Table         | Workers |
-                                ----------------------------------------------------
-                                |  0 | Projection        |               |       1 |
-                                |  1 | ├─Function Scan   | long_sequence |       1 |
-                                |  2 | └─Subquery #1     |               |       1 |
-                                |  3 |   └─Group By      |               |       1 |
-                                |  4 |     └─Empty table |               |       1 |
-                                ----------------------------------------------------
+                                ------------------------------------------------------
+                                | Id | Operation           | Table         | Workers |
+                                ------------------------------------------------------
+                                |  0 | Projection          |               |       1 |
+                                |  1 | └─Cross Join        |               |       1 |
+                                |  2 |   ├─Function Scan   | long_sequence |       1 |
+                                |  3 |   └─Build           |               |       1 |
+                                |  4 |     └─Group By      |               |       1 |
+                                |  5 |       └─Empty table |               |       1 |
+                                ------------------------------------------------------
                                 
-                                  0 - columns: [x AS a, x = (subquery #1) AS c]
-                                  1 - count: 2
-                                  3 - values: [count()]
+                                  0 - columns: [long_sequence.x AS a, long_sequence.x = _xQdbAs1.count AS c]
+                                  2 - count: 2
+                                  4 - values: [count()]
                                 """)
                         .assertsPlanContaining("long_sequence count: 2");
                 assertEachClosedOnce(factories, 2);

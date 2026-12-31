@@ -60,8 +60,22 @@ public class LatestByPlanningTest extends AbstractCairoTest {
             try {
                 for (boolean isParanoiaOn : new boolean[]{true, false}) {
                     ParanoiaState.PLAN_PARANOIA_MODE = isParanoiaOn;
-                    for (String query : queries) {
-                        assertException(query, 36, "RANGE is supported only for queries ordered by designated timestamp");
+                    assertException(queries[0], 36, "RANGE is supported only for queries ordered by designated timestamp");
+                    if (isBatchEngine()) {
+                        // BATCH supports SQL:2011 peer-aware RANGE frames over non-designated timestamp columns.
+                        assertQuery(queries[1])
+                                .noLeakCheck()
+                                .withOrderQuery("SELECT ts, k, s AS w FROM (SELECT DISTINCT ts, k, s FROM " + latest + ")")
+                                .inferRandomAccess()
+                                .sizeMayVary()
+                                .returns("""
+                                        ts\tk\tw
+                                        1970-01-01T00:00:00.000000Z\tb\t1.0
+                                        1970-01-01T00:00:02.000000Z\ta\t3.0
+                                        1970-01-01T00:00:03.000000Z\tc\t9.0
+                                        """);
+                    } else {
+                        assertException(queries[1], 36, "RANGE is supported only for queries ordered by designated timestamp");
                     }
                 }
             } finally {

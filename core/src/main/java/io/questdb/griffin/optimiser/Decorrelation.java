@@ -649,6 +649,7 @@ final class Decorrelation implements OptimiserPass {
         LogicalPlan child = limit.getChild();
         if (child instanceof SortPlan sort) {
             if (!hasNullPlacement(sort)
+                    && sort.hasEncodableKeys()
                     && !sort.isMaterialized()
                     && !sort.isSharedProducer()
                     && !sort.isMarkoutHorizon()
@@ -663,6 +664,7 @@ final class Decorrelation implements OptimiserPass {
                 }
                 if (project.getChild() instanceof SortPlan sort) {
                     if (!hasNullPlacement(sort)
+                            && sort.hasEncodableKeys()
                             && !sort.isMaterialized()
                             && !sort.isSharedProducer()
                             && !sort.isMarkoutHorizon()

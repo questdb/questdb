@@ -82,7 +82,11 @@ public class Long256ImplicitConversionTest extends AbstractCairoTest {
             assertFails("SELECT l * 2 FROM t", 9, "there is no matching operator `*` with the argument types: LONG256 * INT");
             assertFails("SELECT l & 1 FROM t", 9, "there is no matching operator `&` with the argument types: LONG256 & INT");
             assertFails("SELECT l::decimal(76, 0) FROM t", 8, "there is no matching function `cast` with the argument types: (LONG256, DECIMAL(76,0))");
-            assertFails("SELECT l = (SELECT l FROM t LIMIT 1) FROM t", 9, "there is no matching operator `=` with the argument types: LONG256 = CURSOR");
+            if (isBatchEngine()) {
+                assertQuery("SELECT l = (SELECT l FROM t LIMIT 1) FROM t").noLeakCheck().returns("column\n");
+            } else {
+                assertFails("SELECT l = (SELECT l FROM t LIMIT 1) FROM t", 9, "there is no matching operator `=` with the argument types: LONG256 = CURSOR");
+            }
             assertFails("SELECT l IN (i) FROM t", 13, "constant expected");
             assertFails("SELECT first(l), ts FROM x SAMPLE BY 1h FILL(1)", 45, "fill value of type INT cannot fill column of type LONG256");
         });

@@ -927,7 +927,8 @@ public class AlterTableConvertPartitionTest extends AbstractCairoTest {
                     ('aaa', '2024-01-01T00:00:00.000000Z'),
                     ('bbb', '2024-01-01T01:00:00.000000Z'),
                     ('ccc', '2024-01-01T02:00:00.000000Z'),
-                    ('ddd', '2024-01-02T01:00:00.000000Z')
+                    ('ddd', '2024-01-02T01:00:00.000000Z'),
+                    ('eee', '2024-01-03T01:00:00.000000Z')
                     """);
 
             execute("ALTER TABLE x CONVERT PARTITION TO PARQUET WHERE ts >= 0");
@@ -936,12 +937,19 @@ public class AlterTableConvertPartitionTest extends AbstractCairoTest {
             assertQuery("SELECT s FROM x WHERE s = 'zzz'")
                     .noLeakCheck()
                     .returns("s\n");
-            Assert.assertTrue("bloom filter on SYMBOL column should enable row group skipping",
-                    ParquetRowGroupFilter.getRowGroupsSkipped() > 0);
+            if (!isBatchEngine()) {
+                // BATCH short-circuits missing symbols in O(1) via the symbol map before opening Parquet row groups.
+                Assert.assertTrue("bloom filter on SYMBOL column should enable row group skipping",
+                        ParquetRowGroupFilter.getRowGroupsSkipped() > 0);
+            }
 
+            // Existing symbol in day 1 only must still skip day 2 via bloom filter / min-max on both engines.
+            ParquetRowGroupFilter.resetRowGroupsSkipped();
             assertQuery("SELECT s FROM x WHERE s = 'aaa'")
                     .noLeakCheck()
                     .returns("s\naaa\n");
+            Assert.assertTrue("bloom filter on SYMBOL column should skip non-matching Parquet row groups",
+                    ParquetRowGroupFilter.getRowGroupsSkipped() > 0);
         });
     }
 

@@ -191,15 +191,13 @@ public class ProjectionFilterRewriteTest extends AbstractCairoTest {
                                                 Frame forward scan on: lp_cast_ts
                             """)
                     .withBatchPlan("""
-                            -----------------------------------------------
-                            | Id | Operation       | Table      | Workers |
-                            -----------------------------------------------
-                            |  0 | Projection      |            |       1 |
-                            |* 1 | └─Interval Scan | lp_cast_ts |       1 |
-                            -----------------------------------------------
+                            ---------------------------------------------
+                            | Id | Operation     | Table      | Workers |
+                            ---------------------------------------------
+                            |* 0 | Interval Scan | lp_cast_ts |       1 |
+                            ---------------------------------------------
                             
-                              0 - columns: [id]
-                              1 - intervals: ts in [2020-01-01T12:00:00.000001Z, +inf)
+                              0 - intervals: ts in [2020-01-01T12:00:00.000001Z, +inf)
                                   filter: id > 2
                             """)
                     .returns("id\n3\n");
@@ -248,19 +246,17 @@ public class ProjectionFilterRewriteTest extends AbstractCairoTest {
                                             Frame forward scan on: lp_cast_ts
                             """)
                     .withBatchPlan("""
-                            ---------------------------------------------------
-                            | Id | Operation           | Table      | Workers |
-                            ---------------------------------------------------
-                            |  0 | Projection          |            |       1 |
-                            |* 1 | └─Filter            |            |       1 |
-                            |  2 |   └─Projection      |            |       1 |
-                            |* 3 |     └─Interval Scan | lp_cast_ts |       1 |
-                            ---------------------------------------------------
+                            -------------------------------------------------
+                            | Id | Operation         | Table      | Workers |
+                            -------------------------------------------------
+                            |  0 | Projection        |            |       1 |
+                            |* 1 | └─Filter          |            |       1 |
+                            |* 2 |   └─Interval Scan | lp_cast_ts |       1 |
+                            -------------------------------------------------
                             
                               0 - columns: [id]
                               1 - filter: rnd_int(1, 2, 0) > 0
-                              2 - columns: [id]
-                              3 - intervals: ts in [2020-01-01T12:00:00.000001Z, +inf)
+                              2 - intervals: ts in [2020-01-01T12:00:00.000001Z, +inf)
                                   filter: id > 2
                             
                             Note

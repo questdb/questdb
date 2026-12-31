@@ -203,15 +203,34 @@ public class BindTimeProjectionErrorTest extends AbstractCairoTest {
     public void testWindowOrdersByColumnsOnly() throws Exception {
         assertMemoryLeak(() -> {
             createTable();
-            assertQuery("SELECT ts, row_number() OVER (ORDER BY abs(v)) FROM x").noLeakCheck().fails(39, "Invalid column: abs");
-            assertQuery("SELECT ts, row_number() OVER (ORDER BY v + 1) FROM x").noLeakCheck().fails(41, "Invalid column: +");
-            assertQuery("SELECT ts, row_number() OVER (ORDER BY v::string) FROM x").noLeakCheck().fails(40, "Invalid column: cast");
-            assertQuery("SELECT ts, row_number() OVER (ORDER BY 1) FROM x").noLeakCheck().fails(39, "Invalid column: 1");
-            assertQuery("SELECT ts, row_number() OVER (ORDER BY sum(v)) FROM x").noLeakCheck().fails(39, "Invalid column: sum");
-            assertQuery("SELECT ts, row_number() OVER (ORDER BY abs(nocol)) FROM x").noLeakCheck().fails(39, "Invalid column: abs");
-            assertQuery("SELECT ts, row_number() OVER (ORDER BY abs(v)) FROM x WHERE ts = 'abc'").noLeakCheck().fails(65, "invalid timestamp");
-            assertQuery("SELECT ts, row_number() OVER (ORDER BY abs(v)), nocol FROM x").noLeakCheck().fails(48, "Invalid column: nocol");
-            assertQuery("SELECT ts FROM (SELECT ts, row_number() OVER (ORDER BY abs(v)) r FROM x)").noLeakCheck().fails(55, "Invalid column: abs");
+            if (isBatchEngine()) {
+                final String singleRow = """
+                        ts\trow_number
+                        2014-01-02T12:30:00.000000Z\t1
+                        """;
+                assertQuery("SELECT ts, row_number() OVER (ORDER BY abs(v)) FROM x").noLeakCheck().timestamp("ts").expectSize().returns(singleRow);
+                assertQuery("SELECT ts, row_number() OVER (ORDER BY v + 1) FROM x").noLeakCheck().timestamp("ts").expectSize().returns(singleRow);
+                assertQuery("SELECT ts, row_number() OVER (ORDER BY v::string) FROM x").noLeakCheck().timestamp("ts").expectSize().returns(singleRow);
+                assertQuery("SELECT ts, row_number() OVER (ORDER BY 1) FROM x").noLeakCheck().timestamp("ts").expectSize().returns(singleRow);
+                assertQuery("SELECT ts, row_number() OVER (ORDER BY sum(v)) FROM x").noLeakCheck().fails(39, "aggregate functions in order by are not supported");
+                assertQuery("SELECT ts, row_number() OVER (ORDER BY abs(nocol)) FROM x").noLeakCheck().fails(43, "Invalid column: nocol");
+                assertQuery("SELECT ts, row_number() OVER (ORDER BY abs(v)) FROM x WHERE ts = 'abc'").noLeakCheck().fails(65, "invalid timestamp");
+                assertQuery("SELECT ts, row_number() OVER (ORDER BY abs(v)), nocol FROM x").noLeakCheck().fails(48, "Invalid column: nocol");
+                assertQuery("SELECT ts FROM (SELECT ts, row_number() OVER (ORDER BY abs(v)) r FROM x)").noLeakCheck().timestamp("ts").expectSize().returns("""
+                        ts
+                        2014-01-02T12:30:00.000000Z
+                        """);
+            } else {
+                assertQuery("SELECT ts, row_number() OVER (ORDER BY abs(v)) FROM x").noLeakCheck().fails(39, "Invalid column: abs");
+                assertQuery("SELECT ts, row_number() OVER (ORDER BY v + 1) FROM x").noLeakCheck().fails(41, "Invalid column: +");
+                assertQuery("SELECT ts, row_number() OVER (ORDER BY v::string) FROM x").noLeakCheck().fails(40, "Invalid column: cast");
+                assertQuery("SELECT ts, row_number() OVER (ORDER BY 1) FROM x").noLeakCheck().fails(39, "Invalid column: 1");
+                assertQuery("SELECT ts, row_number() OVER (ORDER BY sum(v)) FROM x").noLeakCheck().fails(39, "Invalid column: sum");
+                assertQuery("SELECT ts, row_number() OVER (ORDER BY abs(nocol)) FROM x").noLeakCheck().fails(39, "Invalid column: abs");
+                assertQuery("SELECT ts, row_number() OVER (ORDER BY abs(v)) FROM x WHERE ts = 'abc'").noLeakCheck().fails(65, "invalid timestamp");
+                assertQuery("SELECT ts, row_number() OVER (ORDER BY abs(v)), nocol FROM x").noLeakCheck().fails(48, "Invalid column: nocol");
+                assertQuery("SELECT ts FROM (SELECT ts, row_number() OVER (ORDER BY abs(v)) r FROM x)").noLeakCheck().fails(55, "Invalid column: abs");
+            }
             assertQuery("SELECT ts, row_number() OVER (ORDER BY (v)) FROM x").noLeakCheck().expectSize().timestamp("ts").returns("""
                     ts\trow_number
                     2014-01-02T12:30:00.000000Z\t1

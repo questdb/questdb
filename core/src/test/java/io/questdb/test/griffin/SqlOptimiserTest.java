@@ -681,24 +681,21 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertQuery(q1)
                 .noLeakCheck()
                 .withBatchPlan("""
-                        --------------------------------------------------
-                        | Id | Operation              | Table  | Workers |
-                        --------------------------------------------------
-                        |  0 | Projection             |        |       1 |
-                        |  1 | └─Window               |        |       1 |
-                        |  2 |   └─Projection         |        |       1 |
-                        |* 3 |     └─Filter           |        |       1 |
-                        |  4 |       └─Cross Join     |        |       1 |
-                        |  5 |         ├─Table Scan   | cpu_ts |       1 |
-                        |  6 |         └─Build        |        |       1 |
-                        |  7 |           └─Table Scan | cpu_ts |       1 |
-                        --------------------------------------------------
+                        ------------------------------------------------
+                        | Id | Operation            | Table  | Workers |
+                        ------------------------------------------------
+                        |  0 | Projection           |        |       1 |
+                        |  1 | └─Projection         |        |       1 |
+                        |* 2 |   └─Filter           |        |       1 |
+                        |  3 |     └─Cross Join     |        |       1 |
+                        |  4 |       ├─Table Scan   | cpu_ts |       1 |
+                        |  5 |       └─Build        |        |       1 |
+                        |  6 |         └─Table Scan | cpu_ts |       1 |
+                        ------------------------------------------------
                         
                           0 - columns: [rank, t1.usage_system, t1.usage_system AS usage_system1]
-                          1 - functions: [rank()]
-                              frame: range between unbounded preceding and current row
-                          2 - columns: [t1.usage_system]
-                          3 - filter: t1.ts > t2.ts
+                          1 - columns: [t1.usage_system]
+                          2 - filter: t1.ts > t2.ts
                         """)
                 .assertsPlan("""
                         Window
@@ -2789,10 +2786,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                           2 - condition: y.x = y1.x
                           7 - values: [last(ts) AS LAST]
                           8 - keys: [ts desc]
-                              limit: 1%s
+                              limit: 1
                         """.formatted(
-                        "left".equals(joinType) ? "Left Join" : "Right Join",
-                        "left".equals(joinType) ? "\n\nNote\n  - output ordered by ts" : ""
+                        "left".equals(joinType) ? "Left Join" : "Right Join"
                 );
                 assertQuery(query)
                         .noLeakCheck()
@@ -2924,9 +2920,6 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                               4 - values: [count() AS c]
                                   keys: [x]
                               5 - filter: null != x
-                            
-                            Note
-                              - output ordered by ts
                             """)
                     .assertsPlan(expectedPlan);
             assertQuery(queryB)
@@ -2948,9 +2941,6 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                               4 - values: [count() AS c]
                                   keys: [x]
                               5 - filter: null != x
-                            
-                            Note
-                              - output ordered by ts
                             """)
                     .assertsPlan(expectedPlan);
         });
@@ -6302,9 +6292,6 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                               7 - values: [last(ts) AS LAST]
                               8 - keys: [ts desc]
                                   limit: 1
-                            
-                            Note
-                              - output ordered by ts
                             """)
                     .assertsPlan("""
                             SelectedRecord
@@ -8529,24 +8516,22 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             assertQuery(query)
                     .noLeakCheck()
                     .withBatchPlan("""
-                            -------------------------------------------------
-                            | Id | Operation              | Table | Workers |
-                            -------------------------------------------------
-                            |  0 | Projection             |       |       1 |
-                            |* 1 | └─Hash Join            |       |       1 |
-                            |  2 |   ├─Table Scan         | x     |       1 |
-                            |  3 |   └─Hash Build         |       |       1 |
-                            |  4 |     └─Sort             |       |       1 |
-                            |  5 |       └─Projection     |       |       1 |
-                            |  6 |         └─Group By     |       |       1 |
-                            |  7 |           └─Table Scan | x     |       1 |
-                            -------------------------------------------------
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection           |       |       1 |
+                            |* 1 | └─Hash Join          |       |       1 |
+                            |  2 |   ├─Table Scan       | x     |       1 |
+                            |  3 |   └─Hash Build       |       |       1 |
+                            |  4 |     └─Projection     |       |       1 |
+                            |  5 |       └─Group By     |       |       1 |
+                            |  6 |         └─Table Scan | x     |       1 |
+                            -----------------------------------------------
                             
                               0 - columns: [x0.id, x0.ts, x1.id0, x1.id1, x1.c]
                               1 - condition: x0.id = x1.id0
-                              4 - keys: [x1.c desc]
-                              5 - columns: [id AS id0, id / 2 AS id1, c]
-                              6 - keys: [id]
+                              4 - columns: [id AS id0, id / 2 AS id1, c]
+                              5 - keys: [id]
                                   values: [count() AS c]
                             """)
                     .assertsPlan("""
@@ -8607,26 +8592,24 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             assertQuery(query)
                     .noLeakCheck()
                     .withBatchPlan("""
-                            ---------------------------------------------------
-                            | Id | Operation                | Table | Workers |
-                            ---------------------------------------------------
-                            |  0 | Projection               |       |       1 |
-                            |* 1 | └─Hash Join              |       |       1 |
-                            |  2 |   ├─Table Scan           | x     |       1 |
-                            |  3 |   └─Hash Build           |       |       1 |
-                            |  4 |     └─Sort               |       |       1 |
-                            |  5 |       └─Projection       |       |       1 |
-                            |  6 |         └─Projection     |       |       1 |
-                            |  7 |           └─Group By     |       |       1 |
-                            |  8 |             └─Table Scan | x     |       1 |
-                            ---------------------------------------------------
+                            -------------------------------------------------
+                            | Id | Operation              | Table | Workers |
+                            -------------------------------------------------
+                            |  0 | Projection             |       |       1 |
+                            |* 1 | └─Hash Join            |       |       1 |
+                            |  2 |   ├─Table Scan         | x     |       1 |
+                            |  3 |   └─Hash Build         |       |       1 |
+                            |  4 |     └─Projection       |       |       1 |
+                            |  5 |       └─Projection     |       |       1 |
+                            |  6 |         └─Group By     |       |       1 |
+                            |  7 |           └─Table Scan | x     |       1 |
+                            -------------------------------------------------
                             
                               0 - columns: [x0.id, x0.ts, x1.id0, x1.id1, x1.id2, x1.c]
                               1 - condition: x0.id = x1.id0
-                              4 - keys: [x1.c desc]
-                              5 - columns: [id AS id0, cse AS id1, cse + 1 AS id2, c]
-                              6 - columns: [id, c, id / 2 AS cse]
-                              7 - keys: [id]
+                              4 - columns: [id AS id0, cse AS id1, cse + 1 AS id2, c]
+                              5 - columns: [id, c, id / 2 AS cse]
+                              6 - keys: [id]
                                   values: [count() AS c]
                             """)
                     .assertsPlan("""

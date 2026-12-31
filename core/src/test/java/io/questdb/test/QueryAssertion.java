@@ -1972,9 +1972,13 @@ public class QueryAssertion {
             assertVariableColumns(factory, context);
 
             if (ddl2 != null) {
+                final long beforeMutations = getMemUsedByFactories();
                 runMutations();
                 if (engine.getConfiguration().getWalEnabledDefault()) {
                     drainWalQueue(engine);
+                }
+                if (memoryUsage > -1) {
+                    memoryUsage += Math.max(0, getMemUsedByFactories() - beforeMutations);
                 }
                 int count = 3;
                 TableReferenceOutOfDateException lastError = null;

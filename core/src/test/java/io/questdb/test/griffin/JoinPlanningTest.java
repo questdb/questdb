@@ -2979,13 +2979,15 @@ public class JoinPlanningTest extends AbstractCairoTest {
                             |  3 |   │ └─Asof Join Frame Lookup |       |       1 |
                             |  4 |   │   ├─Table Scan           | ta    |       1 |
                             |  5 |   │   └─Table Scan           | tb    |       1 |
-                            |  6 |   └─Hash Build               |       |       1 |
-                            |  7 |     └─Table Scan             | pc    |       1 |
+                            |  6 |   └─Table Scan               | pc    |       1 |
                             -------------------------------------------------------
                             
                               0 - columns: [ta.w, tb.k, pc.k AS k1]
                               1 - condition: ta.w = pc.k AND tb.k + 0 = pc.k
                               2 - columns: [ta.w, tb.k, tb.k + 0 AS key]
+                            
+                            Note
+                              - operation 1 builds the input that reports fewer rows when it executes and probes the other
                             """)
                     .withPlan("""
                             SelectedRecord

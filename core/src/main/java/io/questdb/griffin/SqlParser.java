@@ -8666,7 +8666,7 @@ public class SqlParser {
                 lexer.unparseLast();
             }
             expectTok(lexer, "as");
-            final CharSequence afterAs = optTok(lexer);
+            final CharSequence afterAs = SqlUtil.fetchNext(lexer);
             if (afterAs != null && Chars.equalsIgnoreCase(afterAs, "materialized")) {
                 isMaterialized = true;
                 isNotMaterialized = false;

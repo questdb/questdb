@@ -335,10 +335,28 @@ public final class WindowClause {
                 sink.put(", ").put(1 + rnd.nextInt(5));
             }
             case DOUBLE -> exprGen.generateOfKind(ColumnKind.NUMERIC).appendSql(sink, ctx);
-            case DOUBLE_PAIR -> {
-                exprGen.generateOfKind(ColumnKind.NUMERIC).appendSql(sink, ctx);
+            case MOMENT -> {
+                FuzzColumn col = numericColumn(rnd, table);
+                if (col != null) {
+                    appendColRef(sink, qualifier, col.getName());
+                } else {
+                    exprGen.generateOfKind(ColumnKind.NUMERIC).appendSql(sink, ctx);
+                }
+            }
+            case MOMENT_PAIR -> {
+                FuzzColumn first = numericColumn(rnd, table);
+                if (first != null) {
+                    appendColRef(sink, qualifier, first.getName());
+                } else {
+                    exprGen.generateOfKind(ColumnKind.NUMERIC).appendSql(sink, ctx);
+                }
                 sink.put(", ");
-                exprGen.generateOfKind(ColumnKind.NUMERIC).appendSql(sink, ctx);
+                FuzzColumn second = numericColumn(rnd, table);
+                if (second != null) {
+                    appendColRef(sink, qualifier, second.getName());
+                } else {
+                    exprGen.generateOfKind(ColumnKind.NUMERIC).appendSql(sink, ctx);
+                }
             }
             case EMA, VWEMA -> {
                 exprGen.generateOfKind(ColumnKind.NUMERIC).appendSql(sink, ctx);
@@ -400,6 +418,26 @@ public final class WindowClause {
         return out;
     }
 
+    private static FuzzColumn numericColumn(Rnd rnd, FuzzTable table) {
+        int count = 0;
+        for (int i = 0, n = table.getColumnCount(); i < n; i++) {
+            if (table.getColumn(i).getType().getKind() == ColumnKind.NUMERIC) {
+                count++;
+            }
+        }
+        if (count == 0) {
+            return null;
+        }
+        int pick = rnd.nextInt(count);
+        for (int i = 0, n = table.getColumnCount(); i < n; i++) {
+            FuzzColumn c = table.getColumn(i);
+            if (c.getType().getKind() == ColumnKind.NUMERIC && pick-- == 0) {
+                return c;
+            }
+        }
+        return null;
+    }
+
     private static FuzzColumn symbolColumn(Rnd rnd, FuzzTable table) {
         ObjList<FuzzColumn> symbols = new ObjList<>();
         for (int i = 0, n = table.getColumnCount(); i < n; i++) {
@@ -446,13 +484,13 @@ public final class WindowClause {
         MAX("max", Arg.NUMERIC, true, true, false, false),
         COUNT("count", Arg.STAR_OR_NUMERIC, true, false, false, false),
         KSUM("ksum", Arg.DOUBLE, true, false, false, false),
-        STDDEV("stddev", Arg.DOUBLE, true, false, false, false),
-        STDDEV_POP("stddev_pop", Arg.DOUBLE, true, false, false, false),
-        VARIANCE("variance", Arg.DOUBLE, true, false, false, false),
-        VAR_POP("var_pop", Arg.DOUBLE, true, false, false, false),
-        COVAR_POP("covar_pop", Arg.DOUBLE_PAIR, true, false, false, false),
-        COVAR_SAMP("covar_samp", Arg.DOUBLE_PAIR, true, false, false, false),
-        CORR("corr", Arg.DOUBLE_PAIR, true, false, false, false),
+        STDDEV("stddev", Arg.MOMENT, true, false, false, false),
+        STDDEV_POP("stddev_pop", Arg.MOMENT, true, false, false, false),
+        VARIANCE("variance", Arg.MOMENT, true, false, false, false),
+        VAR_POP("var_pop", Arg.MOMENT, true, false, false, false),
+        COVAR_POP("covar_pop", Arg.MOMENT_PAIR, true, false, false, false),
+        COVAR_SAMP("covar_samp", Arg.MOMENT_PAIR, true, false, false, false),
+        CORR("corr", Arg.MOMENT_PAIR, true, false, false, false),
         // a moving average takes no frame clause
         EMA("avg", Arg.EMA, false, false, false, false),
         VWEMA("avg", Arg.VWEMA, false, false, false, false),
@@ -500,7 +538,7 @@ public final class WindowClause {
     // rows; STRIDE: a stride and maybe a seed; SERIES_TARGET: the timestamp, a NUMERIC value and a count of points;
     // SERIES_DEVIATION: the timestamp, a NUMERIC value and a deviation
     private enum Arg {
-        NONE, BUCKETS, NUMERIC, STAR_OR_NUMERIC, NUMERIC_OFFSET, NUMERIC_NTH, DOUBLE, DOUBLE_PAIR, EMA, VWEMA, DECIMAL_SCALE, TARGET, STRIDE,
+        NONE, BUCKETS, NUMERIC, STAR_OR_NUMERIC, NUMERIC_OFFSET, NUMERIC_NTH, DOUBLE, MOMENT, MOMENT_PAIR, EMA, VWEMA, DECIMAL_SCALE, TARGET, STRIDE,
         SERIES_TARGET, SERIES_DEVIATION
     }
 }

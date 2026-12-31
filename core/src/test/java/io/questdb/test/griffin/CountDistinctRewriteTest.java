@@ -530,12 +530,16 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE cd_scalar (i INT)");
             execute("INSERT INTO cd_scalar VALUES (1), (2), (2)");
+            final int errPos = isBatchEngine() ? 23 : 7;
+            final String errMsg = isBatchEngine()
+                    ? "scalar sub-query is not supported as an aggregate argument"
+                    : "there is no matching function `count_distinct` with the argument types: (CURSOR)";
             assertQuery("SELECT count_distinct((SELECT max(i) FROM cd_scalar)) c FROM cd_scalar")
                     .noLeakCheck()
-                    .fails(7, "there is no matching function `count_distinct` with the argument types: (CURSOR)");
+                    .fails(errPos, errMsg);
             assertQuery("SELECT count_distinct((SELECT max(i) FROM cd_scalar)) c FROM cd_scalar WHERE i > 0")
                     .noLeakCheck()
-                    .fails(7, "there is no matching function `count_distinct` with the argument types: (CURSOR)");
+                    .fails(errPos, errMsg);
             assertQuery("SELECT count_distinct(i) c FROM cd_scalar")
                     .noLeakCheck()
                     .noRandomAccess()
@@ -699,7 +703,7 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                     |  0 | Group By         |           |       1 |
                     |* 1 | └─Filter         |           |       1 |
                     |* 2 |   └─Latest By    |           |       1 |
-                    |  3 |     └─Table Scan | cd_latest |       1 |
+                    |* 3 |     └─Table Scan | cd_latest |       1 |
                     -----------------------------------------------
                     
                       0 - values: [count() AS c]
@@ -708,7 +712,8 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                       2 - keys: [k]
                           timestamp: ts
                           filter: k IN ('a')
-                      3 - order: ts desc
+                      3 - filter: k = 'a'
+                          order: ts desc
                     """);
             assertCountDistinct("SELECT count_distinct(x) c FROM cd_latest UNION ALL SELECT count_distinct(x) c FROM cd_latest WHERE x=1",
                     "c\n2\n1\n", """
@@ -883,7 +888,7 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                     |  0 | Group By         |        |       1 |
                     |* 1 | └─Filter         |        |       1 |
                     |* 2 |   └─Latest By    |        |       1 |
-                    |  3 |     └─Table Scan | cd_jit |       1 |
+                    |* 3 |     └─Table Scan | cd_jit |       1 |
                     --------------------------------------------
                     
                       0 - values: [count() AS c]
@@ -892,7 +897,8 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                       2 - keys: [k]
                           timestamp: ts
                           filter: k IN ('a')
-                      3 - order: ts desc
+                      3 - filter: k = 'a'
+                          order: ts desc
                     """, SqlJitMode.JIT_MODE_ENABLED);
         });
     }

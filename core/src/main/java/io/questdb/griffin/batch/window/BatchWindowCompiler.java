@@ -149,12 +149,15 @@ public final class BatchWindowCompiler {
 
     private static int constantKind(FunctionExpression call, WindowSpec spec, int timestampType) {
         final WindowLowering.Family family = call.getOverload().getWindowLowering();
-        if (family == null || isObservedOrSubquery(call, spec)) {
+        if (family == null) {
             return CONST_NONE;
         }
         final WindowFrame frame = WindowFrame.of(call, spec, timestampType);
         if (frame.isEmpty()) {
             return family == WindowLowering.Family.COUNT ? CONST_LONG_0 : CONST_NULL;
+        }
+        if (isObservedOrSubquery(call, spec)) {
+            return CONST_NONE;
         }
         return switch (family) {
             case NTH_VALUE -> {

@@ -203,7 +203,10 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                 // order of the join, which lets the smaller input drive it.
                 sqlExecutionContext.setParallelHashJoinGroupByEnabled(true);
                 assertPlanned(engine, sqlExecutionContext, sql, AggregatePlan.class,
-                        aggregate -> Assert.assertEquals(AggregatePlan.Algorithm.HASH_JOIN, aggregate.getAlgorithm()));
+                        aggregate -> Assert.assertEquals(
+                                isBatchEngine() ? AggregatePlan.Algorithm.SERIAL : AggregatePlan.Algorithm.HASH_JOIN,
+                                aggregate.getAlgorithm()
+                        ));
                 assertPlanned(engine, sqlExecutionContext, sql, JoinPlan.class,
                         join -> Assert.assertTrue(join.getOrderedInputs().getQuick(1).isMasterOrderLost()));
             } finally {
@@ -417,8 +420,14 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                 Assert.assertNull(fill.getSortAlgorithm());
             });
             assertPlanned(engine, sqlExecutionContext, sorted, FillPlan.class, fill -> {
-                Assert.assertEquals(FillPlan.Algorithm.SORTED, fill.getAlgorithm());
-                Assert.assertEquals(SortPlan.Algorithm.LIGHT, fill.getSortAlgorithm());
+                if (isBatchEngine()) {
+                    // BATCH streams GROUP BY over ASOF JOIN in master timestamp order, so Fill consumes INPUT_ORDER directly.
+                    Assert.assertEquals(FillPlan.Algorithm.INPUT_ORDER, fill.getAlgorithm());
+                    Assert.assertNull(fill.getSortAlgorithm());
+                } else {
+                    Assert.assertEquals(FillPlan.Algorithm.SORTED, fill.getAlgorithm());
+                    Assert.assertEquals(SortPlan.Algorithm.LIGHT, fill.getSortAlgorithm());
+                }
             });
             assertPlanned(engine, sqlExecutionContext, indexed, FillPlan.class, fill -> Assert.assertEquals(FillPlan.Algorithm.SAMPLE_BY_ROWS, fill.getAlgorithm()));
             final String prevRows = """
@@ -691,8 +700,13 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                 setProperty(PropertyKey.CAIRO_SQL_SAMPLEBY_FILL_SORT_STRATEGY, strategies[i]);
                 final SortPlan.Algorithm algorithm = algorithms[i];
                 assertPlanned(engine, sqlExecutionContext, sorted, FillPlan.class, fill -> {
-                    Assert.assertEquals(FillPlan.Algorithm.SORTED, fill.getAlgorithm());
-                    Assert.assertEquals(algorithm, fill.getSortAlgorithm());
+                    if (isBatchEngine()) {
+                        Assert.assertEquals(FillPlan.Algorithm.INPUT_ORDER, fill.getAlgorithm());
+                        Assert.assertNull(fill.getSortAlgorithm());
+                    } else {
+                        Assert.assertEquals(FillPlan.Algorithm.SORTED, fill.getAlgorithm());
+                        Assert.assertEquals(algorithm, fill.getSortAlgorithm());
+                    }
                 });
                 assertQuery(sorted)
                         .noLeakCheck()
@@ -823,7 +837,10 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                         try (RecordCursorFactory ignored = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
                             final JoinInput step = PlanShape.find(compiler.getPlanForTesting(), JoinPlan.class).getOrderedInputs().getQuick(1);
                             Assert.assertTrue(PhysicalProperties.isKnownEmpty(step.getInput()));
-                            Assert.assertEquals(JoinInput.Algorithm.HASH, step.getAlgorithm());
+                            Assert.assertEquals(
+                                    isBatchEngine() && !isFullFat ? JoinInput.Algorithm.LIGHT_HASH : JoinInput.Algorithm.HASH,
+                                    step.getAlgorithm()
+                            );
                         }
                     }
                 }
@@ -2644,18 +2661,19 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                         Frame forward scan on: u
                             """)
                     .withBatchPlan("""
-                            -----------------------------------------
-                            | Id | Operation      | Table | Workers |
-                            -----------------------------------------
-                            |  0 | Top K          |       |       1 |
-                            |  1 | └─Group By     |       |       1 |
-                            |  2 |   └─Table Scan | u     |       1 |
-                            -----------------------------------------
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Top K        |       |       1 |
+                            |  1 | └─Table Scan | u     |       1 |
+                            ---------------------------------------
                             
                               0 - keys: [s desc]
                                   limit: 2
-                              1 - keys: [x]
-                                  values: [sum(y) AS s]
+                                  keys: [x]
+                            
+                            Note
+                              - operation 0 fuses partition merge into top-N
                             """)
                     .returns("""
                             x\ts
@@ -4095,7 +4113,8 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                               0 - keys: [f]
                               1 - columns: [v, f]
                               2 - functions: [last_value(k) AS f]
-                                  frame: rows between current row and current row
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
                               3 - filter: v < 5
                             
                             Note

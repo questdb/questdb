@@ -2406,7 +2406,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             final String query = "SELECT sym, v FROM t WHERE sym LIKE 'a%' LIMIT -3";
             assertQuery(query)
                     .noLeakCheck()
-                    .withBatchPlanContaining("Table Scan", "limit: -3")
+                    .withBatchPlanContaining("Index Scan", "keys: sym LIKE 'a%'", "limit: -3")
                     .assertsPlanContaining("Async Filter workers: 1", "limit: 3", "Row backward scan");
             assertQuery(query).expectSize().returns("sym\tv\nab\t3\nac\t6\nad\t8\n");
 
@@ -2429,8 +2429,8 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining("limit: 3", "Row backward scan")
                     .withPlanNotContaining("AdaptiveSymbolPattern")
-                    .withBatchPlanContaining("Table Scan", "limit: -3")
-                    .withBatchPlanNotContaining("Index Scan", "Frame Scan")
+                    .withBatchPlanContaining("Index Scan", "keys: sym LIKE 'a%'", "limit: -3")
+                    .withBatchPlanNotContaining("Frame Scan")
                     .returns("sym\tv\nab\t3\nac\t6\nad\t8\n");
             assertQuery("SELECT sym, v FROM t WHERE sym LIKE 'a%' LIMIT null::long")
                     .expectSize()
@@ -2441,8 +2441,8 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining("limit: 2", "Row forward scan")
                     .withPlanNotContaining("AdaptiveSymbolPattern")
-                    .withBatchPlanContaining("Table Scan", "limit: -2")
-                    .withBatchPlanNotContaining("Index Scan", "Frame Scan")
+                    .withBatchPlanContaining("Index Scan", "keys: sym LIKE 'a%'", "limit: -2")
+                    .withBatchPlanNotContaining("Frame Scan")
                     .returns("sym\tv\nab\t3\naa\t1\n");
 
             // no filter holds the last rows a constant past the maximum selects, so the LIMIT reads all rows the
@@ -2467,30 +2467,28 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining("limit: 2", "Row backward scan")
                     .withPlanNotContaining("AdaptiveSymbolPattern")
-                    .withBatchPlanContaining("Table Scan", "limit: :lim")
-                    .withBatchPlanNotContaining("Index Scan", "Frame Scan")
+                    .withBatchPlanContaining("Index Scan", "keys: sym LIKE 'a%'", "limit: :lim")
+                    .withBatchPlanNotContaining("Frame Scan")
                     .returns("sym\tv\nab\t3\nac\t5\n");
             bindVariableService.setLong("lim", 2);
             assertQuery(runtimeQuery)
                     .withPlanContaining("limit: 2", "Row forward scan")
                     .withPlanNotContaining("AdaptiveSymbolPattern")
-                    .withBatchPlanContaining("Table Scan", "limit: :lim")
-                    .withBatchPlanNotContaining("Index Scan", "Frame Scan")
+                    .withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'a%'", "selectivity:", "limit: :lim")
                     .returns("sym\tv\naa\t1\nab\t3\n");
             bindVariableService.setLong("lim", 0);
             assertQuery(runtimeQuery).returns("sym\tv\n");
             bindVariableService.setLong("lim", Numbers.LONG_NULL);
             assertQuery(runtimeQuery)
                     .withPlanNotContaining("AdaptiveSymbolPattern")
-                    .withBatchPlanContaining("Table Scan")
-                    .withBatchPlanNotContaining("Index Scan", "Frame Scan")
+                    .withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'a%'", "selectivity:")
                     .returns("sym\tv\naa\t1\nab\t3\nac\t5\n");
 
             execute("CREATE TABLE tc (sym SYMBOL INDEX TYPE POSTING INCLUDE (v), v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO tc SELECT * FROM t");
             assertQuery("SELECT sym, v FROM tc WHERE sym LIKE 'a%'")
                     .withPlanContaining("AdaptiveSymbolPattern", "CoveringIndex")
-                    .withBatchPlanContaining("Index Scan", "covering index: sym")
+                    .withBatchPlanContaining("Frame Scan", "covering index: sym", "selectivity:")
                     .returns("sym\tv\naa\t1\nab\t3\nac\t5\n");
             assertQuery("SELECT sym, v FROM tc WHERE sym LIKE 'a%' LIMIT 2")
                     .withPlanContaining("AdaptiveSymbolPattern", "CoveringIndex")
@@ -2500,8 +2498,8 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining("limit: 2", "Row backward scan")
                     .withPlanNotContaining("AdaptiveSymbolPattern", "CoveringIndex")
-                    .withBatchPlanContaining("Table Scan", "limit: -2")
-                    .withBatchPlanNotContaining("covering index:", "Index Scan", "Frame Scan")
+                    .withBatchPlanContaining("Index Scan", "keys: sym LIKE 'a%'", "limit: -2")
+                    .withBatchPlanNotContaining("Frame Scan")
                     .returns("sym\tv\nab\t3\nac\t5\n");
         });
     }
@@ -2544,8 +2542,8 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining("limit: 1", "Row forward scan")
                     .withPlanNotContaining("AdaptiveSymbolPattern")
-                    .withBatchPlanContaining("Table Scan", "limit: -1")
-                    .withBatchPlanNotContaining("Index Scan", "Frame Scan")
+                    .withBatchPlanContaining("Index Scan", "keys: sym LIKE 'a%'", "limit: -1", "order: ts desc")
+                    .withBatchPlanNotContaining("Frame Scan")
                     .returns("sym\tv\naa\t1\n");
             assertQuery("SELECT sym, v FROM t WHERE sym LIKE 'a%' ORDER BY ts DESC LIMIT 1, 2")
                     .expectSize()
@@ -2679,7 +2677,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             execute("CREATE TABLE t (sym SYMBOL INDEX TYPE POSTING INCLUDE (price), price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO t SELECT rnd_symbol('AA','AB','BA'), x::DOUBLE, timestamp_sequence(0, 60_000_000) FROM long_sequence(500)");
 
-            assertQuery("SELECT sym, price FROM t WHERE sym LIKE 'A%'").noLeakCheck().withBatchPlanContaining("Index Scan", "covering index: sym").assertsPlanContaining("AdaptiveSymbolPattern");
+            assertQuery("SELECT sym, price FROM t WHERE sym LIKE 'A%'").noLeakCheck().withBatchPlanContaining("Frame Scan", "covering index: sym", "selectivity:").assertsPlanContaining("AdaptiveSymbolPattern");
 
             String expected = select("SELECT /*+ no_symbol_pattern_index(t) no_covering(t) */ sym, price, ts FROM t WHERE sym LIKE 'A%' ORDER BY ts, price");
             assertQuery("SELECT /*+ no_index(t) */ sym, price, ts FROM t WHERE sym LIKE 'A%' ORDER BY ts, price")
@@ -3306,7 +3304,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             execute("create table t (sym symbol index type posting include (price), price double, ts timestamp) timestamp(ts) partition by day");
             execute("insert into t select rnd_symbol('AA','AB','BA','BB','AC'), x::double, timestamp_sequence(0, 60_000_000) from long_sequence(2000)");
             // Covered projection (sym known from WHERE, price covered) -> CoveringIndex, not the bitmap SymbolPatternIndex.
-            assertQuery("select sym, price from t where sym like 'A%'").noLeakCheck().withBatchPlanContaining("Index Scan", "covering index: sym").assertsPlanContaining("CoveringIndex");
+            assertQuery("select sym, price from t where sym like 'A%'").noLeakCheck().withBatchPlanContaining("Frame Scan", "covering index: sym", "selectivity:").assertsPlanContaining("CoveringIndex");
             // Ground truth: force a plain scan+filter by disabling BOTH the pattern-index and the covering path.
             String expected = select("select /*+ no_symbol_pattern_index(t) no_covering(t) */ price, sym from t where sym like 'A%' order by price");
             String actual = select("select price, sym from t where sym like 'A%' order by price");
@@ -3319,7 +3317,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("create table t (sym symbol index type posting include (price), price double, ts timestamp) timestamp(ts) partition by day");
             execute("insert into t select rnd_symbol('AA','AB','BA','BB','AC'), x::double, timestamp_sequence(0, 60_000_000) from long_sequence(2000)");
-            assertQuery("select sym, price from t where sym like 'A%' and price > 1000").noLeakCheck().withBatchPlanContaining("Index Scan", "covering index: sym").assertsPlanContaining("CoveringIndex");
+            assertQuery("select sym, price from t where sym like 'A%' and price > 1000").noLeakCheck().withBatchPlanContaining("Frame Scan", "covering index: sym", "selectivity:").assertsPlanContaining("CoveringIndex");
             String expected = select("select /*+ no_symbol_pattern_index(t) no_covering(t) */ price, sym from t where sym like 'A%' and price > 1000 order by price");
             String actual = select("select price, sym from t where sym like 'A%' and price > 1000 order by price");
             io.questdb.test.tools.TestUtils.assertEquals(expected, actual);
@@ -3347,7 +3345,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             execute("create table t (sym symbol index type posting include (price), price double, ts timestamp) timestamp(ts) partition by day");
             execute("insert into t select rnd_symbol('AA','AB','BA','BB','AC'), x::double, timestamp_sequence(0, 60_000_000) from long_sequence(4000)");
             // GROUP BY on the covered symbol drives page frames (parallel/vectorized aggregation) through the covering factory.
-            assertQuery("select sym, sum(price) from t where sym like 'A%'").noLeakCheck().withBatchPlanContaining("Index Scan", "covering index: sym").assertsPlanContaining("CoveringIndex");
+            assertQuery("select sym, sum(price) from t where sym like 'A%'").noLeakCheck().withBatchPlanContaining("Frame Scan", "covering index: sym", "selectivity:").assertsPlanContaining("CoveringIndex");
             String expected = select("select /*+ no_symbol_pattern_index(t) no_covering(t) */ sym, sum(price) s from t where sym like 'A%' order by sym");
             String actual = select("select sym, sum(price) s from t where sym like 'A%' order by sym");
             io.questdb.test.tools.TestUtils.assertEquals(expected, actual);
@@ -3399,7 +3397,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                 // Guard: the unhinted plan MUST route through CoveringIndex for every predicate.
                 // If any predicate silently falls back to the bitmap path this assertion fails loudly.
                 String guardSql = "select price, sym from t where " + p + " order by price";
-                assertQuery(guardSql).noLeakCheck().withBatchPlanContaining("Index Scan", "covering index: sym").assertsPlanContaining("CoveringIndex");
+                assertQuery(guardSql).noLeakCheck().withBatchPlanContaining("covering index: sym").assertsPlanContaining("CoveringIndex");
             }
         });
     }
@@ -3410,7 +3408,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             execute("create table t (sym symbol index type posting include (price), price double, extra long, ts timestamp) timestamp(ts) partition by day");
             execute("insert into t select rnd_symbol('AA','AB','BA'), x::double, x, timestamp_sequence(0, 60_000_000) from long_sequence(500)");
             // Covered projection: all selected columns are sym (from WHERE) + price (INCLUDE) -> CoveringIndex.
-            assertQuery("select sym, price from t where sym like 'A%'").noLeakCheck().withBatchPlanContaining("Index Scan", "covering index: sym").assertsPlanContaining("CoveringIndex");
+            assertQuery("select sym, price from t where sym like 'A%'").noLeakCheck().withBatchPlanContaining("Frame Scan", "covering index: sym", "selectivity:").assertsPlanContaining("CoveringIndex");
             // NOT-covered projection: 'extra' is not in the INCLUDE set -> falls back to classic SymbolPatternIndex.
             assertQuery("select sym, extra from t where sym like 'A%'").noLeakCheck().withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'A%'", "selectivity:").assertsPlanContaining("SymbolPatternIndex");
             // Hint disables covering -> falls back to bitmap SymbolPatternIndex (still a fast path, just not covering).
@@ -3664,7 +3662,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .withPlanContaining("filter: 10<v")
-                    .withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'S%'", "selectivity:", "filter: v > 10")
+                    .withBatchPlanContaining("Frame Scan", "key filter: a_idx.sym LIKE 'S%'", "selectivity:", "filter: v > 10")
                     .returns("count\n5\n");
 
             // LATEST ON only and WHERE + LATEST ON inside sub-query.
@@ -3674,7 +3672,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .withPlanContaining("LatestByDeferredListValuesFiltered")
-                    .withBatchPlanContaining("Latest By", "Frame Scan", "key filter: sym LIKE 'S%'", "selectivity:")
+                    .withBatchPlanContaining("Latest By", "Frame Scan", "key filter: a_idx.sym LIKE 'S%'", "selectivity:")
                     .returns("count\n10\n");
 
             assertQuery("WITH filtered AS (SELECT id, sym, tag FROM a_idx WHERE tag IN (SELECT sym FROM c_lat WHERE v > 10 LATEST ON ts PARTITION BY k)) " +
@@ -3683,7 +3681,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .withPlanContaining("LatestByDeferredListValuesFiltered", "filter: 10<v")
-                    .withBatchPlanContaining("Latest By", "Frame Scan", "key filter: sym LIKE 'S%'", "selectivity:", "filter: v > 10")
+                    .withBatchPlanContaining("Latest By", "Frame Scan", "key filter: a_idx.sym LIKE 'S%'", "selectivity:", "filter: v > 10")
                     .returns("count\n5\n");
 
             // FULL JOIN, derived table, view, ILIKE, regex, single-table (positive and negated), INNER, LEFT.
@@ -4407,18 +4405,18 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             assertQuery("SELECT grp, sum(v) FROM t WHERE sym LIKE 'a%' AND txt LIKE '%a_b%' ORDER BY grp")
                     .expectSize()
                     .withPlanContaining("Async Group By", "AdaptiveSymbolPattern", "CoveringIndex")
-                    .withBatchPlanContaining("Group By", "Index Scan", "covering index: sym")
+                    .withBatchPlanContaining("Group By", "Frame Scan", "covering index: sym", "selectivity:")
                     .returns("grp\tsum\ng1\t1\ng2\t3\n");
             assertQuery("SELECT sum(v) FROM t WHERE sym LIKE 'a%' AND txt LIKE '%a_b%'")
                     .expectSize()
                     .noRandomAccess()
                     .withPlanContaining("Async Group By", "AdaptiveSymbolPattern", "CoveringIndex")
-                    .withBatchPlanContaining("Group By", "Index Scan", "covering index: sym")
+                    .withBatchPlanContaining("Group By", "Frame Scan", "covering index: sym", "selectivity:")
                     .returns("sum\n4\n");
             assertQuery("SELECT sym, txt, grp, v FROM t WHERE sym LIKE 'a%' AND txt LIKE '%a_b%' ORDER BY v LIMIT 1")
                     .expectSize()
                     .withPlanContaining("Async Top K", "AdaptiveSymbolPattern", "CoveringIndex")
-                    .withBatchPlanContaining("Top K", "Index Scan", "covering index: sym")
+                    .withBatchPlanContaining("Top K", "Frame Scan", "covering index: sym", "selectivity:")
                     .returns("sym\ttxt\tgrp\tv\naa\txxaZbyy\tg1\t1\n");
         });
     }
@@ -4516,7 +4514,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
 
             assertQuery("SELECT * FROM t WHERE sym LIKE 'a%'")
                     .noLeakCheck()
-                    .withBatchPlanContaining("Index Scan", "covering index: sym")
+                    .withBatchPlanContaining("Frame Scan", "covering index: sym", "selectivity:")
                     .assertsPlanContaining(
                             """
                                     Async Filter workers: 1
@@ -4525,7 +4523,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
 
             assertQuery("SELECT sym, count() FROM t WHERE sym LIKE 'a%'")
                     .noLeakCheck()
-                    .withBatchPlanContaining("Group By", "Index Scan", "covering index: sym")
+                    .withBatchPlanContaining("Group By", "Frame Scan", "covering index: sym", "selectivity:")
                     .assertsPlanContaining("Async Group By workers: 1", "AdaptiveSymbolPattern", "CoveringIndex");
         });
     }

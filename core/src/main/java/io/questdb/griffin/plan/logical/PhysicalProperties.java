@@ -87,7 +87,7 @@ public final class PhysicalProperties {
      * the batch engine. Adds to {@code proof}, when it returns an algorithm, the steps the answer relies on.
      */
     public static @Nullable SortPlan.Algorithm deliveredSortAlgorithm(SortPlan sort, boolean isTimestampRequired, boolean isBatch, OrderProof proof) {
-        if (sort.hasNullPlacement()) {
+        if (sort.hasNullPlacement() || !sort.hasEncodableKeys()) {
             return null;
         }
         final LogicalPlan input = sort.getChild();

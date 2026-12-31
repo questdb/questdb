@@ -2743,7 +2743,7 @@ public class LimitTest extends AbstractCairoTest {
                               1 - columns: [m.i, s.k]
                               2 - condition: m.i = s.k
                               3 - filter: m.i > 0
-                              5 - filter: test_latched_counter()
+                              5 - filter: test_latched_counter() AND k > 0
                             """)
                     .returns("""
                             i\tk
@@ -3121,13 +3121,14 @@ public class LimitTest extends AbstractCairoTest {
                             |* 2 |   └─Hash Join      |       |       1 |
                             |* 3 |     ├─Table Scan   | m     |       1 |
                             |  4 |     └─Hash Build   |       |       1 |
-                            |  5 |       └─Table Scan | s     |       1 |
+                            |* 5 |       └─Table Scan | s     |       1 |
                             ---------------------------------------------
                             
                               0 - limit: -2
                               1 - columns: [m.i, s.v]
                               2 - condition: m.i = s.k
                               3 - filter: m.i > 0
+                              5 - filter: s.k > 0
                             """)
                     .returns("""
                             i\tv
@@ -3638,13 +3639,14 @@ public class LimitTest extends AbstractCairoTest {
                             |* 2 |   └─Hash Join      |       |       1 |
                             |* 3 |     ├─Table Scan   | m     |       1 |
                             |  4 |     └─Hash Build   |       |       1 |
-                            |  5 |       └─Table Scan | k     |       1 |
+                            |* 5 |       └─Table Scan | k     |       1 |
                             ---------------------------------------------
                             
                               0 - limit: -2
                               1 - columns: [m.i, k.v]
                               2 - condition: m.i = k.ki
                               3 - filter: m.i > 0
+                              5 - filter: k.ki > 0
                             """)
                     .returns("""
                             i\tv

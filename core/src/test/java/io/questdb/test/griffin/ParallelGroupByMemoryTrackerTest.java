@@ -161,6 +161,10 @@ public class ParallelGroupByMemoryTrackerTest extends AbstractCairoTest {
                                 "INSERT INTO tab SELECT (x * 1_000_000)::timestamp, x::varchar, x FROM long_sequence(200_000)",
                                 sqlExecutionContext
                         );
+                        if (isBatchEngine(sqlExecutionContext)) {
+                            // BATCH's compact hash table fits 200k short VARCHAR keys under 8 MiB; tighten after INSERT so the GROUP BY breaches.
+                            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 2 * 1024 * 1024L);
+                        }
                         try (RecordCursorFactory factory = compiler.compile("SELECT k, count(*) FROM tab GROUP BY k", sqlExecutionContext).getRecordCursorFactory()) {
                             assertInTree(factory, AsyncGroupByRecordCursorFactory.class, sqlExecutionContext);
                             try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {

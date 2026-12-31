@@ -504,7 +504,7 @@ public class FilterShapeCoverageTest {
 
     @Test
     public void testGroupByLeavesTheInputOrderOfAnIndexedFilterOpen() {
-        Pattern aggregate = Pattern.compile("(?:^SELECT |, )(?:arg_max|arg_min|haversine_dist_deg|string_agg|string_distinct_agg)\\(");
+        Pattern aggregate = Pattern.compile("(?:^SELECT (?:DISTINCT )?|, )(?:arg_max|arg_min|haversine_dist_deg|string_agg|string_distinct_agg)\\(");
         Pattern column = Pattern.compile("\\b(?:sym|c_dbl|c_int|c_str|ts)\\b");
         Pattern function = Pattern.compile("(?:abs|length|lower|upper)\\(");
         int[] counts = new int[7];
@@ -512,7 +512,7 @@ public class FilterShapeCoverageTest {
             for (boolean shadowIndexed : new boolean[]{false, true}) {
                 FuzzSource source = indexOrderSource(primaryIndexed, shadowIndexed);
                 Rnd rnd = new Rnd(0x5eed, 0x1d0);
-                for (int i = 0; i < 3 * CORPUS_SIZE; i++) {
+                for (int i = 0; i < 6 * CORPUS_SIZE; i++) {
                     long s0 = rnd.getSeed0();
                     long s1 = rnd.getSeed1();
                     GeneratedQuery query = GroupByClause.generate(rnd, source, null, false);
@@ -528,7 +528,10 @@ public class FilterShapeCoverageTest {
                     int keyCount = 0;
                     int rowKeys = 0;
                     if (!projection.isEmpty()) {
-                        String[] keys = projection.substring("SELECT ".length()).split(" AS e[01](?:, |$)");
+                        String keyProjection = projection.startsWith("SELECT DISTINCT ")
+                                ? projection.substring("SELECT DISTINCT ".length())
+                                : projection.substring("SELECT ".length());
+                        String[] keys = keyProjection.split(" AS e[01](?:, |$)");
                         keyCount = keys.length;
                         for (String key : keys) {
                             if (column.matcher(key).find()) {

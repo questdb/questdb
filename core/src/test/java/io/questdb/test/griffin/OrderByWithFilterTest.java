@@ -651,28 +651,25 @@ public class OrderByWithFilterTest extends AbstractCairoTest {
                             SelectedRecord
                                 Encode sort light
                                   keys: [mta_tax]
-                                    SelectedRecord
-                                        Async JIT Filter workers: 1
-                                          filter: vendor_id in [A1,A2]
-                                            PageFrame
-                                                Row forward scan
-                                                Interval forward scan on: trips
-                                                  intervals: [("2019-06-30T00:00:00.000000Z","MAX")]
+                                    Async JIT Filter workers: 1
+                                      filter: vendor_id in [A1,A2]
+                                        PageFrame
+                                            Row forward scan
+                                            Interval forward scan on: trips
+                                              intervals: [("2019-06-30T00:00:00.000000Z","MAX")]
                             """)
                     .withBatchPlan("""
-                            ----------------------------------------------
-                            | Id | Operation           | Table | Workers |
-                            ----------------------------------------------
-                            |  0 | Projection          |       |       1 |
-                            |  1 | └─Sort              |       |       1 |
-                            |  2 |   └─Projection      |       |       1 |
-                            |* 3 |     └─Interval Scan | trips |       1 |
-                            ----------------------------------------------
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |  1 | └─Sort            |       |       1 |
+                            |* 2 |   └─Interval Scan | trips |       1 |
+                            --------------------------------------------
                             
                               0 - columns: [vendor_id]
                               1 - keys: [mta_tax]
-                              2 - columns: [vendor_id, mta_tax]
-                              3 - intervals: pickup_datetime in [2019-06-30, +inf)
+                              2 - intervals: pickup_datetime in [2019-06-30, +inf)
                                   filter: vendor_id IN ('A1', 'A2')
                             """)
                     .returns("""
@@ -750,6 +747,7 @@ public class OrderByWithFilterTest extends AbstractCairoTest {
                               2 - columns: [a.vendor_id, b.mta_tax]
                               3 - condition: a.vendor_id = b.vendor_id
                               4 - intervals: pickup_datetime in [2019-06-30, +inf)
+                                  filter: a.vendor_id IN ('A1', 'A2')
                               6 - filter: b.vendor_id IN ('A1', 'A2')
                             """)
                     .returns("""

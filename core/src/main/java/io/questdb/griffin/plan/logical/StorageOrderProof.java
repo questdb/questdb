@@ -172,7 +172,10 @@ public final class StorageOrderProof {
             plan = plan.inputAt(0);
         }
         final int index = scan.getOutput().getColumnIndexById(columnId);
-        return index < 0 ? -1 : scan.getSourceColumnIndexes().getQuick(index);
+        if (index >= 0) {
+            return scan.getSourceColumnIndexes().getQuick(index);
+        }
+        return columnId >= 0 && columnId == scan.getNativeTimestampColumnId() ? scan.getNativeTimestampSourceIndex() : -1;
     }
 
     /**

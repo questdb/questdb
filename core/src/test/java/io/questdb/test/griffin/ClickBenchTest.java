@@ -305,32 +305,28 @@ public class ClickBenchTest extends AbstractCairoTest {
                                 """,
                         aliasExpressionsEnabled
                                 ? """
-                                -----------------------------------------
-                                | Id | Operation      | Table | Workers |
-                                -----------------------------------------
-                                |  0 | Group By       |       |       1 |
-                                |  1 | └─Group By     |       |       1 |
-                                |* 2 |   └─Table Scan | hits  |       1 |
-                                -----------------------------------------
+                                ---------------------------------------
+                                | Id | Operation    | Table | Workers |
+                                ---------------------------------------
+                                |  0 | Group By     |       |       1 |
+                                |* 1 | └─Table Scan | hits  |       1 |
+                                ---------------------------------------
                                 
                                   0 - values: [count() AS count_distinct(UserID)]
-                                  1 - keys: [UserID]
-                                      values: []
-                                  2 - filter: null != UserID
+                                      keys: [UserID]
+                                  1 - filter: null != UserID
                                 """
                                 : """
-                                -----------------------------------------
-                                | Id | Operation      | Table | Workers |
-                                -----------------------------------------
-                                |  0 | Group By       |       |       1 |
-                                |  1 | └─Group By     |       |       1 |
-                                |* 2 |   └─Table Scan | hits  |       1 |
-                                -----------------------------------------
+                                ---------------------------------------
+                                | Id | Operation    | Table | Workers |
+                                ---------------------------------------
+                                |  0 | Group By     |       |       1 |
+                                |* 1 | └─Table Scan | hits  |       1 |
+                                ---------------------------------------
                                 
                                   0 - values: [count() AS count_distinct]
-                                  1 - keys: [UserID]
-                                      values: []
-                                  2 - filter: null != UserID
+                                      keys: [UserID]
+                                  1 - filter: null != UserID
                                 """
                 ),
                 new TestCase(
@@ -347,32 +343,28 @@ public class ClickBenchTest extends AbstractCairoTest {
                                 """,
                         aliasExpressionsEnabled
                                 ? """
-                                -----------------------------------------
-                                | Id | Operation      | Table | Workers |
-                                -----------------------------------------
-                                |  0 | Group By       |       |       1 |
-                                |  1 | └─Group By     |       |       1 |
-                                |* 2 |   └─Table Scan | hits  |       1 |
-                                -----------------------------------------
+                                ---------------------------------------
+                                | Id | Operation    | Table | Workers |
+                                ---------------------------------------
+                                |  0 | Group By     |       |       1 |
+                                |* 1 | └─Table Scan | hits  |       1 |
+                                ---------------------------------------
                                 
                                   0 - values: [count() AS count_distinct(SearchPhrase)]
-                                  1 - keys: [SearchPhrase]
-                                      values: []
-                                  2 - filter: null != SearchPhrase
+                                      keys: [SearchPhrase]
+                                  1 - filter: null != SearchPhrase
                                 """
                                 : """
-                                -----------------------------------------
-                                | Id | Operation      | Table | Workers |
-                                -----------------------------------------
-                                |  0 | Group By       |       |       1 |
-                                |  1 | └─Group By     |       |       1 |
-                                |* 2 |   └─Table Scan | hits  |       1 |
-                                -----------------------------------------
+                                ---------------------------------------
+                                | Id | Operation    | Table | Workers |
+                                ---------------------------------------
+                                |  0 | Group By     |       |       1 |
+                                |* 1 | └─Table Scan | hits  |       1 |
+                                ---------------------------------------
                                 
                                   0 - values: [count() AS count_distinct]
-                                  1 - keys: [SearchPhrase]
-                                      values: []
-                                  2 - filter: null != SearchPhrase
+                                      keys: [SearchPhrase]
+                                  1 - filter: null != SearchPhrase
                                 """
                 ),
                 new TestCase(
@@ -453,18 +445,19 @@ public class ClickBenchTest extends AbstractCairoTest {
                                             Frame forward scan on: hits
                                 """,
                         """
-                                -----------------------------------------
-                                | Id | Operation      | Table | Workers |
-                                -----------------------------------------
-                                |  0 | Top K          |       |       1 |
-                                |  1 | └─Group By     |       |       1 |
-                                |  2 |   └─Table Scan | hits  |       1 |
-                                -----------------------------------------
+                                ---------------------------------------
+                                | Id | Operation    | Table | Workers |
+                                ---------------------------------------
+                                |  0 | Top K        |       |       1 |
+                                |  1 | └─Table Scan | hits  |       1 |
+                                ---------------------------------------
                                 
                                   0 - keys: [u desc]
                                       limit: 10
-                                  1 - keys: [RegionID]
-                                      values: [count_distinct(UserID) AS u]
+                                      keys: [RegionID]
+                                
+                                Note
+                                  - operation 0 fuses partition merge into top-N
                                 """
                 ),
                 new TestCase(
@@ -481,34 +474,20 @@ public class ClickBenchTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: hits
                                 """,
-                        aliasExpressionsEnabled
-                                ? """
-                                -----------------------------------------
-                                | Id | Operation      | Table | Workers |
-                                -----------------------------------------
-                                |  0 | Top K          |       |       1 |
-                                |  1 | └─Group By     |       |       1 |
-                                |  2 |   └─Table Scan | hits  |       1 |
-                                -----------------------------------------
+                        """
+                                ---------------------------------------
+                                | Id | Operation    | Table | Workers |
+                                ---------------------------------------
+                                |  0 | Top K        |       |       1 |
+                                |  1 | └─Table Scan | hits  |       1 |
+                                ---------------------------------------
                                 
                                   0 - keys: [c desc]
                                       limit: 10
-                                  1 - keys: [RegionID]
-                                      values: [sum(AdvEngineID) AS SUM(AdvEngineID), count() AS c, avg(ResolutionWidth) AS AVG(ResolutionWidth), count_distinct(UserID) AS count_distinct(UserID)]
-                                """
-                                : """
-                                -----------------------------------------
-                                | Id | Operation      | Table | Workers |
-                                -----------------------------------------
-                                |  0 | Top K          |       |       1 |
-                                |  1 | └─Group By     |       |       1 |
-                                |  2 |   └─Table Scan | hits  |       1 |
-                                -----------------------------------------
+                                      keys: [RegionID]
                                 
-                                  0 - keys: [c desc]
-                                      limit: 10
-                                  1 - keys: [RegionID]
-                                      values: [sum(AdvEngineID) AS SUM, count() AS c, avg(ResolutionWidth) AS AVG, count_distinct(UserID)]
+                                Note
+                                  - operation 0 fuses partition merge into top-N
                                 """
                 ),
                 new TestCase(
@@ -526,19 +505,20 @@ public class ClickBenchTest extends AbstractCairoTest {
                                             Frame forward scan on: hits
                                 """,
                         """
-                                -----------------------------------------
-                                | Id | Operation      | Table | Workers |
-                                -----------------------------------------
-                                |  0 | Top K          |       |       1 |
-                                |  1 | └─Group By     |       |       1 |
-                                |* 2 |   └─Table Scan | hits  |       1 |
-                                -----------------------------------------
+                                ---------------------------------------
+                                | Id | Operation    | Table | Workers |
+                                ---------------------------------------
+                                |  0 | Top K        |       |       1 |
+                                |* 1 | └─Table Scan | hits  |       1 |
+                                ---------------------------------------
                                 
                                   0 - keys: [u desc]
                                       limit: 10
-                                  1 - keys: [MobilePhoneModel]
-                                      values: [count_distinct(UserID) AS u]
-                                  2 - filter: MobilePhoneModel IS NOT NULL
+                                      keys: [MobilePhoneModel]
+                                  1 - filter: MobilePhoneModel IS NOT NULL
+                                
+                                Note
+                                  - operation 0 fuses partition merge into top-N
                                 """
                 ),
                 new TestCase(
@@ -556,19 +536,20 @@ public class ClickBenchTest extends AbstractCairoTest {
                                             Frame forward scan on: hits
                                 """,
                         """
-                                -----------------------------------------
-                                | Id | Operation      | Table | Workers |
-                                -----------------------------------------
-                                |  0 | Top K          |       |       1 |
-                                |  1 | └─Group By     |       |       1 |
-                                |* 2 |   └─Table Scan | hits  |       1 |
-                                -----------------------------------------
+                                ---------------------------------------
+                                | Id | Operation    | Table | Workers |
+                                ---------------------------------------
+                                |  0 | Top K        |       |       1 |
+                                |* 1 | └─Table Scan | hits  |       1 |
+                                ---------------------------------------
                                 
                                   0 - keys: [u desc]
                                       limit: 10
-                                  1 - keys: [MobilePhone, MobilePhoneModel]
-                                      values: [count_distinct(UserID) AS u]
-                                  2 - filter: MobilePhoneModel IS NOT NULL
+                                      keys: [MobilePhone, MobilePhoneModel]
+                                  1 - filter: MobilePhoneModel IS NOT NULL
+                                
+                                Note
+                                  - operation 0 fuses partition merge into top-N
                                 """
                 ),
                 new TestCase(
@@ -586,19 +567,20 @@ public class ClickBenchTest extends AbstractCairoTest {
                                             Frame forward scan on: hits
                                 """,
                         """
-                                -----------------------------------------
-                                | Id | Operation      | Table | Workers |
-                                -----------------------------------------
-                                |  0 | Top K          |       |       1 |
-                                |  1 | └─Group By     |       |       1 |
-                                |* 2 |   └─Table Scan | hits  |       1 |
-                                -----------------------------------------
+                                ---------------------------------------
+                                | Id | Operation    | Table | Workers |
+                                ---------------------------------------
+                                |  0 | Top K        |       |       1 |
+                                |* 1 | └─Table Scan | hits  |       1 |
+                                ---------------------------------------
                                 
                                   0 - keys: [c desc]
                                       limit: 10
-                                  1 - keys: [SearchPhrase]
-                                      values: [count() AS c]
-                                  2 - filter: SearchPhrase IS NOT NULL
+                                      keys: [SearchPhrase]
+                                  1 - filter: SearchPhrase IS NOT NULL
+                                
+                                Note
+                                  - operation 0 fuses partition merge into top-N
                                 """
                 ),
                 new TestCase(
@@ -616,19 +598,20 @@ public class ClickBenchTest extends AbstractCairoTest {
                                             Frame forward scan on: hits
                                 """,
                         """
-                                -----------------------------------------
-                                | Id | Operation      | Table | Workers |
-                                -----------------------------------------
-                                |  0 | Top K          |       |       1 |
-                                |  1 | └─Group By     |       |       1 |
-                                |* 2 |   └─Table Scan | hits  |       1 |
-                                -----------------------------------------
+                                ---------------------------------------
+                                | Id | Operation    | Table | Workers |
+                                ---------------------------------------
+                                |  0 | Top K        |       |       1 |
+                                |* 1 | └─Table Scan | hits  |       1 |
+                                ---------------------------------------
                                 
                                   0 - keys: [u desc]
                                       limit: 10
-                                  1 - keys: [SearchPhrase]
-                                      values: [count_distinct(UserID) AS u]
-                                  2 - filter: SearchPhrase IS NOT NULL
+                                      keys: [SearchPhrase]
+                                  1 - filter: SearchPhrase IS NOT NULL
+                                
+                                Note
+                                  - operation 0 fuses partition merge into top-N
                                 """
                 ),
                 new TestCase(
@@ -646,19 +629,20 @@ public class ClickBenchTest extends AbstractCairoTest {
                                             Frame forward scan on: hits
                                 """,
                         """
-                                -----------------------------------------
-                                | Id | Operation      | Table | Workers |
-                                -----------------------------------------
-                                |  0 | Top K          |       |       1 |
-                                |  1 | └─Group By     |       |       1 |
-                                |* 2 |   └─Table Scan | hits  |       1 |
-                                -----------------------------------------
+                                ---------------------------------------
+                                | Id | Operation    | Table | Workers |
+                                ---------------------------------------
+                                |  0 | Top K        |       |       1 |
+                                |* 1 | └─Table Scan | hits  |       1 |
+                                ---------------------------------------
                                 
                                   0 - keys: [c desc]
                                       limit: 10
-                                  1 - keys: [SearchEngineID, SearchPhrase]
-                                      values: [count() AS c]
-                                  2 - filter: SearchPhrase IS NOT NULL
+                                      keys: [SearchEngineID, SearchPhrase]
+                                  1 - filter: SearchPhrase IS NOT NULL
+                                
+                                Note
+                                  - operation 0 fuses partition merge into top-N
                                 """
                 ),
                 new TestCase(
@@ -676,18 +660,19 @@ public class ClickBenchTest extends AbstractCairoTest {
                                             Frame forward scan on: hits
                                 """,
                         """
-                                -----------------------------------------
-                                | Id | Operation      | Table | Workers |
-                                -----------------------------------------
-                                |  0 | Top K          |       |       1 |
-                                |  1 | └─Group By     |       |       1 |
-                                |  2 |   └─Table Scan | hits  |       1 |
-                                -----------------------------------------
+                                ---------------------------------------
+                                | Id | Operation    | Table | Workers |
+                                ---------------------------------------
+                                |  0 | Top K        |       |       1 |
+                                |  1 | └─Table Scan | hits  |       1 |
+                                ---------------------------------------
                                 
                                   0 - keys: [c desc]
                                       limit: 10
-                                  1 - keys: [UserID]
-                                      values: [count() AS c]
+                                      keys: [UserID]
+                                
+                                Note
+                                  - operation 0 fuses partition merge into top-N
                                 """
                 ),
                 new TestCase(
@@ -705,18 +690,19 @@ public class ClickBenchTest extends AbstractCairoTest {
                                             Frame forward scan on: hits
                                 """,
                         """
-                                -----------------------------------------
-                                | Id | Operation      | Table | Workers |
-                                -----------------------------------------
-                                |  0 | Top K          |       |       1 |
-                                |  1 | └─Group By     |       |       1 |
-                                |  2 |   └─Table Scan | hits  |       1 |
-                                -----------------------------------------
+                                ---------------------------------------
+                                | Id | Operation    | Table | Workers |
+                                ---------------------------------------
+                                |  0 | Top K        |       |       1 |
+                                |  1 | └─Table Scan | hits  |       1 |
+                                ---------------------------------------
                                 
                                   0 - keys: [c desc]
                                       limit: 10
-                                  1 - keys: [UserID, SearchPhrase]
-                                      values: [count() AS c]
+                                      keys: [UserID, SearchPhrase]
+                                
+                                Note
+                                  - operation 0 fuses partition merge into top-N
                                 """
                 ),
                 new TestCase(
@@ -776,18 +762,19 @@ public class ClickBenchTest extends AbstractCairoTest {
                                             Frame forward scan on: hits
                                 """,
                         """
-                                -----------------------------------------
-                                | Id | Operation      | Table | Workers |
-                                -----------------------------------------
-                                |  0 | Top K          |       |       1 |
-                                |  1 | └─Group By     |       |       1 |
-                                |  2 |   └─Table Scan | hits  |       1 |
-                                -----------------------------------------
+                                ---------------------------------------
+                                | Id | Operation    | Table | Workers |
+                                ---------------------------------------
+                                |  0 | Top K        |       |       1 |
+                                |  1 | └─Table Scan | hits  |       1 |
+                                ---------------------------------------
                                 
                                   0 - keys: [c desc]
                                       limit: 10
-                                  1 - keys: [UserID, extract('minute', EventTime) AS m, SearchPhrase]
-                                      values: [count() AS c]
+                                      keys: [UserID, extract('minute', EventTime) AS m, SearchPhrase]
+                                
+                                Note
+                                  - operation 0 fuses partition merge into top-N
                                 """
                 ),
                 new TestCase(
@@ -859,36 +846,21 @@ public class ClickBenchTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: hits
                                 """,
-                        aliasExpressionsEnabled
-                                ? """
-                                -----------------------------------------
-                                | Id | Operation      | Table | Workers |
-                                -----------------------------------------
-                                |  0 | Top K          |       |       1 |
-                                |  1 | └─Group By     |       |       1 |
-                                |* 2 |   └─Table Scan | hits  |       1 |
-                                -----------------------------------------
+                        """
+                                ---------------------------------------
+                                | Id | Operation    | Table | Workers |
+                                ---------------------------------------
+                                |  0 | Top K        |       |       1 |
+                                |* 1 | └─Table Scan | hits  |       1 |
+                                ---------------------------------------
                                 
                                   0 - keys: [c desc]
                                       limit: 10
-                                  1 - keys: [SearchPhrase]
-                                      values: [min(URL) AS MIN(URL), count() AS c]
-                                  2 - filter: URL LIKE '%google%' AND SearchPhrase IS NOT NULL
-                                """
-                                : """
-                                -----------------------------------------
-                                | Id | Operation      | Table | Workers |
-                                -----------------------------------------
-                                |  0 | Top K          |       |       1 |
-                                |  1 | └─Group By     |       |       1 |
-                                |* 2 |   └─Table Scan | hits  |       1 |
-                                -----------------------------------------
+                                      keys: [SearchPhrase]
+                                  1 - filter: URL LIKE '%google%' AND SearchPhrase IS NOT NULL
                                 
-                                  0 - keys: [c desc]
-                                      limit: 10
-                                  1 - keys: [SearchPhrase]
-                                      values: [min(URL) AS MIN, count() AS c]
-                                  2 - filter: URL LIKE '%google%' AND SearchPhrase IS NOT NULL
+                                Note
+                                  - operation 0 fuses partition merge into top-N
                                 """
                 ),
                 new TestCase(
@@ -905,36 +877,21 @@ public class ClickBenchTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: hits
                                 """,
-                        aliasExpressionsEnabled
-                                ? """
-                                -----------------------------------------
-                                | Id | Operation      | Table | Workers |
-                                -----------------------------------------
-                                |  0 | Top K          |       |       1 |
-                                |  1 | └─Group By     |       |       1 |
-                                |* 2 |   └─Table Scan | hits  |       1 |
-                                -----------------------------------------
+                        """
+                                ---------------------------------------
+                                | Id | Operation    | Table | Workers |
+                                ---------------------------------------
+                                |  0 | Top K        |       |       1 |
+                                |* 1 | └─Table Scan | hits  |       1 |
+                                ---------------------------------------
                                 
                                   0 - keys: [c desc]
                                       limit: 10
-                                  1 - keys: [SearchPhrase]
-                                      values: [min(URL) AS MIN(URL), min(Title) AS MIN(Title), count() AS c, count_distinct(UserID) AS count_distinct(UserID)]
-                                  2 - filter: Title LIKE '%Google%' AND URL NOT LIKE '%.google.%' AND SearchPhrase IS NOT NULL
-                                """
-                                : """
-                                -----------------------------------------
-                                | Id | Operation      | Table | Workers |
-                                -----------------------------------------
-                                |  0 | Top K          |       |       1 |
-                                |  1 | └─Group By     |       |       1 |
-                                |* 2 |   └─Table Scan | hits  |       1 |
-                                -----------------------------------------
+                                      keys: [SearchPhrase]
+                                  1 - filter: Title LIKE '%Google%' AND URL NOT LIKE '%.google.%' AND SearchPhrase IS NOT NULL
                                 
-                                  0 - keys: [c desc]
-                                      limit: 10
-                                  1 - keys: [SearchPhrase]
-                                      values: [min(URL) AS MIN, min(Title) AS MIN1, count() AS c, count_distinct(UserID)]
-                                  2 - filter: Title LIKE '%Google%' AND URL NOT LIKE '%.google.%' AND SearchPhrase IS NOT NULL
+                                Note
+                                  - operation 0 fuses partition merge into top-N
                                 """
                 ),
                 new TestCase(
@@ -1180,36 +1137,21 @@ public class ClickBenchTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: hits
                                 """,
-                        aliasExpressionsEnabled
-                                ? """
-                                -----------------------------------------
-                                | Id | Operation      | Table | Workers |
-                                -----------------------------------------
-                                |  0 | Top K          |       |       1 |
-                                |  1 | └─Group By     |       |       1 |
-                                |* 2 |   └─Table Scan | hits  |       1 |
-                                -----------------------------------------
+                        """
+                                ---------------------------------------
+                                | Id | Operation    | Table | Workers |
+                                ---------------------------------------
+                                |  0 | Top K        |       |       1 |
+                                |* 1 | └─Table Scan | hits  |       1 |
+                                ---------------------------------------
                                 
                                   0 - keys: [c desc]
                                       limit: 10
-                                  1 - keys: [SearchEngineID, ClientIP]
-                                      values: [count() AS c, sum(IsRefresh) AS SUM(IsRefresh), avg(ResolutionWidth) AS AVG(ResolutionWidth)]
-                                  2 - filter: SearchPhrase IS NOT NULL
-                                """
-                                : """
-                                -----------------------------------------
-                                | Id | Operation      | Table | Workers |
-                                -----------------------------------------
-                                |  0 | Top K          |       |       1 |
-                                |  1 | └─Group By     |       |       1 |
-                                |* 2 |   └─Table Scan | hits  |       1 |
-                                -----------------------------------------
+                                      keys: [SearchEngineID, ClientIP]
+                                  1 - filter: SearchPhrase IS NOT NULL
                                 
-                                  0 - keys: [c desc]
-                                      limit: 10
-                                  1 - keys: [SearchEngineID, ClientIP]
-                                      values: [count() AS c, sum(IsRefresh) AS SUM, avg(ResolutionWidth) AS AVG]
-                                  2 - filter: SearchPhrase IS NOT NULL
+                                Note
+                                  - operation 0 fuses partition merge into top-N
                                 """
                 ),
                 new TestCase(
@@ -1226,36 +1168,21 @@ public class ClickBenchTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: hits
                                 """,
-                        aliasExpressionsEnabled
-                                ? """
-                                -----------------------------------------
-                                | Id | Operation      | Table | Workers |
-                                -----------------------------------------
-                                |  0 | Top K          |       |       1 |
-                                |  1 | └─Group By     |       |       1 |
-                                |* 2 |   └─Table Scan | hits  |       1 |
-                                -----------------------------------------
+                        """
+                                ---------------------------------------
+                                | Id | Operation    | Table | Workers |
+                                ---------------------------------------
+                                |  0 | Top K        |       |       1 |
+                                |* 1 | └─Table Scan | hits  |       1 |
+                                ---------------------------------------
                                 
                                   0 - keys: [c desc]
                                       limit: 10
-                                  1 - keys: [WatchID, ClientIP]
-                                      values: [count() AS c, sum(IsRefresh) AS SUM(IsRefresh), avg(ResolutionWidth) AS AVG(ResolutionWidth)]
-                                  2 - filter: SearchPhrase IS NOT NULL
-                                """
-                                : """
-                                -----------------------------------------
-                                | Id | Operation      | Table | Workers |
-                                -----------------------------------------
-                                |  0 | Top K          |       |       1 |
-                                |  1 | └─Group By     |       |       1 |
-                                |* 2 |   └─Table Scan | hits  |       1 |
-                                -----------------------------------------
+                                      keys: [WatchID, ClientIP]
+                                  1 - filter: SearchPhrase IS NOT NULL
                                 
-                                  0 - keys: [c desc]
-                                      limit: 10
-                                  1 - keys: [WatchID, ClientIP]
-                                      values: [count() AS c, sum(IsRefresh) AS SUM, avg(ResolutionWidth) AS AVG]
-                                  2 - filter: SearchPhrase IS NOT NULL
+                                Note
+                                  - operation 0 fuses partition merge into top-N
                                 """
                 ),
                 new TestCase(
@@ -1272,34 +1199,20 @@ public class ClickBenchTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: hits
                                 """,
-                        aliasExpressionsEnabled
-                                ? """
-                                -----------------------------------------
-                                | Id | Operation      | Table | Workers |
-                                -----------------------------------------
-                                |  0 | Top K          |       |       1 |
-                                |  1 | └─Group By     |       |       1 |
-                                |  2 |   └─Table Scan | hits  |       1 |
-                                -----------------------------------------
+                        """
+                                ---------------------------------------
+                                | Id | Operation    | Table | Workers |
+                                ---------------------------------------
+                                |  0 | Top K        |       |       1 |
+                                |  1 | └─Table Scan | hits  |       1 |
+                                ---------------------------------------
                                 
                                   0 - keys: [c desc]
                                       limit: 10
-                                  1 - keys: [WatchID, ClientIP]
-                                      values: [count() AS c, sum(IsRefresh) AS SUM(IsRefresh), avg(ResolutionWidth) AS AVG(ResolutionWidth)]
-                                """
-                                : """
-                                -----------------------------------------
-                                | Id | Operation      | Table | Workers |
-                                -----------------------------------------
-                                |  0 | Top K          |       |       1 |
-                                |  1 | └─Group By     |       |       1 |
-                                |  2 |   └─Table Scan | hits  |       1 |
-                                -----------------------------------------
+                                      keys: [WatchID, ClientIP]
                                 
-                                  0 - keys: [c desc]
-                                      limit: 10
-                                  1 - keys: [WatchID, ClientIP]
-                                      values: [count() AS c, sum(IsRefresh) AS SUM, avg(ResolutionWidth) AS AVG]
+                                Note
+                                  - operation 0 fuses partition merge into top-N
                                 """
                 ),
                 new TestCase(
@@ -1317,18 +1230,19 @@ public class ClickBenchTest extends AbstractCairoTest {
                                             Frame forward scan on: hits
                                 """,
                         """
-                                -----------------------------------------
-                                | Id | Operation      | Table | Workers |
-                                -----------------------------------------
-                                |  0 | Top K          |       |       1 |
-                                |  1 | └─Group By     |       |       1 |
-                                |  2 |   └─Table Scan | hits  |       1 |
-                                -----------------------------------------
+                                ---------------------------------------
+                                | Id | Operation    | Table | Workers |
+                                ---------------------------------------
+                                |  0 | Top K        |       |       1 |
+                                |  1 | └─Table Scan | hits  |       1 |
+                                ---------------------------------------
                                 
                                   0 - keys: [c desc]
                                       limit: 10
-                                  1 - keys: [URL]
-                                      values: [count() AS c]
+                                      keys: [URL]
+                                
+                                Note
+                                  - operation 0 fuses partition merge into top-N
                                 """
                 ),
                 new TestCase(
@@ -1385,36 +1299,38 @@ public class ClickBenchTest extends AbstractCairoTest {
                                 """,
                         aliasExpressionsEnabled
                                 ? """
-                                -------------------------------------------
-                                | Id | Operation        | Table | Workers |
-                                -------------------------------------------
-                                |  0 | Projection       |       |       1 |
-                                |  1 | └─Top K          |       |       1 |
-                                |  2 |   └─Group By     |       |       1 |
-                                |  3 |     └─Table Scan | hits  |       1 |
-                                -------------------------------------------
+                                -----------------------------------------
+                                | Id | Operation      | Table | Workers |
+                                -----------------------------------------
+                                |  0 | Projection     |       |       1 |
+                                |  1 | └─Top K        |       |       1 |
+                                |  2 |   └─Table Scan | hits  |       1 |
+                                -----------------------------------------
                                 
                                   0 - columns: [ClientIP, ClientIP - 1 AS ClientIP - 1, ClientIP - 2 AS ClientIP - 2, ClientIP - 3 AS ClientIP - 3, c]
                                   1 - keys: [c desc]
                                       limit: 10
-                                  2 - keys: [ClientIP]
-                                      values: [count() AS c]
+                                      keys: [ClientIP]
+                                
+                                Note
+                                  - operation 1 fuses partition merge into top-N
                                 """
                                 : """
-                                -------------------------------------------
-                                | Id | Operation        | Table | Workers |
-                                -------------------------------------------
-                                |  0 | Projection       |       |       1 |
-                                |  1 | └─Top K          |       |       1 |
-                                |  2 |   └─Group By     |       |       1 |
-                                |  3 |     └─Table Scan | hits  |       1 |
-                                -------------------------------------------
+                                -----------------------------------------
+                                | Id | Operation      | Table | Workers |
+                                -----------------------------------------
+                                |  0 | Projection     |       |       1 |
+                                |  1 | └─Top K        |       |       1 |
+                                |  2 |   └─Table Scan | hits  |       1 |
+                                -----------------------------------------
                                 
                                   0 - columns: [ClientIP, ClientIP - 1 AS column, ClientIP - 2 AS column1, ClientIP - 3 AS column2, c]
                                   1 - keys: [c desc]
                                       limit: 10
-                                  2 - keys: [ClientIP]
-                                      values: [count() AS c]
+                                      keys: [ClientIP]
+                                
+                                Note
+                                  - operation 1 fuses partition merge into top-N
                                 """
                 ),
                 new TestCase(
@@ -1433,20 +1349,21 @@ public class ClickBenchTest extends AbstractCairoTest {
                                               intervals: [("2013-07-01T00:00:00.000000Z","2013-07-31T23:59:59.000000Z")]
                                 """,
                         """
-                                --------------------------------------------
-                                | Id | Operation         | Table | Workers |
-                                --------------------------------------------
-                                |  0 | Top K             |       |       1 |
-                                |  1 | └─Group By        |       |       1 |
-                                |* 2 |   └─Interval Scan | hits  |       1 |
-                                --------------------------------------------
+                                ------------------------------------------
+                                | Id | Operation       | Table | Workers |
+                                ------------------------------------------
+                                |  0 | Top K           |       |       1 |
+                                |* 1 | └─Interval Scan | hits  |       1 |
+                                ------------------------------------------
                                 
                                   0 - keys: [PageViews desc]
                                       limit: 10
-                                  1 - keys: [URL]
-                                      values: [count() AS PageViews]
-                                  2 - intervals: EventTime in [2013-07-01, 2013-07-31T23:59:59.000001Z)
+                                      keys: [URL]
+                                  1 - intervals: EventTime in [2013-07-01, 2013-07-31T23:59:59.000001Z)
                                       filter: CounterID = 62 AND DontCountHits = 0 AND IsRefresh = 0 AND URL IS NOT NULL
+                                
+                                Note
+                                  - operation 0 fuses partition merge into top-N
                                 """
                 ),
                 new TestCase(
@@ -1465,20 +1382,21 @@ public class ClickBenchTest extends AbstractCairoTest {
                                               intervals: [("2013-07-01T00:00:00.000000Z","2013-07-31T23:59:59.000000Z")]
                                 """,
                         """
-                                --------------------------------------------
-                                | Id | Operation         | Table | Workers |
-                                --------------------------------------------
-                                |  0 | Top K             |       |       1 |
-                                |  1 | └─Group By        |       |       1 |
-                                |* 2 |   └─Interval Scan | hits  |       1 |
-                                --------------------------------------------
+                                ------------------------------------------
+                                | Id | Operation       | Table | Workers |
+                                ------------------------------------------
+                                |  0 | Top K           |       |       1 |
+                                |* 1 | └─Interval Scan | hits  |       1 |
+                                ------------------------------------------
                                 
                                   0 - keys: [PageViews desc]
                                       limit: 10
-                                  1 - keys: [Title]
-                                      values: [count() AS PageViews]
-                                  2 - intervals: EventTime in [2013-07-01, 2013-07-31T23:59:59.000001Z)
+                                      keys: [Title]
+                                  1 - intervals: EventTime in [2013-07-01, 2013-07-31T23:59:59.000001Z)
                                       filter: CounterID = 62 AND DontCountHits = 0 AND IsRefresh = 0 AND Title IS NOT NULL
+                                
+                                Note
+                                  - operation 0 fuses partition merge into top-N
                                 """
                 ),
                 new TestCase(
@@ -1497,20 +1415,21 @@ public class ClickBenchTest extends AbstractCairoTest {
                                               intervals: [("2013-07-01T00:00:00.000000Z","2013-07-31T23:59:59.000000Z")]
                                 """,
                         """
-                                --------------------------------------------
-                                | Id | Operation         | Table | Workers |
-                                --------------------------------------------
-                                |  0 | Top K             |       |       1 |
-                                |  1 | └─Group By        |       |       1 |
-                                |* 2 |   └─Interval Scan | hits  |       1 |
-                                --------------------------------------------
+                                ------------------------------------------
+                                | Id | Operation       | Table | Workers |
+                                ------------------------------------------
+                                |  0 | Top K           |       |       1 |
+                                |* 1 | └─Interval Scan | hits  |       1 |
+                                ------------------------------------------
                                 
                                   0 - keys: [PageViews desc]
                                       limit: 1000, 1010
-                                  1 - keys: [URL]
-                                      values: [count() AS PageViews]
-                                  2 - intervals: EventTime in [2013-07-01, 2013-07-31T23:59:59.000001Z)
+                                      keys: [URL]
+                                  1 - intervals: EventTime in [2013-07-01, 2013-07-31T23:59:59.000001Z)
                                       filter: CounterID = 62 AND IsRefresh = 0 AND IsLink != 0 AND IsDownload = 0
+                                
+                                Note
+                                  - operation 0 fuses partition merge into top-N
                                 """
                 ),
                 new TestCase(
@@ -1530,20 +1449,21 @@ public class ClickBenchTest extends AbstractCairoTest {
                                               intervals: [("2013-07-01T00:00:00.000000Z","2013-07-31T23:59:59.000000Z")]
                                 """,
                         """
-                                --------------------------------------------
-                                | Id | Operation         | Table | Workers |
-                                --------------------------------------------
-                                |  0 | Top K             |       |       1 |
-                                |  1 | └─Group By        |       |       1 |
-                                |* 2 |   └─Interval Scan | hits  |       1 |
-                                --------------------------------------------
+                                ------------------------------------------
+                                | Id | Operation       | Table | Workers |
+                                ------------------------------------------
+                                |  0 | Top K           |       |       1 |
+                                |* 1 | └─Interval Scan | hits  |       1 |
+                                ------------------------------------------
                                 
                                   0 - keys: [PageViews desc]
                                       limit: 1000, 1010
-                                  1 - keys: [TraficSourceID, SearchEngineID, AdvEngineID, case(SearchEngineID = 0 AND AdvEngineID = 0, Referer, '') AS Src, URL AS Dst]
-                                      values: [count() AS PageViews]
-                                  2 - intervals: EventTime in [2013-07-01, 2013-07-31T23:59:59.000001Z)
+                                      keys: [TraficSourceID, SearchEngineID, AdvEngineID, case(SearchEngineID = 0 AND AdvEngineID = 0, Referer, '') AS Src, URL AS Dst]
+                                  1 - intervals: EventTime in [2013-07-01, 2013-07-31T23:59:59.000001Z)
                                       filter: CounterID = 62 AND IsRefresh = 0
+                                
+                                Note
+                                  - operation 0 fuses partition merge into top-N
                                 """
                 ),
                 new TestCase(
@@ -1595,20 +1515,21 @@ public class ClickBenchTest extends AbstractCairoTest {
                                               intervals: [("2013-07-01T00:00:00.000000Z","2013-07-31T23:59:59.000000Z")]
                                 """,
                         """
-                                --------------------------------------------
-                                | Id | Operation         | Table | Workers |
-                                --------------------------------------------
-                                |  0 | Top K             |       |       1 |
-                                |  1 | └─Group By        |       |       1 |
-                                |* 2 |   └─Interval Scan | hits  |       1 |
-                                --------------------------------------------
+                                ------------------------------------------
+                                | Id | Operation       | Table | Workers |
+                                ------------------------------------------
+                                |  0 | Top K           |       |       1 |
+                                |* 1 | └─Interval Scan | hits  |       1 |
+                                ------------------------------------------
                                 
                                   0 - keys: [PageViews desc]
                                       limit: 10000, 10010
-                                  1 - keys: [WindowClientWidth, WindowClientHeight]
-                                      values: [count() AS PageViews]
-                                  2 - intervals: EventTime in [2013-07-01, 2013-07-31T23:59:59.000001Z)
+                                      keys: [WindowClientWidth, WindowClientHeight]
+                                  1 - intervals: EventTime in [2013-07-01, 2013-07-31T23:59:59.000001Z)
                                       filter: CounterID = 62 AND IsRefresh = 0 AND DontCountHits = 0 AND URLHash = 2868770270353813622
+                                
+                                Note
+                                  - operation 0 fuses partition merge into top-N
                                 """
                 ),
                 new TestCase(

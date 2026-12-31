@@ -438,6 +438,7 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
             };
             for (String[] c : cases) {
                 final String query = "SELECT v FROM t WHERE " + c[0];
+                final String expectedCols = "ts".equals(c[1]) ? "v" : "v, " + c[1];
                 assertQuery(query)
                         .noLeakCheck()
                         .assertsLogicalPlan("""
@@ -447,8 +448,8 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
                                     predicate: #predicate
                                     Scan
                                       table: t
-                                      columns: [v, #columns]
-                                """.replace("#predicate", c[2]).replace("#columns", c[1]));
+                                      columns: [#columns]
+                                """.replace("#predicate", c[2]).replace("#columns", expectedCols));
                 assertQuery(query).noLeakCheck().returns(c[3].isEmpty() ? "v\n" : "v\n" + c[3].replace(',', '\n') + "\n");
             }
         });
@@ -1563,63 +1564,57 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
                         .returns("v\n3\n4\n5\n");
                 assertQuery("SELECT v FROM x WHERE ts > :s")
                         .noLeakCheck()
-                        .withPlan(selected("""
+                        .withPlan("""
                                 PageFrame
                                     Row forward scan
                                     Interval forward scan on: x
                                       intervals: [("2024-01-31T23:00:00.000001Z","MAX")]
-                                """))
+                                """)
                         .withBatchPlan("""
-                                ------------------------------------------
-                                | Id | Operation       | Table | Workers |
-                                ------------------------------------------
-                                |  0 | Projection      |       |       1 |
-                                |* 1 | └─Interval Scan | x     |       1 |
-                                ------------------------------------------
+                                ----------------------------------------
+                                | Id | Operation     | Table | Workers |
+                                ----------------------------------------
+                                |* 0 | Interval Scan | x     |       1 |
+                                ----------------------------------------
                                 
-                                  0 - columns: [v]
-                                  1 - intervals: ts > timestamp_text_floor(:s, TIMESTAMP)
+                                  0 - intervals: ts > timestamp_text_floor(:s, TIMESTAMP)
                                 """)
                         .returns("v\n3\n4\n5\n");
                 assertQuery("SELECT v FROM x WHERE ts BETWEEN :s AND :e")
                         .noLeakCheck()
-                        .withPlan(selected("""
+                        .withPlan("""
                                 PageFrame
                                     Row forward scan
                                     Interval forward scan on: x
                                       intervals: [("2024-01-31T23:00:00.000000Z","2024-03-01T00:00:00.000000Z")]
-                                """))
+                                """)
                         .withBatchPlan("""
-                                ------------------------------------------
-                                | Id | Operation       | Table | Workers |
-                                ------------------------------------------
-                                |  0 | Projection      |       |       1 |
-                                |* 1 | └─Interval Scan | x     |       1 |
-                                ------------------------------------------
+                                ----------------------------------------
+                                | Id | Operation     | Table | Workers |
+                                ----------------------------------------
+                                |* 0 | Interval Scan | x     |       1 |
+                                ----------------------------------------
                                 
-                                  0 - columns: [v]
-                                  1 - intervals: ts BETWEEN timestamp_text_symmetric(:s, TIMESTAMP) AND timestamp_text_symmetric(:e, TIMESTAMP)
+                                  0 - intervals: ts BETWEEN timestamp_text_symmetric(:s, TIMESTAMP) AND timestamp_text_symmetric(:e, TIMESTAMP)
                                 """)
                         .returns("v\n2\n3\n4\n");
                 // text converted at the timestamp's precision is a point the scan unions, which it reads exactly
                 assertQuery("SELECT v FROM x WHERE ts = :s OR ts = :e")
                         .noLeakCheck()
-                        .withPlan(selected("""
+                        .withPlan("""
                                 PageFrame
                                     Row forward scan
                                     Interval forward scan on: x
                                       intervals: [("2024-01-31T23:00:00.000000Z","2024-01-31T23:00:00.000000Z"),("2024-03-01T00:00:00.000000Z","2024-03-01T00:00:00.000000Z")]
-                                """))
+                                """)
                         .withBatchPlan("""
-                                ------------------------------------------
-                                | Id | Operation       | Table | Workers |
-                                ------------------------------------------
-                                |  0 | Projection      |       |       1 |
-                                |* 1 | └─Interval Scan | x     |       1 |
-                                ------------------------------------------
+                                ----------------------------------------
+                                | Id | Operation     | Table | Workers |
+                                ----------------------------------------
+                                |* 0 | Interval Scan | x     |       1 |
+                                ----------------------------------------
                                 
-                                  0 - columns: [v]
-                                  1 - intervals: (ts = timestamp_text_exact(:s, TIMESTAMP) OR ts = timestamp_text_exact(:e, TIMESTAMP))
+                                  0 - intervals: (ts = timestamp_text_exact(:s, TIMESTAMP) OR ts = timestamp_text_exact(:e, TIMESTAMP))
                                 """)
                         .returns("v\n2\n4\n");
                 // the converted text bounds the day the call adds, which the scan inverts onto the timestamp

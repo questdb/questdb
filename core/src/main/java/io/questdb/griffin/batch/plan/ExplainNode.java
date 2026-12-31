@@ -378,7 +378,7 @@ public final class ExplainNode implements Plannable {
         return children.size() + subqueries.size();
     }
 
-    int getDetailCount() {
+    public int getDetailCount() {
         return detailNames.size();
     }
 
@@ -386,11 +386,11 @@ public final class ExplainNode implements Plannable {
         return detailIsPredicate.get(index);
     }
 
-    String getDetailName(int index) {
+    public String getDetailName(int index) {
         return detailNames.getQuick(index);
     }
 
-    String getDetailValue(int index) {
+    public String getDetailValue(int index) {
         return detailValues.getQuick(index);
     }
 

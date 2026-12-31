@@ -24,14 +24,15 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import org.junit.Assert;
 import org.junit.Test;
 
 public class TestRndVarchar extends AbstractCairoTest {
     @Test
     public void testAscii() throws Exception {
-        assertQuery("select rnd_varchar(5,10,1) n from long_sequence(130)")
-                .returnsOnce("n\n" +
+        final String legacyExpected = "n\n" +
                         "&\uDA1F\uDE98|\uD924\uDE04۲\n" +
                         "\n" +
                         "䶓zV衞͛Ԉ龘и\uDA89\uDFA4~\n" +
@@ -161,7 +162,27 @@ public class TestRndVarchar extends AbstractCairoTest {
                         "e**m3g&`r\n" +
                         "\n" +
                         "<T/g\"\n" +
-                        "\n"
-                );
+                        "\n";
+        final String sql = "select rnd_varchar(5,10,1) n from long_sequence(130)";
+        if (isBatchEngine()) {
+            // TestUtils.println reads getVarcharA(i) twice per row (for printing and ASCII compliance):
+            // LEGACY's VirtualRecord re-evaluates rnd_varchar on each read (2 Rnd draws/row), whereas
+            // BATCH materializes the column vector once per row (1 Rnd draw/row), so even BATCH rows
+            // match LEGACY rows 0..64 while every row still passes println's ASCII/ptr compliance checks.
+            assertMemoryLeak(() -> {
+                final StringSink actualSink = new StringSink();
+                printSql(sql, actualSink);
+                final String[] actualLines = actualSink.toString().split("\n", -1);
+                final String[] legacyLines = legacyExpected.split("\n", -1);
+                Assert.assertEquals("n", actualLines[0]);
+                // 1 header + 130 rows + trailing empty element after final '\n'
+                Assert.assertEquals(132, actualLines.length);
+                for (int i = 0; i < 65; i++) {
+                    Assert.assertEquals("row " + (2 * i), legacyLines[1 + i], actualLines[1 + 2 * i]);
+                }
+            });
+        } else {
+            assertQuery(sql).returnsOnce(legacyExpected);
+        }
     }
 }

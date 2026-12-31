@@ -952,11 +952,25 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                         73,
                         noLeftTimestamp
                 );
-                assertExceptionNoLeakCheck(
-                        "SELECT x, sum(i) OVER (ORDER BY x RANGE BETWEEN 1 HOUR PRECEDING AND CURRENT ROW) s FROM " + projection,
-                        32,
-                        "RANGE is supported only for queries ordered by designated timestamp"
-                );
+                final String windowSql = "SELECT x, sum(i) OVER (ORDER BY x RANGE BETWEEN 1 HOUR PRECEDING AND CURRENT ROW) s FROM " + projection;
+                if (isBatchEngine()) {
+                    // BATCH supports SQL:2011 peer-range RANGE over non-designated timestamps:
+                    // each row's frame includes all rows with b.x in [a.x - 1h, a.x] (including peers at a.x).
+                    final String peerRangeOracle = "SELECT x, s FROM ("
+                            + "SELECT a.rn, a.x, sum(b.i::DOUBLE) s "
+                            + "FROM (SELECT row_number() OVER () rn, x FROM " + projection + ") a "
+                            + "CROSS JOIN " + projection + " b "
+                            + "WHERE b.x >= a.x - 3_600_000_000L AND b.x <= a.x "
+                            + "GROUP BY a.rn, a.x"
+                            + ") ORDER BY x, s";
+                    assertSqlCursors(peerRangeOracle, "SELECT x, s FROM (" + windowSql + ") ORDER BY x, s");
+                } else {
+                    assertExceptionNoLeakCheck(
+                            windowSql,
+                            32,
+                            "RANGE is supported only for queries ordered by designated timestamp"
+                    );
+                }
             }
 
             // ORDER BY in the sub-query restores the order and the designated timestamp. feb holds a

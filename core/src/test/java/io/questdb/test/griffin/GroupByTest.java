@@ -3402,7 +3402,7 @@ public class GroupByTest extends AbstractCairoTest {
             assertQuery("SELECT CASE WHEN x > 1 THEN NULL END AS k, x + 1 AS b, count() c FROM t GROUP BY 1, 2 ORDER BY 2")
                     .noLeakCheck()
                     .withPlanContaining("keys: [k,b]")
-                    .withBatchPlanContaining("keys: [null AS k, x + 1 AS b]")
+                    .withBatchPlanContaining("columns: [null AS k, b, c]", "keys: [x + 1 AS b]")
                     .expectSize()
                     .returns("""
                             k\tb\tc
@@ -3413,7 +3413,7 @@ public class GroupByTest extends AbstractCairoTest {
             assertQuery("SELECT x * 2 AS d, CASE WHEN x > 1 THEN NULL END AS k, concat(s, '!') AS b, count() c FROM t GROUP BY 1, 2, 3 ORDER BY 1")
                     .noLeakCheck()
                     .withPlanContaining("keys: [d,k,b]")
-                    .withBatchPlanContaining("keys: [x * 2 AS d, null AS k, concat(s, '!') AS b]")
+                    .withBatchPlanContaining("columns: [d, null AS k, b, c]", "keys: [x * 2 AS d, concat(s, '!') AS b]")
                     .expectSize()
                     .returns("""
                             d\tk\tb\tc
@@ -4503,124 +4503,120 @@ public class GroupByTest extends AbstractCairoTest {
             for (String joinType : joinTypes) {
                 final String batchJoinNoProj = switch (joinType) {
                     case "Left" -> """
-                            ---------------------------------------------------------
-                            | Id | Operation          | Table             | Workers |
-                            ---------------------------------------------------------
-                            |  0 | Top K              |                   |       1 |
-                            |  1 | └─Group By         |                   |       1 |
-                            |* 2 |   └─Hash Left Join |                   |       1 |
-                            |  3 |     ├─Table Scan   | fact_table        |       1 |
-                            |  4 |     └─Hash Build   |                   |       1 |
-                            |  5 |       └─Table Scan | dim_apTemperature |       1 |
-                            ---------------------------------------------------------
+                            -------------------------------------------------------
+                            | Id | Operation        | Table             | Workers |
+                            -------------------------------------------------------
+                            |  0 | Top K            |                   |       1 |
+                            |* 1 | └─Hash Left Join |                   |       1 |
+                            |  2 |   ├─Table Scan   | fact_table        |       1 |
+                            |  3 |   └─Hash Build   |                   |       1 |
+                            |  4 |     └─Table Scan | dim_apTemperature |       1 |
+                            -------------------------------------------------------
                             
                               0 - keys: [fact_table__avg_radiation desc]
                                   limit: 10000
-                              1 - keys: [dim_ap_temperature.category AS dim_ap_temperature__category, timestamp_floor('d', to_timezone(fact_table.date_time, 'UTC')) AS fact_table__date_time_day]
-                                  values: [avg(fact_table.radiation) AS fact_table__avg_radiation, avg(fact_table.energy_power) AS fact_table__energy_power]
-                              2 - condition: fact_table.id_aparent_temperature = dim_ap_temperature.id
-                            """;
-                    case "Right" -> """
-                            ----------------------------------------------------------
-                            | Id | Operation           | Table             | Workers |
-                            ----------------------------------------------------------
-                            |  0 | Top K               |                   |       1 |
-                            |  1 | └─Group By          |                   |       1 |
-                            |* 2 |   └─Hash Right Join |                   |       1 |
-                            |  3 |     ├─Table Scan    | fact_table        |       1 |
-                            |  4 |     └─Hash Build    |                   |       1 |
-                            |  5 |       └─Table Scan  | dim_apTemperature |       1 |
-                            ----------------------------------------------------------
-                            
-                              0 - keys: [fact_table__avg_radiation desc]
-                                  limit: 10000
-                              1 - keys: [dim_ap_temperature.category AS dim_ap_temperature__category, timestamp_floor('d', to_timezone(fact_table.date_time, 'UTC')) AS fact_table__date_time_day]
-                                  values: [avg(fact_table.radiation) AS fact_table__avg_radiation, avg(fact_table.energy_power) AS fact_table__energy_power]
-                              2 - condition: fact_table.id_aparent_temperature = dim_ap_temperature.id
-                            """;
-                    default -> """
-                            ---------------------------------------------------------
-                            | Id | Operation          | Table             | Workers |
-                            ---------------------------------------------------------
-                            |  0 | Top K              |                   |       1 |
-                            |  1 | └─Group By         |                   |       1 |
-                            |* 2 |   └─Hash Full Join |                   |       1 |
-                            |  3 |     ├─Table Scan   | fact_table        |       1 |
-                            |  4 |     └─Table Scan   | dim_apTemperature |       1 |
-                            ---------------------------------------------------------
-                            
-                              0 - keys: [fact_table__avg_radiation desc]
-                                  limit: 10000
-                              1 - keys: [dim_ap_temperature.category AS dim_ap_temperature__category, timestamp_floor('d', to_timezone(fact_table.date_time, 'UTC')) AS fact_table__date_time_day]
-                                  values: [avg(fact_table.radiation) AS fact_table__avg_radiation, avg(fact_table.energy_power) AS fact_table__energy_power]
-                              2 - condition: fact_table.id_aparent_temperature = dim_ap_temperature.id
+                                  keys: [dim_ap_temperature.category AS dim_ap_temperature__category, timestamp_floor('d', to_timezone(fact_table.date_time, 'UTC')) AS fact_table__date_time_day]
+                              1 - condition: fact_table.id_aparent_temperature = dim_ap_temperature.id
                             
                             Note
-                              - operation 2 builds the input that reports fewer rows when it executes and probes the other
+                              - operation 0 fuses partition merge into top-N
+                            """;
+                    case "Right" -> """
+                            --------------------------------------------------------
+                            | Id | Operation         | Table             | Workers |
+                            --------------------------------------------------------
+                            |  0 | Top K             |                   |       1 |
+                            |* 1 | └─Hash Right Join |                   |       1 |
+                            |  2 |   ├─Table Scan    | fact_table        |       1 |
+                            |  3 |   └─Hash Build    |                   |       1 |
+                            |  4 |     └─Table Scan  | dim_apTemperature |       1 |
+                            --------------------------------------------------------
+                            
+                              0 - keys: [fact_table__avg_radiation desc]
+                                  limit: 10000
+                                  keys: [dim_ap_temperature.category AS dim_ap_temperature__category, timestamp_floor('d', to_timezone(fact_table.date_time, 'UTC')) AS fact_table__date_time_day]
+                              1 - condition: fact_table.id_aparent_temperature = dim_ap_temperature.id
+                            
+                            Note
+                              - operation 0 fuses partition merge into top-N
+                            """;
+                    default -> """
+                            -------------------------------------------------------
+                            | Id | Operation        | Table             | Workers |
+                            -------------------------------------------------------
+                            |  0 | Top K            |                   |       1 |
+                            |* 1 | └─Hash Full Join |                   |       1 |
+                            |  2 |   ├─Table Scan   | fact_table        |       1 |
+                            |  3 |   └─Table Scan   | dim_apTemperature |       1 |
+                            -------------------------------------------------------
+                            
+                              0 - keys: [fact_table__avg_radiation desc]
+                                  limit: 10000
+                                  keys: [dim_ap_temperature.category AS dim_ap_temperature__category, timestamp_floor('d', to_timezone(fact_table.date_time, 'UTC')) AS fact_table__date_time_day]
+                              1 - condition: fact_table.id_aparent_temperature = dim_ap_temperature.id
+                            
+                            Note
+                              - operation 0 fuses partition merge into top-N
+                              - operation 1 builds the input that reports fewer rows when it executes and probes the other
                             """;
                 };
                 final String batchJoinWithProj = switch (joinType) {
                     case "Left" -> """
-                            -----------------------------------------------------------
-                            | Id | Operation            | Table             | Workers |
-                            -----------------------------------------------------------
-                            |  0 | Top K                |                   |       1 |
-                            |  1 | └─Projection         |                   |       1 |
-                            |  2 |   └─Group By         |                   |       1 |
-                            |* 3 |     └─Hash Left Join |                   |       1 |
-                            |  4 |       ├─Table Scan   | fact_table        |       1 |
-                            |  5 |       └─Hash Build   |                   |       1 |
-                            |  6 |         └─Table Scan | dim_apTemperature |       1 |
-                            -----------------------------------------------------------
+                            -------------------------------------------------------
+                            | Id | Operation        | Table             | Workers |
+                            -------------------------------------------------------
+                            |  0 | Top K            |                   |       1 |
+                            |* 1 | └─Hash Left Join |                   |       1 |
+                            |  2 |   ├─Table Scan   | fact_table        |       1 |
+                            |  3 |   └─Hash Build   |                   |       1 |
+                            |  4 |     └─Table Scan | dim_apTemperature |       1 |
+                            -------------------------------------------------------
                             
                               0 - keys: [fact_table__avg_radiation desc]
                                   limit: 10000
-                              1 - columns: [category AS dim_ap_temperature__category, timestamp_floor AS fact_table__date_time_day, fact_table__avg_radiation, fact_table__energy_power]
-                              2 - keys: [dim_ap_temperature.category, timestamp_floor('d', to_timezone(fact_table.date_time, 'UTC'))]
-                                  values: [avg(fact_table.radiation) AS fact_table__avg_radiation, avg(fact_table.energy_power) AS fact_table__energy_power]
-                              3 - condition: fact_table.id_aparent_temperature = dim_ap_temperature.id
-                            """;
-                    case "Right" -> """
-                            ------------------------------------------------------------
-                            | Id | Operation             | Table             | Workers |
-                            ------------------------------------------------------------
-                            |  0 | Top K                 |                   |       1 |
-                            |  1 | └─Projection          |                   |       1 |
-                            |  2 |   └─Group By          |                   |       1 |
-                            |* 3 |     └─Hash Right Join |                   |       1 |
-                            |  4 |       ├─Table Scan    | fact_table        |       1 |
-                            |  5 |       └─Hash Build    |                   |       1 |
-                            |  6 |         └─Table Scan  | dim_apTemperature |       1 |
-                            ------------------------------------------------------------
-                            
-                              0 - keys: [fact_table__avg_radiation desc]
-                                  limit: 10000
-                              1 - columns: [category AS dim_ap_temperature__category, timestamp_floor AS fact_table__date_time_day, fact_table__avg_radiation, fact_table__energy_power]
-                              2 - keys: [dim_ap_temperature.category, timestamp_floor('d', to_timezone(fact_table.date_time, 'UTC'))]
-                                  values: [avg(fact_table.radiation) AS fact_table__avg_radiation, avg(fact_table.energy_power) AS fact_table__energy_power]
-                              3 - condition: fact_table.id_aparent_temperature = dim_ap_temperature.id
-                            """;
-                    default -> """
-                            -----------------------------------------------------------
-                            | Id | Operation            | Table             | Workers |
-                            -----------------------------------------------------------
-                            |  0 | Top K                |                   |       1 |
-                            |  1 | └─Projection         |                   |       1 |
-                            |  2 |   └─Group By         |                   |       1 |
-                            |* 3 |     └─Hash Full Join |                   |       1 |
-                            |  4 |       ├─Table Scan   | fact_table        |       1 |
-                            |  5 |       └─Table Scan   | dim_apTemperature |       1 |
-                            -----------------------------------------------------------
-                            
-                              0 - keys: [fact_table__avg_radiation desc]
-                                  limit: 10000
-                              1 - columns: [category AS dim_ap_temperature__category, timestamp_floor AS fact_table__date_time_day, fact_table__avg_radiation, fact_table__energy_power]
-                              2 - keys: [dim_ap_temperature.category, timestamp_floor('d', to_timezone(fact_table.date_time, 'UTC'))]
-                                  values: [avg(fact_table.radiation) AS fact_table__avg_radiation, avg(fact_table.energy_power) AS fact_table__energy_power]
-                              3 - condition: fact_table.id_aparent_temperature = dim_ap_temperature.id
+                                  keys: [dim_ap_temperature.category, timestamp_floor('d', to_timezone(fact_table.date_time, 'UTC'))]
+                              1 - condition: fact_table.id_aparent_temperature = dim_ap_temperature.id
                             
                             Note
-                              - operation 3 builds the input that reports fewer rows when it executes and probes the other
+                              - operation 0 fuses partition merge into top-N
+                            """;
+                    case "Right" -> """
+                            --------------------------------------------------------
+                            | Id | Operation         | Table             | Workers |
+                            --------------------------------------------------------
+                            |  0 | Top K             |                   |       1 |
+                            |* 1 | └─Hash Right Join |                   |       1 |
+                            |  2 |   ├─Table Scan    | fact_table        |       1 |
+                            |  3 |   └─Hash Build    |                   |       1 |
+                            |  4 |     └─Table Scan  | dim_apTemperature |       1 |
+                            --------------------------------------------------------
+                            
+                              0 - keys: [fact_table__avg_radiation desc]
+                                  limit: 10000
+                                  keys: [dim_ap_temperature.category, timestamp_floor('d', to_timezone(fact_table.date_time, 'UTC'))]
+                              1 - condition: fact_table.id_aparent_temperature = dim_ap_temperature.id
+                            
+                            Note
+                              - operation 0 fuses partition merge into top-N
+                            """;
+                    default -> """
+                            -------------------------------------------------------
+                            | Id | Operation        | Table             | Workers |
+                            -------------------------------------------------------
+                            |  0 | Top K            |                   |       1 |
+                            |* 1 | └─Hash Full Join |                   |       1 |
+                            |  2 |   ├─Table Scan   | fact_table        |       1 |
+                            |  3 |   └─Table Scan   | dim_apTemperature |       1 |
+                            -------------------------------------------------------
+                            
+                              0 - keys: [fact_table__avg_radiation desc]
+                                  limit: 10000
+                                  keys: [dim_ap_temperature.category, timestamp_floor('d', to_timezone(fact_table.date_time, 'UTC'))]
+                              1 - condition: fact_table.id_aparent_temperature = dim_ap_temperature.id
+                            
+                            Note
+                              - operation 0 fuses partition merge into top-N
+                              - operation 1 builds the input that reports fewer rows when it executes and probes the other
                             """;
                 };
                 final String query1 = "SELECT\n" +
@@ -7594,20 +7590,21 @@ public class GroupByTest extends AbstractCairoTest {
             assertQuery(query1)
                     .noLeakCheck()
                     .withBatchPlan("""
-                            --------------------------------------------
-                            | Id | Operation         | Table | Workers |
-                            --------------------------------------------
-                            |  0 | Top K             |       |       1 |
-                            |  1 | └─Group By        |       |       1 |
-                            |* 2 |   └─Interval Scan | hits  |       1 |
-                            --------------------------------------------
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Top K           |       |       1 |
+                            |* 1 | └─Interval Scan | hits  |       1 |
+                            ------------------------------------------
                             
                               0 - keys: [PageViews desc]
                                   limit: 1000, 1010
-                              1 - keys: [TraficSourceID, SearchEngineID, AdvEngineID, case(SearchEngineID = 0 AND AdvEngineID = 0, Referer, '') AS Src, URL AS Dst]
-                                  values: [count() AS PageViews]
-                              2 - intervals: EventTime in [2013-07-01, 2013-07-31T23:59:59.000001Z)
+                                  keys: [TraficSourceID, SearchEngineID, AdvEngineID, case(SearchEngineID = 0 AND AdvEngineID = 0, Referer, '') AS Src, URL AS Dst]
+                              1 - intervals: EventTime in [2013-07-01, 2013-07-31T23:59:59.000001Z)
                                   filter: CounterID = 62 AND IsRefresh = 0
+                            
+                            Note
+                              - operation 0 fuses partition merge into top-N
                             """)
                     .assertsPlan("""
                             Encode sort light lo: 1000 hi: 1010
@@ -7633,20 +7630,21 @@ public class GroupByTest extends AbstractCairoTest {
             assertQuery(query2)
                     .noLeakCheck()
                     .withBatchPlan("""
-                            --------------------------------------------
-                            | Id | Operation         | Table | Workers |
-                            --------------------------------------------
-                            |  0 | Top K             |       |       1 |
-                            |  1 | └─Group By        |       |       1 |
-                            |* 2 |   └─Interval Scan | hits  |       1 |
-                            --------------------------------------------
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Top K           |       |       1 |
+                            |* 1 | └─Interval Scan | hits  |       1 |
+                            ------------------------------------------
                             
                               0 - keys: [PageViews desc]
                                   limit: 1000, 1010
-                              1 - keys: [TraficSourceID, SearchEngineID, AdvEngineID, case(SearchEngineID = 0 AND AdvEngineID = 0, Referer, '') AS Src, URL]
-                                  values: [count() AS PageViews]
-                              2 - intervals: EventTime in [2013-07-01, 2013-07-31T23:59:59.000001Z)
+                                  keys: [TraficSourceID, SearchEngineID, AdvEngineID, case(SearchEngineID = 0 AND AdvEngineID = 0, Referer, '') AS Src, URL]
+                              1 - intervals: EventTime in [2013-07-01, 2013-07-31T23:59:59.000001Z)
                                   filter: CounterID = 62 AND IsRefresh = 0
+                            
+                            Note
+                              - operation 0 fuses partition merge into top-N
                             """)
                     .assertsPlan("""
                             Encode sort light lo: 1000 hi: 1010
@@ -7671,22 +7669,21 @@ public class GroupByTest extends AbstractCairoTest {
             assertQuery(query3)
                     .noLeakCheck()
                     .withBatchPlan("""
-                            ----------------------------------------------
-                            | Id | Operation           | Table | Workers |
-                            ----------------------------------------------
-                            |  0 | Top K               |       |       1 |
-                            |  1 | └─Projection        |       |       1 |
-                            |  2 |   └─Group By        |       |       1 |
-                            |* 3 |     └─Interval Scan | hits  |       1 |
-                            ----------------------------------------------
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Top K           |       |       1 |
+                            |* 1 | └─Interval Scan | hits  |       1 |
+                            ------------------------------------------
                             
                               0 - keys: [PageViews desc]
                                   limit: 1000, 1010
-                              1 - columns: [TraficSourceID, SearchEngineID, AdvEngineID, Src, URL, PageViews, cat]
-                              2 - keys: [TraficSourceID, SearchEngineID, AdvEngineID, case(SearchEngineID = 0 AND AdvEngineID = 0, Referer, '') AS Src, URL, concat(lpad(TraficSourceID::STRING, 10, '0'), lpad(Referer, 32, '0')) AS cat]
-                                  values: [count() AS PageViews]
-                              3 - intervals: EventTime in [2013-07-01, 2013-07-31T23:59:59.000001Z)
+                                  keys: [TraficSourceID, SearchEngineID, AdvEngineID, case(SearchEngineID = 0 AND AdvEngineID = 0, Referer, '') AS Src, URL, concat(lpad(TraficSourceID::STRING, 10, '0'), lpad(Referer, 32, '0')) AS cat]
+                              1 - intervals: EventTime in [2013-07-01, 2013-07-31T23:59:59.000001Z)
                                   filter: CounterID = 62 AND IsRefresh = 0
+                            
+                            Note
+                              - operation 0 fuses partition merge into top-N
                             """)
                     .assertsPlan("""
                             Encode sort light lo: 1000 hi: 1010

@@ -1434,7 +1434,10 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .returns("val\n");
 
-            Assert.assertTrue(ParquetRowGroupFilter.getRowGroupsSkipped() > 0);
+            if (!isBatchEngine()) {
+                // BATCH short-circuits missing symbols in O(1) via the symbol map before opening Parquet row groups.
+                Assert.assertTrue(ParquetRowGroupFilter.getRowGroupsSkipped() > 0);
+            }
             assertQuery("SELECT val FROM x WHERE val = 'gamma'")
                     .noLeakCheck()
                     .returns("""
@@ -1482,7 +1485,10 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
             assertQuery("SELECT b FROM x WHERE b = 'nope'")
                     .noLeakCheck()
                     .returns("b\n");
-            Assert.assertTrue(ParquetRowGroupFilter.getRowGroupsSkipped() > 0);
+            if (!isBatchEngine()) {
+                // BATCH short-circuits missing symbols in O(1) via the symbol map before opening Parquet row groups.
+                Assert.assertTrue(ParquetRowGroupFilter.getRowGroupsSkipped() > 0);
+            }
         });
     }
 
@@ -4056,7 +4062,10 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .returns("val\n");
 
-            Assert.assertTrue(ParquetRowGroupFilter.getRowGroupsSkipped() > 0);
+            if (!isBatchEngine()) {
+                // BATCH short-circuits missing symbols in O(1) via the symbol map before opening Parquet row groups.
+                Assert.assertTrue(ParquetRowGroupFilter.getRowGroupsSkipped() > 0);
+            }
         });
     }
 
@@ -5100,6 +5109,15 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
             assertQuery("SELECT v_symbol FROM x WHERE v_symbol = 'sym99'")
                     .noLeakCheck()
                     .returns("v_symbol\n");
+            if (!isBatchEngine()) {
+                // BATCH short-circuits missing symbols in O(1) via the symbol map before opening Parquet row groups.
+                Assert.assertTrue(ParquetRowGroupFilter.getRowGroupsSkipped() > 0);
+            }
+            // Existing symbol in day 1 only must still prune day 2's Parquet row group on both engines.
+            ParquetRowGroupFilter.resetRowGroupsSkipped();
+            assertQuery("SELECT v_symbol FROM x WHERE v_symbol = 'sym1'")
+                    .noLeakCheck()
+                    .returns("v_symbol\nsym1\n");
             Assert.assertTrue(ParquetRowGroupFilter.getRowGroupsSkipped() > 0);
 
             ParquetRowGroupFilter.resetRowGroupsSkipped();

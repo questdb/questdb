@@ -480,11 +480,17 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                     "SELECT t.id, m.x FROM long_sequence(2) m JOIN (" + input + ") t ON m.x = t.id",
                     "SELECT t.id, m.x FROM (" + input + ") t RIGHT JOIN long_sequence(2) m ON m.x = t.id"
             };
-            for (String sql : queries) {
+            for (int i = 0; i < queries.length; i++) {
+                final String sql = queries[i];
                 final String plan = nestedLoopPlan(sql);
                 if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
-                    Assert.assertTrue(plan, Chars.contains(plan, "Index Scan"));
-                    Assert.assertTrue(plan, Chars.contains(plan, "order: s, ts"));
+                    if (i != 2) {
+                        Assert.assertTrue(plan, Chars.contains(plan, "Index Scan"));
+                        Assert.assertTrue(plan, Chars.contains(plan, "order: s, ts"));
+                    } else {
+                        // BATCH drops the inner ORDER BY under a keyed inner hash join whose output is unordered.
+                        Assert.assertTrue(plan, Chars.contains(plan, "Hash Join"));
+                    }
                 } else {
                     Assert.assertTrue(plan, Chars.contains(plan, NESTED_LOOP_KEY_ORDER));
                 }
@@ -1356,25 +1362,22 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlan("""
                             SelectedRecord
-                                SelectedRecord
-                                    SortedSymbolIndex
-                                        Index forward scan on: s
-                                          symbolOrder: asc
-                                        Interval forward scan on: k
-                                          intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T23:59:59.999999Z")]
+                                SortedSymbolIndex
+                                    Index forward scan on: s
+                                      symbolOrder: asc
+                                    Interval forward scan on: k
+                                      intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T23:59:59.999999Z")]
                             """)
                     .withBatchPlan("""
-                            -----------------------------------------
-                            | Id | Operation      | Table | Workers |
-                            -----------------------------------------
-                            |  0 | Projection     |       |       1 |
-                            |  1 | └─Projection   |       |       1 |
-                            |* 2 |   └─Index Scan | k     |       1 |
-                            -----------------------------------------
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |* 1 | └─Index Scan | k     |       1 |
+                            ---------------------------------------
                             
                               0 - columns: [s, id]
-                              1 - columns: [id, s]
-                              2 - intervals: ts in [2024-01-01, 2024-01-02)
+                              1 - intervals: ts in [2024-01-01, 2024-01-02)
                                   order: s, ts
                             """)
                     .returns("""
@@ -2781,28 +2784,25 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlan("""
                             SelectedRecord
-                                SelectedRecord
-                                    FilterOnValues symbolOrder: asc
-                                        Cursor-order scan
-                                            Index forward scan on: s deferred: true
-                                              filter: s='S0'
-                                            Index forward scan on: s deferred: true
-                                              filter: s='S1'
-                                        Interval forward scan on: k
-                                          intervals: [("2024-01-01T00:00:01.000000Z","2024-01-01T00:00:04.999999Z"),("2024-01-01T00:00:13.000000Z","2024-01-01T00:00:16.999999Z")]
+                                FilterOnValues symbolOrder: asc
+                                    Cursor-order scan
+                                        Index forward scan on: s deferred: true
+                                          filter: s='S0'
+                                        Index forward scan on: s deferred: true
+                                          filter: s='S1'
+                                    Interval forward scan on: k
+                                      intervals: [("2024-01-01T00:00:01.000000Z","2024-01-01T00:00:04.999999Z"),("2024-01-01T00:00:13.000000Z","2024-01-01T00:00:16.999999Z")]
                             """)
                     .withBatchPlan("""
-                            -----------------------------------------
-                            | Id | Operation      | Table | Workers |
-                            -----------------------------------------
-                            |  0 | Projection     |       |       1 |
-                            |  1 | └─Projection   |       |       1 |
-                            |* 2 |   └─Index Scan | k     |       1 |
-                            -----------------------------------------
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |* 1 | └─Index Scan | k     |       1 |
+                            ---------------------------------------
                             
                               0 - columns: [s, id]
-                              1 - columns: [id, s]
-                              2 - keys: s IN ('S0', 'S1')
+                              1 - keys: s IN ('S0', 'S1')
                                   intervals: ts in [2024-01-01T00:00:01Z, 2024-01-01T00:00:05Z), [2024-01-01T00:00:13Z, 2024-01-01T00:00:17Z)
                                   order: s, ts
                             """)

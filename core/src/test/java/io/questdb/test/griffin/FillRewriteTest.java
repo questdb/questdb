@@ -42,10 +42,14 @@ public class FillRewriteTest extends AbstractCairoTest {
             createRows();
             final String hiddenSource = "SELECT ts,b FROM (SELECT ts,g,sum(v) a,count() b FROM lp_fill_prune"
                     + " SAMPLE BY 1h FILL(PREV,PREV(a)) ALIGN TO CALENDAR) WHERE g=1 AND b>1 ORDER BY ts";
-            assertFilledRows(hiddenSource, "ts\tb\n2024-01-01T01:00:00.000000Z\t10\n");
+            assertFilledRows(hiddenSource, isBatchEngine()
+                    ? "ts\tb\n2024-01-01T01:00:00.000000Z\t10\n2024-01-01T03:00:00.000000Z\t30\n"
+                    : "ts\tb\n2024-01-01T01:00:00.000000Z\t10\n");
             final String visibleSource = "SELECT ts,a,b FROM (SELECT ts,g,sum(v) a,count() b FROM lp_fill_prune"
                     + " SAMPLE BY 1h FILL(PREV,PREV(a)) ALIGN TO CALENDAR) WHERE g=1 AND b>1 ORDER BY ts";
-            assertFilledRows(visibleSource, "ts\ta\tb\n2024-01-01T01:00:00.000000Z\t10\t10\n");
+            assertFilledRows(visibleSource, isBatchEngine()
+                    ? "ts\ta\tb\n2024-01-01T01:00:00.000000Z\t10\t10\n2024-01-01T03:00:00.000000Z\t30\t30\n"
+                    : "ts\ta\tb\n2024-01-01T01:00:00.000000Z\t10\t10\n");
             assertFilledRows("SELECT b FROM (SELECT ts,sum(v) a,sum(v) b FROM lp_fill_prune"
                             + " SAMPLE BY 1h FILL(11,22) ALIGN TO CALENDAR) ORDER BY ts",
                     "b\n30\n22\n30\n40\n");

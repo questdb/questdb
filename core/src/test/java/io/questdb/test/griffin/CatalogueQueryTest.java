@@ -882,22 +882,24 @@ public class CatalogueQueryTest extends AbstractCairoTest {
                                         Filter filter: relname='lp_catalogue_a'
                                             pg_class
                         """, """
-                        -------------------------------------------------------
-                        | Id | Operation               | Table      | Workers |
-                        -------------------------------------------------------
-                        |  0 | Sort                    |            |       1 |
-                        |  1 | └─Projection            |            |       1 |
-                        |* 2 |   └─Hash Join           |            |       1 |
-                        |  3 |     ├─Function Scan     | pg_attrdef |       1 |
-                        |  4 |     └─Hash Build        |            |       1 |
-                        |* 5 |       └─Filter          |            |       1 |
-                        |  6 |         └─Function Scan | pg_class   |       1 |
-                        -------------------------------------------------------
+                        -----------------------------------------------------
+                        | Id | Operation             | Table      | Workers |
+                        -----------------------------------------------------
+                        |  0 | Sort                  |            |       1 |
+                        |  1 | └─Projection          |            |       1 |
+                        |* 2 |   └─Hash Join         |            |       1 |
+                        |  3 |     ├─Function Scan   | pg_attrdef |       1 |
+                        |* 4 |     └─Filter          |            |       1 |
+                        |  5 |       └─Function Scan | pg_class   |       1 |
+                        -----------------------------------------------------
                         
                           0 - keys: [adnum]
                           1 - columns: [d.adnum, d.adbin]
                           2 - condition: d.adrelid = c.oid
-                          5 - filter: c.relname = 'lp_catalogue_a'
+                          4 - filter: c.relname = 'lp_catalogue_a'
+                        
+                        Note
+                          - operation 2 builds the input that reports fewer rows when it executes and probes the other
                         """);
             }
             {

@@ -50,19 +50,18 @@ public class GenerationFrameReentryTest extends AbstractCairoTest {
                     + " FROM t SAMPLE BY 1h ALIGN TO FIRST OBSERVATION) ORDER BY ts, sym")
                     .timestamp("ts")
                     .withBatchPlan("""
-                            -------------------------------------------------
-                            | Id | Operation              | Table | Workers |
-                            -------------------------------------------------
-                            |  0 | Sort                   |       |       1 |
-                            |  1 | └─Sample By            |       |       1 |
-                            |  2 |   ├─Table Scan         | t     |       1 |
-                            |  3 |   └─Subquery #1        |       |       1 |
-                            |  4 |     └─Top K            |       |       1 |
-                            |  5 |       └─Group By       |       |       1 |
-                            |  6 |         └─Union All    |       |       1 |
-                            |  7 |           ├─Table Scan | r     |       1 |
-                            |  8 |           └─Table Scan | r     |       1 |
-                            -------------------------------------------------
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Sort                 |       |       1 |
+                            |  1 | └─Sample By          |       |       1 |
+                            |  2 |   ├─Table Scan       | t     |       1 |
+                            |  3 |   └─Subquery #1      |       |       1 |
+                            |  4 |     └─Top K          |       |       1 |
+                            |  5 |       └─Union All    |       |       1 |
+                            |  6 |         ├─Table Scan | r     |       1 |
+                            |  7 |         └─Table Scan | r     |       1 |
+                            -----------------------------------------------
                             
                               0 - keys: [ts, sym]
                               1 - stride: 1h
@@ -71,10 +70,10 @@ public class GenerationFrameReentryTest extends AbstractCairoTest {
                                   align: first observation
                               4 - keys: [w]
                                   limit: 1
-                              5 - keys: [w]
-                                  values: []
+                                  keys: [w]
                             
                             Note
+                              - operation 4 fuses partition merge into top-N
                               - output ordered by ts
                             """)
                     .withPlanContaining("Sample By")
@@ -99,20 +98,19 @@ public class GenerationFrameReentryTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withBatchPlan("""
-                            --------------------------------------------------
-                            | Id | Operation              | Table  | Workers |
-                            --------------------------------------------------
-                            |  0 | Projection             |        |       1 |
-                            |* 1 | └─Window Join          |        |       1 |
-                            |  2 |   ├─Table Scan         | trades |       1 |
-                            |  3 |   ├─Table Scan         | prices |       1 |
-                            |  4 |   └─Subquery #1        |        |       1 |
-                            |  5 |     └─Top K            |        |       1 |
-                            |  6 |       └─Group By       |        |       1 |
-                            |  7 |         └─Union All    |        |       1 |
-                            |  8 |           ├─Table Scan | r      |       1 |
-                            |  9 |           └─Table Scan | r      |       1 |
-                            --------------------------------------------------
+                            ------------------------------------------------
+                            | Id | Operation            | Table  | Workers |
+                            ------------------------------------------------
+                            |  0 | Projection           |        |       1 |
+                            |* 1 | └─Window Join        |        |       1 |
+                            |  2 |   ├─Table Scan       | trades |       1 |
+                            |  3 |   ├─Table Scan       | prices |       1 |
+                            |  4 |   └─Subquery #1      |        |       1 |
+                            |  5 |     └─Top K          |        |       1 |
+                            |  6 |       └─Union All    |        |       1 |
+                            |  7 |         ├─Table Scan | r      |       1 |
+                            |  8 |         └─Table Scan | r      |       1 |
+                            ------------------------------------------------
                             
                               0 - columns: [sym, ts, s, w, c]
                               1 - range: between 1m preceding and 1m following
@@ -121,10 +119,10 @@ public class GenerationFrameReentryTest extends AbstractCairoTest {
                                   values: [sum(price) AS s, sum(case(price - price > (subquery #1), price, 0.0)) AS w, count() AS c]
                               5 - keys: [w]
                                   limit: 1
-                              6 - keys: [w]
-                                  values: []
+                                  keys: [w]
                             
                             Note
+                              - operation 5 fuses partition merge into top-N
                               - output ordered by ts
                             """)
                     .withPlanContaining("Window")

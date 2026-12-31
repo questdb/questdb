@@ -4179,7 +4179,20 @@ public class BatchEngineSortAndLimitTest extends AbstractBatchEngineTest {
             for (String[] nc : nullCases) {
                 assertBatch(nc[0], nc[1], null);
             }
-            assertBatchFails("SELECT NULL n, x FROM long_sequence(3) ORDER BY n", "column type is not supported for order by: NULL");
+            for (String sql : new String[]{
+                    "SELECT NULL n, x FROM long_sequence(3) ORDER BY n",
+                    "SELECT DISTINCT null AS e0, avg(x) AS a0 FROM long_sequence(20) HAVING e0 IS NOT NULL AND count() > 10 ORDER BY e0 LIMIT 23",
+                    "SELECT null AS e0, avg(x) AS a0 FROM long_sequence(20) ORDER BY e0",
+                    "SELECT count() FROM (SELECT NULL n, x FROM long_sequence(3) ORDER BY n)"
+            }) {
+                assertBatchFails(sql, "column type is not supported for order by: NULL");
+                assertQuery(sql).withQueryEngine(QueryEngine.LEGACY).noLeakCheck()
+                        .fails(0, "column type is not supported for order by: NULL");
+            }
+            assertBatchFails(
+                    "SELECT a.k FROM a WHERE EXISTS (SELECT NULL n FROM b WHERE b.k = a.k ORDER BY n LIMIT 1)",
+                    "column type is not supported for order by: NULL"
+            );
         });
     }
 

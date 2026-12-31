@@ -313,7 +313,7 @@ final class OrderPlanning implements OptimiserPass {
      */
     private static LogicalPlan removeUnreadOrder(LogicalPlan plan) {
         switch (plan) {
-            case SortPlan sort when isUnreadTemporalOrder(sort) -> {
+            case SortPlan sort when isUnreadTemporalOrder(sort) && sort.hasEncodableKeys() -> {
                 return removeUnreadOrder(sort.getChild());
             }
             case FilterPlan filter when LogicalPlans.isOrderTransparent(filter) -> {
@@ -420,7 +420,7 @@ final class OrderPlanning implements OptimiserPass {
                 final AggregatePlan sortedAggregate = LogicalPlans.skipProjectsAndFilters(sort.getChild()) instanceof AggregatePlan aggregate
                         && isGroupingKeySorted(sort, aggregate) ? aggregate : null;
                 final LogicalPlan input = removeReorderedSorts0(sort.getChild(), Reordering.RESORTED, sort.isMarkoutHorizon(), sortedAggregate);
-                if (sort.isSharedProducer() || source instanceof WindowPlan) {
+                if (sort.isSharedProducer() || source instanceof WindowPlan || !sort.hasEncodableKeys()) {
                     sort.replaceInput(0, input);
                     LogicalPlans.deriveNodeTimestamp(sort);
                     return sort;
@@ -474,6 +474,7 @@ final class OrderPlanning implements OptimiserPass {
                     final JoinInput input = ordered.getQuick(i);
                     if (input.getInput() != null) {
                         final boolean isUnorderedBatchSlave = context.isBatch() && i > 0
+                                && input.getMarkoutTimestampColumnId() < 0
                                 && (input.getJoinType().isFiltering()
                                 || input.getJoinType().isRelational() && (input.isKeyed() || reordering.isReordered() && !hasTemporal));
                         input.setInput(removeReorderedSorts0(input.getInput(),
@@ -482,9 +483,10 @@ final class OrderPlanning implements OptimiserPass {
                     }
                 }
             }
-            case DistinctPlan distinct when context.isBatch() && reordering.isReordered() ->
+            case DistinctPlan distinct when context.isBatch() && reordering.isReordered()
+                    && !isTimestampRead && distinct.getOutput().getTimestampIndex() < 0 ->
                     distinct.replaceInput(0, removeReorderedSorts0(distinct.getChild(), Reordering.RESORTED,
-                            isTimestampRead || LogicalPlans.isChildTimestampRequired(distinct, distinct.getChild(), false),
+                            LogicalPlans.isChildTimestampRequired(distinct, distinct.getChild(), false),
                             resortedAggregate));
             case HorizonJoinPlan horizon -> {
                 if (reordering.isReordered() && !isTimestampRead) {

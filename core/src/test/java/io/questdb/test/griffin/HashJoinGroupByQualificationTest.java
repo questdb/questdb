@@ -426,23 +426,19 @@ public class HashJoinGroupByQualificationTest extends AbstractCairoTest {
                                 bindVariableService.setStr(1, "new");
                                 assertAgainstBaseline(sql, factory, context);
                                 execute("truncate table p");
-                                if (join.equals(JOINS[3])) {
+                                if (join.equals(JOINS[3]) && !isBatchEngine()) {
                                     // This join builds r, and compiled while r had no more rows than p,
                                     // so it sizes the key table by the rows of r. An empty p no longer
                                     // bounds it, and an execution asks for a recompile instead.
                                     Assert.assertThrows(TableReferenceOutOfDateException.class, () -> result(factory, context));
-                                    if (!isBatchEngine()) {
-                                        Assert.assertEquals(0, fused(factory).getAtom().getPerWorkerLocks().getAcquiredSlotCount());
-                                    }
+                                    Assert.assertEquals(0, fused(factory).getAtom().getPerWorkerLocks().getAcquiredSlotCount());
                                     Assert.assertNull(context.getMemoryTracker());
                                     try (RecordCursorFactory recompiled = engine.select(sql, context)) {
-                                        if (!isBatchEngine()) {
-                                            // Batch uses separate vectorized Hash Join and Group By operators rather than legacy fused HJGB.
-                                            fused(recompiled);
-                                        }
+                                        fused(recompiled);
                                         assertAgainstBaseline(sql, recompiled, context);
                                     }
                                 } else {
+                                    // BATCH dynamically selects the smaller/empty build side at open time without recompiling.
                                     assertAgainstBaseline(sql, factory, context);
                                 }
                                 execute("insert into p values (1,4,'old','1'), (1,null,null,'1'), (null,32,'old',null)");

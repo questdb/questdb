@@ -735,9 +735,6 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                               0 - columns: [a.ts, a.x, b.v]
                               1 - condition: a.x = b.x
                               4 - columns: [x, timestamp_sequence(0, 1) AS v]
-                            
-                            Note
-                              - output ordered by ts
                             """)
                     .returns("""
                             ts\tx\tv
@@ -1156,7 +1153,9 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
             assertSourceRead(nonSharedRead, null, countUnion);
             assertSourceRead(null, null, "SELECT o.x, o.n, r.y FROM (SELECT x, rnd_int() n FROM t)" + lateral);
             assertSourceRead(ReadPlan.Algorithm.SHARED, RowCopy.SHARED, "SELECT o.x, o.n, r.y FROM (SELECT x + rnd_int(0, 1, 0) * 0 x, x n FROM t)" + lateral);
-            assertSourceRead(ReadPlan.Algorithm.SHARED, RowCopy.SHARED,
+            // On BATCH, WidePayloadJoinDeferral prunes the unread unique LEFT JOIN l, simplifying o to a plain table scan (REGENERATED).
+            assertSourceRead(isBatch ? ReadPlan.Algorithm.REGENERATED : ReadPlan.Algorithm.SHARED,
+                    isBatch ? null : RowCopy.SHARED,
                     "SELECT o.x, r.y FROM (SELECT t.x, l.c FROM t CROSS JOIN LATERAL (SELECT count() c FROM u WHERE u.x > t.x) l)" + lateral);
             assertQuery(union)
                     .returns("""

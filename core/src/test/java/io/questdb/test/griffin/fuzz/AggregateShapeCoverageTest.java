@@ -54,27 +54,32 @@ import java.util.regex.Pattern;
  * generator is random, so each assertion runs over a corpus; the seed is fixed so a failure reproduces.
  */
 public class AggregateShapeCoverageTest {
-    private static final int CORPUS_SIZE = 3_000;
+    private static final int CORPUS_SIZE = 6_000;
 
     @Test
     public void testMomentInputQueryKeepsProjectionKeysAndFilter() {
         final FuzzSource source = source();
         final Rnd rnd = new Rnd(0x5eed, 0xa66e);
         final Pattern call = Pattern.compile("covar_(?:pop|samp)\\(([^,]+), ([^)]+)\\) AS a0");
-        final Pattern slope = Pattern.compile("SELECT regr_slope\\(([^,]+), ([^)]+)\\) AS a0");
+        final Pattern slope = Pattern.compile("SELECT (?:DISTINCT )?regr_slope\\(([^,]+), ([^)]+)\\) AS a0");
+        final Pattern percentilePattern = Pattern.compile("SELECT (?:DISTINCT )?percentile_disc\\(");
         final Pattern skew = Pattern.compile("skewness(?:_pop|_samp)?\\(([^)]+)\\) AS a0");
         int filtered = 0;
         int bounded = 0;
         for (int i = 0; i < CORPUS_SIZE; i++) {
             final GeneratedQuery query = GroupByClause.generate(rnd, source, null, false);
+            if (query.referenceSql() != null) {
+                Assert.assertNull(query.momentInputs());
+                continue;
+            }
             final String sql = query.sql();
-            final int percentile = sql.indexOf("SELECT percentile_disc(");
-            if (percentile >= 0) {
-                final int start = percentile + "SELECT percentile_disc(".length();
+            final var pMatcher = percentilePattern.matcher(sql);
+            if (pMatcher.find()) {
+                final int start = pMatcher.end();
                 final int end = sql.indexOf(") AS a0", start);
                 final int comma = sql.lastIndexOf(", ", end);
                 final String from = sql.substring(end + ") AS a0".length()).split(" GROUP BY | ORDER BY | LIMIT ", 2)[0];
-                final String inputs = sql.substring(0, percentile + "SELECT ".length())
+                final String inputs = sql.substring(0, pMatcher.start()) + "SELECT "
                         + "cast(" + sql.substring(start, comma) + " as double) AS operand0, cast("
                         + sql.substring(comma + 2, end) + " as double) AS operand1" + from;
                 Assert.assertEquals(sql, inputs, query.momentInputs().sql());
@@ -99,7 +104,10 @@ public class AggregateShapeCoverageTest {
                 }
             }
             final String fromWhere = sql.substring(matcher.end()).split(" GROUP BY | ORDER BY | LIMIT ", 2)[0];
-            final String expected = sql.substring(0, scalarSlope ? matcher.start() + "SELECT ".length() : matcher.start()) + "cast(" + matcher.group(1)
+            final String prefix = scalarSlope
+                    ? sql.substring(0, matcher.start()) + "SELECT "
+                    : sql.substring(0, matcher.start()).replaceFirst("SELECT DISTINCT ", "SELECT ");
+            final String expected = prefix + "cast(" + matcher.group(1)
                     + " as double) AS operand0" + (covariance || scalarSlope ? ", cast(" + matcher.group(2) + " as double) AS operand1" : "") + fromWhere;
             Assert.assertEquals(sql, expected, query.momentInputs().sql());
             Assert.assertEquals(covariance || scalarSlope ? 2 : 1, query.momentInputs().operandCount());

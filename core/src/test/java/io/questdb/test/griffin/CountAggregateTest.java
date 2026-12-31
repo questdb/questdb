@@ -195,10 +195,17 @@ public class CountAggregateTest extends AbstractCairoTest {
             createRows();
             assertQuery("SELECT id FROM lp_count LIMIT count()").noLeakCheck()
                     .fails(30, "LIMIT expressions must be convertible to INT");
-            assertQuery("SELECT id, row_number() OVER (ORDER BY count()) FROM lp_count").noLeakCheck()
-                    .fails(39, "Invalid column: count");
-            assertQuery("SELECT id, sum(id) OVER (ORDER BY count() + 1) FROM lp_count").noLeakCheck()
-                    .fails(42, "Invalid column: +");
+            if (isBatchEngine()) {
+                assertQuery("SELECT id, row_number() OVER (ORDER BY count()) FROM lp_count").noLeakCheck()
+                        .fails(39, "aggregate functions in order by are not supported");
+                assertQuery("SELECT id, sum(id) OVER (ORDER BY count() + 1) FROM lp_count").noLeakCheck()
+                        .fails(34, "Aggregate function cannot be passed as an argument");
+            } else {
+                assertQuery("SELECT id, row_number() OVER (ORDER BY count()) FROM lp_count").noLeakCheck()
+                        .fails(39, "Invalid column: count");
+                assertQuery("SELECT id, sum(id) OVER (ORDER BY count() + 1) FROM lp_count").noLeakCheck()
+                        .fails(42, "Invalid column: +");
+            }
             assertQuery("SELECT count() FROM lp_count SAMPLE BY 1d FROM count()").noLeakCheck()
                     .fails(47, "Aggregate function cannot be passed as an argument");
             assertQuery("SELECT count() FROM lp_count SAMPLE BY 1d FILL(count())").noLeakCheck()

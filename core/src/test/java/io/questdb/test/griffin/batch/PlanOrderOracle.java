@@ -106,12 +106,27 @@ public final class PlanOrderOracle {
 
     public Captured capture(String sql, SqlCompilerImpl compiler) throws SqlException {
         final LogicalPlan root = compiler.getPlanForTesting();
-        if (PlanOrder.of(root).mode != PlanOrder.Mode.CUT) {
+        final PlanOrder rootOrder = PlanOrder.of(root);
+        if (rootOrder.mode != PlanOrder.Mode.CUT) {
             return null;
         }
         final QueryEngine mode = context.getQueryEngine();
         context.setQueryEngine(QueryEngine.LEGACY);
         try {
+            if (mode != QueryEngine.LEGACY && rootOrder.boundary != null) {
+                try (SqlCompilerImpl legacyCompiler = new SqlCompilerImpl(engine);
+                     RecordCursorFactory ignored = legacyCompiler.compile(sql, context).getRecordCursorFactory()) {
+                    final LogicalPlan legacyRoot = legacyCompiler.getPlanForTesting();
+                    final PlanOrder legacyOrder = PlanOrder.of(legacyRoot);
+                    // When BATCH adds a cut-local projection (such as CSE) whose column IDs do not exist in LEGACY,
+                    // cut at LEGACY's boundary instead so both engines materialize and replay the common child.
+                    if (legacyOrder.mode == PlanOrder.Mode.CUT && legacyOrder.boundary != null
+                            && !SubtreeCompiler.containsAllColumnIds(legacyOrder.boundary.getOutput(), rootOrder.boundary.getOutput())) {
+                        final Case query = new Case(sql, legacyRoot, List.of());
+                        return query.hasChoice() ? query.capture(mode, null) : null;
+                    }
+                }
+            }
             final Case query = new Case(sql, root, List.of());
             return query.hasChoice() ? query.capture(mode, null) : null;
         } finally {
@@ -339,11 +354,12 @@ public final class PlanOrderOracle {
      * Sliding-frame window statistics ({@code covar_pop}, {@code covar_samp}, {@code var_pop}, {@code var_samp},
      * {@code variance}, {@code stddev}, {@code stddev_pop}, {@code stddev_samp}) evaluate the removable naive
      * sum-of-products formula in different summation orders across engines (ring-buffer add/subtract vs. chunked
-     * prefix/suffix sums). When a frame's true central moment is exact zero in arbitrary-precision arithmetic,
-     * catastrophic cancellation leaves +/- a few ULPs of the sum magnitude around zero. This check evaluates every
-     * sliding-moment frame in exact {@link BigDecimal} arithmetic, verifies that any observed residual is bounded by
-     * that frame's cancellation noise and cleanly separated from every genuine non-zero frame, canonicalizes those
-     * exact-zero residuals to {@code 0.0}, and re-runs the full {@link Case#compare} oracle.
+     * prefix/suffix sums). Catastrophic cancellation and running add/subtract drift leave residuals bounded by the
+     * ULP magnitude of the running prefix and frame sums, both when the true central moment is exact zero and when
+     * it is small relative to earlier rows in the partition. This check evaluates every sliding-moment frame in exact
+     * {@link BigDecimal} arithmetic, verifies that every observed value in both engines matches an exact frame within
+     * its cancellation/drift bound and multiplicity, canonicalizes unambiguously matched values to the exact
+     * {@link BigDecimal} value, and re-runs the full {@link Case#compare} oracle.
      */
     public boolean compareWindowMoment(String sql, CharSequence legacyRows, CharSequence batchRows) throws Exception {
         final QueryEngine previous = context.getQueryEngine();
@@ -369,55 +385,47 @@ public final class PlanOrderOracle {
             if (!hasCandidate) {
                 return false;
             }
-            final double[] maxZeroBound = new double[outCols];
-            final long[] exactZeroCount = new long[outCols];
-            Arrays.fill(maxZeroBound, -1.0);
+            final WindowMomentStats[] columnStats = new WindowMomentStats[outCols];
             for (int col = 0; col < outCols; col++) {
                 final int fnIdx = outToWindowFn[col];
                 if (fnIdx < 0) {
                     continue;
                 }
-                final WindowMomentStats stats = evaluateSlidingWindowMoment(sql, window, fnIdx);
-                if (stats != null && stats.exactZeroCount > 0 && stats.maxZeroBound < stats.minNonZeroExact) {
-                    maxZeroBound[col] = stats.maxZeroBound;
-                    exactZeroCount[col] = stats.exactZeroCount;
-                }
+                columnStats[col] = evaluateSlidingWindowMoment(sql, window, fnIdx);
             }
             final List<List<String>> first = parse(legacyRows);
             final List<List<String>> second = parse(batchRows);
             boolean replaced = false;
             for (int col = 0; col < outCols; col++) {
-                final double bound = maxZeroBound[col];
-                if (bound < 0) {
+                final WindowMomentStats stats = columnStats[col];
+                if (stats == null) {
                     continue;
                 }
-                long changedFirst = 0;
-                for (List<String> row : first) {
-                    final String val = row.get(col);
-                    if (isNonZeroWithinBound(val, bound)) {
-                        row.set(col, "0.0");
-                        changedFirst++;
-                    }
-                }
-                long changedSecond = 0;
-                for (List<String> row : second) {
-                    final String val = row.get(col);
-                    if (isNonZeroWithinBound(val, bound)) {
-                        row.set(col, "0.0");
-                        changedSecond++;
-                    }
-                }
-                if (changedFirst > exactZeroCount[col] || changedSecond > exactZeroCount[col]) {
+                final int firstStatus = canonicalizeMomentColumn(first, col, stats);
+                if (firstStatus < 0) {
                     return false;
                 }
-                if (changedFirst > 0 || changedSecond > 0) {
+                final int secondStatus = canonicalizeMomentColumn(second, col, stats);
+                if (secondStatus < 0) {
+                    return false;
+                }
+                if (firstStatus > 0 || secondStatus > 0) {
                     replaced = true;
                 }
             }
             if (!replaced) {
                 return false;
             }
-            new Case(sql, root, first).compare(second);
+            final Case query = new Case(sql, root, first);
+            if (query.reference != first && !query.reference.isEmpty() && query.reference.getFirst().size() == outCols) {
+                for (int col = 0; col < outCols; col++) {
+                    final WindowMomentStats stats = columnStats[col];
+                    if (stats != null && canonicalizeMomentColumn(query.reference, col, stats) < 0) {
+                        return false;
+                    }
+                }
+            }
+            query.compare(second);
             return true;
         } finally {
             context.setParallelGroupByEnabled(parallel);
@@ -480,12 +488,61 @@ public final class PlanOrderOracle {
         return map;
     }
 
-    private static boolean isNonZeroWithinBound(String val, double bound) {
-        if (val == null || val.isEmpty() || "null".equals(val)) {
-            return false;
+    private static int canonicalizeMomentColumn(List<List<String>> rows, int col, WindowMomentStats stats) {
+        final List<ExactBucket> buckets = stats.buckets;
+        final int bucketCount = buckets.size();
+        final long[] used = new long[bucketCount];
+        boolean changed = false;
+        for (List<String> row : rows) {
+            final String raw = row.get(col);
+            if (raw == null || raw.isEmpty() || "null".equals(raw)) {
+                continue;
+            }
+            final double v = Double.parseDouble(raw);
+            if (!Double.isFinite(v)) {
+                return -1;
+            }
+            final double minTarget = v - stats.maxBound;
+            final double maxTarget = v + stats.maxBound;
+            int lo = 0;
+            int hi = bucketCount;
+            while (lo < hi) {
+                final int mid = (lo + hi) >>> 1;
+                if (buckets.get(mid).value < minTarget) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            int match = -1;
+            boolean ambiguous = false;
+            for (int k = lo; k < bucketCount && buckets.get(k).value <= maxTarget; k++) {
+                final ExactBucket b = buckets.get(k);
+                if (Math.abs(v - b.value) <= b.bound) {
+                    if (match >= 0) {
+                        ambiguous = true;
+                        break;
+                    }
+                    match = k;
+                }
+            }
+            if (match < 0) {
+                return -1;
+            }
+            if (ambiguous) {
+                continue;
+            }
+            used[match]++;
+            final ExactBucket matched = buckets.get(match);
+            if (used[match] > matched.count) {
+                return -1;
+            }
+            if (!matched.canonical.equals(raw)) {
+                row.set(col, matched.canonical);
+                changed = true;
+            }
         }
-        final double d = Double.parseDouble(val);
-        return Double.isFinite(d) && d != 0.0 && Math.abs(d) <= bound;
+        return changed ? 1 : 0;
     }
 
     private WindowMomentStats evaluateSlidingWindowMoment(String sql, WindowPlan window, int fnIdx) throws SqlException {
@@ -549,20 +606,24 @@ public final class PlanOrderOracle {
         final Comparator<WindowInputRow> comparator = buildOrderComparator(orderTypes, spec.getOrderByDirections());
         final boolean orderAsc = orderCount == 0 || spec.getOrderByDirections().getQuick(0) == SortDirection.ASCENDING;
 
-        long exactZeroCount = 0;
-        double maxZeroBound = 0.0;
-        double minNonZeroExact = Double.POSITIVE_INFINITY;
+        final List<ExactFrame> frames = new ArrayList<>();
         for (List<WindowInputRow> part : partitions.values()) {
             if (orderCount > 0) {
                 part.sort(comparator);
             }
             final int m = part.size();
-            double runningPrefixAbs = 0.0;
+            final double[] prefixAbsProd = new double[m + 1];
+            final double[] prefixAbsY = new double[m + 1];
+            final double[] prefixAbsX = new double[m + 1];
+            for (int i = 0; i < m; i++) {
+                final WindowInputRow r = part.get(i);
+                final boolean finite = Double.isFinite(r.y) && Double.isFinite(r.x);
+                prefixAbsProd[i + 1] = prefixAbsProd[i] + (finite ? Math.abs(r.y * r.x) : 0.0);
+                prefixAbsY[i + 1] = prefixAbsY[i] + (finite ? Math.abs(r.y) : 0.0);
+                prefixAbsX[i + 1] = prefixAbsX[i] + (finite ? Math.abs(r.x) : 0.0);
+            }
             for (int i = 0; i < m; i++) {
                 final WindowInputRow cur = part.get(i);
-                if (Double.isFinite(cur.y) && Double.isFinite(cur.x)) {
-                    runningPrefixAbs += Math.abs(cur.y * cur.x);
-                }
                 final int lo;
                 final int hi;
                 if (!isRange) {
@@ -625,25 +686,61 @@ public final class PlanOrderOracle {
                 if (denom <= 0) {
                     continue;
                 }
+                final int watermark = Math.min(m, Math.max(i, hi) + 1);
+                final double crossDrift = (prefixAbsX[watermark] * Math.abs(frameSumY)
+                        + prefixAbsY[watermark] * Math.abs(frameSumX)) / n;
+                final double scale = Math.max(
+                        Math.max(Math.max(prefixAbsProd[watermark], frameAbsProd), Math.abs(frameSumY * frameSumX) / n),
+                        crossDrift
+                );
+                double bound = 1024.0 * Math.ulp(Math.max(scale, 1.0)) / denom;
                 final BigDecimal num = BigDecimal.valueOf(n).multiply(sumXY).subtract(sumX.multiply(sumY));
+                final double exactVal;
                 if (num.signum() == 0) {
-                    exactZeroCount++;
-                    final double scale = Math.max(Math.max(runningPrefixAbs, frameAbsProd), Math.abs(frameSumY * frameSumX) / n);
-                    double bound = 1024.0 * Math.ulp(Math.max(scale, 1.0)) / denom;
+                    exactVal = 0.0;
                     if (isStddev) {
                         bound = Math.sqrt(bound);
                     }
-                    maxZeroBound = Math.max(maxZeroBound, bound);
                 } else {
-                    double exactVal = Math.abs(num.doubleValue()) / ((double) n * denom);
-                    if (isStddev) {
-                        exactVal = Math.sqrt(exactVal);
+                    final double rawExact = num.divide(
+                            BigDecimal.valueOf(n).multiply(BigDecimal.valueOf(denom)),
+                            MathContext.DECIMAL128
+                    ).doubleValue();
+                    if (!Double.isFinite(rawExact)) {
+                        return null;
                     }
-                    minNonZeroExact = Math.min(minNonZeroExact, exactVal);
+                    if (isStddev) {
+                        exactVal = Math.sqrt(Math.max(0.0, rawExact));
+                        bound = exactVal > 0.0 ? Math.min(Math.sqrt(bound), bound / exactVal) : Math.sqrt(bound);
+                    } else {
+                        exactVal = rawExact == 0.0 ? 0.0 : rawExact;
+                    }
+                    bound = Math.max(bound, 1e-12 * Math.abs(exactVal));
                 }
+                frames.add(new ExactFrame(exactVal, bound));
             }
         }
-        return new WindowMomentStats(exactZeroCount, maxZeroBound, minNonZeroExact);
+        if (frames.isEmpty()) {
+            return null;
+        }
+        frames.sort(Comparator.comparingDouble(ExactFrame::value));
+        final List<ExactBucket> buckets = new ArrayList<>();
+        double globalMaxBound = 0.0;
+        int idx = 0;
+        while (idx < frames.size()) {
+            final double val = frames.get(idx).value;
+            double maxBound = frames.get(idx).bound;
+            long count = 1;
+            idx++;
+            while (idx < frames.size() && frames.get(idx).value == val) {
+                maxBound = Math.max(maxBound, frames.get(idx).bound);
+                count++;
+                idx++;
+            }
+            globalMaxBound = Math.max(globalMaxBound, maxBound);
+            buckets.add(new ExactBucket(val, maxBound, count, val == 0.0 ? "0.0" : Double.toString(val)));
+        }
+        return new WindowMomentStats(buckets, globalMaxBound);
     }
 
     private static long saturatingAdd(long a, long b) {
@@ -765,10 +862,16 @@ public final class PlanOrderOracle {
         };
     }
 
+    private record ExactFrame(double value, double bound) {
+    }
+
+    private record ExactBucket(double value, double bound, long count, String canonical) {
+    }
+
     private record WindowInputRow(int inputIndex, Object[] orderVals, double y, double x) {
     }
 
-    private record WindowMomentStats(long exactZeroCount, double maxZeroBound, double minNonZeroExact) {
+    private record WindowMomentStats(List<ExactBucket> buckets, double maxBound) {
     }
 
     private static final class WindowInputCompiler extends SqlCompilerImpl {
@@ -1584,7 +1687,10 @@ public final class PlanOrderOracle {
             }
             if (generatedTargetOutput != null) {
                 final PlanOrder altOrder = PlanOrder.of(root);
-                final LogicalPlan alt = altOrder.limit != null ? altOrder.limit.getChild() : altOrder.boundary;
+                LogicalPlan alt = altOrder.limit != null ? altOrder.limit.getChild() : altOrder.boundary;
+                while (alt instanceof ProjectPlan && !containsAllColumnIds(alt.getOutput(), generatedTargetOutput)) {
+                    alt = alt.inputAt(0);
+                }
                 if (alt != null && (containsAllColumnIds(alt.getOutput(), generatedTargetOutput)
                         || sameColumnTypes(alt.getOutput(), generatedTargetOutput))) {
                     if (altOrder.limit != null) {
@@ -1636,9 +1742,14 @@ public final class PlanOrderOracle {
             }
             if (!validPath || (replayTargetOutput != null && !containsAllColumnIds(node.getOutput(), replayTargetOutput))) {
                 final PlanOrder altOrder = PlanOrder.of(root);
-                if (altOrder.boundary != null && (replayTargetOutput == null || containsAllColumnIds(altOrder.boundary.getOutput(), replayTargetOutput))) {
+                LogicalPlan alt = altOrder.boundary;
+                while (alt instanceof ProjectPlan && replayTargetOutput != null
+                        && !containsAllColumnIds(alt.getOutput(), replayTargetOutput)) {
+                    alt = alt.inputAt(0);
+                }
+                if (alt != null && (replayTargetOutput == null || containsAllColumnIds(alt.getOutput(), replayTargetOutput))) {
                     final List<Integer> altPath = new ArrayList<>();
-                    if (findPath(root, altOrder.boundary, altPath)) {
+                    if (findPath(root, alt, altPath)) {
                         node = root;
                         parent = null;
                         edge = -1;

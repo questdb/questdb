@@ -240,21 +240,22 @@ public class DistinctTest extends AbstractCairoTest {
                                         Frame forward scan on: x
                         """)
                 .withBatchPlan("""
-                        -------------------------------------------
-                        | Id | Operation        | Table | Workers |
-                        -------------------------------------------
-                        |  0 | Top K            |       |       1 |
-                        |  1 | └─Group By       |       |       1 |
-                        |  2 |   └─Window       |       |       1 |
-                        |  3 |     └─Table Scan | x     |       1 |
-                        -------------------------------------------
+                        -----------------------------------------
+                        | Id | Operation      | Table | Workers |
+                        -----------------------------------------
+                        |  0 | Top K          |       |       1 |
+                        |  1 | └─Window       |       |       1 |
+                        |  2 |   └─Table Scan | x     |       1 |
+                        -----------------------------------------
                         
                           0 - keys: [sym]
                               limit: 5
-                          1 - keys: [sym, origin, lag]
-                              values: []
-                          2 - functions: [lag(origin)]
+                              keys: [sym, origin, lag]
+                          1 - functions: [lag(origin)]
                               frame: range between unbounded preceding and current row
+                        
+                        Note
+                          - operation 0 fuses partition merge into top-N
                         """)
                 .expectSize()
                 .returns("""

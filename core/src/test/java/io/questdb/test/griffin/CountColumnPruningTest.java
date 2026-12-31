@@ -118,19 +118,16 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                                             Frame forward scan on: t
                             """,
                     """
-                            -------------------------------------------
-                            | Id | Operation        | Table | Workers |
-                            -------------------------------------------
-                            |  0 | Group By         |       |       1 |
-                            |  1 | └─Top K          |       |       1 |
-                            |  2 |   └─Projection   |       |       1 |
-                            |  3 |     └─Table Scan | t     |       1 |
-                            -------------------------------------------
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
                             
                               0 - values: [count()]
-                              1 - keys: [z]
-                                  limit: 3
-                              2 - columns: [y + 1 AS z]
+                              1 - limit: 3
                             """,
                     3
             );
@@ -293,36 +290,14 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                                                                 Frame forward scan on: t
                             """,
                     """
-                            ------------------------------------------------------
-                            |  Id | Operation                  | Table | Workers |
-                            ------------------------------------------------------
-                            |   0 | Group By                   |       |       1 |
-                            |*  1 | └─Hash Left Join           |       |       1 |
-                            |   2 |   ├─Projection             |       |       1 |
-                            |   3 |   │ └─Table Scan           | t     |       1 |
-                            |   4 |   └─Hash Build             |       |       1 |
-                            |   5 |     └─Group By             |       |       1 |
-                            |*  6 |       └─Filter             |       |       1 |
-                            |   7 |         └─Cross Join       |       |       1 |
-                            |   8 |           ├─Table Scan     | u     |       1 |
-                            |   9 |           └─Group By       |       |       1 |
-                            |  10 |             └─Projection   |       |       1 |
-                            |  11 |               └─Table Scan | t     |       1 |
-                            ------------------------------------------------------
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |  1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
                             
-                               0 - values: [count()]
-                               1 - condition: m.a = l.__qdb_outer_ref__0_a
-                               2 - columns: [x + 1 AS a]
-                               5 - keys: [__qdb_outer_ref__0.__qdb_outer_ref__0_a]
-                                   values: []
-                               6 - filter: x > __qdb_outer_ref__0.__qdb_outer_ref__0_a
-                               9 - keys: [a AS __qdb_outer_ref__0_a]
-                                   values: []
-                              10 - columns: [x + 1 AS a]
-                            
-                            Note
-                              - operation 4 counts matches per key
-                              - operation 7 builds the input that reports fewer rows when it executes and probes the other
+                              0 - values: [count()]
                             """,
                     10
             );
@@ -874,13 +849,12 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                             | Id | Operation      | Table | Workers |
                             -----------------------------------------
                             |  0 | Group By       |       |       1 |
-                            |  1 | └─Top K        |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
                             
                               0 - values: [count()]
-                              1 - keys: [x desc]
-                                  limit: 3
+                              1 - limit: 3
                             """,
                     3
             );
@@ -905,7 +879,6 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                             
                               0 - values: [count()]
                               1 - limit: 4
-                              2 - order: ts desc
                             """,
                     4
             );

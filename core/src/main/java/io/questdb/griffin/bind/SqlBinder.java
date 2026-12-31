@@ -57,11 +57,13 @@ import io.questdb.griffin.model.OrderDirection;
 import io.questdb.griffin.model.QueryColumn;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.model.WindowExpression;
+import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.DistinctPlan;
+import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
 import io.questdb.griffin.plan.logical.GroupingPlan;
@@ -1218,7 +1220,8 @@ public final class SqlBinder implements Mutable {
             return input;
         }
         final boolean isSkipUncorrelatedLift = executionContext.isMatViewCompile()
-                || executionContext.isLiveViewCompile();
+                || executionContext.isLiveViewCompile()
+                || (ctx.scope().hasOuterScopes() && isKeylessAggregate(input));
         final OutputSchema inputOutput = input.getOutput();
         final OutputSchema correlationScope = inputOutput.hasColumnQualifiers()
                 ? inputOutput
@@ -1266,10 +1269,17 @@ public final class SqlBinder implements Mutable {
                     for (int i = base, n = selectScalarNodes.size(), s = subBase; i < n; i++, s++) {
                         final ExpressionNode queryNode = selectScalarNodes.getQuick(i);
                         final Subquery sub = implicitGroupingSubqueries.getQuick(s);
-                        ctx.functionBinder.detachValueSubquery(sub);
                         if (!isPreGroupLifted) {
+                            if (!isCorrelated) {
+                                // Keep the already-bound uncorrelated subquery attached so bindSubquery()
+                                // reuses it instead of re-binding and opening duplicate table-function factories.
+                                ctx.functionBinder.addValueSubquery(queryNode.queryModel, sub, -1);
+                            } else {
+                                ctx.functionBinder.detachValueSubquery(sub);
+                            }
                             continue;
                         }
+                        ctx.functionBinder.detachValueSubquery(sub);
                         boolean isAlreadyLifted = false;
                         for (int l = liftedBase, ln = liftedGroupingModels.size(); l < ln; l++) {
                             if (liftedGroupingModels.getQuick(l) == queryNode.queryModel) {
@@ -1353,7 +1363,8 @@ public final class SqlBinder implements Mutable {
             return input;
         }
         final boolean isSkipUncorrelatedLift = executionContext.isMatViewCompile()
-                || executionContext.isLiveViewCompile();
+                || executionContext.isLiveViewCompile()
+                || (ctx.scope().hasOuterScopes() && isKeylessAggregate(input));
         final int base = selectScalarNodes.size();
         try {
             if (selectExpressions != null) {
@@ -1385,25 +1396,26 @@ public final class SqlBinder implements Mutable {
                     if (subquery.isCorrelated()) {
                         throw SqlException.$(queryNode.position, "select must provide exactly one column");
                     }
-                    ctx.functionBinder.detachValueSubquery(subquery);
+                    ctx.functionBinder.addValueSubquery(queryNode.queryModel, subquery, -1);
                     continue;
                 }
                 if (!LogicalPlans.isAtMostOneRow(query)) {
                     if (subquery.isCorrelated()) {
                         throw SqlException.$(queryNode.position, "correlated scalar sub-query must return at most one row: aggregate without GROUP BY or LIMIT 1");
                     }
-                    ctx.functionBinder.detachValueSubquery(subquery);
+                    ctx.functionBinder.addValueSubquery(queryNode.queryModel, subquery, -1);
                     continue;
                 }
                 if (subquery.isCorrelated() && joinBinder.hasCorrelatedWindow(query)) {
                     throw SqlException.$(queryNode.position, "window functions are not supported in a correlated scalar sub-query");
                 }
                 if (!subquery.isCorrelated()) {
-                    ctx.functionBinder.detachValueSubquery(subquery);
                     if (isSkipUncorrelatedLift
                             || isNativeBooleanCursorOperand(selectScalarLogicalParents.getQuick(i) != 0, queryOutput, valueIndex)) {
+                        ctx.functionBinder.addValueSubquery(queryNode.queryModel, subquery, -1);
                         continue;
                     }
+                    ctx.functionBinder.detachValueSubquery(subquery);
                 }
                 if (join == null) {
                     final int pos = model.getModelPosition();
@@ -1439,6 +1451,16 @@ public final class SqlBinder implements Mutable {
             selectScalarNodes.setPos(base);
             selectScalarLogicalParents.setPos(base);
         }
+    }
+
+    private static boolean isKeylessAggregate(LogicalPlan plan) {
+        LogicalPlan cur = plan;
+        while (cur instanceof SortPlan || cur instanceof FillPlan) {
+            cur = cur.inputAt(0);
+        }
+        return cur instanceof AggregatePlan aggregate
+                && !aggregate.hasExplicitGrouping()
+                && aggregate.getBucketKeyIndex() < 0;
     }
 
     private LogicalPlan bindQueryWithHints(QueryModel model, SqlExecutionContext executionContext) throws SqlException {

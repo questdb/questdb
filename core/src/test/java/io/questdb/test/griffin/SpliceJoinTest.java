@@ -520,7 +520,7 @@ public class SpliceJoinTest extends AbstractCairoTest {
                             .withBatchPlanContaining("Splice Join", "Index Scan", "covering index: sym", "filter: price > 1.0")
                             .assertsPlanContaining("Async Filter", "CoveringIndex on: sym");
                     assertQuery(patternSql).noLeakCheck()
-                            .withBatchPlanContaining("Splice Join", "Index Scan", "covering index: sym", "keys: sym ~ '^A'")
+                            .withBatchPlanContaining("Splice Join", "Frame Scan", "covering index: sym", "key filter: sym ~ '^A'")
                             .assertsPlanContaining("Async Filter", "CoveringIndex on: sym");
                     assertQuery(unfusedSql).noLeakCheck()
                             .withBatchPlanContaining("Splice Join", "Filter", "Index Scan", "covering index: sym")
@@ -530,7 +530,7 @@ public class SpliceJoinTest extends AbstractCairoTest {
                             .withBatchPlanContaining("Splice Join", "Index Scan", "covering index: sym", "filter: price > 1.0")
                             .assertsPlanNotContaining("CoveringIndex on: sym");
                     assertQuery(patternSql).noLeakCheck()
-                            .withBatchPlanContaining("Splice Join", "Index Scan", "covering index: sym", "keys: sym ~ '^A'")
+                            .withBatchPlanContaining("Splice Join", "Frame Scan", "covering index: sym", "key filter: sym ~ '^A'")
                             .assertsPlanNotContaining("CoveringIndex on: sym");
                     assertQuery(unfusedSql).noLeakCheck()
                             .withBatchPlanContaining("Splice Join", "Filter", "Index Scan", "covering index: sym")

@@ -962,15 +962,13 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         
                         """,
                 q -> q.withPlanContaining("Interval forward scan").withBatchPlan("""
-                        ------------------------------------------
-                        | Id | Operation       | Table | Workers |
-                        ------------------------------------------
-                        |  0 | Projection      |       |       1 |
-                        |* 1 | └─Interval Scan | t     |       1 |
-                        ------------------------------------------
+                        ----------------------------------------
+                        | Id | Operation     | Table | Workers |
+                        ----------------------------------------
+                        |* 0 | Interval Scan | t     |       1 |
+                        ----------------------------------------
                         
-                          0 - columns: [s]
-                          1 - intervals: ts >= to_timestamp(json_extract($1, '$.d'), 'yyyy-MM-dd')
+                          0 - intervals: ts >= to_timestamp(json_extract($1, '$.d'), 'yyyy-MM-dd')
                         """)
         );
     }

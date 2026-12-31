@@ -206,7 +206,7 @@ public class PostingIndexDistinctSubqueryBoundTest extends AbstractCairoTest {
                             |  1 | └─Subquery #1       |               |       1 |
                             |  2 |   └─Projection      |               |       1 |
                             |* 3 |     └─Latest By     |               |       1 |
-                            |  4 |       └─Table Scan  | latest_bounds |       1 |
+                            |* 4 |       └─Table Scan  | latest_bounds |       1 |
                             ------------------------------------------------------
                             
                               0 - keys: [sym]
@@ -215,7 +215,8 @@ public class PostingIndexDistinctSubqueryBoundTest extends AbstractCairoTest {
                               3 - keys: [selector]
                                   timestamp: lo
                                   filter: selector IN ('x')
-                              4 - order: lo desc
+                              4 - filter: selector = 'x'
+                                  order: lo desc
                             """)
                     .returns("""
                             sym

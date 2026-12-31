@@ -54,4 +54,9 @@ public final class ComparisonExpr implements FuzzExpr {
     public ColumnKind getKind() {
         return ColumnKind.BOOLEAN;
     }
+
+    @Override
+    public boolean isConstant() {
+        return lhs.isConstant() && rhs.isConstant();
+    }
 }

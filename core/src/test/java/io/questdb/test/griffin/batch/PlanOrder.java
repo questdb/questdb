@@ -204,13 +204,20 @@ final class PlanOrder {
         }
         if (node instanceof GroupingPlan group) {
             int count = group.getGroupingExpressions().size();
+            boolean hasOrderCut = false;
             for (int i = 0; i < group.getAggregates().size(); i++) {
                 final FunctionExpression call = group.getAggregates().getQuick(i);
                 // a value that follows the order of the input reads an order the input leaves open
                 if (input != null && input.mode != Mode.SEQUENCE && call.getOverload().getOrderDependence() != FunctionFactory.OrderDependence.NONE) {
-                    return new PlanOrder(Mode.CUT, null, tolerance, null, group.getChild());
+                    hasOrderCut = true;
                 }
-                tolerance[count + i] = accumulationTolerance(call);
+                tolerance[count + i] = Math.max(
+                        accumulationTolerance(call),
+                        input != null ? computedTolerance(call, group.getChild().getOutput(), input.tolerance) : 0
+                );
+            }
+            if (hasOrderCut) {
+                return new PlanOrder(Mode.CUT, null, tolerance, null, group.getChild());
             }
             if (group instanceof SampleByPlan sample) {
                 if (!PlanToFactoryRules.isKeyedSampleBy(sample)) {

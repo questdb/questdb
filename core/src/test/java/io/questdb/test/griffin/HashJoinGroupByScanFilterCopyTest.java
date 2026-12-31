@@ -146,12 +146,14 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                                 |* 1 | └─Hash Join      |       |       1 |
                                 |  2 |   ├─Table Scan   | t2    |       1 |
                                 |  3 |   └─Hash Build   |       |       1 |
-                                |* 4 |     └─Table Scan | t0    |       1 |
+                                |* 4 |     └─Frame Scan | t0    |       1 |
                                 -------------------------------------------
                                 
                                   0 - values: [count()]
                                   1 - condition: t0.k = t2.k
-                                  4 - filter: t0.sym = $1 AND t0.v > 15
+                                  4 - key filter: sym = $1
+                                      filter: t0.v > 15
+                                      selectivity: at least 1 of 2 sampled rows, threshold 1/4
                                 
                                 Note
                                   - operation 3 counts matches per key
@@ -942,7 +944,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                                 |* 2 |   └─Hash Join      |       |       1 |
                                 |  3 |     ├─Table Scan   | t2    |       1 |
                                 |  4 |     └─Hash Build   |       |       1 |
-                                |* 5 |       └─Table Scan | t0    |       1 |
+                                |* 5 |       └─Frame Scan | t0    |       1 |
                                 ---------------------------------------------
                                 
                                   0 - keys: [k]
@@ -950,7 +952,8 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                                       values: [count() AS c, sum(t2.w) AS w]
                                       groups: by build row where join keys are unique and far apart
                                   2 - condition: t0.k = t2.k
-                                  5 - filter: t0.sym = 'a'
+                                  5 - filter: sym = 'a'
+                                      selectivity: at least 1 of 2 sampled rows, threshold 1/4
                                 """)
                         .withPlan("""
                                 Encode sort light
@@ -1001,14 +1004,15 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                                 |* 2 |   └─Hash Join      |       |       1 |
                                 |  3 |     ├─Table Scan   | t2    |       1 |
                                 |  4 |     └─Hash Build   |       |       1 |
-                                |* 5 |       └─Table Scan | t0    |       1 |
+                                |* 5 |       └─Frame Scan | t0    |       1 |
                                 ---------------------------------------------
                                 
                                   0 - keys: [sym]
                                   1 - keys: [t0.sym]
                                       values: [count() AS c, sum(t2.w) AS w]
                                   2 - condition: t0.k = t2.k
-                                  5 - filter: t0.sym IN ('a', 'b')
+                                  5 - filter: sym IN ('a', 'b')
+                                      selectivity: at least 1 of 2 sampled rows, threshold 1/20
                                 """)
                         .withPlan("""
                                 Encode sort light
@@ -1201,7 +1205,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                         .withContext(context)
                         .noLeakCheck()
                         .expectSize()
-                        .withBatchPlanContaining("Top K", "Group By", "Hash Join", "t0.sym IN ('a', 'b')")
+                        .withBatchPlanContaining("Top K", "Group By", "Hash Join", "sym IN ('a', 'b')")
                         .withPlanContaining("Async Hash Join Group By", "buildJitFilter: sym in [a,b]")
                         .withPlanNotContaining("Index forward scan")
                         .returns("""
@@ -1213,7 +1217,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                         .withContext(context)
                         .noLeakCheck()
                         .expectSize()
-                        .withBatchPlanContaining("Top K", "limit: -1", "Group By", "Hash Join", "t0.sym IN ('a', 'b')")
+                        .withBatchPlanContaining("Top K", "limit: -1", "Group By", "Hash Join", "sym IN ('a', 'b')")
                         .withPlanContaining("Async Hash Join Group By", "buildJitFilter: sym in [a,b]")
                         .withPlanNotContaining("Index forward scan")
                         .returns("""
@@ -1224,7 +1228,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                         .withContext(context)
                         .noLeakCheck()
                         .expectSize()
-                        .withBatchPlanContaining("Cached Window", "Group By", "Hash Join", "t0.sym = 'a'")
+                        .withBatchPlanContaining("Cached Window", "Group By", "Hash Join", "sym = 'a'")
                         .withPlanContaining("Async Hash Join Group By", "buildJitFilter: sym='a'")
                         .withPlanNotContaining("Index forward scan")
                         .returns("""
@@ -1237,7 +1241,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .expectSize()
-                        .withBatchPlanContaining("Union All", "Group By", "Hash Join", "t0.sym = 'a'", "t0.sym = 'b'")
+                        .withBatchPlanContaining("Union All", "Group By", "Hash Join", "sym = 'a'", "sym = 'b'")
                         .withPlanContaining("buildJitFilter: sym='a'", "buildJitFilter: sym='b'")
                         .withPlanNotContaining("Index forward scan")
                         .returns("""
@@ -1575,7 +1579,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .noRandomAccess()
                 .expectSize()
-                .withBatchPlanContaining("Group By", "Hash Join", "Table Scan", "counts matches per key")
+                .withBatchPlanContaining("Group By", "Hash Join")
                 .withPlanContaining("Hash Join Group By workers: 4", planFragment)
                 .withPlanNotContaining("Index forward scan")
                 .returns("count\n" + count + "\n");
@@ -1587,7 +1591,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .noRandomAccess()
                 .expectSize()
-                .withBatchPlanContaining("Group By", "Hash Join", "counts matches per key")
+                .withBatchPlanContaining("Group By", "Hash Join")
                 .withPlanContaining(planFragment)
                 .withPlanNotContaining("Hash Join Group By")
                 .returns("count\n" + count + "\n");

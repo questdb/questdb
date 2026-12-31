@@ -147,7 +147,7 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
             assertParallelQuery(engine, compiler, ctx, noSubQuerySql)
                     .returns(expectedNoSub.toString());
             assertParallelQuery(engine, compiler, ctx, noSubQuerySql)
-                    .withBatchPlanContaining("Index Scan", "tcov", "keys: sym ~ 'k[01]'", "covering index: sym", "filter: sym ~ 'k[01]' AND s ~ 'a'")
+                    .withBatchPlanContaining("Frame Scan", "tcov", "key filter: sym ~ 'k[01]'", "covering index: sym", "filter: sym ~ 'k[01]' AND s ~ 'a'")
                     .assertsPlanContaining("AdaptiveSymbolPattern");
         });
     }
@@ -622,61 +622,68 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
     @Test
     public void testGenerateSelectGroupByPostStealFailureDoesNotLeak() throws Exception {
         withParallelPool((engine, compiler, ctx) -> {
-            createStandardTables(engine, ctx, 30);
-
-            // 1. Not-keyed AsyncGroupBy: owner filter succeeds (call 1), worker 0 filter clone throws (call 2).
-            TestThrowingFilterFunctionFactory.reset(2);
+            // Tests LEGACY per-worker filter cloning in AsyncGroupBy via TestThrowingFilterFunctionFactory call #2.
+            final QueryEngine prevEngine = ctx.getQueryEngine();
+            ctx.setQueryEngine(QueryEngine.LEGACY);
             try {
-                compiler.compile("SELECT sum(id) FROM t WHERE test_throwing_filter() AND id > 0", ctx);
-                Assert.fail("expected test_throwing_filter to throw on worker clone");
-            } catch (SqlException e) {
-                TestUtils.assertContains(e.getFlyweightMessage(), "configured to throw on call 2");
-            }
-            Assert.assertEquals(1, TestThrowingFilterFunctionFactory.CLOSE_COUNT.get());
+                createStandardTables(engine, ctx, 30);
 
-            // 2. Keyed AsyncGroupBy: worker 0 filter clone throws after stealing setup.
-            TestThrowingFilterFunctionFactory.reset(2);
-            try {
-                compiler.compile("SELECT sym, sum(id) FROM t WHERE test_throwing_filter() AND id > 0", ctx);
-                Assert.fail("expected test_throwing_filter to throw on worker clone");
-            } catch (SqlException e) {
-                TestUtils.assertContains(e.getFlyweightMessage(), "configured to throw on call 2");
-            }
-            Assert.assertEquals(1, TestThrowingFilterFunctionFactory.CLOSE_COUNT.get());
+                // 1. Not-keyed AsyncGroupBy: owner filter succeeds (call 1), worker 0 filter clone throws (call 2).
+                TestThrowingFilterFunctionFactory.reset(2);
+                try {
+                    compiler.compile("SELECT sum(id) FROM t WHERE test_throwing_filter() AND id > 0", ctx);
+                    Assert.fail("expected test_throwing_filter to throw on worker clone");
+                } catch (SqlException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "configured to throw on call 2");
+                }
+                Assert.assertEquals(1, TestThrowingFilterFunctionFactory.CLOSE_COUNT.get());
 
-            // 3. Stream AsyncGroupBy: worker 0 filter clone throws.
-            TestThrowingFilterFunctionFactory.reset(2);
-            try {
-                compiler.compile("SELECT timestamp_floor('1h', ts), sum(id) FROM t WHERE test_throwing_filter() AND id > 0", ctx);
-                Assert.fail("expected test_throwing_filter to throw on worker clone");
-            } catch (SqlException e) {
-                TestUtils.assertContains(e.getFlyweightMessage(), "configured to throw on call 2");
-            }
-            Assert.assertEquals(1, TestThrowingFilterFunctionFactory.CLOSE_COUNT.get());
+                // 2. Keyed AsyncGroupBy: worker 0 filter clone throws after stealing setup.
+                TestThrowingFilterFunctionFactory.reset(2);
+                try {
+                    compiler.compile("SELECT sym, sum(id) FROM t WHERE test_throwing_filter() AND id > 0", ctx);
+                    Assert.fail("expected test_throwing_filter to throw on worker clone");
+                } catch (SqlException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "configured to throw on call 2");
+                }
+                Assert.assertEquals(1, TestThrowingFilterFunctionFactory.CLOSE_COUNT.get());
 
-            // 4. Failure in per-worker inner projection compilation while filterFactory is still intact.
-            TestThrowingFilterFunctionFactory.reset(2);
-            try {
-                compiler.compile("SELECT sum(CASE WHEN test_throwing_filter() THEN id ELSE 0 END) FROM t WHERE s ~ 'a'", ctx);
-                Assert.fail("expected test_throwing_filter to throw on worker projection clone");
-            } catch (SqlException e) {
-                TestUtils.assertContains(e.getFlyweightMessage(), "configured to throw on call 2");
-            }
-            Assert.assertEquals(1, TestThrowingFilterFunctionFactory.CLOSE_COUNT.get());
+                // 3. Stream AsyncGroupBy: worker 0 filter clone throws.
+                TestThrowingFilterFunctionFactory.reset(2);
+                try {
+                    compiler.compile("SELECT timestamp_floor('1h', ts), sum(id) FROM t WHERE test_throwing_filter() AND id > 0", ctx);
+                    Assert.fail("expected test_throwing_filter to throw on worker clone");
+                } catch (SqlException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "configured to throw on call 2");
+                }
+                Assert.assertEquals(1, TestThrowingFilterFunctionFactory.CLOSE_COUNT.get());
 
-            // 5. Keyed projection failure while filterFactory is still intact.
-            TestThrowingFilterFunctionFactory.reset(2);
-            try {
-                compiler.compile("SELECT sym, sum(CASE WHEN test_throwing_filter() THEN id ELSE 0 END) FROM t WHERE s ~ 'a'", ctx);
-                Assert.fail("expected test_throwing_filter to throw on worker projection clone");
-            } catch (SqlException e) {
-                TestUtils.assertContains(e.getFlyweightMessage(), "configured to throw on call 2");
-            }
-            Assert.assertEquals(1, TestThrowingFilterFunctionFactory.CLOSE_COUNT.get());
+                // 4. Failure in per-worker inner projection compilation while filterFactory is still intact.
+                TestThrowingFilterFunctionFactory.reset(2);
+                try {
+                    compiler.compile("SELECT sum(CASE WHEN test_throwing_filter() THEN id ELSE 0 END) FROM t WHERE s ~ 'a'", ctx);
+                    Assert.fail("expected test_throwing_filter to throw on worker projection clone");
+                } catch (SqlException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "configured to throw on call 2");
+                }
+                Assert.assertEquals(1, TestThrowingFilterFunctionFactory.CLOSE_COUNT.get());
 
-            // Table and compiler still work normally.
-            TestThrowingFilterFunctionFactory.reset(-1);
-            assertParallelQuery(engine, compiler, ctx, "SELECT sum(id) FROM t WHERE id > 0").noRandomAccess().expectSize().returns("sum\n465\n");
+                // 5. Keyed projection failure while filterFactory is still intact.
+                TestThrowingFilterFunctionFactory.reset(2);
+                try {
+                    compiler.compile("SELECT sym, sum(CASE WHEN test_throwing_filter() THEN id ELSE 0 END) FROM t WHERE s ~ 'a'", ctx);
+                    Assert.fail("expected test_throwing_filter to throw on worker projection clone");
+                } catch (SqlException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "configured to throw on call 2");
+                }
+                Assert.assertEquals(1, TestThrowingFilterFunctionFactory.CLOSE_COUNT.get());
+
+                // Table and compiler still work normally.
+                TestThrowingFilterFunctionFactory.reset(-1);
+                assertParallelQuery(engine, compiler, ctx, "SELECT sum(id) FROM t WHERE id > 0").noRandomAccess().expectSize().returns("sum\n465\n");
+            } finally {
+                ctx.setQueryEngine(prevEngine);
+            }
         });
     }
 

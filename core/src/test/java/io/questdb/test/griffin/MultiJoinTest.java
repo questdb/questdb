@@ -2123,9 +2123,8 @@ public class MultiJoinTest extends AbstractCairoTest {
                                           condition: a.k = b.k
                                             Interval Scan table: lp_multi_a workers: 1
                                               intervals: ts in [2020-01-01T00:00:00.000001Z, +inf)
-                                            Hash Build workers: 1
-                                                Table Scan table: lp_multi_b workers: 1
-                                                  filter: b.v IN (11, 21)
+                                            Table Scan table: lp_multi_b workers: 1
+                                              filter: b.v IN (11, 21)
                                         Hash Build workers: 1
                                             Table Scan table: lp_multi_c workers: 1
                                               filter: c.v > 0

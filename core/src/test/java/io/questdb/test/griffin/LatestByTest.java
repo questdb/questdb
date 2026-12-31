@@ -362,7 +362,7 @@ public class LatestByTest extends AbstractCairoTest {
                             .returns("v\n-2.0\n");
                     assertQuery(latestKeyQuery(table, predicate + " AND v > 0", true))
                             .withPlanContaining("LatestByValueDeferredFiltered", "symbolFilter: s=null")
-                            .withBatchPlanContaining("Latest By", "filter: s IN (null)", "filter: v > 0")
+                            .withBatchPlanContaining("Latest By", "filter: s IN (null)", "v > 0")
                             .returns("v\n1.0\n");
                 }
             }
@@ -1107,7 +1107,7 @@ public class LatestByTest extends AbstractCairoTest {
             createLatestKeyFixture("direct_or", "");
             assertQuery("SELECT v FROM direct_or WHERE (s = 'a' OR s = 'b') AND v < 11 LATEST ON ts PARTITION BY s")
                     .withPlanContaining("includedSymbols:")
-                    .withBatchPlanContaining("Latest By", "filter: s IN ('a', 'b')", "filter: v < 11")
+                    .withBatchPlanContaining("Latest By", "filter: s IN ('a', 'b')", "filter: s IN ('a', 'b') AND v < 11")
                     .sizeMayVary().returns("v\n2.0\n10.0\n");
             assertQuery("SELECT v FROM direct_or WHERE s = 'a' OR v = 20 LATEST ON ts PARTITION BY s")
                     .sizeMayVary().returns("v\n11.0\n20.0\n");
@@ -4360,7 +4360,7 @@ public class LatestByTest extends AbstractCairoTest {
                               2 - keys: [s]
                                   timestamp: ts
                                   filter: s IN ('a', 'b')
-                              3 - filter: pa.id < 4
+                              3 - filter: pa.s IN ('a', 'b') AND pa.id < 4
                                   order: ts desc
                             """)
                     .withPlan("""
@@ -4390,7 +4390,7 @@ public class LatestByTest extends AbstractCairoTest {
                             |  0 | Projection       |       |       1 |
                             |* 1 | └─Hash Join      |       |       1 |
                             |* 2 |   ├─Latest By    |       |       1 |
-                            |  3 |   │ └─Table Scan | pa    |       1 |
+                            |* 3 |   │ └─Table Scan | pa    |       1 |
                             |  4 |   └─Hash Build   |       |       1 |
                             |  5 |     └─Table Scan | pb    |       1 |
                             -------------------------------------------
@@ -4400,7 +4400,8 @@ public class LatestByTest extends AbstractCairoTest {
                               2 - keys: [s]
                                   timestamp: ts
                                   filter: s IN ('a')
-                              3 - order: ts desc
+                              3 - filter: pa.s = 'a'
+                                  order: ts desc
                             """)
                     .withPlan("""
                             SelectedRecord
@@ -4742,7 +4743,7 @@ public class LatestByTest extends AbstractCairoTest {
                             |  0 | Projection       |       |       1 |
                             |* 1 | └─Hash Left Join |       |       1 |
                             |* 2 |   ├─Latest By    |       |       1 |
-                            |  3 |   │ └─Table Scan | pa    |       1 |
+                            |* 3 |   │ └─Table Scan | pa    |       1 |
                             |  4 |   └─Hash Build   |       |       1 |
                             |  5 |     └─Table Scan | pb    |       1 |
                             -------------------------------------------
@@ -4752,7 +4753,8 @@ public class LatestByTest extends AbstractCairoTest {
                               2 - keys: [s]
                                   timestamp: ts
                                   filter: s IN ('a', 'b')
-                              3 - order: ts desc
+                              3 - filter: pa.s IN ('a', 'b')
+                                  order: ts desc
                             """)
                     .withPlan("""
                             SelectedRecord
@@ -5691,7 +5693,7 @@ public class LatestByTest extends AbstractCairoTest {
         assertLatestKeyPair(table, "s IN ('a', NULL)", "s IN ('a', NULL)", "v\n11.0\n31.0\n");
         assertLatestKeyPair(table, "s = 'a' OR s IS NULL", "s IN ('a', NULL)", "v\n11.0\n31.0\n");
         assertLatestKeyPair(table, "s IN (NULL)", "s IN (NULL)", "v\n31.0\n");
-        assertLatestKeyPair(table, "NULL = s OR s = NULL", "s IN (NULL)", "v\n31.0\n");
+        assertLatestKeyPair(table, "NULL = s OR s = NULL", "s IN (NULL)", "s IN (NULL, NULL)", "v\n31.0\n");
         for (int form = 0; form < 3; form++) {
             String key = "missing" + form;
             String predicate = switch (form) {
@@ -5716,16 +5718,21 @@ public class LatestByTest extends AbstractCairoTest {
     }
 
     private void assertLatestKeyPair(String table, String predicate, String pushedPredicate, String expected) throws Exception {
-        final String pushed = latestKeyQuery(table, pushedPredicate, true);
+        assertLatestKeyPair(table, predicate, pushedPredicate, pushedPredicate, expected);
+    }
+
+    private void assertLatestKeyPair(String table, String predicate, String legacyPushedPredicate, String batchPushedPredicate, String expected) throws Exception {
+        final String legacyPushed = latestKeyQuery(table, legacyPushedPredicate, true);
+        final String batchPushed = latestKeyQuery(table, batchPushedPredicate, true);
         final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
         final String expectedLegacyPlan;
         final String expectedBatchPlan;
         try {
             sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-            printSql("EXPLAIN " + pushed);
+            printSql("EXPLAIN " + legacyPushed);
             expectedLegacyPlan = sink.toString().substring("QUERY PLAN\n".length());
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-            printSql("EXPLAIN " + pushed);
+            printSql("EXPLAIN " + batchPushed);
             expectedBatchPlan = sink.toString().substring("QUERY PLAN\n".length());
         } finally {
             sqlExecutionContext.setQueryEngine(previousEngine);
@@ -5735,7 +5742,7 @@ public class LatestByTest extends AbstractCairoTest {
                 .withPlan(expectedLegacyPlan)
                 .withBatchPlan(expectedBatchPlan)
                 .inferRandomAccess().sizeMayVary().returns(expected);
-        assertQuery(pushed).inferRandomAccess().sizeMayVary().returns(expected);
+        assertQuery(legacyPushed).inferRandomAccess().sizeMayVary().returns(expected);
     }
 
     private void assertLatestKeyRejectedModel(String query, String expected) throws Exception {

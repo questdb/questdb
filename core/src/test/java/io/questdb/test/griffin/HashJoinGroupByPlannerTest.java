@@ -345,7 +345,8 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                             factory = engine.select(sql, context);
                         }
                     }
-                    Assert.assertEquals(1, recompileCount);
+                    // BATCH dynamically picks the smaller build side at open time without requiring a recompile.
+                    Assert.assertEquals(isBatchEngine() ? 0 : 1, recompileCount);
                     Assert.assertEquals(expected, actual);
                     if (!isBatchEngine()) {
                         Assert.assertTrue(plan(factory, context).contains("inputSwapped: false"));
@@ -1432,14 +1433,16 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                             // table then holds fewer rows than its scan keeps for the build of cb, so the
                             // factory asks for a recompile rather than build the larger table.
                             execute("TRUNCATE TABLE ca");
-                            try {
-                                assertCountExecution(factory, 0, true, context);
-                                Assert.fail(on + ": a factory that would build the larger table must ask for a recompile");
-                            } catch (TableReferenceOutOfDateException e) {
-                                TestUtils.assertContains(e.getFlyweightMessage(), "row count has changed [table=ca]");
-                                Assert.assertNull(context.getMemoryTracker());
-                                if (!isBatchEngine()) {
-                                    // Batch does not expose legacy AsyncHashJoinGroupByAtom per-worker lock slots.
+                            if (isBatchEngine()) {
+                                // BATCH dynamically picks the empty table as the build side at open time without recompiling.
+                                assertCountExecution(factory, 0, false, context);
+                            } else {
+                                try {
+                                    assertCountExecution(factory, 0, true, context);
+                                    Assert.fail(on + ": a factory that would build the larger table must ask for a recompile");
+                                } catch (TableReferenceOutOfDateException e) {
+                                    TestUtils.assertContains(e.getFlyweightMessage(), "row count has changed [table=ca]");
+                                    Assert.assertNull(context.getMemoryTracker());
                                     Assert.assertEquals(0, fused(factory).getAtom().getPerWorkerLocks().getAcquiredSlotCount());
                                 }
                             }
@@ -1850,23 +1853,25 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining("Async JIT Hash Join Group By", "probeFilter: k1=k2")
                     .withBatchPlan("""
-                            ---------------------------------------------
-                            | Id | Operation          | Table | Workers |
-                            ---------------------------------------------
-                            |  0 | Sort               |       |       1 |
-                            |  1 | └─Group By         |       |       1 |
-                            |* 2 |   └─Hash Join      |       |       1 |
-                            |  3 |     ├─Table Scan   | ha    |       1 |
-                            |  4 |     └─Hash Build   |       |       1 |
-                            |* 5 |       └─Table Scan | hb    |       1 |
-                            ---------------------------------------------
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Sort             |       |       1 |
+                            |  1 | └─Group By       |       |       1 |
+                            |* 2 |   └─Hash Join    |       |       1 |
+                            |  3 |     ├─Table Scan | ha    |       1 |
+                            |* 4 |     └─Table Scan | hb    |       1 |
+                            -------------------------------------------
                             
                               0 - keys: [k]
                               1 - keys: [ha.k]
                                   values: [count() AS c, sum(hb.w) AS s]
                                   groups: by build row where join keys are unique and far apart
                               2 - condition: ha.k = hb.k2
-                              5 - filter: hb.k1 = hb.k2
+                              4 - filter: hb.k1 = hb.k2
+                            
+                            Note
+                              - operation 2 builds the input that reports fewer rows when it executes and probes the other
                             """)
                     .returns("""
                             k\tc\ts
@@ -4196,7 +4201,9 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                 payload.add(1);
                 Assert.assertEquals(parquetDecodedSize, decodedParquetSize("SELECT k, v FROM pa", payload, context));
                 final long decodedWithKey = decodedParquetSize("SELECT k, v FROM pa", null, context);
-                Assert.assertTrue("decoded " + decodedWithKey, decodedWithKey > 400L * 50);
+                // Dictionary-encoded VARCHAR_SLICE decodes the 16-byte aux column plus the dictionary page,
+                // well above the 8-byte-per-row payload-only size.
+                Assert.assertTrue("decoded " + decodedWithKey, decodedWithKey > 3 * parquetDecodedSize);
                 // A reader's share of the default cache holds the Parquet days many times over, so the
                 // tiny probe keeps row ids, on the owner and on the workers.
                 assertPayloadCopy(sql, false, context);

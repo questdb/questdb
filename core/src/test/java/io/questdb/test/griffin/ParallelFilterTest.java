@@ -1559,7 +1559,7 @@ public class ParallelFilterTest extends AbstractCairoTest {
                             .withEngine(engine)
                             .withContext(sqlExecutionContext)
                             .noLeakCheck()
-                            .withBatchPlanContaining("Filter", "touch((subquery #1))", "Index Scan", "keys: sym ~ 'k'", "covering index: sym")
+                            .withBatchPlanContaining("Filter", "touch((subquery #1))", "Frame Scan", "key filter: sym ~ 'k'", "covering index: sym")
                             .assertsPlanContaining("Async Filter workers: 4", "AdaptiveSymbolPattern");
                     assertRowCountAndIdSum(compiler, sqlExecutionContext, adaptivePatternSql, 5_000L, expectedSum5k);
                     assertRowCountAndIdSum(

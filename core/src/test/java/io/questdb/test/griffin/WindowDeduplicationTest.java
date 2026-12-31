@@ -899,17 +899,18 @@ public class WindowDeduplicationTest extends AbstractCairoTest {
                                         Frame forward scan on: lp_window_prune
                             """)
                     .withBatchPlan("""
-                            ---------------------------------------------------
-                            | Id | Operation      | Table           | Workers |
-                            ---------------------------------------------------
-                            |  0 | Group By       |                 |       1 |
-                            |  1 | └─Window       |                 |       1 |
-                            |  2 |   └─Table Scan | lp_window_prune |       1 |
-                            ---------------------------------------------------
+                            ----------------------------------------------------
+                            | Id | Operation       | Table           | Workers |
+                            ----------------------------------------------------
+                            |  0 | Group By        |                 |       1 |
+                            |  1 | └─Cached Window |                 |       1 |
+                            |  2 |   └─Table Scan  | lp_window_prune |       1 |
+                            ----------------------------------------------------
                             
                               0 - keys: [a = b AS eq]
                                   values: [count()]
                               1 - functions: [first_value(rnd_int(1, 1000000, 0)) AS a, first_value(rnd_int(1, 1000000, 0)) AS b]
+                                  order by: [id]
                                   frame: rows between current row and current row
                             """)
                     .returns("""

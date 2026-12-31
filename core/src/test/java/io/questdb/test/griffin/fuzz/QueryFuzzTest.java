@@ -543,7 +543,9 @@ public class QueryFuzzTest extends AbstractCairoTest {
 
     @Test
     public void testFusedEmptyInnerBuildShortCircuitTolerated() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.toString());
         assertMemoryLeak(() -> {
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
             execute("CREATE TABLE l (k INT, lk LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE r (k INT, lk LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             // l has more rows than r so the primary fused orientation builds r while the
@@ -661,7 +663,9 @@ public class QueryFuzzTest extends AbstractCairoTest {
 
     @Test
     public void testFusedFullJoinToleratedOnlyWhenWhereReducesIt() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.toString());
         assertMemoryLeak(() -> {
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
             execute("CREATE TABLE l (k INT, lk LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE r (k INT, lk LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO l SELECT (x % 5)::INT, 100 + x, timestamp_sequence('2024-01-01', 1_000_000L) FROM long_sequence(20)");
@@ -2137,7 +2141,14 @@ public class QueryFuzzTest extends AbstractCairoTest {
             Assert.assertFalse(result.getFailure() != null ? result.getFailure().getMessage() : "", result.isFailed());
             Assert.assertFalse(result.getSkipReason(), result.isSkipped());
             final String rows = FuzzQueryProbe.run(engine, sqlExecutionContext, query + " LIMIT 3").rows();
-            final ImplicitCastException error = Assert.assertThrows(ImplicitCastException.class, () -> printSql(limited, new StringSink()));
+            final QueryEngine prevEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            final ImplicitCastException error;
+            try {
+                error = Assert.assertThrows(ImplicitCastException.class, () -> printSql(limited, new StringSink()));
+            } finally {
+                sqlExecutionContext.setQueryEngine(prevEngine);
+            }
             final String message = error.getFlyweightMessage().toString();
             final int position = error.getPosition();
             final PlanOrderOracle oracle = new PlanOrderOracle(engine, sqlExecutionContext);
@@ -2783,7 +2794,9 @@ public class QueryFuzzTest extends AbstractCairoTest {
 
     @Test
     public void testRunnerReleasesResultsOnEveryAxis() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.toString());
         assertMemoryLeak(() -> {
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
             execute("CREATE TABLE ax_l AS (SELECT (x % 100)::INT k, x::DOUBLE v FROM long_sequence(1_000))");
             execute("CREATE TABLE ax_r AS (SELECT x::INT k, (x % 10)::INT g, 'v' s FROM long_sequence(100))");
             execute("CREATE TABLE ax_t AS (SELECT timestamp_sequence('2024-01-01', 360_000_000) ts, x::DOUBLE v, 'v' s FROM long_sequence(240)) TIMESTAMP(ts) PARTITION BY DAY");

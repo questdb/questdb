@@ -660,15 +660,16 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                             |  0 | Sort               |            |       1 |
                             |  1 | └─Projection       |            |       1 |
                             |* 2 |   └─Hash Join      |            |       1 |
-                            |  3 |     ├─Table Scan   | lp_trans_r |       1 |
+                            |* 3 |     ├─Table Scan   | lp_trans_l |       1 |
                             |  4 |     └─Hash Build   |            |       1 |
-                            |* 5 |       └─Table Scan | lp_trans_l |       1 |
+                            |* 5 |       └─Table Scan | lp_trans_r |       1 |
                             --------------------------------------------------
                             
                               0 - keys: [lid, rid]
                               1 - columns: [l.id AS lid, r.id AS rid]
                               2 - condition: l.k = r.k
-                              5 - filter: k = 1
+                              3 - filter: k = 1
+                              5 - filter: r.k = 1
                             """);
             assertRowsAndPlan("SELECT l.id lid,r.id rid,x.id xid FROM lp_trans_l l "
                             + "JOIN lp_trans_r r ON l.k=r.k JOIN lp_trans_l x ON r.id=x.id+10 "
@@ -931,7 +932,7 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                               1 - columns: [l.id AS lid, r.id AS rid]
                               2 - condition: l.k = r.k
                               3 - filter: l.k = 2 AND l.k = 1
-                              5 - filter: r.k = 1
+                              5 - filter: r.k = 1 AND r.k = 2
                             """);
             assertRowsAndPlan("SELECT l.id lid,r.id rid FROM lp_trans_l l "
                             + "JOIN lp_trans_r r ON l.k=r.k AND l.k=1 AND l.k=2 ORDER BY lid,rid", "lid\trid\n",
@@ -969,7 +970,7 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                               1 - columns: [l.id AS lid, r.id AS rid]
                               2 - condition: l.k = r.k
                               3 - filter: l.k = 1 AND l.k = 2
-                              5 - filter: r.k = 2
+                              5 - filter: r.k = 2 AND r.k = 1
                             """);
             assertRowsAndPlan(query("l.k=1 AND l.k=2"), "lid\trid\n",
                     """
@@ -1006,7 +1007,7 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                               1 - columns: [l.id AS lid, r.id AS rid]
                               2 - condition: l.k = r.k
                               3 - filter: l.k = 1 AND l.k = 2
-                              5 - filter: r.k = 2
+                              5 - filter: r.k = 2 AND r.k = 1
                             """);
             assertRowsAndPlan("SELECT l.id lid,r.id rid,x.id xid FROM lp_trans_l l "
                             + "JOIN lp_trans_r r ON l.k=r.k AND l.k=2 JOIN lp_trans_l x ON r.k=x.k "
@@ -1057,8 +1058,8 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                               2 - condition: r.k = x.k
                               3 - condition: l.k = r.k
                               4 - filter: l.k = 2 AND l.k = 1
-                              6 - filter: r.k = 1
-                              8 - filter: x.k = 1
+                              6 - filter: r.k = 1 AND r.k = 2
+                              8 - filter: x.k = 1 AND x.k = 2
                             """);
         });
     }
@@ -1233,7 +1234,7 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                   1 - columns: [l.id AS lid, r.id AS rid]
                                   2 - condition: l.k = r.k
                                   3 - filter: l.k = 'aa' AND l.k ~ '^a'
-                                  5 - filter: r.k ~ '^a'
+                                  5 - filter: r.k ~ '^a' AND r.k = 'aa'
                                 """);
                 assertRowsAndPlan(
                         prefix + "l.k~'^a' AND l.k='aa' ORDER BY lid,rid",
@@ -1273,7 +1274,7 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                   1 - columns: [l.id AS lid, r.id AS rid]
                                   2 - condition: l.k = r.k
                                   3 - filter: l.k ~ '^a' AND l.k = 'aa'
-                                  5 - filter: r.k = 'aa'
+                                  5 - filter: r.k = 'aa' AND r.k ~ '^a'
                                 """);
                 bindVariableService.setStr(0, "aa");
                 assertRowsAndPlan(
@@ -1481,7 +1482,7 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                   1 - columns: [l.id AS lid, r.id AS rid]
                                   2 - condition: l.k = r.k
                                   3 - filter: l.k = 'aa' AND l.k ~ '^a'
-                                  5 - filter: r.k ~ '^a'
+                                  5 - filter: r.k ~ '^a' AND r.k = 'aa'
                                 """);
                 assertRowsAndPlan(
                         prefix + "l.k~'^a' AND l.k='aa' ORDER BY lid,rid",
@@ -1522,7 +1523,7 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                   1 - columns: [l.id AS lid, r.id AS rid]
                                   2 - condition: l.k = r.k
                                   3 - filter: l.k ~ '^a' AND l.k = 'aa'
-                                  5 - filter: r.k = 'aa'
+                                  5 - filter: r.k = 'aa' AND r.k ~ '^a'
                                 """);
                 bindVariableService.setStr(0, "aa");
                 assertRowsAndPlan(
@@ -1976,9 +1977,6 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                               3 - filter: t.s = 'a'
                               4 - filter: u.s = 'a'
                               6 - filter: v.d < 2 AND v.s = 'a'
-                            
-                            Note
-                              - output ordered by ts
                             """);
             assertQuery("SELECT t.ts,u.d FROM lp_trans_t t SPLICE JOIN lp_trans_t u ON t.s=u.s WHERE t.s='a'")
                     .noLeakCheck()
@@ -2336,40 +2334,44 @@ public class TransitiveFilterTest extends AbstractCairoTest {
             assertRowsAndPlan("SELECT a.x ax,b.x bx FROM kc_a a JOIN kc_b b ON a.k=b.k WHERE b.x>a.k ORDER BY ax,bx",
                     "ax\tbx\n20\t25\n50\t60\n", plan,
                     """
-                            ---------------------------------------------
-                            | Id | Operation          | Table | Workers |
-                            ---------------------------------------------
-                            |  0 | Sort               |       |       1 |
-                            |  1 | └─Projection       |       |       1 |
-                            |* 2 |   └─Hash Join      |       |       1 |
-                            |  3 |     ├─Table Scan   | kc_a  |       1 |
-                            |  4 |     └─Hash Build   |       |       1 |
-                            |* 5 |       └─Table Scan | kc_b  |       1 |
-                            ---------------------------------------------
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Sort             |       |       1 |
+                            |  1 | └─Projection     |       |       1 |
+                            |* 2 |   └─Hash Join    |       |       1 |
+                            |  3 |     ├─Table Scan | kc_a  |       1 |
+                            |* 4 |     └─Table Scan | kc_b  |       1 |
+                            -------------------------------------------
                             
                               0 - keys: [ax, bx]
                               1 - columns: [a.x AS ax, b.x AS bx]
                               2 - condition: a.k = b.k
-                              5 - filter: b.x > b.k
+                              4 - filter: b.x > b.k
+                            
+                            Note
+                              - operation 2 builds the input that reports fewer rows when it executes and probes the other
                             """);
             assertRowsAndPlan("SELECT a.x ax,b.x bx FROM kc_a a JOIN kc_b b ON a.k=b.k AND b.x>a.k ORDER BY ax,bx",
                     "ax\tbx\n20\t25\n50\t60\n", plan,
                     """
-                            ---------------------------------------------
-                            | Id | Operation          | Table | Workers |
-                            ---------------------------------------------
-                            |  0 | Sort               |       |       1 |
-                            |  1 | └─Projection       |       |       1 |
-                            |* 2 |   └─Hash Join      |       |       1 |
-                            |  3 |     ├─Table Scan   | kc_a  |       1 |
-                            |  4 |     └─Hash Build   |       |       1 |
-                            |* 5 |       └─Table Scan | kc_b  |       1 |
-                            ---------------------------------------------
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Sort             |       |       1 |
+                            |  1 | └─Projection     |       |       1 |
+                            |* 2 |   └─Hash Join    |       |       1 |
+                            |  3 |     ├─Table Scan | kc_a  |       1 |
+                            |* 4 |     └─Table Scan | kc_b  |       1 |
+                            -------------------------------------------
                             
                               0 - keys: [ax, bx]
                               1 - columns: [a.x AS ax, b.x AS bx]
                               2 - condition: a.k = b.k
-                              5 - filter: b.x > b.k
+                              4 - filter: b.x > b.k
+                            
+                            Note
+                              - operation 2 builds the input that reports fewer rows when it executes and probes the other
                             """);
             assertRowsOnly("SELECT a.x ax,b.x bx FROM kc_a a JOIN kc_b b ON a.k=b.k WHERE b.x+a.k>6 ORDER BY ax,bx",
                     "ax\tbx\n20\t25\n50\t4\n50\t60\n");
