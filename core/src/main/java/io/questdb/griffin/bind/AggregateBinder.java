@@ -1768,7 +1768,7 @@ final class AggregateBinder implements Mutable {
     /**
      * Decorrelation keys an aggregate by the outer columns its query level reads, and no grouping set could roll them up.
      */
-    private void rejectCorrelatedGroupingSets(LogicalPlan plan, QueryModel model, QueryModel source, ObjList<ExpressionNode> groupBy) throws SqlException {
+    void rejectCorrelatedGroupingSets(LogicalPlan plan, QueryModel model, QueryModel source, ObjList<ExpressionNode> groupBy) throws SqlException {
         final BindScope.OuterScope outer = ctx.scope().outerOrNull();
         if (outer == null || outer.scopes.size() == 0) {
             return;
@@ -2502,6 +2502,9 @@ final class AggregateBinder implements Mutable {
                 );
                 outOrderExpressions.add(rewritten);
             }
+        }
+        if (groupingSets != null) {
+            rejectCorrelatedGroupingSets(aggregated, model, source, groupBy);
         }
         return aggregated;
     }

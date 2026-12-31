@@ -54,6 +54,11 @@ public class LPadStrFunctionFactory implements FallibleFunctionFactory {
     }
 
     @Override
+    public boolean isNullPropagating() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions,
                                 CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         final Function strFunc = args.getQuick(0);

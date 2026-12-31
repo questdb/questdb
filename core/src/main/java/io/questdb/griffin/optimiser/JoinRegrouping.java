@@ -25,11 +25,13 @@
 package io.questdb.griffin.optimiser;
 
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.BuildSide;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
+import io.questdb.griffin.plan.logical.Fallibility;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinKey;
@@ -64,7 +66,7 @@ final class JoinRegrouping implements Mutable {
     private final IntHashSet groupColumnIds = new IntHashSet();
     private final ExpressionVisitor groupReads = expression ->
             expression instanceof ColumnExpression column && !groupColumnIds.contains(column.getColumnId()) ? TreeWalk.STOP : TreeWalk.CONTINUE;
-    private final BoundExpressionRewriter.ConjunctTest isGroupConjunct = this::readsGroupOnly;
+    private final BoundExpressionRewriter.ConjunctTest isGroupConjunct = this::isGroupConjunct;
     private final ObjectPool<JoinInput> joinInputs;
     private final ObjectPool<JoinPlan> joins;
     /**
@@ -72,6 +74,7 @@ final class JoinRegrouping implements Mutable {
      */
     private final ObjList<JoinKey> outerKeys = new ObjList<>();
     private final BoundExpressionRewriter.ConjunctSplit split = new BoundExpressionRewriter.ConjunctSplit();
+    private boolean isFilterObservedKept;
     private boolean isKeyImplied;
     private boolean isReadInGroup;
     private ObjList<JoinInput> ordered;
@@ -98,6 +101,7 @@ final class JoinRegrouping implements Mutable {
     public void clear() {
         equalColumns.clear();
         groupColumnIds.clear();
+        isFilterObservedKept = false;
         ordered = null;
         outerKeys.clear();
         split.clear();
@@ -203,7 +207,13 @@ final class JoinRegrouping implements Mutable {
                 return false;
             }
             final boolean isBarrier = i > runStart && type.isBarrier();
-            if (isBarrier && step.getOnResidual() != null && !readsGroupOnly(step.getOnResidual())) {
+            if (isBarrier && step.getOnResidual() != null
+                    && (!readsGroupOnly(step.getOnResidual()) || runStart > 0 && !isMovableIntoRun(step.getOnResidual()))) {
+                return false;
+            }
+            if (runStart > 0 && i < runEnd
+                    && (step.getPostJoinFilter() != null && isObservedOrUnstable(step.getPostJoinFilter())
+                    || !isBarrier && step.getOnResidual() != null && isObservedOrUnstable(step.getOnResidual()))) {
                 return false;
             }
             for (int k = 0, n = step.getKeys().size(); k < n; k++) {
@@ -229,6 +239,7 @@ final class JoinRegrouping implements Mutable {
     private JoinInput nestRun(JoinPlan join) throws SqlException {
         BoundExpression filter = null;
         boolean isGroupByPlaced = true;
+        isFilterObservedKept = false;
         for (int i = runStart; i <= runEnd; i++) {
             final JoinInput step = ordered.getQuick(i);
             isGroupByPlaced &= step.isGroupByPlaced();
@@ -281,6 +292,32 @@ final class JoinRegrouping implements Mutable {
             joined.setGroupByPlaced(true);
         }
         return joined;
+    }
+
+    private boolean isGroupConjunct(BoundExpression conjunct) {
+        if (runStart == 0) {
+            return readsGroupOnly(conjunct);
+        }
+        final boolean isObserved = context.isBatch() && SqlExecutionRequirements.isObserved(conjunct);
+        if (isFilterObservedKept || isObserved
+                || !readsGroupOnly(conjunct)
+                || !LogicalPlans.isStableWithinExecution(conjunct)
+                || Fallibility.mayFailOnColumnValue(conjunct)) {
+            isFilterObservedKept |= isObserved;
+            return false;
+        }
+        return true;
+    }
+
+    private boolean isMovableIntoRun(BoundExpression expression) {
+        return LogicalPlans.isStableWithinExecution(expression)
+                && !Fallibility.mayFailOnColumnValue(expression)
+                && !(context.isBatch() && SqlExecutionRequirements.isObserved(expression));
+    }
+
+    private boolean isObservedOrUnstable(BoundExpression expression) {
+        return !LogicalPlans.isStableWithinExecution(expression)
+                || context.isBatch() && SqlExecutionRequirements.isObserved(expression);
     }
 
     private boolean readsGroupOnly(BoundExpression expression) {

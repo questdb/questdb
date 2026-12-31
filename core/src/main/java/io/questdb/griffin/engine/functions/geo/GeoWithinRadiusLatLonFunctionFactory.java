@@ -39,6 +39,7 @@ import io.questdb.griffin.engine.functions.MultiArgFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
@@ -95,6 +96,11 @@ public class GeoWithinRadiusLatLonFunctionFactory implements FunctionFactory {
             }
         }
         return null;
+    }
+
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return NullValue.isAnyNull(argValues) ? NullValue.FALSE : NullValue.UNKNOWN;
     }
 
     @Override

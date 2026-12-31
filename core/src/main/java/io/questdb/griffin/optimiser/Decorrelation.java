@@ -958,8 +958,14 @@ final class Decorrelation implements OptimiserPass {
         final int masterBase = ctx.masterOuterIds().size();
         ctx.beginStep(join, index);
         domains.beginStep();
-        for (int i = 1, n = join.getInputs().size(); i < n; i++) {
-            keys.collectOuterAliases(join.getInputs().getQuick(i).getPostJoinFilter(), join, index);
+        final ObjList<JoinInput> ordered = LogicalPlans.orderedSteps(join);
+        final int stepOrder = ordered.indexOf(step);
+        for (int i = stepOrder - 1; i >= 1; i--) {
+            final JoinInput prior = ordered.getQuick(i);
+            keys.collectOuterAliases(prior.getPostJoinFilter(), join, stepOrder);
+            if (prior.getJoinType().isMasterNulling()) {
+                break;
+            }
         }
         try {
             ctx.collectMasterOuterIds(step.getInput());

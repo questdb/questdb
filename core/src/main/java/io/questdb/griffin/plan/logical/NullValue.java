@@ -45,6 +45,12 @@ import io.questdb.std.Uuid;
  */
 public final class NullValue {
     /**
+     * The character zero, which a CHAR holds in place of NULL: a CHAR comparison tells it apart from every other
+     * character as it tells NULL apart from every other value, see {@link #readAs}, while every other call treats it
+     * as {@link #UNKNOWN}.
+     */
+    public static final int CHAR_ZERO = 6;
+    /**
      * The value is false.
      */
     public static final int FALSE = 3;
@@ -97,7 +103,7 @@ public final class NullValue {
         if (left == MAY_FAIL || right == MAY_FAIL) {
             return MAY_FAIL;
         }
-        if (left == UNKNOWN || right == UNKNOWN) {
+        if (left == UNKNOWN || right == UNKNOWN || left == CHAR_ZERO || right == CHAR_ZERO) {
             return UNKNOWN;
         }
         if (left == NULL || right == NULL) {
@@ -169,7 +175,7 @@ public final class NullValue {
             if (element == NULL) {
                 return TRUE;
             }
-            if (element == UNKNOWN) {
+            if (element == UNKNOWN || element == CHAR_ZERO) {
                 value = UNKNOWN;
             }
         }
@@ -216,7 +222,7 @@ public final class NullValue {
     public static int of(ConstantExpression constant) {
         return switch (ColumnType.tagOf(constant.getDataType())) {
             case ColumnType.BOOLEAN -> constant.getBooleanValue() ? TRUE : FALSE;
-            case ColumnType.CHAR -> constant.getCharValue() == 0 ? UNKNOWN : NOT_NULL;
+            case ColumnType.CHAR -> constant.getCharValue() == 0 ? CHAR_ZERO : NOT_NULL;
             case ColumnType.DOUBLE -> ofDouble(constant.getDoubleValue());
             case ColumnType.FLOAT -> ofDouble(constant.getFloatValue());
             default -> constant.isNull() ? NULL : NOT_NULL;
@@ -265,7 +271,7 @@ public final class NullValue {
         return switch (ColumnType.tagOf(type)) {
             case ColumnType.BOOLEAN -> FALSE;
             case ColumnType.BYTE, ColumnType.SHORT -> NOT_NULL;
-            case ColumnType.CHAR -> UNKNOWN;
+            case ColumnType.CHAR -> CHAR_ZERO;
             default -> NULL;
         };
     }
@@ -310,9 +316,13 @@ public final class NullValue {
         if (value == NULL) {
             return switch (parameterTag) {
                 case ColumnType.BYTE, ColumnType.SHORT -> NOT_NULL;
-                case ColumnType.BOOLEAN, ColumnType.CHAR -> UNKNOWN;
+                case ColumnType.BOOLEAN -> UNKNOWN;
+                case ColumnType.CHAR -> CHAR_ZERO;
                 default -> NULL;
             };
+        }
+        if (value == CHAR_ZERO) {
+            return parameterTag == ColumnType.CHAR ? CHAR_ZERO : UNKNOWN;
         }
         return value == UNKNOWN || isSameType(argumentType, parameterTag) || isValueKept(argumentTag, parameterTag) ? value : UNKNOWN;
     }
@@ -378,10 +388,13 @@ public final class NullValue {
         if (left == MAY_FAIL || right == MAY_FAIL) {
             return MAY_FAIL;
         }
+        if (left == UNKNOWN || right == UNKNOWN || left == CHAR_ZERO || right == CHAR_ZERO) {
+            return UNKNOWN;
+        }
         if (left == NULL && right == NULL) {
             return TRUE;
         }
-        return left == NULL && right != UNKNOWN || right == NULL && left != UNKNOWN ? FALSE : UNKNOWN;
+        return left == NULL || right == NULL ? FALSE : UNKNOWN;
     }
 
     /**
@@ -539,17 +552,18 @@ public final class NullValue {
      */
     private static int readAs(BoundExpression argument, int value, int type) {
         if (type == ColumnType.UNDEFINED) {
-            return value;
+            return value == CHAR_ZERO ? UNKNOWN : value;
         }
-        if (ColumnType.isChar(type) && ColumnType.isChar(argument.getDataType())
-                && (argument instanceof ColumnExpression || argument instanceof ConstantExpression constant && constant.getCharValue() == 0)) {
+        if (ColumnType.isChar(type) && value == CHAR_ZERO) {
             return NULL;
         }
         if (argument instanceof ConstantExpression constant) {
-            return ofConstant(constant, type, false);
+            final int constantValue = ofConstant(constant, type, false);
+            return constantValue == CHAR_ZERO ? (ColumnType.isChar(type) ? NULL : UNKNOWN) : constantValue;
         }
         final short argumentTag = ColumnType.tagOf(argument.getDataType());
         final short tag = ColumnType.tagOf(type);
-        return isCharReadAsNumber(argumentTag, tag) || value != NULL && isTextParsed(argumentTag, tag) ? MAY_FAIL : value;
+        final int normalized = value == CHAR_ZERO ? UNKNOWN : value;
+        return isCharReadAsNumber(argumentTag, tag) || normalized != NULL && isTextParsed(argumentTag, tag) ? MAY_FAIL : normalized;
     }
 }

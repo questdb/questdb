@@ -66,7 +66,7 @@ final class NullRowEvaluator implements Mutable {
                 (call.getFunctionFlags() & (BoundExpression.NON_DETERMINISTIC | BoundExpression.RUNTIME_CONSTANT)) == 0
                         && call.getAdministrativeFact() == null
                         && !SqlExecutionRequirements.isObservedCall(call)
-                        && Fallibility.areArgumentsInfallible(call) ? TreeWalk.CONTINUE : TreeWalk.STOP;
+                        && Fallibility.isCallInfallible(call) ? TreeWalk.CONTINUE : TreeWalk.STOP;
         default -> TreeWalk.STOP;
     };
     private static final IntPredicate NO_COLUMNS = _ -> false;

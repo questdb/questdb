@@ -1110,28 +1110,34 @@ public final class SqlBinder implements Mutable {
             }
 
             final IntList windowOrderColumnIds = isWindowOverAggregate ? bindScope.aggregate().orderColumnIds : null;
+            final LogicalPlan result;
             if (source.getSubsample() != null) {
                 orderBinder.designateTimestamp(project);
                 if (model.isDistinct()) {
                     final LogicalPlan distinct = aggregateBinder.bindDistinct(model, source, sourcePlan, project, windowOrderColumnIds, executionContext);
-                    return bindSubsampleOutput(model, source, sourcePlan, distinct, executionContext);
+                    result = bindSubsampleOutput(model, source, sourcePlan, distinct, executionContext);
+                } else {
+                    final LogicalPlan sampled = isOrderBound && source.getOrderBy().size() > 0
+                            ? orderBinder.bindOutputOrder(model, sourcePlan, project, source, sourceAlias(source),
+                            window != null ? window.orderExpressions : null, windowOrderColumnIds, executionContext)
+                            : sampleByBinder.bindSubsample(project, sourcePlan, source, executionContext);
+                    result = orderBinder.bindLimit(sampled, model, isOrderBound, executionContext);
                 }
-                final LogicalPlan sampled = isOrderBound && source.getOrderBy().size() > 0
-                        ? orderBinder.bindOutputOrder(model, sourcePlan, project, source, sourceAlias(source),
-                        window != null ? window.orderExpressions : null, windowOrderColumnIds, executionContext)
-                        : sampleByBinder.bindSubsample(project, sourcePlan, source, executionContext);
-                return orderBinder.bindLimit(sampled, model, isOrderBound, executionContext);
+            } else if (model.isDistinct()) {
+                result = orderBinder.bindLimit(aggregateBinder.bindDistinct(model, source, sourcePlan, project, windowOrderColumnIds, executionContext), model, isOrderBound, executionContext);
+            } else {
+                final boolean isOutputOrdered = isWindowOverAggregate && source.getOrderBy().size() > 0
+                        || hasComputedOrder(project, source)
+                        || source.getOrderBy().size() > 0 && (!LogicalPlans.isColumnReferenceProjection(project) || sourcePlan instanceof JoinPlan
+                        || sourcePlan instanceof SetOperationPlan && isSelectedOrder(project, source, sourcePlan.getOutput(), sourceAlias(source)))
+                        || source.getOrderBy().size() > 0 && LogicalPlans.hasRepeatedColumn(project, tmpIds) && hasProjectedOrder(project, source);
+                result = orderBinder.finishProjection(model, sourcePlan, project, source, sourceAlias(source),
+                        window != null ? window.orderExpressions : null, windowOrderColumnIds, isOrderBound, isOutputOrdered, true, executionContext);
             }
-            if (model.isDistinct()) {
-                return orderBinder.bindLimit(aggregateBinder.bindDistinct(model, source, sourcePlan, project, windowOrderColumnIds, executionContext), model, isOrderBound, executionContext);
+            if (windowAggregate != null && windowAggregate.hasGroupingSets()) {
+                aggregateBinder.rejectCorrelatedGroupingSets(result, model, source, groupingBlock(model, source).getGroupBy());
             }
-            final boolean isOutputOrdered = isWindowOverAggregate && source.getOrderBy().size() > 0
-                    || hasComputedOrder(project, source)
-                    || source.getOrderBy().size() > 0 && (!LogicalPlans.isColumnReferenceProjection(project) || sourcePlan instanceof JoinPlan
-                    || sourcePlan instanceof SetOperationPlan && isSelectedOrder(project, source, sourcePlan.getOutput(), sourceAlias(source)))
-                    || source.getOrderBy().size() > 0 && LogicalPlans.hasRepeatedColumn(project, tmpIds) && hasProjectedOrder(project, source);
-            return orderBinder.finishProjection(model, sourcePlan, project, source, sourceAlias(source),
-                    window != null ? window.orderExpressions : null, windowOrderColumnIds, isOrderBound, isOutputOrdered, true, executionContext);
+            return result;
         } finally {
             ctx.functionBinder.truncateValueSubqueries(selectScalarMark);
         }

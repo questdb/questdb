@@ -128,7 +128,10 @@ final class CorrelatedChainRewriter {
      * Groups the aggregate by every mapped column, as a hidden key in front of the aggregates, and maps the
      * outer columns to those keys. Records a keyless aggregate that becomes keyed.
      */
-    private void addMappedKeys(GroupingPlan aggregate, int base) {
+    private void addMappedKeys(GroupingPlan aggregate, int base) throws SqlException {
+        if (aggregate.hasGroupingSets()) {
+            throw SqlException.$(aggregate.getPosition(), "correlated GROUPING SETS are not supported with LATERAL");
+        }
         final OutputSchema input = aggregate.getChild().getOutput();
         final OutputSchema output = aggregate.getOutput();
         compensation.keyAggregate(aggregate);

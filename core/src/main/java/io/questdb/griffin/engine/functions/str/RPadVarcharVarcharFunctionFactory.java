@@ -56,6 +56,11 @@ public class RPadVarcharVarcharFunctionFactory implements FallibleFunctionFactor
     }
 
     @Override
+    public boolean isNullPropagating() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(
             int position,
             ObjList<Function> args,

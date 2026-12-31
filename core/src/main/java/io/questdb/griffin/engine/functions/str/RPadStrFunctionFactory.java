@@ -54,6 +54,11 @@ public class RPadStrFunctionFactory implements FallibleFunctionFactory {
     }
 
     @Override
+    public boolean isNullPropagating() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(
             int position,
             ObjList<Function> args,

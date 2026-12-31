@@ -527,9 +527,13 @@ final class DecorrelationContext implements Mutable {
     }
 
     int masterInput(int outerId) {
-        for (int i = 0; i < masterLimit; i++) {
-            if (master.getInputs().getQuick(i).getSourceOutput().getColumnIndexById(masterColumn(outerId)) > -1) {
-                return i;
+        final ObjList<JoinInput> ordered = LogicalPlans.orderedSteps(master);
+        final int stepOrder = ordered.indexOf(step());
+        final int columnId = masterColumn(outerId);
+        for (int i = 0; i < stepOrder; i++) {
+            final JoinInput input = ordered.getQuick(i);
+            if (input.getSourceOutput().getColumnIndexById(columnId) > -1) {
+                return master.getInputs().indexOf(input);
             }
         }
         return -1;

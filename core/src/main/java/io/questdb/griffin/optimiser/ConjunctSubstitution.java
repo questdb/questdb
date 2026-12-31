@@ -36,6 +36,7 @@ import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ComparisonOperator;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
+import io.questdb.griffin.plan.logical.Fallibility;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.NullValue;
@@ -69,9 +70,17 @@ final class ConjunctSubstitution implements ConjunctTest {
         case OuterColumnExpression _ -> TreeWalk.STOP;
         default -> TreeWalk.CONTINUE;
     };
+    private final ExpressionVisitor infallibleSubstitutions = expression -> {
+        if (expression instanceof ColumnExpression column) {
+            final int index = indexOf(column);
+            if (index > -1 && Fallibility.mayFailOnColumnValue(values.getQuick(index))) {
+                return TreeWalk.STOP;
+            }
+        }
+        return TreeWalk.CONTINUE;
+    };
     private final ExpressionVisitor variableReads = expression ->
             expression instanceof ColumnExpression column && isConstant(values.getQuick(indexOf(column))) ? TreeWalk.STOP : TreeWalk.CONTINUE;
-    private SqlException error;
     private OutputSchema input;
     private final ExpressionVisitor preservedCalls = this::checkPreservedCall;
     private final BoundExpressionRewriter.CallRule convertedReads = this::overConvertedColumns;
@@ -107,25 +116,46 @@ final class ConjunctSubstitution implements ConjunctTest {
         final int type = cast.getDataType();
         final boolean isSame = switch (ColumnType.tagOf(column.getDataType())) {
             case ColumnType.SYMBOL ->
-                    ColumnType.isVarcharOrString(type) && (isEqualityTest || call.getPatternMatch() != PatternMatch.NONE);
+                    ColumnType.isVarcharOrString(type) && (isEqualityTest || call.getPatternMatch() != PatternMatch.NONE)
+                            && hasOnlyTextArguments(call);
             // not the other way round: a VARCHAR may hold bytes that are no text
-            case ColumnType.STRING -> ColumnType.isVarchar(type) && isEqualityTest;
+            case ColumnType.STRING -> ColumnType.isVarchar(type) && isEqualityTest && hasOnlyTextArguments(call);
             case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT ->
                     LogicalPlans.isInteger(type) && type > column.getDataType()
-                            && comparison != null && hasOnlyValues(call);
+                            && comparison != null && hasOnlyIntegerValues(call);
             default -> false;
         };
         return isSame ? column : null;
     }
 
     /**
-     * Whether each argument of the call but the columns is a constant other than NULL, which a BYTE and a SHORT cannot
-     * hold.
+     * Whether each argument of the call is an integer column or a non-NULL integer constant (which BYTE and SHORT
+     * cannot hold, and text constants like '-2147483648' parse differently at narrower integer widths).
      */
-    private static boolean hasOnlyValues(FunctionExpression call) {
+    private static boolean hasOnlyIntegerValues(FunctionExpression call) {
         for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-            if (!(call.argumentAt(i) instanceof ColumnExpression)
-                    && !(call.argumentAt(i) instanceof ConstantExpression constant && NullValue.of(constant) != NullValue.NULL)) {
+            final BoundExpression argument = call.argumentAt(i);
+            if (argument instanceof ColumnExpression) {
+                if (!LogicalPlans.isInteger(argument.getDataType())) {
+                    return false;
+                }
+            } else if (!(argument instanceof ConstantExpression constant
+                    && LogicalPlans.isInteger(constant.getDataType())
+                    && NullValue.of(constant) != NullValue.NULL)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Whether every argument of the call has a text, CHAR, or NULL type so unwrapping SYMBOL/STRING casts keeps the
+     * comparison's parsing and matching semantics intact.
+     */
+    private static boolean hasOnlyTextArguments(FunctionExpression call) {
+        for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+            final int type = call.argumentAt(i).getDataType();
+            if (!ColumnType.isSymbolOrStringOrVarchar(type) && !ColumnType.isChar(type) && !ColumnType.isNull(type)) {
                 return false;
             }
         }
@@ -148,9 +178,6 @@ final class ConjunctSubstitution implements ConjunctTest {
      * another call.
      */
     private @Nullable BoundExpression overConvertedColumns(FunctionExpression call) {
-        if (error != null) {
-            return null;
-        }
         final ObjList<BoundExpression> arguments = context.getCallArguments();
         final int base = arguments.size();
         try {
@@ -173,7 +200,6 @@ final class ConjunctSubstitution implements ConjunctTest {
             }
             return isConverted ? context.bindCall(call.getName(), call.getPosition(), base, input) : null;
         } catch (SqlException e) {
-            error = e;
             return null;
         } finally {
             arguments.setPos(base);
@@ -221,14 +247,9 @@ final class ConjunctSubstitution implements ConjunctTest {
         return applySingle(predicate);
     }
 
-    private @Nullable BoundExpression applySingle(BoundExpression predicate) throws SqlException {
+    private @Nullable BoundExpression applySingle(BoundExpression predicate) {
         final boolean hasConstant = !predicate.walk(variableReads);
         final BoundExpression overColumns = context.getRewriter().replaceCalls(predicate, convertedReads);
-        if (error != null) {
-            final SqlException e = error;
-            error = null;
-            throw e;
-        }
         final BoundExpression substituted = context.getRewriter().trySubstituteColumns(overColumns, columnIds, values);
         if (substituted == null) {
             return null;
@@ -247,7 +268,14 @@ final class ConjunctSubstitution implements ConjunctTest {
         conjuncts.clear();
         values.clear();
         input = null;
-        error = null;
+    }
+
+    /**
+     * Whether any projected or grouping expression that replaces a column in {@code expression} may fail on a column
+     * value.
+     */
+    boolean mayFailInSubstitution(BoundExpression expression) {
+        return !expression.walk(infallibleSubstitutions);
     }
 
     /**

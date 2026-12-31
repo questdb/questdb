@@ -209,10 +209,10 @@ final class CorrelationKeys implements Mutable {
     }
 
     /**
-     * Records the equality of {@code left} and {@code right}, a column of the inputs before the step at {@code index}
+     * Records the equality of {@code left} and {@code right}, a column of the inputs ordered before {@code stepOrder}
      * and an outer column of an enclosing lateral of the same type, as an alias of the outer column.
      */
-    private void collectOuterAlias(BoundExpression left, BoundExpression right, JoinPlan join, int index) {
+    private void collectOuterAlias(BoundExpression left, BoundExpression right, JoinPlan join, int stepOrder) {
         final ColumnExpression column = left instanceof ColumnExpression c ? c : right instanceof ColumnExpression c ? c : null;
         final OuterColumnExpression outer = left instanceof OuterColumnExpression o ? o : right instanceof OuterColumnExpression o ? o : null;
         if (column == null || outer == null || column.getDataType() != outer.getDataType() || ctx.hasOuterAlias(outer.getColumnId())) {
@@ -222,8 +222,10 @@ final class CorrelationKeys implements Mutable {
                 && (!context.isNormalizedFloatKey(column.getColumnId()) || !context.isNormalizedFloatKey(outer.getColumnId()))) {
             return;
         }
-        for (int i = 0; i < index; i++) {
-            if (join.getInputs().getQuick(i).getSourceOutput().getColumnIndexById(column.getColumnId()) > -1) {
+        final ObjList<JoinInput> ordered = LogicalPlans.orderedSteps(join);
+        for (int i = 0; i < stepOrder; i++) {
+            final JoinInput input = ordered.getQuick(i);
+            if (!input.isDependent() && input.getSourceOutput().getColumnIndexById(column.getColumnId()) > -1) {
                 ctx.putOuterAlias(outer.getColumnId(), column.getColumnId());
                 return;
             }
@@ -331,10 +333,10 @@ final class CorrelationKeys implements Mutable {
     }
 
     /**
-     * Records the WHERE equalities between a column of the inputs before the step and an outer column of an
-     * enclosing lateral: the step's body reads that column for the outer one.
+     * Records the WHERE equalities between a column of the inputs ordered before {@code stepOrder} and an outer
+     * column of an enclosing lateral: the step's body reads that column for the outer one.
      */
-    void collectOuterAliases(BoundExpression predicate, JoinPlan join, int index) {
+    void collectOuterAliases(BoundExpression predicate, JoinPlan join, int stepOrder) {
         if (predicate == null) {
             return;
         }
@@ -342,7 +344,7 @@ final class CorrelationKeys implements Mutable {
         LogicalPlans.collectConjuncts(predicate, conjuncts);
         for (int i = 0, n = conjuncts.size(); i < n; i++) {
             if (conjuncts.getQuick(i) instanceof FunctionExpression call && call.isEquality()) {
-                collectOuterAlias(call.argumentAt(0), call.argumentAt(1), join, index);
+                collectOuterAlias(call.argumentAt(0), call.argumentAt(1), join, stepOrder);
             }
         }
         conjuncts.clear();
