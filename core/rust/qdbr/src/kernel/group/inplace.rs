@@ -43,20 +43,22 @@ use crate::kernel::agg::heap::Heap;
 use crate::kernel::agg::States;
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::rows::select;
-use crate::kernel::expr::types::SqlType;
+use crate::kernel::expr::types::{tag, SqlType};
 use crate::kernel::expr::vector::{OwnedVector, Sel, Vector};
+use crate::kernel::expr::view::View;
 use crate::kernel::group::spec::{ArgRowSpec, GroupSpec};
 use crate::kernel::group::table::{add_empty, arg_merge_chunk_rows, merge_states, StoredGroups};
 use crate::kernel::hash::{hash_lanes, hash_word};
 use crate::kernel::key_columns::{
-    has_same_key, is_pair, is_same_stored_inline_varchar, CompactPairHash, KeyForm,
+    has_same_key, is_pair, is_same_stored_inline_varchar, prefetch_inline_text_slot,
+    CompactPairHash, KeyForm,
 };
 use crate::kernel::key_spec::KeySpec;
 use crate::kernel::lists::{room_for, Excess, Renew};
 use crate::kernel::prefetch::prefetch_read;
 use crate::kernel::row_store::{
     contiguous_stride, copy_row, gather_columns_stride, prepare_dense_ptr, Block, RowArray,
-    RowBuffer, RowRun, MAX_STACK_COLUMNS,
+    RowBuffer, RowLayout, RowRun, MAX_STACK_COLUMNS,
 };
 use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier, CHUNK};
 use crate::kernel::BATCH_ROWS;
@@ -140,6 +142,7 @@ enum KeyMode {
     CompactPair(CompactPairHash),
     HashedVarchar1 { text_off: usize },
     HashedU64Varchar { fixed_off: usize, text_off: usize },
+    HashedU32Varchar { fixed_off: usize, text_off: usize },
     HashedGeneric,
 }
 
@@ -165,6 +168,10 @@ impl KeyMode {
                         Self::HashedU64Varchar { fixed_off: f0.offset, text_off: f1.offset }
                     } else if f1.width == 8 && !f1.ty.is_variable() && f0.ty == SqlType::VARCHAR {
                         Self::HashedU64Varchar { fixed_off: f1.offset, text_off: f0.offset }
+                    } else if f0.width == 4 && !f0.ty.is_variable() && f1.ty == SqlType::VARCHAR {
+                        Self::HashedU32Varchar { fixed_off: f0.offset, text_off: f1.offset }
+                    } else if f1.width == 4 && !f1.ty.is_variable() && f0.ty == SqlType::VARCHAR {
+                        Self::HashedU32Varchar { fixed_off: f1.offset, text_off: f0.offset }
                     } else {
                         Self::HashedGeneric
                     }
@@ -586,9 +593,71 @@ pub(super) struct InPlaceScratch {
     arg_to_dup: AcVec<u32>,
     empty_heaps: AcVec<Heap>,
     arg_work: Option<Box<ArgGatherWork, QdbAllocator>>,
+    /// Reusable run buffers for `count_distinct_inplace` (zero per-partition heap churn).
+    tmp_runs: AcVec<RowRun>,
+    tmp_starts: AcVec<u32>,
+    /// Recycled streaming buffers for `merge_buffers_inplace_streaming` (returned via
+    /// [`Self::recycle_state_groups`] / [`Self::recycle_arg_groups`] after each partition).
+    recycle_state_runs: AcVec<RowRun>,
+    recycle_state_starts: AcVec<u32>,
+    recycle_state_bits: AcVec<u64>,
+    recycle_state_prefix: AcVec<u32>,
+    recycle_arg_runs: AcVec<RowRun>,
+    recycle_arg_starts: AcVec<u32>,
+    recycle_arg_bits: AcVec<u64>,
+    recycle_arg_prefix: AcVec<u32>,
+    recycle_dup_states: Option<RowArray>,
+    recycle_dup_arg_rows: AcVec<u32>,
+    recycle_dup_by_arg: AcVec<(u32, u32)>,
     /// `(total_rows, live_groups)` from the previous in-place partition merged by this worker,
     /// used to size subsequent partitions' hash tables without resizes.
     pub(super) last_ratio: Option<(usize, usize)>,
+}
+
+impl Renew for InPlaceScratch {
+    fn renew(&mut self, excess: &mut Excess) {
+        if excess.takes(self.slots.size()) {
+            self.slots.free();
+            self.slot_cap = 0;
+        }
+        self.row_addrs.renew(excess);
+        self.into_states.renew(excess);
+        self.from_states.renew(excess);
+        self.state_arg_ptrs.renew(excess);
+        self.state_arg_targets.renew(excess);
+        self.dup_arg_ptrs.renew(excess);
+        self.dup_arg_indices.renew(excess);
+        self.dup_flush_targets.renew(excess);
+        self.arg_to_dup.renew(excess);
+        for heap in self.empty_heaps.iter_mut() {
+            heap.renew(excess);
+        }
+        if let Some(work) = &mut self.arg_work {
+            work.renew(excess);
+            if excess.takes(size_of::<ArgGatherWork>()) {
+                self.arg_work = None;
+            }
+        }
+        self.tmp_runs.renew(excess);
+        self.tmp_starts.renew(excess);
+        self.recycle_state_runs.renew(excess);
+        self.recycle_state_starts.renew(excess);
+        self.recycle_state_bits.renew(excess);
+        self.recycle_state_prefix.renew(excess);
+        self.recycle_arg_runs.renew(excess);
+        self.recycle_arg_starts.renew(excess);
+        self.recycle_arg_bits.renew(excess);
+        self.recycle_arg_prefix.renew(excess);
+        if let Some(dup_states) = &mut self.recycle_dup_states {
+            dup_states.renew(excess);
+            if excess.takes(size_of::<RowArray>()) {
+                self.recycle_dup_states = None;
+            }
+        }
+        self.recycle_dup_arg_rows.renew(excess);
+        self.recycle_dup_by_arg.renew(excess);
+        self.last_ratio = None;
+    }
 }
 
 impl InPlaceScratch {
@@ -609,8 +678,64 @@ impl InPlaceScratch {
             arg_to_dup: AcVec::new_in(allocator.clone()),
             empty_heaps,
             arg_work: None,
+            tmp_runs: AcVec::new_in(allocator.clone()),
+            tmp_starts: AcVec::new_in(allocator.clone()),
+            recycle_state_runs: AcVec::new_in(allocator.clone()),
+            recycle_state_starts: AcVec::new_in(allocator.clone()),
+            recycle_state_bits: AcVec::new_in(allocator.clone()),
+            recycle_state_prefix: AcVec::new_in(allocator.clone()),
+            recycle_arg_runs: AcVec::new_in(allocator.clone()),
+            recycle_arg_starts: AcVec::new_in(allocator.clone()),
+            recycle_arg_bits: AcVec::new_in(allocator.clone()),
+            recycle_arg_prefix: AcVec::new_in(allocator.clone()),
+            recycle_dup_states: None,
+            recycle_dup_arg_rows: AcVec::new_in(allocator.clone()),
+            recycle_dup_by_arg: AcVec::new_in(allocator.clone()),
             last_ratio: None,
         })
+    }
+
+    /// Reclaims reusable metadata vectors from a consumed streaming [`InPlaceStateGroups`],
+    /// immediately dropping its backing spilled `RowBuffer`s.
+    pub(super) fn recycle_state_groups(&mut self, mut groups: InPlaceStateGroups) {
+        groups.live.buffers.clear();
+        groups.live.runs.clear();
+        groups.live.run_starts.clear();
+        groups.live.live_bits.clear();
+        groups.live.word_prefix.clear();
+        self.recycle_state_runs = groups.live.runs;
+        self.recycle_state_starts = groups.live.run_starts;
+        self.recycle_state_bits = groups.live.live_bits;
+        self.recycle_state_prefix = groups.live.word_prefix;
+    }
+
+    /// Reclaims reusable metadata vectors and `dup_states` storage from a consumed streaming
+    /// [`InPlaceArgGroups`], immediately dropping its backing spilled `RowBuffer`s.
+    pub(super) fn recycle_arg_groups(&mut self, mut groups: InPlaceArgGroups) {
+        groups.state.buffers.clear();
+        groups.arg.buffers.clear();
+        groups.state.runs.clear();
+        groups.state.run_starts.clear();
+        groups.state.live_bits.clear();
+        groups.state.word_prefix.clear();
+        groups.arg.runs.clear();
+        groups.arg.run_starts.clear();
+        groups.arg.live_bits.clear();
+        groups.arg.word_prefix.clear();
+        groups.dup_states.clear();
+        groups.dup_arg_rows.clear();
+        groups.dup_by_arg.clear();
+        self.recycle_state_runs = groups.state.runs;
+        self.recycle_state_starts = groups.state.run_starts;
+        self.recycle_state_bits = groups.state.live_bits;
+        self.recycle_state_prefix = groups.state.word_prefix;
+        self.recycle_arg_runs = groups.arg.runs;
+        self.recycle_arg_starts = groups.arg.run_starts;
+        self.recycle_arg_bits = groups.arg.live_bits;
+        self.recycle_arg_prefix = groups.arg.word_prefix;
+        self.recycle_dup_states = Some(groups.dup_states);
+        self.recycle_dup_arg_rows = groups.dup_arg_rows;
+        self.recycle_dup_by_arg = groups.dup_by_arg;
     }
 
     /// Estimates distinct groups in a partition of `total_rows` rows from `self.last_ratio`.
@@ -753,6 +878,7 @@ unsafe fn hash_stored_row(mode: KeyMode, addr: u64) -> u64 {
             KeyMode::HashedPair(_)
             | KeyMode::HashedVarchar1 { .. }
             | KeyMode::HashedU64Varchar { .. }
+            | KeyMode::HashedU32Varchar { .. }
             | KeyMode::HashedGeneric => (addr as *const u64).read_unaligned(),
             KeyMode::CompactPair(desc) => {
                 let raw = (addr as *const [u64; 2]).read_unaligned();
@@ -892,6 +1018,7 @@ unsafe fn fill_chunk_hashes(
         KeyMode::HashedPair(_)
         | KeyMode::HashedVarchar1 { .. }
         | KeyMode::HashedU64Varchar { .. }
+        | KeyMode::HashedU32Varchar { .. }
         | KeyMode::HashedGeneric => {
             // SAFETY: forwarded to the caller.
             unsafe {
@@ -907,9 +1034,593 @@ unsafe fn fill_chunk_hashes(
     }
 }
 
-/// Monomorphic, zero-bounds-check, software-prefetched hash probe over a chunk of `len <= CHUNK`
-/// rows all sharing `mode`. Writes `u32::MAX` for each newly inserted row or the existing `row_id`
-/// for each duplicate into `out_found[..len]`.
+/// Prefetches out-of-line variable-width key payloads stored in `row_addr` according to `layout`.
+/// Verifies inline / length bounds before prefetching so short/inlined/NULL views never issue
+/// bogus address prefetches.
+///
+/// # Safety
+/// `row_addr` points to a valid stored key row matching `layout`.
+#[inline(always)]
+unsafe fn prefetch_generic_key_texts(layout: &RowLayout, row_addr: u64) {
+    // SAFETY: forwarded to the caller across all variable-width fields.
+    unsafe {
+        for field in layout.fields() {
+            if !field.ty.is_variable() || field.ty.tag() == tag::ARRAY {
+                continue;
+            }
+            if layout.uses_inline_text(field.ty) {
+                prefetch_inline_text_slot(field.ty, row_addr, field.offset);
+            } else {
+                let view = ((row_addr as usize + field.offset) as *const View).read_unaligned();
+                let size = view.size(field.ty);
+                if (field.ty.is_text() && size > 4) || (!field.ty.is_text() && size > 0) {
+                    let addr = view.address() as *const u8;
+                    prefetch_read(addr);
+                    if size > 64 {
+                        prefetch_read(addr.wrapping_add(64));
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct ProbeChunkSameModeTask<'a> {
+    mode: KeyMode,
+    key: &'a KeySpec,
+    slots: *mut u64,
+    mask: usize,
+    all_addrs: *const u64,
+    base_id: usize,
+    hashes: &'a [u64; CHUNK],
+    len: usize,
+    out_found: &'a mut [u32; CHUNK],
+}
+
+impl SimdTask for ProbeChunkSameModeTask<'_> {
+    type Output = KernelResult<()>;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) -> KernelResult<()> {
+        let Self {
+            mode,
+            key,
+            slots,
+            mask,
+            all_addrs,
+            base_id,
+            hashes,
+            len,
+            out_found,
+        } = self;
+        // SAFETY: forwarded from `probe_chunk_same_mode` across all specialized arms.
+        unsafe {
+            match mode {
+                KeyMode::Word32 => {
+                    for i in 0..len {
+                        if i + PROBE_PREFETCH < len {
+                            let nh = *hashes.get_unchecked(i + PROBE_PREFETCH);
+                            prefetch_read(slots.add((nh as usize) & mask) as *const u8);
+                        }
+                        let row_id = base_id + i;
+                        let addr = *all_addrs.add(row_id);
+                        let cur = (addr as *const u32).read_unaligned();
+                        let hash = *hashes.get_unchecked(i);
+                        let tag = hash_tag(hash);
+                        let mut idx = (hash as usize) & mask;
+                        let res = loop {
+                            let entry = *slots.add(idx);
+                            if entry == 0 {
+                                *slots.add(idx) = pack_slot(tag, row_id as u32);
+                                break u32::MAX;
+                            }
+                            let (etag, erow) = unpack_slot(entry);
+                            if etag == tag {
+                                let eaddr = *all_addrs.add(erow as usize);
+                                if (eaddr as *const u32).read_unaligned() == cur {
+                                    break erow;
+                                }
+                            }
+                            idx = (idx + 1) & mask;
+                        };
+                        *out_found.get_unchecked_mut(i) = res;
+                    }
+                }
+                KeyMode::Word64 => {
+                    for i in 0..len {
+                        if i + PROBE_PREFETCH < len {
+                            let nh = *hashes.get_unchecked(i + PROBE_PREFETCH);
+                            prefetch_read(slots.add((nh as usize) & mask) as *const u8);
+                        }
+                        let row_id = base_id + i;
+                        let addr = *all_addrs.add(row_id);
+                        let cur = (addr as *const u64).read_unaligned();
+                        let hash = *hashes.get_unchecked(i);
+                        let tag = hash_tag(hash);
+                        let mut idx = (hash as usize) & mask;
+                        let res = loop {
+                            let entry = *slots.add(idx);
+                            if entry == 0 {
+                                *slots.add(idx) = pack_slot(tag, row_id as u32);
+                                break u32::MAX;
+                            }
+                            let (etag, erow) = unpack_slot(entry);
+                            if etag == tag {
+                                let eaddr = *all_addrs.add(erow as usize);
+                                if (eaddr as *const u64).read_unaligned() == cur {
+                                    break erow;
+                                }
+                            }
+                            idx = (idx + 1) & mask;
+                        };
+                        *out_found.get_unchecked_mut(i) = res;
+                    }
+                }
+                KeyMode::HashedPair(desc) => {
+                    for i in 0..len {
+                        if i + PROBE_PREFETCH < len {
+                            let nh = *hashes.get_unchecked(i + PROBE_PREFETCH);
+                            prefetch_read(slots.add((nh as usize) & mask) as *const u8);
+                        }
+                        let row_id = base_id + i;
+                        let addr = *all_addrs.add(row_id);
+                        let cur = desc.mask_pair(((addr + 8) as *const [u64; 2]).read_unaligned());
+                        let hash = *hashes.get_unchecked(i);
+                        let tag = hash_tag(hash);
+                        let mut idx = (hash as usize) & mask;
+                        let res = loop {
+                            let entry = *slots.add(idx);
+                            if entry == 0 {
+                                *slots.add(idx) = pack_slot(tag, row_id as u32);
+                                break u32::MAX;
+                            }
+                            let (etag, erow) = unpack_slot(entry);
+                            if etag == tag {
+                                let eaddr = *all_addrs.add(erow as usize);
+                                let other = desc
+                                    .mask_pair(((eaddr + 8) as *const [u64; 2]).read_unaligned());
+                                if cur == other {
+                                    break erow;
+                                }
+                            }
+                            idx = (idx + 1) & mask;
+                        };
+                        *out_found.get_unchecked_mut(i) = res;
+                    }
+                }
+                KeyMode::CompactPair(desc) if desc.pair_mask[1] == 0 => {
+                    let mask0 = desc.pair_mask[0];
+                    for i in 0..len {
+                        if i + PROBE_PREFETCH < len {
+                            let nh = *hashes.get_unchecked(i + PROBE_PREFETCH);
+                            prefetch_read(slots.add((nh as usize) & mask) as *const u8);
+                        }
+                        let row_id = base_id + i;
+                        let addr = *all_addrs.add(row_id);
+                        let cur = (addr as *const u64).read_unaligned() & mask0;
+                        let hash = *hashes.get_unchecked(i);
+                        let tag = hash_tag(hash);
+                        let mut idx = (hash as usize) & mask;
+                        let res = loop {
+                            let entry = *slots.add(idx);
+                            if entry == 0 {
+                                *slots.add(idx) = pack_slot(tag, row_id as u32);
+                                break u32::MAX;
+                            }
+                            let (etag, erow) = unpack_slot(entry);
+                            if etag == tag {
+                                let eaddr = *all_addrs.add(erow as usize);
+                                if ((eaddr as *const u64).read_unaligned() & mask0) == cur {
+                                    break erow;
+                                }
+                            }
+                            idx = (idx + 1) & mask;
+                        };
+                        *out_found.get_unchecked_mut(i) = res;
+                    }
+                }
+                KeyMode::CompactPair(desc) => {
+                    for i in 0..len {
+                        if i + PROBE_PREFETCH < len {
+                            let nh = *hashes.get_unchecked(i + PROBE_PREFETCH);
+                            prefetch_read(slots.add((nh as usize) & mask) as *const u8);
+                        }
+                        let row_id = base_id + i;
+                        let addr = *all_addrs.add(row_id);
+                        let cur = desc.mask_pair((addr as *const [u64; 2]).read_unaligned());
+                        let hash = *hashes.get_unchecked(i);
+                        let tag = hash_tag(hash);
+                        let mut idx = (hash as usize) & mask;
+                        let res = loop {
+                            let entry = *slots.add(idx);
+                            if entry == 0 {
+                                *slots.add(idx) = pack_slot(tag, row_id as u32);
+                                break u32::MAX;
+                            }
+                            let (etag, erow) = unpack_slot(entry);
+                            if etag == tag {
+                                let eaddr = *all_addrs.add(erow as usize);
+                                let other =
+                                    desc.mask_pair((eaddr as *const [u64; 2]).read_unaligned());
+                                if cur == other {
+                                    break erow;
+                                }
+                            }
+                            idx = (idx + 1) & mask;
+                        };
+                        *out_found.get_unchecked_mut(i) = res;
+                    }
+                }
+                KeyMode::HashedVarchar1 { text_off } => {
+                    // 3-Pass chunked probe hiding DRAM/L3 latency on out-of-line URLs/strings:
+                    // Pass 1a: read-only `slots` scan -> prefetch `eaddr` and `a`'s `View.address`.
+                    let mut cand_erow = [u32::MAX; CHUNK];
+                    for i in 0..len {
+                        if i + PROBE_PREFETCH < len {
+                            let nh = *hashes.get_unchecked(i + PROBE_PREFETCH);
+                            prefetch_read(slots.add((nh as usize) & mask) as *const u8);
+                        }
+                        let hash = *hashes.get_unchecked(i);
+                        let tag = hash_tag(hash);
+                        let mut idx = (hash as usize) & mask;
+                        let mut hit = u32::MAX;
+                        loop {
+                            let entry = *slots.add(idx);
+                            if entry == 0 {
+                                break;
+                            }
+                            let (etag, erow) = unpack_slot(entry);
+                            if etag == tag {
+                                hit = erow;
+                                break;
+                            }
+                            idx = (idx + 1) & mask;
+                        }
+                        *cand_erow.get_unchecked_mut(i) = hit;
+                        if hit != u32::MAX {
+                            let eaddr = *all_addrs.add(hit as usize);
+                            prefetch_read(eaddr as *const u8);
+                            let addr = *all_addrs.add(base_id + i);
+                            prefetch_inline_text_slot(SqlType::VARCHAR, addr, text_off);
+                        }
+                    }
+                    // Pass 1b: `eaddr` now hot -> prefetch `b`'s out-of-line `View.address` (`+0`/`+64`).
+                    for i in 0..len {
+                        let erow = *cand_erow.get_unchecked(i);
+                        if erow != u32::MAX {
+                            let eaddr = *all_addrs.add(erow as usize);
+                            if (eaddr as *const u64).read_unaligned() == *hashes.get_unchecked(i) {
+                                prefetch_inline_text_slot(SqlType::VARCHAR, eaddr, text_off);
+                            }
+                        }
+                    }
+                    // Pass 2: verify exact key (both sides hot in L1/L2) or linear-probe & insert.
+                    for i in 0..len {
+                        let row_id = base_id + i;
+                        let addr = *all_addrs.add(row_id);
+                        let hash = *hashes.get_unchecked(i);
+                        let erow = *cand_erow.get_unchecked(i);
+                        if erow != u32::MAX {
+                            let eaddr = *all_addrs.add(erow as usize);
+                            if (eaddr as *const u64).read_unaligned() == hash
+                                && is_same_stored_inline_varchar(
+                                    (addr as usize + text_off) as *const u8,
+                                    (eaddr as usize + text_off) as *const u8,
+                                )
+                            {
+                                *out_found.get_unchecked_mut(i) = erow;
+                                continue;
+                            }
+                        }
+                        let tag = hash_tag(hash);
+                        let mut idx = (hash as usize) & mask;
+                        let res = loop {
+                            let entry = *slots.add(idx);
+                            if entry == 0 {
+                                *slots.add(idx) = pack_slot(tag, row_id as u32);
+                                break u32::MAX;
+                            }
+                            let (etag, cur_erow) = unpack_slot(entry);
+                            if etag == tag {
+                                let eaddr = *all_addrs.add(cur_erow as usize);
+                                if (eaddr as *const u64).read_unaligned() == hash
+                                    && is_same_stored_inline_varchar(
+                                        (addr as usize + text_off) as *const u8,
+                                        (eaddr as usize + text_off) as *const u8,
+                                    )
+                                {
+                                    break cur_erow;
+                                }
+                            }
+                            idx = (idx + 1) & mask;
+                        };
+                        *out_found.get_unchecked_mut(i) = res;
+                    }
+                }
+                KeyMode::HashedU64Varchar { fixed_off, text_off } => {
+                    // 3-Pass chunked probe for `(u64, VARCHAR)`.
+                    let mut cand_erow = [u32::MAX; CHUNK];
+                    for i in 0..len {
+                        if i + PROBE_PREFETCH < len {
+                            let nh = *hashes.get_unchecked(i + PROBE_PREFETCH);
+                            prefetch_read(slots.add((nh as usize) & mask) as *const u8);
+                        }
+                        let hash = *hashes.get_unchecked(i);
+                        let tag = hash_tag(hash);
+                        let mut idx = (hash as usize) & mask;
+                        let mut hit = u32::MAX;
+                        loop {
+                            let entry = *slots.add(idx);
+                            if entry == 0 {
+                                break;
+                            }
+                            let (etag, erow) = unpack_slot(entry);
+                            if etag == tag {
+                                hit = erow;
+                                break;
+                            }
+                            idx = (idx + 1) & mask;
+                        }
+                        *cand_erow.get_unchecked_mut(i) = hit;
+                        if hit != u32::MAX {
+                            let eaddr = *all_addrs.add(hit as usize);
+                            prefetch_read(eaddr as *const u8);
+                            let addr = *all_addrs.add(base_id + i);
+                            prefetch_inline_text_slot(SqlType::VARCHAR, addr, text_off);
+                        }
+                    }
+                    for i in 0..len {
+                        let erow = *cand_erow.get_unchecked(i);
+                        if erow != u32::MAX {
+                            let eaddr = *all_addrs.add(erow as usize);
+                            if (eaddr as *const u64).read_unaligned() == *hashes.get_unchecked(i) {
+                                prefetch_inline_text_slot(SqlType::VARCHAR, eaddr, text_off);
+                            }
+                        }
+                    }
+                    for i in 0..len {
+                        let row_id = base_id + i;
+                        let addr = *all_addrs.add(row_id);
+                        let cur_fixed =
+                            ((addr as usize + fixed_off) as *const u64).read_unaligned();
+                        let hash = *hashes.get_unchecked(i);
+                        let erow = *cand_erow.get_unchecked(i);
+                        if erow != u32::MAX {
+                            let eaddr = *all_addrs.add(erow as usize);
+                            if (eaddr as *const u64).read_unaligned() == hash
+                                && ((eaddr as usize + fixed_off) as *const u64).read_unaligned()
+                                    == cur_fixed
+                                && is_same_stored_inline_varchar(
+                                    (addr as usize + text_off) as *const u8,
+                                    (eaddr as usize + text_off) as *const u8,
+                                )
+                            {
+                                *out_found.get_unchecked_mut(i) = erow;
+                                continue;
+                            }
+                        }
+                        let tag = hash_tag(hash);
+                        let mut idx = (hash as usize) & mask;
+                        let res = loop {
+                            let entry = *slots.add(idx);
+                            if entry == 0 {
+                                *slots.add(idx) = pack_slot(tag, row_id as u32);
+                                break u32::MAX;
+                            }
+                            let (etag, cur_erow) = unpack_slot(entry);
+                            if etag == tag {
+                                let eaddr = *all_addrs.add(cur_erow as usize);
+                                if (eaddr as *const u64).read_unaligned() == hash
+                                    && ((eaddr as usize + fixed_off) as *const u64).read_unaligned()
+                                        == cur_fixed
+                                    && is_same_stored_inline_varchar(
+                                        (addr as usize + text_off) as *const u8,
+                                        (eaddr as usize + text_off) as *const u8,
+                                    )
+                                {
+                                    break cur_erow;
+                                }
+                            }
+                            idx = (idx + 1) & mask;
+                        };
+                        *out_found.get_unchecked_mut(i) = res;
+                    }
+                }
+                KeyMode::HashedU32Varchar { fixed_off, text_off } => {
+                    // 3-Pass chunked probe for `(u32, VARCHAR)` (e.g., Q34 `GROUP BY 1, URL`).
+                    let mut cand_erow = [u32::MAX; CHUNK];
+                    for i in 0..len {
+                        if i + PROBE_PREFETCH < len {
+                            let nh = *hashes.get_unchecked(i + PROBE_PREFETCH);
+                            prefetch_read(slots.add((nh as usize) & mask) as *const u8);
+                        }
+                        let hash = *hashes.get_unchecked(i);
+                        let tag = hash_tag(hash);
+                        let mut idx = (hash as usize) & mask;
+                        let mut hit = u32::MAX;
+                        loop {
+                            let entry = *slots.add(idx);
+                            if entry == 0 {
+                                break;
+                            }
+                            let (etag, erow) = unpack_slot(entry);
+                            if etag == tag {
+                                hit = erow;
+                                break;
+                            }
+                            idx = (idx + 1) & mask;
+                        }
+                        *cand_erow.get_unchecked_mut(i) = hit;
+                        if hit != u32::MAX {
+                            let eaddr = *all_addrs.add(hit as usize);
+                            prefetch_read(eaddr as *const u8);
+                            let addr = *all_addrs.add(base_id + i);
+                            prefetch_inline_text_slot(SqlType::VARCHAR, addr, text_off);
+                        }
+                    }
+                    for i in 0..len {
+                        let erow = *cand_erow.get_unchecked(i);
+                        if erow != u32::MAX {
+                            let eaddr = *all_addrs.add(erow as usize);
+                            if (eaddr as *const u64).read_unaligned() == *hashes.get_unchecked(i) {
+                                prefetch_inline_text_slot(SqlType::VARCHAR, eaddr, text_off);
+                            }
+                        }
+                    }
+                    for i in 0..len {
+                        let row_id = base_id + i;
+                        let addr = *all_addrs.add(row_id);
+                        let cur_fixed =
+                            ((addr as usize + fixed_off) as *const u32).read_unaligned();
+                        let hash = *hashes.get_unchecked(i);
+                        let erow = *cand_erow.get_unchecked(i);
+                        if erow != u32::MAX {
+                            let eaddr = *all_addrs.add(erow as usize);
+                            if (eaddr as *const u64).read_unaligned() == hash
+                                && ((eaddr as usize + fixed_off) as *const u32).read_unaligned()
+                                    == cur_fixed
+                                && is_same_stored_inline_varchar(
+                                    (addr as usize + text_off) as *const u8,
+                                    (eaddr as usize + text_off) as *const u8,
+                                )
+                            {
+                                *out_found.get_unchecked_mut(i) = erow;
+                                continue;
+                            }
+                        }
+                        let tag = hash_tag(hash);
+                        let mut idx = (hash as usize) & mask;
+                        let res = loop {
+                            let entry = *slots.add(idx);
+                            if entry == 0 {
+                                *slots.add(idx) = pack_slot(tag, row_id as u32);
+                                break u32::MAX;
+                            }
+                            let (etag, cur_erow) = unpack_slot(entry);
+                            if etag == tag {
+                                let eaddr = *all_addrs.add(cur_erow as usize);
+                                if (eaddr as *const u64).read_unaligned() == hash
+                                    && ((eaddr as usize + fixed_off) as *const u32).read_unaligned()
+                                        == cur_fixed
+                                    && is_same_stored_inline_varchar(
+                                        (addr as usize + text_off) as *const u8,
+                                        (eaddr as usize + text_off) as *const u8,
+                                    )
+                                {
+                                    break cur_erow;
+                                }
+                            }
+                            idx = (idx + 1) & mask;
+                        };
+                        *out_found.get_unchecked_mut(i) = res;
+                    }
+                }
+                KeyMode::HashedGeneric => {
+                    let has_var_texts = key
+                        .layout
+                        .fields()
+                        .iter()
+                        .any(|f| f.ty.is_variable() && f.ty.tag() != tag::ARRAY);
+                    let mut cand_erow = [u32::MAX; CHUNK];
+                    for i in 0..len {
+                        if i + PROBE_PREFETCH < len {
+                            let nh = *hashes.get_unchecked(i + PROBE_PREFETCH);
+                            prefetch_read(slots.add((nh as usize) & mask) as *const u8);
+                        }
+                        let hash = *hashes.get_unchecked(i);
+                        let tag = hash_tag(hash);
+                        let mut idx = (hash as usize) & mask;
+                        let mut hit = u32::MAX;
+                        loop {
+                            let entry = *slots.add(idx);
+                            if entry == 0 {
+                                break;
+                            }
+                            let (etag, erow) = unpack_slot(entry);
+                            if etag == tag {
+                                hit = erow;
+                                break;
+                            }
+                            idx = (idx + 1) & mask;
+                        }
+                        *cand_erow.get_unchecked_mut(i) = hit;
+                        if hit != u32::MAX {
+                            let eaddr = *all_addrs.add(hit as usize);
+                            prefetch_read(eaddr as *const u8);
+                            if has_var_texts {
+                                let addr = *all_addrs.add(base_id + i);
+                                prefetch_generic_key_texts(&key.layout, addr);
+                            }
+                        }
+                    }
+                    if has_var_texts {
+                        for i in 0..len {
+                            let erow = *cand_erow.get_unchecked(i);
+                            if erow != u32::MAX {
+                                let eaddr = *all_addrs.add(erow as usize);
+                                if (eaddr as *const u64).read_unaligned()
+                                    == *hashes.get_unchecked(i)
+                                {
+                                    prefetch_generic_key_texts(&key.layout, eaddr);
+                                }
+                            }
+                        }
+                    }
+                    for i in 0..len {
+                        let row_id = base_id + i;
+                        let addr = *all_addrs.add(row_id);
+                        let hash = *hashes.get_unchecked(i);
+                        let erow = *cand_erow.get_unchecked(i);
+                        if erow != u32::MAX {
+                            let eaddr = *all_addrs.add(erow as usize);
+                            if (eaddr as *const u64).read_unaligned() == hash
+                                && has_same_key(
+                                    &key.shape,
+                                    &key.layout,
+                                    addr as *const u8,
+                                    eaddr as *const u8,
+                                )?
+                            {
+                                *out_found.get_unchecked_mut(i) = erow;
+                                continue;
+                            }
+                        }
+                        let tag = hash_tag(hash);
+                        let mut idx = (hash as usize) & mask;
+                        let res = loop {
+                            let entry = *slots.add(idx);
+                            if entry == 0 {
+                                *slots.add(idx) = pack_slot(tag, row_id as u32);
+                                break u32::MAX;
+                            }
+                            let (etag, cur_erow) = unpack_slot(entry);
+                            if etag == tag {
+                                let eaddr = *all_addrs.add(cur_erow as usize);
+                                if (eaddr as *const u64).read_unaligned() == hash
+                                    && has_same_key(
+                                        &key.shape,
+                                        &key.layout,
+                                        addr as *const u8,
+                                        eaddr as *const u8,
+                                    )?
+                                {
+                                    break cur_erow;
+                                }
+                            }
+                            idx = (idx + 1) & mask;
+                        };
+                        *out_found.get_unchecked_mut(i) = res;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Monomorphic, zero-bounds-check, SIMD-dispatched, software-prefetched hash probe over a chunk
+/// of `len <= CHUNK` rows all sharing `mode`. Writes `u32::MAX` for each newly inserted row or
+/// the existing `row_id` for each duplicate into `out_found[..len]`.
 ///
 /// # Safety
 /// - `slots` points to `mask + 1` valid `u64` slots with `< 50%` load after inserting `len` rows.
@@ -918,6 +1629,7 @@ unsafe fn fill_chunk_hashes(
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 unsafe fn probe_chunk_same_mode(
+    tier: Tier,
     mode: KeyMode,
     key: &KeySpec,
     slots: *mut u64,
@@ -928,273 +1640,20 @@ unsafe fn probe_chunk_same_mode(
     len: usize,
     out_found: &mut [u32; CHUNK],
 ) -> KernelResult<()> {
-    // SAFETY: forwarded to the caller across all specialized arms.
-    unsafe {
-        match mode {
-            KeyMode::Word32 => {
-                for i in 0..len {
-                    if i + PROBE_PREFETCH < len {
-                        let nh = *hashes.get_unchecked(i + PROBE_PREFETCH);
-                        prefetch_read(slots.add((nh as usize) & mask) as *const u8);
-                    }
-                    let row_id = base_id + i;
-                    let addr = *all_addrs.add(row_id);
-                    let cur = (addr as *const u32).read_unaligned();
-                    let hash = *hashes.get_unchecked(i);
-                    let tag = hash_tag(hash);
-                    let mut idx = (hash as usize) & mask;
-                    let res = loop {
-                        let entry = *slots.add(idx);
-                        if entry == 0 {
-                            *slots.add(idx) = pack_slot(tag, row_id as u32);
-                            break u32::MAX;
-                        }
-                        let (etag, erow) = unpack_slot(entry);
-                        if etag == tag {
-                            let eaddr = *all_addrs.add(erow as usize);
-                            if (eaddr as *const u32).read_unaligned() == cur {
-                                break erow;
-                            }
-                        }
-                        idx = (idx + 1) & mask;
-                    };
-                    *out_found.get_unchecked_mut(i) = res;
-                }
-            }
-            KeyMode::Word64 => {
-                for i in 0..len {
-                    if i + PROBE_PREFETCH < len {
-                        let nh = *hashes.get_unchecked(i + PROBE_PREFETCH);
-                        prefetch_read(slots.add((nh as usize) & mask) as *const u8);
-                    }
-                    let row_id = base_id + i;
-                    let addr = *all_addrs.add(row_id);
-                    let cur = (addr as *const u64).read_unaligned();
-                    let hash = *hashes.get_unchecked(i);
-                    let tag = hash_tag(hash);
-                    let mut idx = (hash as usize) & mask;
-                    let res = loop {
-                        let entry = *slots.add(idx);
-                        if entry == 0 {
-                            *slots.add(idx) = pack_slot(tag, row_id as u32);
-                            break u32::MAX;
-                        }
-                        let (etag, erow) = unpack_slot(entry);
-                        if etag == tag {
-                            let eaddr = *all_addrs.add(erow as usize);
-                            if (eaddr as *const u64).read_unaligned() == cur {
-                                break erow;
-                            }
-                        }
-                        idx = (idx + 1) & mask;
-                    };
-                    *out_found.get_unchecked_mut(i) = res;
-                }
-            }
-            KeyMode::HashedPair(desc) => {
-                for i in 0..len {
-                    if i + PROBE_PREFETCH < len {
-                        let nh = *hashes.get_unchecked(i + PROBE_PREFETCH);
-                        prefetch_read(slots.add((nh as usize) & mask) as *const u8);
-                    }
-                    let row_id = base_id + i;
-                    let addr = *all_addrs.add(row_id);
-                    let cur = desc.mask_pair(((addr + 8) as *const [u64; 2]).read_unaligned());
-                    let hash = *hashes.get_unchecked(i);
-                    let tag = hash_tag(hash);
-                    let mut idx = (hash as usize) & mask;
-                    let res = loop {
-                        let entry = *slots.add(idx);
-                        if entry == 0 {
-                            *slots.add(idx) = pack_slot(tag, row_id as u32);
-                            break u32::MAX;
-                        }
-                        let (etag, erow) = unpack_slot(entry);
-                        if etag == tag {
-                            let eaddr = *all_addrs.add(erow as usize);
-                            let other =
-                                desc.mask_pair(((eaddr + 8) as *const [u64; 2]).read_unaligned());
-                            if cur == other {
-                                break erow;
-                            }
-                        }
-                        idx = (idx + 1) & mask;
-                    };
-                    *out_found.get_unchecked_mut(i) = res;
-                }
-            }
-            KeyMode::CompactPair(desc) if desc.pair_mask[1] == 0 => {
-                let mask0 = desc.pair_mask[0];
-                for i in 0..len {
-                    if i + PROBE_PREFETCH < len {
-                        let nh = *hashes.get_unchecked(i + PROBE_PREFETCH);
-                        prefetch_read(slots.add((nh as usize) & mask) as *const u8);
-                    }
-                    let row_id = base_id + i;
-                    let addr = *all_addrs.add(row_id);
-                    let cur = (addr as *const u64).read_unaligned() & mask0;
-                    let hash = *hashes.get_unchecked(i);
-                    let tag = hash_tag(hash);
-                    let mut idx = (hash as usize) & mask;
-                    let res = loop {
-                        let entry = *slots.add(idx);
-                        if entry == 0 {
-                            *slots.add(idx) = pack_slot(tag, row_id as u32);
-                            break u32::MAX;
-                        }
-                        let (etag, erow) = unpack_slot(entry);
-                        if etag == tag {
-                            let eaddr = *all_addrs.add(erow as usize);
-                            if ((eaddr as *const u64).read_unaligned() & mask0) == cur {
-                                break erow;
-                            }
-                        }
-                        idx = (idx + 1) & mask;
-                    };
-                    *out_found.get_unchecked_mut(i) = res;
-                }
-            }
-            KeyMode::CompactPair(desc) => {
-                for i in 0..len {
-                    if i + PROBE_PREFETCH < len {
-                        let nh = *hashes.get_unchecked(i + PROBE_PREFETCH);
-                        prefetch_read(slots.add((nh as usize) & mask) as *const u8);
-                    }
-                    let row_id = base_id + i;
-                    let addr = *all_addrs.add(row_id);
-                    let cur = desc.mask_pair((addr as *const [u64; 2]).read_unaligned());
-                    let hash = *hashes.get_unchecked(i);
-                    let tag = hash_tag(hash);
-                    let mut idx = (hash as usize) & mask;
-                    let res = loop {
-                        let entry = *slots.add(idx);
-                        if entry == 0 {
-                            *slots.add(idx) = pack_slot(tag, row_id as u32);
-                            break u32::MAX;
-                        }
-                        let (etag, erow) = unpack_slot(entry);
-                        if etag == tag {
-                            let eaddr = *all_addrs.add(erow as usize);
-                            let other = desc.mask_pair((eaddr as *const [u64; 2]).read_unaligned());
-                            if cur == other {
-                                break erow;
-                            }
-                        }
-                        idx = (idx + 1) & mask;
-                    };
-                    *out_found.get_unchecked_mut(i) = res;
-                }
-            }
-            KeyMode::HashedVarchar1 { text_off } => {
-                for i in 0..len {
-                    if i + PROBE_PREFETCH < len {
-                        let nh = *hashes.get_unchecked(i + PROBE_PREFETCH);
-                        prefetch_read(slots.add((nh as usize) & mask) as *const u8);
-                    }
-                    let row_id = base_id + i;
-                    let addr = *all_addrs.add(row_id);
-                    let hash = *hashes.get_unchecked(i);
-                    let tag = hash_tag(hash);
-                    let mut idx = (hash as usize) & mask;
-                    let res = loop {
-                        let entry = *slots.add(idx);
-                        if entry == 0 {
-                            *slots.add(idx) = pack_slot(tag, row_id as u32);
-                            break u32::MAX;
-                        }
-                        let (etag, erow) = unpack_slot(entry);
-                        if etag == tag {
-                            let eaddr = *all_addrs.add(erow as usize);
-                            if (eaddr as *const u64).read_unaligned() == hash
-                                && is_same_stored_inline_varchar(
-                                    (addr as usize + text_off) as *const u8,
-                                    (eaddr as usize + text_off) as *const u8,
-                                )
-                            {
-                                break erow;
-                            }
-                        }
-                        idx = (idx + 1) & mask;
-                    };
-                    *out_found.get_unchecked_mut(i) = res;
-                }
-            }
-            KeyMode::HashedU64Varchar { fixed_off, text_off } => {
-                for i in 0..len {
-                    if i + PROBE_PREFETCH < len {
-                        let nh = *hashes.get_unchecked(i + PROBE_PREFETCH);
-                        prefetch_read(slots.add((nh as usize) & mask) as *const u8);
-                    }
-                    let row_id = base_id + i;
-                    let addr = *all_addrs.add(row_id);
-                    let cur_fixed = ((addr as usize + fixed_off) as *const u64).read_unaligned();
-                    let hash = *hashes.get_unchecked(i);
-                    let tag = hash_tag(hash);
-                    let mut idx = (hash as usize) & mask;
-                    let res = loop {
-                        let entry = *slots.add(idx);
-                        if entry == 0 {
-                            *slots.add(idx) = pack_slot(tag, row_id as u32);
-                            break u32::MAX;
-                        }
-                        let (etag, erow) = unpack_slot(entry);
-                        if etag == tag {
-                            let eaddr = *all_addrs.add(erow as usize);
-                            if (eaddr as *const u64).read_unaligned() == hash
-                                && ((eaddr as usize + fixed_off) as *const u64).read_unaligned()
-                                    == cur_fixed
-                                && is_same_stored_inline_varchar(
-                                    (addr as usize + text_off) as *const u8,
-                                    (eaddr as usize + text_off) as *const u8,
-                                )
-                            {
-                                break erow;
-                            }
-                        }
-                        idx = (idx + 1) & mask;
-                    };
-                    *out_found.get_unchecked_mut(i) = res;
-                }
-            }
-            KeyMode::HashedGeneric => {
-                for i in 0..len {
-                    if i + PROBE_PREFETCH < len {
-                        let nh = *hashes.get_unchecked(i + PROBE_PREFETCH);
-                        prefetch_read(slots.add((nh as usize) & mask) as *const u8);
-                    }
-                    let row_id = base_id + i;
-                    let addr = *all_addrs.add(row_id);
-                    let hash = *hashes.get_unchecked(i);
-                    let tag = hash_tag(hash);
-                    let mut idx = (hash as usize) & mask;
-                    let res = loop {
-                        let entry = *slots.add(idx);
-                        if entry == 0 {
-                            *slots.add(idx) = pack_slot(tag, row_id as u32);
-                            break u32::MAX;
-                        }
-                        let (etag, erow) = unpack_slot(entry);
-                        if etag == tag {
-                            let eaddr = *all_addrs.add(erow as usize);
-                            if (eaddr as *const u64).read_unaligned() == hash
-                                && has_same_key(
-                                    &key.shape,
-                                    &key.layout,
-                                    addr as *const u8,
-                                    eaddr as *const u8,
-                                )?
-                            {
-                                break erow;
-                            }
-                        }
-                        idx = (idx + 1) & mask;
-                    };
-                    *out_found.get_unchecked_mut(i) = res;
-                }
-            }
-        }
-    }
-    Ok(())
+    dispatch(
+        tier,
+        ProbeChunkSameModeTask {
+            mode,
+            key,
+            slots,
+            mask,
+            all_addrs,
+            base_id,
+            hashes,
+            len,
+            out_found,
+        },
+    )
 }
 
 /// Monomorphic, software-prefetched probe for compact arg rows when `state_total > 0` and
@@ -1721,8 +2180,14 @@ pub(super) unsafe fn merge_state_buffers_inplace(
     let key_size = spec.key_size();
     let state_size = spec.state_size;
 
-    let mut runs = AcVec::new_in(allocator.clone());
-    let mut run_starts = AcVec::new_in(allocator.clone());
+    let mut runs = std::mem::replace(
+        &mut scratch.recycle_state_runs,
+        AcVec::new_in(allocator.clone()),
+    );
+    let mut run_starts = std::mem::replace(
+        &mut scratch.recycle_state_starts,
+        AcVec::new_in(allocator.clone()),
+    );
     scratch.row_addrs.clear();
     let total_rows = collect_runs_and_addrs(
         &mut buffers,
@@ -1741,7 +2206,11 @@ pub(super) unsafe fn merge_state_buffers_inplace(
     }
 
     let word_count = total_rows.div_ceil(64);
-    let mut live_bits = AcVec::new_in(allocator.clone());
+    let mut live_bits = std::mem::replace(
+        &mut scratch.recycle_state_bits,
+        AcVec::new_in(allocator.clone()),
+    );
+    live_bits.clear();
     live_bits.resize(word_count, 0u64)?;
 
     let init_cap = estimated_groups
@@ -1775,7 +2244,7 @@ pub(super) unsafe fn merge_state_buffers_inplace(
         unsafe {
             fill_chunk_hashes(tier, mode, all_addrs.add(first), len, &mut hashes);
             probe_chunk_same_mode(
-                mode, key, slots_ptr, mask, all_addrs, first, &hashes, len, &mut found,
+                tier, mode, key, slots_ptr, mask, all_addrs, first, &hashes, len, &mut found,
             )?;
         }
         for (i, &hit) in found[..len].iter().enumerate() {
@@ -1817,7 +2286,10 @@ pub(super) unsafe fn merge_state_buffers_inplace(
         }
     }
 
-    let mut word_prefix = AcVec::new_in(allocator.clone());
+    let mut word_prefix = std::mem::replace(
+        &mut scratch.recycle_state_prefix,
+        AcVec::new_in(allocator.clone()),
+    );
     let counted = build_word_prefix(&live_bits, &mut word_prefix)?;
     debug_assert_eq!(counted, live_count);
     scratch.last_ratio = Some((total_rows, live_count));
@@ -2506,10 +2978,22 @@ pub(super) unsafe fn merge_arg_buffers_inplace(
     let is_sole_count_star = spec.is_sole_count_star;
     let chunk_rows = arg_merge_chunk_rows(spec);
 
-    let mut state_runs = AcVec::new_in(allocator.clone());
-    let mut state_run_starts = AcVec::new_in(allocator.clone());
-    let mut arg_runs = AcVec::new_in(allocator.clone());
-    let mut arg_run_starts = AcVec::new_in(allocator.clone());
+    let mut state_runs = std::mem::replace(
+        &mut scratch.recycle_state_runs,
+        AcVec::new_in(allocator.clone()),
+    );
+    let mut state_run_starts = std::mem::replace(
+        &mut scratch.recycle_state_starts,
+        AcVec::new_in(allocator.clone()),
+    );
+    let mut arg_runs = std::mem::replace(
+        &mut scratch.recycle_arg_runs,
+        AcVec::new_in(allocator.clone()),
+    );
+    let mut arg_run_starts = std::mem::replace(
+        &mut scratch.recycle_arg_starts,
+        AcVec::new_in(allocator.clone()),
+    );
 
     scratch.row_addrs.clear();
     let state_total = collect_runs_and_addrs(
@@ -2533,8 +3017,22 @@ pub(super) unsafe fn merge_arg_buffers_inplace(
         ));
     }
 
-    let mut dup_states = RowArray::new(state_size, allocator)?;
-    let mut dup_arg_rows = AcVec::new_in(allocator.clone());
+    let mut dup_states = match scratch
+        .recycle_dup_states
+        .take()
+        .filter(|ds| ds.stride() == state_size)
+    {
+        Some(mut ds) => {
+            ds.clear();
+            ds
+        }
+        None => RowArray::new(state_size, allocator)?,
+    };
+    let mut dup_arg_rows = std::mem::replace(
+        &mut scratch.recycle_dup_arg_rows,
+        AcVec::new_in(allocator.clone()),
+    );
+    dup_arg_rows.clear();
 
     if total_rows == 0 {
         return Ok(InPlaceArgGroups {
@@ -2560,9 +3058,17 @@ pub(super) unsafe fn merge_arg_buffers_inplace(
         });
     }
 
-    let mut state_live_bits = AcVec::new_in(allocator.clone());
+    let mut state_live_bits = std::mem::replace(
+        &mut scratch.recycle_state_bits,
+        AcVec::new_in(allocator.clone()),
+    );
+    state_live_bits.clear();
     state_live_bits.resize(state_total.div_ceil(64), 0u64)?;
-    let mut arg_live_bits = AcVec::new_in(allocator.clone());
+    let mut arg_live_bits = std::mem::replace(
+        &mut scratch.recycle_arg_bits,
+        AcVec::new_in(allocator.clone()),
+    );
+    arg_live_bits.clear();
     arg_live_bits.resize(arg_total.div_ceil(64), 0u64)?;
 
     if !spec.aggregations.is_empty() {
@@ -2624,7 +3130,7 @@ pub(super) unsafe fn merge_arg_buffers_inplace(
         unsafe {
             fill_chunk_hashes(tier, state_mode, all_addrs.add(first), len, &mut hashes);
             probe_chunk_same_mode(
-                state_mode, key, slots_ptr, mask, all_addrs, first, &hashes, len, &mut found,
+                tier, state_mode, key, slots_ptr, mask, all_addrs, first, &hashes, len, &mut found,
             )?;
         }
         for (i, &hit) in found[..len].iter().enumerate() {
@@ -2704,7 +3210,7 @@ pub(super) unsafe fn merge_arg_buffers_inplace(
                 }
                 _ => {
                     probe_chunk_same_mode(
-                        arg_mode, key, slots_ptr, mask, all_addrs, base_id, &hashes, len,
+                        tier, arg_mode, key, slots_ptr, mask, all_addrs, base_id, &hashes, len,
                         &mut found,
                     )?;
                 }
@@ -2840,14 +3346,25 @@ pub(super) unsafe fn merge_arg_buffers_inplace(
         flush_dup_arg_updates(spec, arg_row, tier, &dup_states, scratch, allocator)?;
     }
 
-    let mut state_word_prefix = AcVec::new_in(allocator.clone());
+    let mut state_word_prefix = std::mem::replace(
+        &mut scratch.recycle_state_prefix,
+        AcVec::new_in(allocator.clone()),
+    );
     let sc = build_word_prefix(&state_live_bits, &mut state_word_prefix)?;
     debug_assert_eq!(sc, state_live_count);
-    let mut arg_word_prefix = AcVec::new_in(allocator.clone());
+    let mut arg_word_prefix = std::mem::replace(
+        &mut scratch.recycle_arg_prefix,
+        AcVec::new_in(allocator.clone()),
+    );
     let ac = build_word_prefix(&arg_live_bits, &mut arg_word_prefix)?;
     debug_assert_eq!(ac, arg_live_count);
 
-    let mut dup_by_arg = AcVec::with_capacity_in(dup_arg_rows.len(), allocator.clone())?;
+    let mut dup_by_arg = std::mem::replace(
+        &mut scratch.recycle_dup_by_arg,
+        AcVec::new_in(allocator.clone()),
+    );
+    dup_by_arg.clear();
+    dup_by_arg.reserve(dup_arg_rows.len())?;
     if !dup_arg_rows.is_empty() {
         if dup_arg_rows.len().saturating_mul(8) >= arg_total {
             // Linear pass yields `dup_by_arg` already sorted by `arg_id` in O(arg_total).
@@ -2962,22 +3479,20 @@ pub(super) unsafe fn count_distinct_inplace(
     let row_size = spec.row_size();
     let arg_row_size = spec.arg_row.as_ref().map_or(0, |a| a.row_size);
 
-    let mut tmp_runs = AcVec::new_in(allocator.clone());
-    let mut tmp_starts = AcVec::new_in(allocator.clone());
     scratch.row_addrs.clear();
     let state_total = collect_runs_and_addrs(
         &mut buffers,
         row_size,
-        &mut tmp_runs,
-        &mut tmp_starts,
+        &mut scratch.tmp_runs,
+        &mut scratch.tmp_starts,
         &mut scratch.row_addrs,
     )?;
     let arg_total = if arg_row_size > 0 && !arg_buffers.is_empty() {
         collect_runs_and_addrs(
             &mut arg_buffers,
             arg_row_size,
-            &mut tmp_runs,
-            &mut tmp_starts,
+            &mut scratch.tmp_runs,
+            &mut scratch.tmp_starts,
             &mut scratch.row_addrs,
         )?
     } else {
@@ -3025,7 +3540,7 @@ pub(super) unsafe fn count_distinct_inplace(
         unsafe {
             fill_chunk_hashes(tier, state_mode, all_addrs.add(first), len, &mut hashes);
             probe_chunk_same_mode(
-                state_mode, key, slots_ptr, mask, all_addrs, first, &hashes, len, &mut found,
+                tier, state_mode, key, slots_ptr, mask, all_addrs, first, &hashes, len, &mut found,
             )?;
         }
         for &hit in &found[..len] {
@@ -3070,7 +3585,7 @@ pub(super) unsafe fn count_distinct_inplace(
                 }
                 _ => {
                     probe_chunk_same_mode(
-                        arg_mode, key, slots_ptr, mask, all_addrs, base_id, &hashes, len,
+                        tier, arg_mode, key, slots_ptr, mask, all_addrs, base_id, &hashes, len,
                         &mut found,
                     )?;
                 }

@@ -803,7 +803,11 @@ impl RowBuffer {
         if self.fixed_chunk > 0 {
             let fixed = self.fixed_chunk as usize;
             let target = if self.chunks.is_empty() {
-                MIN_CHUNK
+                if query_limit.is_none() && fixed >= (16 << 10) {
+                    (4 << 10).min(fixed)
+                } else {
+                    MIN_CHUNK
+                }
             } else {
                 match query_limit {
                     Some(limit) => (limit / 4096).clamp(MIN_CHUNK, fixed),

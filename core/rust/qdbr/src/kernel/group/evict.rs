@@ -22,31 +22,31 @@
  *
  ******************************************************************************/
 
-//! G-2 Fixed-size 4-way set-associative evicting group table with Second-Chance CLOCK eviction.
+//! G-2 Cross-CPU L1d/L2 Frozen Heavy-Hitter Filter (`HeavyHitterTable`).
 //!
 //! Once a multi-driver local hash table has spilled repeatedly (`>= 2` spills) on a skewed
-//! high-cardinality stream where hot keys still repeat (`!are_all_new`), the driver switches from
-//! dumping and rebuilding the full local table to this fixed-size 4-way evicting table
-//! (`32,768` slots / `<= 2 MiB` per driver, scaling cleanly down under a query memory limit):
+//! high-cardinality stream where hot keys still repeat (`!are_all_new`), the driver switches to
+//! this cache-sized 4-way set-associative heavy-hitter filter:
 //!
-//! - **Tag-first exact-slot prefetch**: Pass 1a runs one SIMD 4x`u16` tag compare per row
-//!   (`cmeq.4h + fmov` on AArch64 / `vpcmpeqw + vmovq` on x86-64 via raw 64-bit lane mask),
-//!   caches the candidate slot index (with bit 31 flagging rare multi-way tag collisions), and
-//!   prefetches ONLY the matched row slot (zero row prefetches wasted on cold misses). For
-//!   variable-width keys Pass 1b prefetches out-of-line text payloads directly from the cached
-//!   candidate slot before Pass 2 compares via [`View`] with zero inline re-packing.
-//! - **Zero-hot-write Second-Chance CLOCK**: each set packs a 2-bit hand and 4 reference bits into
-//!   a single byte (`8 KiB` total). Once a hot key gets its first repeat hit, its reference bit is
-//!   `1` and all subsequent hits are read-only; cold misses sweep past referenced ways so hot keys
-//!   remain resident across cold tails while evicted victims batch through [`Spread::place`] +
-//!   [`copy_stride_to_targets`] or [`SwwcBuffer::scatter_staged`].
-//! - **Fused in-cache state updates**: common unfiltered fixed-width aggregates (`COUNT(*)`,
-//!   `COUNT(col)`, `SUM(SHORT/INT/LONG)`) update directly inside the matched row while its cache
-//!   line is hot in registers -- zero `batch_states`, zero `dirty_bits`, zero second scatter pass.
-//!   Other aggregates accumulate into `batch_states` and flush in one contiguous
-//!   [`Inputs::add_all_each`] call whenever no victim slot is dirty.
-//! - **Adaptive bypass**: evaluates hit rate every [`EVAL_WINDOW_ROWS`] rows and exits cleanly to
-//!   `Pass::Skip` if hit rate falls below `25%` (`window_hits * 4 < window_rows`).
+//! - **Cross-CPU L1d/L2 sizing**: `tags` is strictly bounded to `<= 16 KiB` (`<= 2,048` 4-way
+//!   sets) so Pass 1a probes stay L1d-resident on Intel, AMD, and ARM64 CPUs, while total
+//!   `tags + rows` stays within `(l2_cache_bytes() / 4).clamp(64 KiB, 256 KiB)` (or smaller under
+//!   a query memory limit).
+//! - **Zero-eviction 2-hit Bloom doorkeeper warmup -> Frozen read-only tags**: during warmup
+//!   (`WARMUP_ROWS = 4,096`), a reusable 16 KiB 2-hash Bloom filter admits only keys seen `>= 2`
+//!   times into empty ways (up to `75%` load) with zero evictions, zero CLOCK metadata, and zero
+//!   mid-batch dirty flushes. Once warmed up, the doorkeeper is freed and `tags` becomes 100%
+//!   read-only in L1d.
+//! - **Zero-write cold-miss bypass to `arg_rows` + SWWC**: cold misses perform zero writes to
+//!   `tags` or `rows` and route directly into `spilled.arg_rows` + `arg_swwc` (keeping 8/16/32B
+//!   SWWC and Stage-2 `InPlaceArgGroups` / `DirectCountTopK` singleton-skipping active), while
+//!   the `<= 4K` resident hot rows flush once at end of Stage-1 (or on bounded drift re-seed) into
+//!   `spilled.rows`.
+//! - **Principled cost-model exit + Straggler Guard + Bounded Drift Re-Seed**: evaluates hit rate
+//!   every [`EVAL_WINDOW_ROWS`] rows against the physical break-even threshold (`45%/40%/30%/25%/20%`
+//!   by key/SWWC/agg weight), protects Stage-2 partitions from single-key skew stragglers via a
+//!   zero-inner-loop sampled Misra-Gries tracker, and allows rate-limited drift re-seeding when a
+//!   previously productive stream shifts its heavy hitters.
 
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::agg::heap::Heap;
@@ -55,8 +55,10 @@ use crate::kernel::expr::arena::Arena;
 use crate::kernel::expr::types::SqlType;
 use crate::kernel::expr::vector::Value;
 use crate::kernel::expr::view::View;
+use crate::kernel::group::apart::{collect_packed8_args, collect_packed_args};
+use crate::kernel::group::hash::Spilled;
 use crate::kernel::group::inputs::{GroupInput, Inputs};
-use crate::kernel::group::spec::{GroupSpec, InlineEvictOp};
+use crate::kernel::group::spec::{ArgRowSpec, GroupSpec, InlineEvictOp};
 use crate::kernel::group::swwc::SwwcBuffer;
 use crate::kernel::hash::hash_word;
 use crate::kernel::key_columns::{
@@ -65,9 +67,10 @@ use crate::kernel::key_columns::{
 };
 use crate::kernel::lists::{Excess, Renew};
 use crate::kernel::partition::{Partitioning, Spread};
-use crate::kernel::prefetch::prefetch_read;
+use crate::kernel::prefetch::{l2_cache_bytes, prefetch_read};
 use crate::kernel::row_store::{
-    copy_row, copy_stride_to_targets, pack_inline_text, Block, MAX_INLINE_TEXT_BYTES,
+    copy_row, copy_stride_to_targets, pack_inline_text, scatter_arg_columns_selected, Block, Field,
+    PackedArg, MAX_INLINE_TEXT_BYTES, MAX_STACK_COLUMNS,
 };
 use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier, CHUNK};
 use std::hint::select_unpredictable;
@@ -77,34 +80,91 @@ use std::simd::u16x4;
 
 /// Associativity of each set.
 const WAYS: usize = 4;
-/// Default number of 4-way sets (`8,192 * 4 = 32,768` slots, staying compact and cache-resident
-/// while scaling cleanly down for wide rows or under a query memory limit).
-const DEFAULT_SETS: usize = 8_192;
-/// Minimum number of 4-way sets (`256 * 4 = 1,024` slots) before skipping evicting table activation.
+/// Maximum number of 4-way sets (`2,048 * 4 * 2 B = 16 KiB` tags, fitting L1d on all CPUs).
+const MAX_SETS: usize = 2_048;
+/// Minimum number of 4-way sets (`256 * 4 = 1,024` slots) before skipping heavy-hitter activation.
 const MIN_SETS: usize = 256;
-/// Maximum byte footprint of one driver's evicting table (`2 MiB`).
-const MAX_TABLE_BYTES: usize = 2 << 20;
-/// Rows per hit-rate evaluation window before deciding whether to exit to `Pass::Skip`.
+/// Lower clamp on L2-derived table budget (`64 KiB`, e.g., 256 KiB Skylake L2 / 4).
+const MIN_L2_BUDGET_BYTES: usize = 64 << 10;
+/// Upper clamp on L2-derived table budget (`256 KiB`, e.g., 1 MiB Zen 5 L2 / 4, bounded on Apple Silicon).
+const MAX_L2_BUDGET_BYTES: usize = 256 << 10;
+/// Size of the 2-hit Bloom doorkeeper in bits (`131,072` bits = `16 KiB`, L1d-resident).
+const DOORKEEPER_BITS: usize = 1 << 17;
+const DOORKEEPER_MASK: usize = DOORKEEPER_BITS - 1;
+const DOORKEEPER_WORDS: usize = DOORKEEPER_BITS / 64;
+const DOORKEEPER_BYTES: usize = DOORKEEPER_WORDS * size_of::<u64>();
+/// Rows observed during initial 2-hit doorkeeper warmup before freezing `tags`.
+const WARMUP_ROWS: usize = 4_096;
+/// Rows observed during a bounded drift re-seed warmup.
+const REWARM_ROWS: usize = 4_096;
+/// Rows per Frozen hit-rate evaluation window before deciding whether to re-seed or exit to `Pass::Skip`.
 const EVAL_WINDOW_ROWS: usize = 16_384;
-/// Number of evicted victim rows buffered before flushing to `Spread` / `SwwcBuffer`.
-/// Buffering across batches avoids scattering into 256..=2,048 partition `RowBuffer`s every 256
-/// rows and keeps the evicting table's hot working set cache-resident.
-const EVICT_FLUSH_THRESHOLD: usize = 2_048;
-/// Maximum number of aggregates fused inline into [`EvictProbeTask`] Pass 2.
+/// Minimum productive Frozen windows before allowing the first drift re-seed.
+const FIRST_RESEED_MIN_WINDOWS: u32 = 2;
+/// Minimum productive Frozen windows between subsequent drift re-seeds (anti-thrash rate limit).
+const NEXT_RESEED_MIN_WINDOWS: u32 = 4;
+/// Maximum number of aggregates fused inline into [`HeavyHitterProbeTask`] Pass 2.
 const MAX_INLINE_AGGS: usize = 4;
 /// Sentinel stored in `cand_slots[i]` when Pass 1a found no matching 16-bit tag.
 const CAND_MISS: u32 = u32::MAX;
 /// Bit 31 of `cand_slots[i]`: set when `>= 2` ways in the 4-way set matched the same 16-bit tag.
 const CAND_MULTI_BIT: u32 = 1 << 31;
+/// Number of tracked slots in the sampled Misra-Gries single-key straggler detector.
+const STRAGGLER_SLOTS: usize = 16;
+/// Number of rows sampled per chunk for the straggler detector (4 / 256 rows = 256 samples / window).
+const SAMPLES_PER_CHUNK: usize = 4;
+/// Coprime stride for chunk sampling (coprime to 256 and small periodic moduli).
+const SAMPLE_STRIDE: usize = 61;
 
-/// Returns whether `spec` is eligible for the fixed-size 4-way evicting group table.
+/// Returns whether `spec` is eligible for the L1d/L2 heavy-hitter filter.
 #[inline(always)]
 pub(super) fn is_evicting_eligible(spec: &GroupSpec) -> bool {
     spec.keys.is_some() && !spec.has_growing_aggs && !spec.merges_in_order && !spec.can_fail_update
 }
 
+/// Computes the principled physical cost-model minimum hit-rate percentage (`20..=45%`) required
+/// for [`HeavyHitterTable`] to beat direct `Pass::Skip` scatter + Stage-2 merge.
+#[inline]
+pub(super) fn min_hit_pct(spec: &GroupSpec) -> usize {
+    let has_varlen = spec
+        .keys
+        .as_ref()
+        .is_some_and(|k| k.layout.fields().iter().any(|f| f.ty.is_variable()));
+    let (skip_stride, is_arg_or_key_only) = if let Some(ar) = spec.arg_row.as_ref() {
+        (ar.row_size, true)
+    } else if spec.aggregations.is_empty() {
+        (spec.row_size(), true)
+    } else {
+        (spec.row_size(), false)
+    };
+    let is_swwc_stride =
+        is_arg_or_key_only && SwwcBuffer::supports_stride(skip_stride) && !spec.merges_in_order;
+    if has_varlen {
+        if is_swwc_stride {
+            25
+        } else {
+            20
+        }
+    } else {
+        let is_light_aggs = spec.aggregations.is_empty()
+            || spec.is_sole_count_star
+            || (spec.conditions.is_empty()
+                && spec.aggregations.len() <= 2
+                && spec.aggregations.iter().all(|a| a.inline_evict.is_some()));
+        if !is_swwc_stride || !is_light_aggs {
+            25
+        } else if skip_stride <= 8 {
+            45
+        } else if skip_stride <= 16 {
+            40
+        } else {
+            30
+        }
+    }
+}
+
 /// Computes a non-zero 16-bit tag from bits `16..32` of `hash` (disjoint from low set-index bits
-/// `0..14` and top partition bits `48..64`).
+/// `0..11` and top partition bits `48..64`).
 #[inline(always)]
 fn evict_tag(hash: u64) -> u16 {
     ((hash >> 16) as u16) | 1
@@ -121,7 +181,109 @@ fn eq_tags_mask(tags_v: u16x4, needle: u16) -> u64 {
     unsafe { std::mem::transmute::<[i16; 4], u64>(lanes) }
 }
 
-/// Key access specialization for [`EvictingTable`].
+/// Tests whether `hash` has been observed before in the 16 KiB 2-hash Bloom doorkeeper, setting
+/// both bits on first occurrence and returning `true` iff both bits were already set.
+#[inline(always)]
+fn doorkeeper_check_and_set(dk: &mut [u64], hash: u64) -> bool {
+    debug_assert_eq!(dk.len(), DOORKEEPER_WORDS);
+    let b1 = (hash as usize) & DOORKEEPER_MASK;
+    let b2 = ((hash >> 17) as usize) & DOORKEEPER_MASK;
+    let w1 = b1 >> 6;
+    let m1 = 1u64 << (b1 & 63);
+    let w2 = b2 >> 6;
+    let m2 = 1u64 << (b2 & 63);
+    // SAFETY: `b1, b2 <= DOORKEEPER_MASK` so `w1, w2 < DOORKEEPER_WORDS == dk.len()`.
+    unsafe {
+        let v1 = *dk.get_unchecked(w1);
+        let v2 = *dk.get_unchecked(w2);
+        let seen_before = ((v1 & m1) != 0) & ((v2 & m2) != 0);
+        if !seen_before {
+            *dk.get_unchecked_mut(w1) = v1 | m1;
+            // Re-read `w2` so `w1 == w2` preserves `m1`.
+            *dk.get_unchecked_mut(w2) |= m2;
+        }
+        seen_before
+    }
+}
+
+/// Sampled 16-slot Misra-Gries tracker detecting single-key partition stragglers across all rows
+/// (hits and misses) with zero inner-loop overhead (`4` samples per 256-row chunk).
+#[derive(Clone, Debug)]
+struct StragglerSampler {
+    slots: [u32; STRAGGLER_SLOTS],
+    counts: [u16; STRAGGLER_SLOTS],
+    total_samples: u32,
+}
+
+impl StragglerSampler {
+    fn new() -> Self {
+        Self {
+            slots: [u32::MAX; STRAGGLER_SLOTS],
+            counts: [0; STRAGGLER_SLOTS],
+            total_samples: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.slots.fill(u32::MAX);
+        self.counts.fill(0);
+        self.total_samples = 0;
+    }
+
+    #[inline(always)]
+    fn record(&mut self, slot: u32) {
+        self.total_samples = self.total_samples.saturating_add(1);
+        if slot == u32::MAX {
+            return;
+        }
+        let mut empty_idx = usize::MAX;
+        for i in 0..STRAGGLER_SLOTS {
+            if self.counts[i] > 0 && self.slots[i] == slot {
+                self.counts[i] = self.counts[i].saturating_add(1);
+                return;
+            }
+            if self.counts[i] == 0 && empty_idx == usize::MAX {
+                empty_idx = i;
+            }
+        }
+        if empty_idx != usize::MAX {
+            self.slots[empty_idx] = slot;
+            self.counts[empty_idx] = 1;
+        } else {
+            for c in &mut self.counts {
+                *c = c.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Returns `true` when any single heavy-hitter slot accounts for at least
+    /// `1 / clamp(2 * drivers, 8, 32)` of all sampled rows (`3.125%..12.5%`), preventing
+    /// `Pass::Skip` from creating an unsplittable single-partition Stage-2 straggler.
+    #[inline]
+    fn has_straggler(&self, drivers: usize) -> bool {
+        if self.total_samples < 32 {
+            return false;
+        }
+        let max_count = self.counts.iter().copied().max().unwrap_or(0) as usize;
+        let denom = drivers.saturating_mul(2).clamp(8, 32);
+        max_count >= 4 && max_count.saturating_mul(denom) >= self.total_samples as usize
+    }
+}
+
+/// Lifecycle phase of [`HeavyHitterTable`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum TablePhase {
+    /// Admitting keys seen `>= 2` times in the 16 KiB 2-hit Bloom doorkeeper into empty ways.
+    Warmup {
+        target_rows: usize,
+        seen_rows: usize,
+        hits: usize,
+    },
+    /// Read-only key set (`tags` frozen in L1d); hits fold in-place, cold misses bypass zero-write.
+    Frozen,
+}
+
+/// Key access specialization for [`HeavyHitterTable`].
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum EvictKeyMode {
     Word32,
@@ -172,7 +334,7 @@ struct InlineAggBatch {
 
 impl InlineAggBatch {
     /// Attempts to resolve every aggregation of `spec` to an inline state updater for `input`.
-    /// Returns `Ok(None)` when any aggregation needs the general [`Inputs::add_all_each`] path.
+    /// Returns `Ok(None)` when any aggregation needs the general [`Inputs::add_selected_each`] path.
     ///
     /// # Safety
     /// `inputs` is intact for `input` (`rows == input.rows`), and `input` columns live through the
@@ -277,9 +439,7 @@ impl InlineAggBatch {
         Ok(Some(Self { ops, len: count }))
     }
 
-    /// Returns `(count_offset, sum_offset, vals_ptr)` when this batch is the common 2-aggregate
-    /// combination `COUNT(*) + SUM(LONG)` (in either order) for zero-dispatch straight-line
-    /// updates in Pass 2 and Step 2.
+    /// Returns `(count_offset, sum_offset, vals_ptr)` when this batch is `COUNT(*) + SUM(LONG)`.
     #[inline(always)]
     fn as_count_and_sum_i64(&self) -> Option<(u64, u64, *const i64)> {
         if self.len != 2 {
@@ -516,50 +676,226 @@ unsafe fn store_fast_key(
     Ok(())
 }
 
-/// Outcome of one [`EvictingTable::push_batch`] call.
+/// Loads one dense packed argument (`width in {1, 2, 4, 8}`) at batch row `r`, shifted into place.
+///
+/// # Safety
+/// `arg.ptr` has at least `(r + 1) * arg.width` readable bytes.
+#[inline(always)]
+unsafe fn load_packed_arg(arg: PackedArg, r: usize) -> u64 {
+    // SAFETY: forwarded to the caller.
+    let raw = unsafe {
+        match arg.width {
+            1 => *arg.ptr.add(r) as u64,
+            2 => (arg.ptr.cast::<u16>().add(r)).read_unaligned() as u64,
+            4 => (arg.ptr.cast::<u32>().add(r)).read_unaligned() as u64,
+            _ => (arg.ptr.cast::<u64>().add(r)).read_unaligned(),
+        }
+    };
+    raw << arg.shift
+}
+
+/// Scatters selected `arg_row.fields` of batch rows `row_indices` into `dsts`.
+fn scatter_arg_fields_selected(
+    tier: Tier,
+    spec: &GroupSpec,
+    inputs: &Inputs,
+    fields: &[Field],
+    row_indices: &[u32],
+    dsts: &[u64],
+) -> KernelResult<()> {
+    for start in (0..fields.len()).step_by(MAX_STACK_COLUMNS) {
+        let end = (start + MAX_STACK_COLUMNS).min(fields.len());
+        let f_slice = &fields[start..end];
+        let mut vecs = [std::mem::MaybeUninit::<&crate::kernel::expr::vector::Vector>::uninit();
+            MAX_STACK_COLUMNS];
+        for (i, slot) in (start..end).enumerate() {
+            let vector = inputs
+                .arg_vector(spec, slot)
+                .ok_or_else(|| KernelError::invalid("missing arg vector for selected scatter"))?;
+            vecs[i].write(vector);
+        }
+        // SAFETY: `0..f_slice.len()` were initialized above and `dsts` has room for `fields`.
+        unsafe {
+            let vecs_init = std::slice::from_raw_parts(
+                vecs.as_ptr().cast::<&crate::kernel::expr::vector::Vector>(),
+                f_slice.len(),
+            );
+            scatter_arg_columns_selected(tier, f_slice, vecs_init, row_indices, dsts)?;
+        }
+    }
+    Ok(())
+}
+
+/// Per-batch resolved zero-write cold-miss bypass plan (computed once per batch outside chunks).
+#[derive(Copy, Clone)]
+enum BypassPlan<'a> {
+    ArgWord32Zero,
+    ArgWord32Packed4 { args: [PackedArg; 4], n_args: usize },
+    ArgWord64Zero,
+    ArgWord64One8 { vals0: &'a [u64] },
+    ArgWord64Packed8 { args: [PackedArg; 4], n_args: usize },
+    ArgWord64Two8 { vals0: &'a [u64], vals1: &'a [u64] },
+    ArgCompactPair16 { args: [PackedArg; 4], n_args: usize },
+    ArgCompactPair24 { args: [PackedArg; 4], n_args: usize },
+    ArgCompactPairGeneric,
+    ArgHashedPair32 { args: [PackedArg; 4], n_args: usize },
+    ArgGeneric,
+    StateKeysOnly,
+    StateInline,
+    StateDeferred,
+}
+
+impl<'a> BypassPlan<'a> {
+    fn prepare(
+        mode: EvictKeyMode,
+        spec: &GroupSpec,
+        arg_row: Option<&ArgRowSpec>,
+        inputs: &'a Inputs,
+        rows: usize,
+        has_batch_states: bool,
+    ) -> KernelResult<Self> {
+        let Some(ar) = arg_row else {
+            return Ok(if spec.state_size == 0 {
+                Self::StateKeysOnly
+            } else if !has_batch_states {
+                Self::StateInline
+            } else {
+                Self::StateDeferred
+            });
+        };
+        let fields = &ar.fields[..];
+        let row_size = ar.row_size;
+        if mode == EvictKeyMode::Word32 && row_size == 8 {
+            if fields.is_empty() {
+                return Ok(Self::ArgWord32Zero);
+            }
+            if (1..=4).contains(&fields.len()) {
+                if let Some((args, n_args)) = collect_packed_args(spec, inputs, fields, 4, 4, rows)?
+                {
+                    return Ok(Self::ArgWord32Packed4 { args, n_args });
+                }
+            }
+        }
+        if mode == EvictKeyMode::Word64 && spec.key_size() == 8 {
+            if fields.is_empty() && row_size == 8 {
+                return Ok(Self::ArgWord64Zero);
+            }
+            if fields.len() == 1 && fields[0].offset == 8 && fields[0].width == 8 && row_size == 16
+            {
+                if let Some(v0) = inputs.arg_vector(spec, 0) {
+                    if !v0.is_scalar() && !v0.is_compact() {
+                        let vals0: &[u64] = v0.values()?;
+                        if vals0.len() >= rows {
+                            return Ok(Self::ArgWord64One8 { vals0 });
+                        }
+                    }
+                }
+            }
+            if row_size == 16 && (1..=4).contains(&fields.len()) {
+                if let Some((args, n_args)) = collect_packed8_args(spec, inputs, fields, 8, rows)? {
+                    return Ok(Self::ArgWord64Packed8 { args, n_args });
+                }
+            }
+            if fields.len() == 2
+                && fields[0].offset == 8
+                && fields[0].width == 8
+                && fields[1].offset == 16
+                && fields[1].width == 8
+                && row_size == 24
+            {
+                if let (Some(v0), Some(v1)) =
+                    (inputs.arg_vector(spec, 0), inputs.arg_vector(spec, 1))
+                {
+                    if !v0.is_scalar() && !v0.is_compact() && !v1.is_scalar() && !v1.is_compact() {
+                        let vals0: &[u64] = v0.values()?;
+                        let vals1: &[u64] = v1.values()?;
+                        if vals0.len() >= rows && vals1.len() >= rows {
+                            return Ok(Self::ArgWord64Two8 { vals0, vals1 });
+                        }
+                    }
+                }
+            }
+        }
+        if ar.is_hashless_pair {
+            if row_size == 16 && fields.is_empty() {
+                return Ok(Self::ArgCompactPair16 {
+                    args: [PackedArg { ptr: ptr::null(), width: 0, shift: 0 }; 4],
+                    n_args: 0,
+                });
+            }
+            if row_size == 16 && (1..=4).contains(&fields.len()) {
+                if let Some((args, n_args)) = collect_packed8_args(spec, inputs, fields, 8, rows)? {
+                    return Ok(Self::ArgCompactPair16 { args, n_args });
+                }
+            }
+            if row_size == 24 && (1..=4).contains(&fields.len()) {
+                if let Some((args, n_args)) = collect_packed8_args(spec, inputs, fields, 16, rows)?
+                {
+                    return Ok(Self::ArgCompactPair24 { args, n_args });
+                }
+            }
+            return Ok(Self::ArgCompactPairGeneric);
+        }
+        if mode == EvictKeyMode::Pair && row_size == 32 {
+            if fields.is_empty() {
+                return Ok(Self::ArgHashedPair32 {
+                    args: [PackedArg { ptr: ptr::null(), width: 0, shift: 0 }; 4],
+                    n_args: 0,
+                });
+            }
+            if (1..=4).contains(&fields.len()) {
+                if let Some((args, n_args)) = collect_packed8_args(spec, inputs, fields, 24, rows)?
+                {
+                    return Ok(Self::ArgHashedPair32 { args, n_args });
+                }
+            }
+        }
+        Ok(Self::ArgGeneric)
+    }
+}
+
+/// Outcome of one [`HeavyHitterTable::push_batch`] call.
 #[derive(Copy, Clone, Debug)]
 pub(super) struct EvictBatchOutcome {
-    /// True when the evaluated hit rate dropped below `25%`, signaling the driver to flush the
-    /// evicting table and transition to `Pass::Skip`.
+    /// True when the evaluated hit rate dropped below the physical cost-model threshold (without
+    /// single-key straggler skew or bounded drift re-seed), signaling exit to `Pass::Skip`.
     pub is_low_hit: bool,
 }
 
-/// Fixed-size 4-way set-associative evicting group table with Second-Chance CLOCK eviction.
-pub(super) struct EvictingTable {
-    /// `num_sets * 4` `u16` tags (`0` = empty, non-zero = occupied).
+/// Cross-CPU L1d/L2 4-way set-associative frozen heavy-hitter table with 2-hit Bloom doorkeeper
+/// warmup, zero-write cold-miss bypass to `arg_rows`/SWWC, straggler protection, and bounded
+/// drift re-seeding.
+pub(super) struct HeavyHitterTable {
+    /// `num_sets * 4` `u16` tags (`<= 16 KiB` L1d-resident; `0` = empty, non-zero = occupied).
     tags: Block,
-    /// `num_sets` bytes packing a 2-bit CLOCK hand (`bits 0..2`) and 4 per-way reference bits
-    /// (`bits 4..8`). Once a hot way's reference bit is `1`, repeat hits perform zero writes.
-    clock: Block,
-    /// `num_sets * 4 * row_size` bytes storing packed `(key, state)` rows.
+    /// `num_sets * 4 * row_size` bytes storing packed `(key, state)` rows (bounded by L2/4).
     rows: Block,
-    /// Bitset marking slots referenced by pending entries in `batch_states` (`1 bit / slot`).
-    dirty_bits: AcVec<u64>,
-    /// Indices of set bits in `dirty_bits` for O(touched) clearing.
-    dirty_slots: AcVec<u32>,
-    /// Full-batch state-address buffer indexed by batch row `0..rows` (`0` = already flushed or
-    /// unresolved). Used only when aggregates cannot fuse inline into [`EvictProbeTask`].
-    batch_states: AcVec<u64>,
-    /// Scratch row indices for rare mid-batch partial flushes when an evicted slot is dirty.
+    /// Reusable `16 KiB` 2-hit Bloom doorkeeper allocated only during [`TablePhase::Warmup`] and
+    /// freed immediately upon entering [`TablePhase::Frozen`].
+    doorkeeper: Block,
+    /// Scratch row indices for non-inline (`has_batch_states`) end-of-batch `add_selected_each`.
     flush_rows: AcVec<u32>,
     /// Scratch state addresses paired with `flush_rows`.
     flush_states: AcVec<u64>,
-    /// Cross-batch victim staging buffer (`<= EVICT_FLUSH_THRESHOLD * row_size` bytes), flushed in
-    /// one burst so `RowBuffer` scatter does not pollute hot working sets between 256-row chunks.
-    evict_stage: AcVec<u8>,
-    /// Partition hashes paired with staged victim rows in `evict_stage`.
-    evict_hashes: AcVec<u64>,
-    /// Number of staged victim rows currently buffered in `evict_stage` / `evict_hashes`.
-    evict_count: usize,
+    /// Reusable L1-resident staging buffer (`<= CHUNK * max(row_size, arg_row_size)`) for generic
+    /// SWWC bypass scatter and `flush_all`.
+    stage_buf: AcVec<u8>,
     num_sets: usize,
     set_mask: usize,
+    max_admit: usize,
     row_size: usize,
     key_size: usize,
     state_size: usize,
     mode: EvictKeyMode,
+    min_hit_pct: usize,
     occupied: usize,
+    phase: TablePhase,
     window_rows: usize,
     window_hits: usize,
+    productive_windows: u32,
+    reseed_count: u32,
+    sample_cursor: usize,
+    straggler: StragglerSampler,
     configured_drivers: usize,
     configured_query_limit: Option<usize>,
     #[cfg(test)]
@@ -567,46 +903,51 @@ pub(super) struct EvictingTable {
     #[cfg(test)]
     total_misses: usize,
     #[cfg(test)]
-    total_evictions: usize,
+    total_bypasses: usize,
 }
 
-// SAFETY: `EvictingTable` owns its `Block`s exclusively on one `GroupDriver`.
-unsafe impl Send for EvictingTable {}
+// SAFETY: `HeavyHitterTable` owns its `Block`s exclusively on one `GroupDriver`.
+unsafe impl Send for HeavyHitterTable {}
 
-impl Renew for EvictingTable {
+impl Renew for HeavyHitterTable {
     fn renew(&mut self, excess: &mut Excess) {
         self.clear_metadata();
-        self.dirty_slots.renew(excess);
-        self.batch_states.renew(excess);
+        self.doorkeeper.free();
         self.flush_rows.renew(excess);
         self.flush_states.renew(excess);
-        self.evict_stage.renew(excess);
-        self.evict_hashes.renew(excess);
-        self.evict_count = 0;
+        self.stage_buf.renew(excess);
         if excess.takes(self.total_bytes()) {
             self.tags.free();
-            self.clock.free();
             self.rows.free();
-            self.dirty_bits.renew(excess);
             self.num_sets = 0;
             self.set_mask = 0;
+            self.max_admit = 0;
         }
     }
 }
 
-impl EvictingTable {
-    /// Computes the target number of 4-way sets for `(row_size, drivers, query_limit)`.
-    fn target_sets(row_size: usize, drivers: usize, query_limit: Option<usize>) -> usize {
+impl HeavyHitterTable {
+    /// Computes the cross-CPU target number of 4-way sets for `(row_size, drivers, query_limit,
+    /// l2_bytes)`, guaranteeing `tags <= 16 KiB` (L1d) and `tags + rows <= (l2 / 4).clamp(64K, 256K)`.
+    pub(super) fn target_sets_for_l2(
+        row_size: usize,
+        drivers: usize,
+        query_limit: Option<usize>,
+        l2_bytes: usize,
+    ) -> usize {
         if row_size == 0 {
             return 0;
         }
+        let l2_budget = (l2_bytes / 4).clamp(MIN_L2_BUDGET_BYTES, MAX_L2_BUDGET_BYTES);
         let budget = match query_limit {
-            Some(limit) => (limit / 16 / drivers.max(1)).min(MAX_TABLE_BYTES),
-            None => MAX_TABLE_BYTES,
+            Some(limit) => (limit / 16 / drivers.max(1)).min(l2_budget),
+            None => l2_budget,
         };
-        // Per set: 4 * row_size (rows) + 8 (4 * u16 tags) + 1 (clock) + 1 (dirty bit + overhead).
-        let bytes_per_set = WAYS.saturating_mul(row_size).saturating_add(10);
-        let mut num_sets = DEFAULT_SETS;
+        // Per set: 4 * row_size (rows) + 8 (4 * u16 tags). Zero CLOCK / dirty-bit bytes!
+        let bytes_per_set = WAYS
+            .saturating_mul(row_size)
+            .saturating_add(WAYS * size_of::<u16>());
+        let mut num_sets = MAX_SETS;
         while num_sets >= MIN_SETS && num_sets.saturating_mul(bytes_per_set) > budget {
             num_sets /= 2;
         }
@@ -617,8 +958,18 @@ impl EvictingTable {
         }
     }
 
-    /// Attempts to allocate a 4-way evicting table for `spec` within `drivers` and `query_limit`
-    /// budgets. Returns `Ok(None)` without failing if `spec` is ineligible or headroom is tight.
+    /// Computes the target number of 4-way sets using runtime hardware `l2_cache_bytes()`.
+    pub(super) fn target_sets(
+        row_size: usize,
+        drivers: usize,
+        query_limit: Option<usize>,
+    ) -> usize {
+        Self::target_sets_for_l2(row_size, drivers, query_limit, l2_cache_bytes())
+    }
+
+    /// Attempts to allocate an L1d/L2 heavy-hitter table for `spec` within `drivers` and
+    /// `query_limit` budgets. Returns `Ok(None)` without failing if `spec` is ineligible or
+    /// headroom is tight.
     pub(super) fn try_new(
         spec: &GroupSpec,
         drivers: usize,
@@ -635,13 +986,10 @@ impl EvictingTable {
         }
         let total_slots = num_sets * WAYS;
         let tags_bytes = total_slots * size_of::<u16>();
-        let clock_bytes = num_sets;
         let rows_bytes = total_slots * row_size;
-        let dirty_words = total_slots.div_ceil(64);
         let needed = tags_bytes
-            .saturating_add(clock_bytes)
             .saturating_add(rows_bytes)
-            .saturating_add(dirty_words * size_of::<u64>())
+            .saturating_add(DOORKEEPER_BYTES)
             .saturating_add(8_192);
         if !allocator.has_room(needed) {
             return Ok(None);
@@ -651,47 +999,40 @@ impl EvictingTable {
             Err(err) if err.is_out_of_memory() => return Ok(None),
             Err(err) => return Err(err),
         };
-        let clock = match Block::zeroed_aligned(clock_bytes, allocator) {
-            Ok(b) => b,
-            Err(err) if err.is_out_of_memory() => return Ok(None),
-            Err(err) => return Err(err),
-        };
         let rows = match Block::new(rows_bytes, allocator) {
             Ok(b) => b,
             Err(err) if err.is_out_of_memory() => return Ok(None),
             Err(err) => return Err(err),
         };
-        let mut dirty_bits = AcVec::new_in(allocator.clone());
-        match dirty_bits
-            .resize(dirty_words, 0u64)
-            .map_err(KernelError::from)
-        {
-            Ok(()) => {}
+        let doorkeeper = match Block::zeroed_aligned(DOORKEEPER_BYTES, allocator) {
+            Ok(b) => b,
             Err(err) if err.is_out_of_memory() => return Ok(None),
             Err(err) => return Err(err),
-        }
+        };
         let mode = EvictKeyMode::of(spec)?;
         Ok(Some(Self {
             tags,
-            clock,
             rows,
-            dirty_bits,
-            dirty_slots: AcVec::new_in(allocator.clone()),
-            batch_states: AcVec::new_in(allocator.clone()),
+            doorkeeper,
             flush_rows: AcVec::new_in(allocator.clone()),
             flush_states: AcVec::new_in(allocator.clone()),
-            evict_stage: AcVec::new_in(allocator.clone()),
-            evict_hashes: AcVec::new_in(allocator.clone()),
-            evict_count: 0,
+            stage_buf: AcVec::new_in(allocator.clone()),
             num_sets,
             set_mask: num_sets - 1,
+            max_admit: (total_slots * 3) / 4,
             row_size,
             key_size: spec.key_size(),
             state_size: spec.state_size,
             mode,
+            min_hit_pct: min_hit_pct(spec),
             occupied: 0,
+            phase: TablePhase::Warmup { target_rows: WARMUP_ROWS, seen_rows: 0, hits: 0 },
             window_rows: 0,
             window_hits: 0,
+            productive_windows: 0,
+            reseed_count: 0,
+            sample_cursor: 0,
+            straggler: StragglerSampler::new(),
             configured_drivers: drivers,
             configured_query_limit: query_limit,
             #[cfg(test)]
@@ -699,7 +1040,7 @@ impl EvictingTable {
             #[cfg(test)]
             total_misses: 0,
             #[cfg(test)]
-            total_evictions: 0,
+            total_bypasses: 0,
         }))
     }
 
@@ -717,13 +1058,8 @@ impl EvictingTable {
     }
 
     #[inline(always)]
-    fn evict_flush_threshold(&self) -> usize {
-        (self.num_sets / 4).clamp(CHUNK, EVICT_FLUSH_THRESHOLD)
-    }
-
-    #[inline(always)]
     pub(super) fn is_empty(&self) -> bool {
-        self.occupied == 0 && self.evict_count == 0
+        self.occupied == 0
     }
 
     #[inline(always)]
@@ -738,65 +1074,73 @@ impl EvictingTable {
 
     #[cfg(test)]
     pub(super) fn stats(&self) -> (usize, usize, usize) {
-        (self.total_hits, self.total_misses, self.total_evictions)
+        (self.total_hits, self.total_misses, self.total_bypasses)
+    }
+
+    #[cfg(test)]
+    pub(super) fn reseed_count(&self) -> u32 {
+        self.reseed_count
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_frozen(&self) -> bool {
+        self.phase == TablePhase::Frozen
+    }
+
+    #[cfg(test)]
+    pub(super) fn occupied(&self) -> usize {
+        self.occupied
     }
 
     fn total_bytes(&self) -> usize {
         self.tags
             .size()
-            .saturating_add(self.clock.size())
             .saturating_add(self.rows.size())
+            .saturating_add(self.doorkeeper.size())
     }
 
-    /// Zeroes tag and clock arrays and resets counters without releasing backing allocations.
+    /// Zeroes `tags`, resets doorkeeper/phase/counters without releasing `tags`/`rows` backing blocks.
     pub(super) fn clear_metadata(&mut self) {
         if self.num_sets > 0 {
             let total_slots = self.num_sets * WAYS;
-            // SAFETY: `self.tags` and `self.clock` are sized for `num_sets`.
+            // SAFETY: `self.tags` is sized for `total_slots` `u16` tags.
             unsafe {
                 ptr::write_bytes(self.tags.ptr(), 0, total_slots * size_of::<u16>());
-                ptr::write_bytes(self.clock.ptr(), 0, self.num_sets);
             }
         }
-        self.clear_dirty();
+        if self.doorkeeper.size() >= DOORKEEPER_BYTES {
+            // SAFETY: `self.doorkeeper` has at least `DOORKEEPER_BYTES` writable bytes.
+            unsafe { ptr::write_bytes(self.doorkeeper.ptr(), 0, DOORKEEPER_BYTES) };
+        }
         self.flush_rows.clear();
         self.flush_states.clear();
-        self.evict_count = 0;
         self.occupied = 0;
+        self.phase = TablePhase::Warmup { target_rows: WARMUP_ROWS, seen_rows: 0, hits: 0 };
         self.window_rows = 0;
         self.window_hits = 0;
+        self.productive_windows = 0;
+        self.reseed_count = 0;
+        self.sample_cursor = 0;
+        self.straggler.clear();
     }
 
-    #[inline(always)]
-    fn is_dirty(&self, slot: usize) -> bool {
-        debug_assert!((slot >> 6) < self.dirty_bits.len());
-        // SAFETY: `slot < self.num_sets * WAYS` so `slot >> 6 < self.dirty_bits.len()`.
-        (unsafe { *self.dirty_bits.get_unchecked(slot >> 6) } & (1u64 << (slot & 63))) != 0
-    }
-
-    #[inline(always)]
-    fn mark_dirty(&mut self, slot: usize) -> KernelResult<()> {
-        let word = slot >> 6;
-        let bit = 1u64 << (slot & 63);
-        debug_assert!(word < self.dirty_bits.len());
-        // SAFETY: `slot < self.num_sets * WAYS` so `word < self.dirty_bits.len()`.
-        let entry = unsafe { self.dirty_bits.get_unchecked_mut(word) };
-        if (*entry & bit) == 0 {
-            *entry |= bit;
-            self.dirty_slots.push(slot as u32)?;
+    /// Ensures the 16 KiB 2-hit Bloom doorkeeper is allocated and zeroed for warmup.
+    /// Returns `Ok(false)` on OOM so callers can exit cleanly to `Pass::Skip`.
+    fn ensure_doorkeeper(&mut self, allocator: &QdbAllocator) -> KernelResult<bool> {
+        if self.doorkeeper.size() >= DOORKEEPER_BYTES {
+            return Ok(true);
         }
-        Ok(())
-    }
-
-    #[inline(always)]
-    fn clear_dirty(&mut self) {
-        for &slot in self.dirty_slots.iter() {
-            let s = slot as usize;
-            debug_assert!((s >> 6) < self.dirty_bits.len());
-            // SAFETY: every pushed slot satisfied `s < self.num_sets * WAYS`.
-            unsafe { *self.dirty_bits.get_unchecked_mut(s >> 6) &= !(1u64 << (s & 63)) };
+        if !allocator.has_room(DOORKEEPER_BYTES.saturating_add(4_096)) {
+            return Ok(false);
         }
-        self.dirty_slots.clear();
+        match Block::zeroed_aligned(DOORKEEPER_BYTES, allocator) {
+            Ok(b) => {
+                self.doorkeeper = b;
+                Ok(true)
+            }
+            Err(err) if err.is_out_of_memory() => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 
     #[inline(always)]
@@ -824,59 +1168,15 @@ impl EvictingTable {
         }
     }
 
-    /// Flushes all pending non-zero entries in `self.batch_states[scan_start..scan_end]` in
-    /// strictly ascending row order and clears `dirty_bits`.
+    /// Flushes `count` staged rows of `row_size` bytes from `self.stage_buf` with partition hashes
+    /// `hashes` into `partitions` (via `swwc` when active) in one batched call.
     ///
     /// # Safety
-    /// As for [`Inputs::add_selected_each`].
-    unsafe fn flush_pending_range(
-        &mut self,
-        spec: &GroupSpec,
-        input: &GroupInput,
-        scan_start: usize,
-        scan_end: usize,
-        inputs: &mut Inputs,
-        heaps: &mut [Heap],
-    ) -> KernelResult<()> {
-        self.flush_rows.clear();
-        self.flush_states.clear();
-        let states_ptr = self.batch_states.as_mut_ptr();
-        for r in scan_start..scan_end {
-            // SAFETY: `r < scan_end <= self.batch_states.len()`.
-            let addr = unsafe { *states_ptr.add(r) };
-            if addr != 0 {
-                self.flush_rows.push(r as u32)?;
-                self.flush_states.push(addr)?;
-                // SAFETY: same bounds as above.
-                unsafe { *states_ptr.add(r) = 0 };
-            }
-        }
-        if !self.flush_rows.is_empty() {
-            // SAFETY: `self.flush_rows` is strictly ascending and every address is live.
-            unsafe {
-                inputs.add_selected_each(
-                    spec,
-                    input,
-                    &self.flush_rows,
-                    &self.flush_states,
-                    heaps,
-                )?;
-            }
-            self.flush_rows.clear();
-            self.flush_states.clear();
-        }
-        self.clear_dirty();
-        Ok(())
-    }
-
-    /// Flushes `count` staged victim rows from `self.evict_stage` with partition hashes `hashes`
-    /// into `partitions` (via `swwc` when active) in one batched call.
-    ///
-    /// # Safety
-    /// `self.evict_stage` holds `count * self.row_size` initialized bytes and `hashes.len() == count`.
+    /// `self.stage_buf` holds `count * row_size` initialized bytes and `hashes.len() == count`.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn flush_staged_victims(
-        &self,
+    unsafe fn flush_staged_rows(
+        stage_ptr: *const u8,
+        row_size: usize,
         tier: Tier,
         partitioning: Partitioning,
         hashes: &[u64],
@@ -888,7 +1188,6 @@ impl EvictingTable {
         if count == 0 {
             return Ok(());
         }
-        let stage_ptr = self.evict_stage.as_ptr();
         if let Some(swwc) = swwc.as_deref_mut() {
             // SAFETY: `stage_ptr` holds `count * row_size` readable bytes disjoint from `swwc`/`partitions`.
             unsafe {
@@ -904,7 +1203,6 @@ impl EvictingTable {
             }
             return Ok(());
         }
-        let row_size = self.row_size;
         let mut dsts = [0u64; CHUNK];
         let mut pos = 0usize;
         while pos < count {
@@ -925,33 +1223,827 @@ impl EvictingTable {
         Ok(())
     }
 
-    /// Processes a batch of `rows` rows (whose key columns were read into `keys` and whose input
-    /// columns are intact in `inputs`) through the 4-way evicting table, staging and flushing
-    /// evicted victims in per-chunk batches.
+    /// Writes `key` of batch row `r` into `dst` (for `state_rows` or `arg_rows`).
+    ///
+    /// # Safety
+    /// `dst` holds writable key memory matching `self.mode` (and `is_arg_row`), and `r < rows`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    unsafe fn store_key_into(
+        mode: EvictKeyMode,
+        fast_key: Option<DirectFastKey>,
+        direct_cols: Option<&DirectKeyCols>,
+        key_spec: &crate::kernel::key_spec::KeySpec,
+        keys: &KeyReader,
+        tier_is_arg_row: bool,
+        key_size: usize,
+        r: usize,
+        hash: u64,
+        dst: u64,
+        texts: &mut Arena,
+    ) -> KernelResult<()> {
+        // SAFETY: forwarded to the caller.
+        unsafe {
+            match mode {
+                EvictKeyMode::Word32 => {
+                    let w32 = (*keys.words().get_unchecked(r)) as u32;
+                    (dst as *mut u64).write_unaligned(w32 as u64);
+                }
+                EvictKeyMode::Word64 => {
+                    (dst as *mut u64).write_unaligned(*keys.words().get_unchecked(r));
+                }
+                EvictKeyMode::Pair => {
+                    let pair = *keys.pairs().get_unchecked(r);
+                    debug_assert!(key_size >= 24);
+                    (dst as *mut [u64; 3]).write_unaligned([hash, pair[0], pair[1]]);
+                    // For state rows with 32B key padding, zero bytes 24..32; for hashed arg rows,
+                    // arg fields pack starting at offset 24 (zeroed first so padding stays clean).
+                    if key_size >= 32 && !tier_is_arg_row {
+                        ((dst + 24) as *mut u64).write_unaligned(0);
+                    }
+                }
+                EvictKeyMode::Generic => {
+                    if let Some(fast) = fast_key {
+                        store_fast_key(fast, r, hash, dst, texts)?;
+                    } else if let Some(dc) = direct_cols {
+                        dc.store_one(r, hash, dst, Some(texts))?;
+                    } else {
+                        keys.store(&key_spec.layout, &[r as u32], &[dst], Some(texts))?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Scatters `bypass_rows` (length `1..=CHUNK`) directly to `spilled.arg_rows` + `arg_swwc`
+    /// (or `spilled.rows` + `rows_swwc` when `arg_row` is unavailable) with ZERO writes to
+    /// `self.tags` or `self.rows`.
+    ///
+    /// # Safety
+    /// Every row index in `bypass_rows` is `< input.rows`, `keys` and `inputs` are intact, and
+    /// `texts` outlives all spilled rows.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn scatter_bypass_chunk(
+        mode: EvictKeyMode,
+        spec: &GroupSpec,
+        arg_row: Option<&ArgRowSpec>,
+        plan: BypassPlan<'_>,
+        tier: Tier,
+        partitioning: Partitioning,
+        keys: &KeyReader,
+        inputs: &Inputs,
+        fast_key: Option<DirectFastKey>,
+        direct_cols: Option<&DirectKeyCols>,
+        is_sole_count_star: bool,
+        fast_count_sum: Option<(u64, u64, *const i64)>,
+        inline_aggs: Option<InlineAggBatch>,
+        bypass_rows: &[u32],
+        chunk_start: usize,
+        chunk_state_addrs: &mut [u64; CHUNK],
+        stage_buf: &mut AcVec<u8>,
+        spilled: &mut Spilled,
+        texts: &mut Arena,
+        allocator: &QdbAllocator,
+    ) -> KernelResult<()> {
+        let n = bypass_rows.len();
+        if n == 0 {
+            return Ok(());
+        }
+        let hashes = keys.hashes();
+        let words = keys.words();
+        let pairs = keys.pairs();
+        let key_spec = spec.key()?;
+        let key_size = spec.key_size();
+        let state_size = spec.state_size;
+        let row_size = spec.row_size();
+        let has_swwc_support = !spec.merges_in_order;
+
+        match plan {
+            BypassPlan::ArgWord32Zero => {
+                let (spread, swwc, spilled_bytes) = spilled.ensure_arg_rows_with_swwc(
+                    partitioning,
+                    8,
+                    has_swwc_support,
+                    allocator,
+                )?;
+                if let Some(swwc) = swwc {
+                    return swwc.scatter_word32_0_indexed(
+                        tier,
+                        partitioning,
+                        hashes,
+                        words,
+                        bypass_rows,
+                        spread,
+                        spilled_bytes,
+                    );
+                }
+                let mut bh = [0u64; CHUNK];
+                let mut dsts = [0u64; CHUNK];
+                for (i, &r) in bypass_rows.iter().enumerate() {
+                    // SAFETY: `r < hashes.len()`.
+                    bh[i] = unsafe { *hashes.get_unchecked(r as usize) };
+                }
+                spread.place(partitioning, &bh[..n], 8, &mut dsts[..n])?;
+                for (i, &r) in bypass_rows.iter().enumerate() {
+                    // SAFETY: `r < words.len()` and `dsts[i]` has 8 writable bytes.
+                    unsafe {
+                        let w32 = (*words.get_unchecked(r as usize)) as u32 as u64;
+                        (dsts[i] as *mut u64).write_unaligned(w32);
+                    }
+                }
+                *spilled_bytes = spilled_bytes.saturating_add(n * 8);
+                Ok(())
+            }
+            BypassPlan::ArgWord32Packed4 { args, n_args } => {
+                let (spread, swwc, spilled_bytes) = spilled.ensure_arg_rows_with_swwc(
+                    partitioning,
+                    8,
+                    has_swwc_support,
+                    allocator,
+                )?;
+                if let Some(swwc) = swwc {
+                    // SAFETY: `collect_packed_args` validated `args` pointers for `rows` elements.
+                    return unsafe {
+                        swwc.scatter_word32_packed4_indexed(
+                            tier,
+                            partitioning,
+                            hashes,
+                            words,
+                            &args[..n_args],
+                            bypass_rows,
+                            spread,
+                            spilled_bytes,
+                        )
+                    };
+                }
+                let mut bh = [0u64; CHUNK];
+                let mut dsts = [0u64; CHUNK];
+                for (i, &r) in bypass_rows.iter().enumerate() {
+                    bh[i] = unsafe { *hashes.get_unchecked(r as usize) };
+                }
+                spread.place(partitioning, &bh[..n], 8, &mut dsts[..n])?;
+                for (i, &r) in bypass_rows.iter().enumerate() {
+                    let r = r as usize;
+                    // SAFETY: `r < rows` and `dsts[i]` has 8 writable bytes.
+                    unsafe {
+                        let key32 = (*words.get_unchecked(r)) as u32 as u64;
+                        let mut v = 0u64;
+                        for &a in &args[..n_args] {
+                            v |= load_packed_arg(a, r);
+                        }
+                        (dsts[i] as *mut u64).write_unaligned(key32 | (v << 32));
+                    }
+                }
+                *spilled_bytes = spilled_bytes.saturating_add(n * 8);
+                Ok(())
+            }
+            BypassPlan::ArgWord64Zero => {
+                let (spread, swwc, spilled_bytes) = spilled.ensure_arg_rows_with_swwc(
+                    partitioning,
+                    8,
+                    has_swwc_support,
+                    allocator,
+                )?;
+                if let Some(swwc) = swwc {
+                    return swwc.scatter_word64_0_indexed(
+                        tier,
+                        partitioning,
+                        hashes,
+                        words,
+                        bypass_rows,
+                        spread,
+                        spilled_bytes,
+                    );
+                }
+                let mut bh = [0u64; CHUNK];
+                let mut dsts = [0u64; CHUNK];
+                for (i, &r) in bypass_rows.iter().enumerate() {
+                    bh[i] = unsafe { *hashes.get_unchecked(r as usize) };
+                }
+                spread.place(partitioning, &bh[..n], 8, &mut dsts[..n])?;
+                for (i, &r) in bypass_rows.iter().enumerate() {
+                    // SAFETY: `r < words.len()` and `dsts[i]` has 8 writable bytes.
+                    unsafe {
+                        (dsts[i] as *mut u64).write_unaligned(*words.get_unchecked(r as usize));
+                    }
+                }
+                *spilled_bytes = spilled_bytes.saturating_add(n * 8);
+                Ok(())
+            }
+            BypassPlan::ArgWord64One8 { vals0 } => {
+                let (spread, swwc, spilled_bytes) = spilled.ensure_arg_rows_with_swwc(
+                    partitioning,
+                    16,
+                    has_swwc_support,
+                    allocator,
+                )?;
+                if let Some(swwc) = swwc {
+                    return swwc.scatter_word64_1x8_indexed(
+                        tier,
+                        partitioning,
+                        hashes,
+                        words,
+                        vals0,
+                        bypass_rows,
+                        spread,
+                        spilled_bytes,
+                    );
+                }
+                let mut bh = [0u64; CHUNK];
+                let mut dsts = [0u64; CHUNK];
+                for (i, &r) in bypass_rows.iter().enumerate() {
+                    bh[i] = unsafe { *hashes.get_unchecked(r as usize) };
+                }
+                spread.place(partitioning, &bh[..n], 16, &mut dsts[..n])?;
+                for (i, &r) in bypass_rows.iter().enumerate() {
+                    let r = r as usize;
+                    // SAFETY: `r < rows` and `dsts[i]` has 16 writable bytes.
+                    unsafe {
+                        (dsts[i] as *mut [u64; 2])
+                            .write_unaligned([*words.get_unchecked(r), *vals0.get_unchecked(r)]);
+                    }
+                }
+                *spilled_bytes = spilled_bytes.saturating_add(n * 16);
+                Ok(())
+            }
+            BypassPlan::ArgWord64Packed8 { args, n_args } => {
+                let (spread, swwc, spilled_bytes) = spilled.ensure_arg_rows_with_swwc(
+                    partitioning,
+                    16,
+                    has_swwc_support,
+                    allocator,
+                )?;
+                if let Some(swwc) = swwc {
+                    // SAFETY: `collect_packed8_args` validated `args` pointers for `rows` elements.
+                    return unsafe {
+                        swwc.scatter_word64_packed8_indexed(
+                            tier,
+                            partitioning,
+                            hashes,
+                            words,
+                            &args[..n_args],
+                            bypass_rows,
+                            spread,
+                            spilled_bytes,
+                        )
+                    };
+                }
+                let mut bh = [0u64; CHUNK];
+                let mut dsts = [0u64; CHUNK];
+                for (i, &r) in bypass_rows.iter().enumerate() {
+                    bh[i] = unsafe { *hashes.get_unchecked(r as usize) };
+                }
+                spread.place(partitioning, &bh[..n], 16, &mut dsts[..n])?;
+                for (i, &r) in bypass_rows.iter().enumerate() {
+                    let r = r as usize;
+                    // SAFETY: `r < rows` and `dsts[i]` has 16 writable bytes.
+                    unsafe {
+                        let mut v = 0u64;
+                        for &a in &args[..n_args] {
+                            v |= load_packed_arg(a, r);
+                        }
+                        (dsts[i] as *mut [u64; 2]).write_unaligned([*words.get_unchecked(r), v]);
+                    }
+                }
+                *spilled_bytes = spilled_bytes.saturating_add(n * 16);
+                Ok(())
+            }
+            BypassPlan::ArgWord64Two8 { vals0, vals1 } => {
+                let (spread, _, spilled_bytes) = spilled.ensure_arg_rows_with_swwc(
+                    partitioning,
+                    24,
+                    has_swwc_support,
+                    allocator,
+                )?;
+                let mut bh = [0u64; CHUNK];
+                let mut dsts = [0u64; CHUNK];
+                for (i, &r) in bypass_rows.iter().enumerate() {
+                    bh[i] = unsafe { *hashes.get_unchecked(r as usize) };
+                }
+                spread.place(partitioning, &bh[..n], 24, &mut dsts[..n])?;
+                for (i, &r) in bypass_rows.iter().enumerate() {
+                    let r = r as usize;
+                    // SAFETY: `r < rows` and `dsts[i]` has 24 writable bytes.
+                    unsafe {
+                        (dsts[i] as *mut [u64; 3]).write_unaligned([
+                            *words.get_unchecked(r),
+                            *vals0.get_unchecked(r),
+                            *vals1.get_unchecked(r),
+                        ]);
+                    }
+                }
+                *spilled_bytes = spilled_bytes.saturating_add(n * 24);
+                Ok(())
+            }
+            BypassPlan::ArgCompactPair16 { args, n_args } => {
+                let (spread, swwc, spilled_bytes) = spilled.ensure_arg_rows_with_swwc(
+                    partitioning,
+                    16,
+                    has_swwc_support,
+                    allocator,
+                )?;
+                if let Some(swwc) = swwc {
+                    // SAFETY: `pairs` and `args` validated for `rows` elements.
+                    return unsafe {
+                        swwc.scatter_compact_pair_16_indexed(
+                            tier,
+                            partitioning,
+                            hashes,
+                            pairs,
+                            &args[..n_args],
+                            bypass_rows,
+                            spread,
+                            spilled_bytes,
+                        )
+                    };
+                }
+                let mut bh = [0u64; CHUNK];
+                let mut dsts = [0u64; CHUNK];
+                for (i, &r) in bypass_rows.iter().enumerate() {
+                    bh[i] = unsafe { *hashes.get_unchecked(r as usize) };
+                }
+                spread.place(partitioning, &bh[..n], 16, &mut dsts[..n])?;
+                for (i, &r) in bypass_rows.iter().enumerate() {
+                    let r = r as usize;
+                    // SAFETY: `r < rows` and `dsts[i]` has 16 writable bytes.
+                    unsafe {
+                        let mut p = *pairs.get_unchecked(r);
+                        let mut v = 0u64;
+                        for &a in &args[..n_args] {
+                            v |= load_packed_arg(a, r);
+                        }
+                        p[1] |= v;
+                        (dsts[i] as *mut [u64; 2]).write_unaligned(p);
+                    }
+                }
+                *spilled_bytes = spilled_bytes.saturating_add(n * 16);
+                Ok(())
+            }
+            BypassPlan::ArgCompactPair24 { args, n_args } => {
+                let (spread, _, spilled_bytes) = spilled.ensure_arg_rows_with_swwc(
+                    partitioning,
+                    24,
+                    has_swwc_support,
+                    allocator,
+                )?;
+                let mut bh = [0u64; CHUNK];
+                let mut dsts = [0u64; CHUNK];
+                for (i, &r) in bypass_rows.iter().enumerate() {
+                    bh[i] = unsafe { *hashes.get_unchecked(r as usize) };
+                }
+                spread.place(partitioning, &bh[..n], 24, &mut dsts[..n])?;
+                for (i, &r) in bypass_rows.iter().enumerate() {
+                    let r = r as usize;
+                    // SAFETY: `r < rows` and `dsts[i]` has 24 writable bytes.
+                    unsafe {
+                        let p = *pairs.get_unchecked(r);
+                        let mut v = 0u64;
+                        for &a in &args[..n_args] {
+                            v |= load_packed_arg(a, r);
+                        }
+                        (dsts[i] as *mut [u64; 3]).write_unaligned([p[0], p[1], v]);
+                    }
+                }
+                *spilled_bytes = spilled_bytes.saturating_add(n * 24);
+                Ok(())
+            }
+            BypassPlan::ArgCompactPairGeneric => {
+                let ar = arg_row.ok_or_else(|| KernelError::invalid("missing arg_row spec"))?;
+                let ar_size = ar.row_size;
+                let (spread, swwc, spilled_bytes) = spilled.ensure_arg_rows_with_swwc(
+                    partitioning,
+                    ar_size,
+                    has_swwc_support,
+                    allocator,
+                )?;
+                let mut bh = [0u64; CHUNK];
+                let mut dsts = [0u64; CHUNK];
+                for (i, &r) in bypass_rows.iter().enumerate() {
+                    bh[i] = unsafe { *hashes.get_unchecked(r as usize) };
+                }
+                if swwc.is_some() {
+                    let need = n.saturating_mul(ar_size);
+                    if stage_buf.len() < need {
+                        stage_buf.resize(need, 0)?;
+                    }
+                    let base = stage_buf.as_mut_ptr() as u64;
+                    for (i, dst) in dsts[..n].iter_mut().enumerate() {
+                        *dst = base + (i * ar_size) as u64;
+                    }
+                } else {
+                    spread.place(partitioning, &bh[..n], ar_size, &mut dsts[..n])?;
+                }
+                for (i, &r) in bypass_rows.iter().enumerate() {
+                    // SAFETY: `r < pairs.len()` and `dsts[i]` has `ar_size >= 16` writable bytes.
+                    unsafe {
+                        (dsts[i] as *mut [u64; 2])
+                            .write_unaligned(*pairs.get_unchecked(r as usize));
+                    }
+                }
+                if !ar.fields.is_empty() {
+                    scatter_arg_fields_selected(
+                        tier,
+                        spec,
+                        inputs,
+                        &ar.fields,
+                        bypass_rows,
+                        &dsts[..n],
+                    )?;
+                }
+                if let Some(swwc) = swwc {
+                    // SAFETY: `stage_buf` holds `n * ar_size` initialized rows.
+                    unsafe {
+                        swwc.scatter_staged(
+                            tier,
+                            partitioning,
+                            &bh[..n],
+                            stage_buf.as_ptr(),
+                            n,
+                            spread,
+                            spilled_bytes,
+                        )?;
+                    }
+                } else {
+                    *spilled_bytes = spilled_bytes.saturating_add(n * ar_size);
+                }
+                Ok(())
+            }
+            BypassPlan::ArgHashedPair32 { args, n_args } => {
+                let (spread, swwc, spilled_bytes) = spilled.ensure_arg_rows_with_swwc(
+                    partitioning,
+                    32,
+                    has_swwc_support,
+                    allocator,
+                )?;
+                if let Some(swwc) = swwc {
+                    // SAFETY: `pairs` and `args` validated for `rows` elements.
+                    return unsafe {
+                        swwc.scatter_pair_32_indexed(
+                            tier,
+                            partitioning,
+                            hashes,
+                            pairs,
+                            &args[..n_args],
+                            bypass_rows,
+                            spread,
+                            spilled_bytes,
+                        )
+                    };
+                }
+                let mut bh = [0u64; CHUNK];
+                let mut dsts = [0u64; CHUNK];
+                for (i, &r) in bypass_rows.iter().enumerate() {
+                    bh[i] = unsafe { *hashes.get_unchecked(r as usize) };
+                }
+                spread.place(partitioning, &bh[..n], 32, &mut dsts[..n])?;
+                for (i, &r) in bypass_rows.iter().enumerate() {
+                    let r = r as usize;
+                    // SAFETY: `r < rows` and `dsts[i]` has 32 writable bytes.
+                    unsafe {
+                        let p = *pairs.get_unchecked(r);
+                        let mut v = 0u64;
+                        for &a in &args[..n_args] {
+                            v |= load_packed_arg(a, r);
+                        }
+                        (dsts[i] as *mut [u64; 4]).write_unaligned([bh[i], p[0], p[1], v]);
+                    }
+                }
+                *spilled_bytes = spilled_bytes.saturating_add(n * 32);
+                Ok(())
+            }
+            BypassPlan::ArgGeneric => {
+                let ar = arg_row.ok_or_else(|| KernelError::invalid("missing arg_row spec"))?;
+                let ar_size = ar.row_size;
+                let (spread, swwc, spilled_bytes) = spilled.ensure_arg_rows_with_swwc(
+                    partitioning,
+                    ar_size,
+                    has_swwc_support,
+                    allocator,
+                )?;
+                let mut bh = [0u64; CHUNK];
+                let mut dsts = [0u64; CHUNK];
+                for (i, &r) in bypass_rows.iter().enumerate() {
+                    bh[i] = unsafe { *hashes.get_unchecked(r as usize) };
+                }
+                if swwc.is_some() {
+                    let need = n.saturating_mul(ar_size);
+                    if stage_buf.len() < need {
+                        stage_buf.resize(need, 0)?;
+                    }
+                    let base = stage_buf.as_mut_ptr() as u64;
+                    for (i, dst) in dsts[..n].iter_mut().enumerate() {
+                        *dst = base + (i * ar_size) as u64;
+                    }
+                } else {
+                    spread.place(partitioning, &bh[..n], ar_size, &mut dsts[..n])?;
+                }
+                if mode == EvictKeyMode::Generic && fast_key.is_none() && direct_cols.is_none() {
+                    // SAFETY: `dsts[..n]` holds writable key slots for `bypass_rows`.
+                    unsafe { keys.store(&key_spec.layout, bypass_rows, &dsts[..n], Some(texts)) }?;
+                } else {
+                    for (i, &row_u32) in bypass_rows.iter().enumerate() {
+                        // SAFETY: `dsts[i]` has `ar_size` writable bytes and `row_u32 < rows`.
+                        unsafe {
+                            Self::store_key_into(
+                                mode,
+                                fast_key,
+                                direct_cols,
+                                key_spec,
+                                keys,
+                                true,
+                                key_size,
+                                row_u32 as usize,
+                                bh[i],
+                                dsts[i],
+                                texts,
+                            )?;
+                        }
+                    }
+                }
+                if !ar.fields.is_empty() {
+                    scatter_arg_fields_selected(
+                        tier,
+                        spec,
+                        inputs,
+                        &ar.fields,
+                        bypass_rows,
+                        &dsts[..n],
+                    )?;
+                }
+                if let Some(swwc) = swwc {
+                    // SAFETY: `stage_buf` holds `n * ar_size` initialized rows.
+                    unsafe {
+                        swwc.scatter_staged(
+                            tier,
+                            partitioning,
+                            &bh[..n],
+                            stage_buf.as_ptr(),
+                            n,
+                            spread,
+                            spilled_bytes,
+                        )?;
+                    }
+                } else {
+                    *spilled_bytes = spilled_bytes.saturating_add(n * ar_size);
+                }
+                Ok(())
+            }
+            BypassPlan::StateKeysOnly => {
+                let (spread, swwc, spilled_bytes) = spilled.ensure_rows_with_swwc(
+                    partitioning,
+                    row_size,
+                    has_swwc_support,
+                    allocator,
+                )?;
+                if mode == EvictKeyMode::Word64 && row_size == 8 {
+                    if let Some(swwc) = swwc {
+                        return swwc.scatter_word64_0_indexed(
+                            tier,
+                            partitioning,
+                            hashes,
+                            words,
+                            bypass_rows,
+                            spread,
+                            spilled_bytes,
+                        );
+                    }
+                } else if mode == EvictKeyMode::Word32 && row_size == 8 {
+                    if let Some(swwc) = swwc {
+                        return swwc.scatter_word32_0_indexed(
+                            tier,
+                            partitioning,
+                            hashes,
+                            words,
+                            bypass_rows,
+                            spread,
+                            spilled_bytes,
+                        );
+                    }
+                } else if mode == EvictKeyMode::Pair && row_size == 32 {
+                    if let Some(swwc) = swwc {
+                        // SAFETY: `pairs` validated for `rows` elements and `args` is empty.
+                        return unsafe {
+                            swwc.scatter_pair_32_indexed(
+                                tier,
+                                partitioning,
+                                hashes,
+                                pairs,
+                                &[],
+                                bypass_rows,
+                                spread,
+                                spilled_bytes,
+                            )
+                        };
+                    }
+                }
+                let mut bh = [0u64; CHUNK];
+                let mut dsts = [0u64; CHUNK];
+                for (i, &r) in bypass_rows.iter().enumerate() {
+                    bh[i] = unsafe { *hashes.get_unchecked(r as usize) };
+                }
+                if swwc.is_some() {
+                    let need = n.saturating_mul(row_size);
+                    if stage_buf.len() < need {
+                        stage_buf.resize(need, 0)?;
+                    }
+                    let base = stage_buf.as_mut_ptr() as u64;
+                    for (i, dst) in dsts[..n].iter_mut().enumerate() {
+                        *dst = base + (i * row_size) as u64;
+                    }
+                } else {
+                    spread.place(partitioning, &bh[..n], row_size, &mut dsts[..n])?;
+                }
+                if mode == EvictKeyMode::Generic && fast_key.is_none() && direct_cols.is_none() {
+                    // SAFETY: `dsts[..n]` holds writable key slots for `bypass_rows`.
+                    unsafe { keys.store(&key_spec.layout, bypass_rows, &dsts[..n], Some(texts)) }?;
+                } else {
+                    for (i, &row_u32) in bypass_rows.iter().enumerate() {
+                        // SAFETY: `dsts[i]` has `row_size` writable bytes.
+                        unsafe {
+                            Self::store_key_into(
+                                mode,
+                                fast_key,
+                                direct_cols,
+                                key_spec,
+                                keys,
+                                false,
+                                key_size,
+                                row_u32 as usize,
+                                bh[i],
+                                dsts[i],
+                                texts,
+                            )?;
+                        }
+                    }
+                }
+                if let Some(swwc) = swwc {
+                    // SAFETY: `stage_buf` holds `n * row_size` initialized rows.
+                    unsafe {
+                        swwc.scatter_staged(
+                            tier,
+                            partitioning,
+                            &bh[..n],
+                            stage_buf.as_ptr(),
+                            n,
+                            spread,
+                            spilled_bytes,
+                        )?;
+                    }
+                } else {
+                    *spilled_bytes = spilled_bytes.saturating_add(n * row_size);
+                }
+                Ok(())
+            }
+            BypassPlan::StateInline => {
+                let (spread, swwc, spilled_bytes) = spilled.ensure_rows_with_swwc(
+                    partitioning,
+                    row_size,
+                    has_swwc_support,
+                    allocator,
+                )?;
+                let mut bh = [0u64; CHUNK];
+                let mut dsts = [0u64; CHUNK];
+                for (i, &r) in bypass_rows.iter().enumerate() {
+                    bh[i] = unsafe { *hashes.get_unchecked(r as usize) };
+                }
+                if swwc.is_some() {
+                    let need = n.saturating_mul(row_size);
+                    if stage_buf.len() < need {
+                        stage_buf.resize(need, 0)?;
+                    }
+                    let base = stage_buf.as_mut_ptr() as u64;
+                    for (i, dst) in dsts[..n].iter_mut().enumerate() {
+                        *dst = base + (i * row_size) as u64;
+                    }
+                } else {
+                    spread.place(partitioning, &bh[..n], row_size, &mut dsts[..n])?;
+                }
+                for (i, &row_u32) in bypass_rows.iter().enumerate() {
+                    let r = row_u32 as usize;
+                    let dst = dsts[i];
+                    // SAFETY: `dst` has `row_size` writable bytes and `r < rows`.
+                    unsafe {
+                        Self::store_key_into(
+                            mode,
+                            fast_key,
+                            direct_cols,
+                            key_spec,
+                            keys,
+                            false,
+                            key_size,
+                            r,
+                            bh[i],
+                            dst,
+                            texts,
+                        )?;
+                        let state_addr = dst + key_size as u64;
+                        if is_sole_count_star {
+                            (state_addr as *mut i64).write_unaligned(1);
+                        } else if let Some((count_off, sum_off, vals)) = fast_count_sum {
+                            ((state_addr + count_off) as *mut i64).write_unaligned(1);
+                            let v = *vals.add(r);
+                            let is_val = v != i64::MIN;
+                            let sum = select_unpredictable(is_val, v, 0);
+                            ((state_addr + sum_off) as *mut [i64; 2])
+                                .write_unaligned([sum, i64::from(is_val)]);
+                        } else if let Some(inline) = inline_aggs {
+                            inline.init_one(r, state_addr);
+                        }
+                    }
+                }
+                if let Some(swwc) = swwc {
+                    // SAFETY: `stage_buf` holds `n * row_size` initialized rows.
+                    unsafe {
+                        swwc.scatter_staged(
+                            tier,
+                            partitioning,
+                            &bh[..n],
+                            stage_buf.as_ptr(),
+                            n,
+                            spread,
+                            spilled_bytes,
+                        )?;
+                    }
+                } else {
+                    *spilled_bytes = spilled_bytes.saturating_add(n * row_size);
+                }
+                Ok(())
+            }
+            BypassPlan::StateDeferred => {
+                // Deferred non-inline aggregates without `arg_row`: place directly into pinned
+                // `RowBuffer` slots (no SWWC) so end-of-batch `add_selected_each` updates them.
+                let (spread, spilled_bytes) =
+                    spilled.ensure_rows_direct(partitioning, row_size, allocator)?;
+                let mut bh = [0u64; CHUNK];
+                let mut dsts = [0u64; CHUNK];
+                for (i, &r) in bypass_rows.iter().enumerate() {
+                    bh[i] = unsafe { *hashes.get_unchecked(r as usize) };
+                }
+                spread.place(partitioning, &bh[..n], row_size, &mut dsts[..n])?;
+                for (i, &row_u32) in bypass_rows.iter().enumerate() {
+                    let r = row_u32 as usize;
+                    let dst = dsts[i];
+                    // SAFETY: `dst` has `row_size` writable bytes pinned in `RowBuffer`.
+                    unsafe {
+                        Self::store_key_into(
+                            mode,
+                            fast_key,
+                            direct_cols,
+                            key_spec,
+                            keys,
+                            false,
+                            key_size,
+                            r,
+                            bh[i],
+                            dst,
+                            texts,
+                        )?;
+                        let state_addr = dst + key_size as u64;
+                        copy_row(spec.empty.as_ptr() as u64, state_addr, state_size);
+                        *chunk_state_addrs.get_unchecked_mut(r - chunk_start) = state_addr;
+                    }
+                }
+                *spilled_bytes = spilled_bytes.saturating_add(n * row_size);
+                Ok(())
+            }
+        }
+    }
+
+    /// Processes a batch of `rows` rows through the L1d/L2 heavy-hitter filter:
+    /// - During [`TablePhase::Warmup`], admits keys seen `>= 2` times in the 16 KiB doorkeeper
+    ///   into empty ways (zero evictions) and bypasses remaining misses directly to `arg_rows`/SWWC.
+    /// - During [`TablePhase::Frozen`], `tags` is 100% read-only in L1d; hits fold directly into
+    ///   hot rows and cold misses bypass zero-write into `spilled.arg_rows` + `arg_swwc` (or
+    ///   `spilled.rows` when `arg_row` is unavailable).
     ///
     /// # Safety
     /// `keys` and `inputs` hold valid column data for `input` (`rows == input.rows`),
-    /// `keys.unequal()` is `None`, and `texts` outlives all evicted and resident rows.
+    /// `keys.unequal()` is `None`, and `texts` outlives all resident and bypassed rows.
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn push_batch(
         &mut self,
         spec: &GroupSpec,
         tier: Tier,
         partitioning: Partitioning,
+        drivers: usize,
         keys: &mut KeyReader,
         inputs: &mut Inputs,
         input: &GroupInput,
-        partitions: &mut Spread,
-        mut swwc: Option<&mut SwwcBuffer>,
-        spilled_bytes: &mut usize,
+        spilled: &mut Spilled,
         texts: &mut Arena,
         heaps: &mut [Heap],
+        allocator: &QdbAllocator,
     ) -> KernelResult<EvictBatchOutcome> {
         let rows = input.rows;
         if rows == 0 {
             return Ok(EvictBatchOutcome { is_low_hit: false });
         }
         debug_assert!(keys.unequal().is_none());
+        if matches!(self.phase, TablePhase::Warmup { .. }) && !self.ensure_doorkeeper(allocator)? {
+            return Ok(EvictBatchOutcome { is_low_hit: true });
+        }
+
         let key_spec = spec.key()?;
         keys.fill_words(rows, SymbolKeys::Own, tier)?;
         keys.hash(tier)?;
@@ -968,60 +2060,56 @@ impl EvictingTable {
 
         let is_sole_count_star = spec.is_sole_count_star;
         let has_state = self.state_size > 0;
+        let arg_row = spec
+            .arg_row
+            .as_ref()
+            .filter(|_| inputs.is_intact() && inputs.has_all_conditions_active());
         let inline_aggs = if !is_sole_count_star && has_state {
             // SAFETY: forwarded from caller (`inputs.is_intact()`).
             unsafe { InlineAggBatch::try_prepare(spec, inputs, input)? }
         } else {
             None
         };
+        if arg_row.is_some() && inline_aggs.is_none() {
+            // SAFETY: `arg_row` gated on `inputs.is_intact() && inputs.has_all_conditions_active()`.
+            unsafe { inputs.load_all_inputs(spec, input) }?;
+        }
         let fast_count_sum = inline_aggs.and_then(|b| b.as_count_and_sum_i64());
         let has_batch_states = !is_sole_count_star && has_state && inline_aggs.is_none();
+        let bypass_plan =
+            BypassPlan::prepare(self.mode, spec, arg_row, inputs, rows, has_batch_states)?;
+
         let key_size = self.key_size;
         let state_size = self.state_size;
         let row_size = self.row_size;
         let set_mask = self.set_mask;
 
-        let flush_threshold = self.evict_flush_threshold();
-        let stage_cap_rows = flush_threshold.saturating_add(CHUNK);
-        let stage_need = stage_cap_rows.saturating_mul(row_size);
-        if self.evict_stage.len() < stage_need {
-            self.evict_stage.resize(stage_need, 0)?;
-        }
-        if self.evict_hashes.len() < stage_cap_rows {
-            self.evict_hashes.resize(stage_cap_rows, 0)?;
-        }
         if has_batch_states {
-            self.clear_dirty();
-            if self.batch_states.len() < rows {
-                self.batch_states.resize(rows, 0)?;
-            }
-            self.batch_states[..rows].fill(0);
-            self.dirty_slots.reserve(rows)?;
+            self.flush_rows.clear();
+            self.flush_states.clear();
         }
 
-        let mut batch_hits = 0usize;
-        let mut has_mid_flush = false;
-        let mut min_pending = 0usize;
-        let mut chunk_hit_slots = [0u32; CHUNK];
         let mut chunk_miss_rows = [0u32; CHUNK];
+        let mut chunk_bypass_rows = [0u32; CHUNK];
+        let mut chunk_state_addrs = [0u64; CHUNK];
+        let mut should_exit_early = false;
 
         for chunk_start in (0..rows).step_by(CHUNK) {
             let chunk_len = CHUNK.min(rows - chunk_start);
+            if has_batch_states {
+                chunk_state_addrs[..chunk_len].fill(0);
+            }
             let hashes = keys.hashes();
             let words = keys.words();
             let pairs = keys.pairs();
             let tags_base = self.tags.ptr() as *const u16;
-            let clock_base = self.clock.ptr();
             let rows_base = self.rows.ptr();
-            let batch_states_ptr = if has_batch_states {
-                self.batch_states.as_mut_ptr()
-            } else {
-                ptr::null_mut()
-            };
+            let sample_cursor = self.sample_cursor;
+            self.sample_cursor = sample_cursor.wrapping_add(SAMPLES_PER_CHUNK * SAMPLE_STRIDE);
 
-            // Step 1: Pure SIMD tag-first exact-slot prefetch + probe over `chunk_start..chunk_end`.
-            let (n_hits, n_misses) = match (self.mode, fast_key, direct_cols) {
-                (EvictKeyMode::Word32, _, _) => dispatch_evict_probe(
+            // Step 1: Pure SIMD read-only L1d tag probe + exact-slot prefetch over `chunk_start..`.
+            let (n_hits, n_misses, samples, n_samples) = match (self.mode, fast_key, direct_cols) {
+                (EvictKeyMode::Word32, _, _) => dispatch_probe(
                     tier,
                     is_sole_count_star,
                     inline_aggs,
@@ -1031,16 +2119,15 @@ impl EvictingTable {
                     chunk_start,
                     chunk_len,
                     tags_base,
-                    clock_base,
                     rows_base,
                     set_mask,
                     row_size,
                     key_size,
-                    batch_states_ptr,
-                    &mut chunk_hit_slots,
+                    sample_cursor,
+                    &mut chunk_state_addrs,
                     &mut chunk_miss_rows,
                 ),
-                (EvictKeyMode::Word64, _, _) => dispatch_evict_probe(
+                (EvictKeyMode::Word64, _, _) => dispatch_probe(
                     tier,
                     is_sole_count_star,
                     inline_aggs,
@@ -1050,16 +2137,15 @@ impl EvictingTable {
                     chunk_start,
                     chunk_len,
                     tags_base,
-                    clock_base,
                     rows_base,
                     set_mask,
                     row_size,
                     key_size,
-                    batch_states_ptr,
-                    &mut chunk_hit_slots,
+                    sample_cursor,
+                    &mut chunk_state_addrs,
                     &mut chunk_miss_rows,
                 ),
-                (EvictKeyMode::Pair, _, _) => dispatch_evict_probe(
+                (EvictKeyMode::Pair, _, _) => dispatch_probe(
                     tier,
                     is_sole_count_star,
                     inline_aggs,
@@ -1069,17 +2155,16 @@ impl EvictingTable {
                     chunk_start,
                     chunk_len,
                     tags_base,
-                    clock_base,
                     rows_base,
                     set_mask,
                     row_size,
                     key_size,
-                    batch_states_ptr,
-                    &mut chunk_hit_slots,
+                    sample_cursor,
+                    &mut chunk_state_addrs,
                     &mut chunk_miss_rows,
                 ),
                 (EvictKeyMode::Generic, Some(DirectFastKey::Varchar1 { views, offset, .. }), _) => {
-                    dispatch_evict_probe(
+                    dispatch_probe(
                         tier,
                         is_sole_count_star,
                         inline_aggs,
@@ -1089,13 +2174,12 @@ impl EvictingTable {
                         chunk_start,
                         chunk_len,
                         tags_base,
-                        clock_base,
                         rows_base,
                         set_mask,
                         row_size,
                         key_size,
-                        batch_states_ptr,
-                        &mut chunk_hit_slots,
+                        sample_cursor,
+                        &mut chunk_state_addrs,
                         &mut chunk_miss_rows,
                     )
                 }
@@ -1103,7 +2187,7 @@ impl EvictingTable {
                     EvictKeyMode::Generic,
                     Some(DirectFastKey::U64Varchar { fixed, fixed_off, views, text_off, .. }),
                     _,
-                ) => dispatch_evict_probe(
+                ) => dispatch_probe(
                     tier,
                     is_sole_count_star,
                     inline_aggs,
@@ -1113,20 +2197,19 @@ impl EvictingTable {
                     chunk_start,
                     chunk_len,
                     tags_base,
-                    clock_base,
                     rows_base,
                     set_mask,
                     row_size,
                     key_size,
-                    batch_states_ptr,
-                    &mut chunk_hit_slots,
+                    sample_cursor,
+                    &mut chunk_state_addrs,
                     &mut chunk_miss_rows,
                 ),
                 (
                     EvictKeyMode::Generic,
                     Some(DirectFastKey::U32Varchar { fixed, fixed_off, views, text_off, .. }),
                     _,
-                ) => dispatch_evict_probe(
+                ) => dispatch_probe(
                     tier,
                     is_sole_count_star,
                     inline_aggs,
@@ -1136,16 +2219,15 @@ impl EvictingTable {
                     chunk_start,
                     chunk_len,
                     tags_base,
-                    clock_base,
                     rows_base,
                     set_mask,
                     row_size,
                     key_size,
-                    batch_states_ptr,
-                    &mut chunk_hit_slots,
+                    sample_cursor,
+                    &mut chunk_state_addrs,
                     &mut chunk_miss_rows,
                 ),
-                (EvictKeyMode::Generic, None, Some(dc)) => dispatch_evict_probe(
+                (EvictKeyMode::Generic, None, Some(dc)) => dispatch_probe(
                     tier,
                     is_sole_count_star,
                     inline_aggs,
@@ -1155,19 +2237,19 @@ impl EvictingTable {
                     chunk_start,
                     chunk_len,
                     tags_base,
-                    clock_base,
                     rows_base,
                     set_mask,
                     row_size,
                     key_size,
-                    batch_states_ptr,
-                    &mut chunk_hit_slots,
+                    sample_cursor,
+                    &mut chunk_state_addrs,
                     &mut chunk_miss_rows,
                 ),
                 (EvictKeyMode::Generic, None, None) => {
                     // Rare fallback (>8 key cols or ARRAY keys): scalar probe via `keys.compare`.
                     let mut nh = 0usize;
                     let mut nm = 0usize;
+                    let mut matched_slots = [u32::MAX; CHUNK];
                     for i in 0..chunk_len {
                         let r = chunk_start + i;
                         let hash = hashes[r];
@@ -1180,7 +2262,6 @@ impl EvictingTable {
                         });
                         let mut mk = eq_tags_mask(tags_v, tag);
                         let mut matched_slot = usize::MAX;
-                        let mut matched_way = 0usize;
                         while mk != 0 {
                             let w = (mk.trailing_zeros() >> 4) as usize;
                             mk &= !(0xFFFFu64 << (w << 4));
@@ -1201,18 +2282,12 @@ impl EvictingTable {
                                 }
                                 if eq[0] {
                                     matched_slot = slot;
-                                    matched_way = w;
                                     break;
                                 }
                             }
                         }
                         if matched_slot != usize::MAX {
-                            let ref_bit = 1u8 << (4 + matched_way);
-                            // SAFETY: `set < self.num_sets`.
-                            let c = unsafe { *clock_base.add(set) };
-                            if (c & ref_bit) == 0 {
-                                unsafe { *clock_base.add(set) = c | ref_bit };
-                            }
+                            matched_slots[i] = matched_slot as u32;
                             let state_addr =
                                 rows_base as u64 + (matched_slot * row_size + key_size) as u64;
                             if is_sole_count_star {
@@ -1225,11 +2300,7 @@ impl EvictingTable {
                                 // SAFETY: `r < rows` and `state_addr` is initialized.
                                 unsafe { inline.update_one(r, state_addr) };
                             } else if has_batch_states {
-                                // SAFETY: `r < rows <= batch_states.len()`, `nh < chunk_len`.
-                                unsafe {
-                                    *batch_states_ptr.add(r) = state_addr;
-                                    chunk_hit_slots[nh] = matched_slot as u32;
-                                }
+                                chunk_state_addrs[i] = state_addr;
                             }
                             nh += 1;
                         } else {
@@ -1237,325 +2308,345 @@ impl EvictingTable {
                             nm += 1;
                         }
                     }
-                    (nh, nm)
+                    let ns = SAMPLES_PER_CHUNK.min(chunk_len);
+                    let mut smp = [u32::MAX; SAMPLES_PER_CHUNK];
+                    for (k, slot) in smp[..ns].iter_mut().enumerate() {
+                        let idx = sample_cursor.wrapping_add(k * SAMPLE_STRIDE) % chunk_len;
+                        *slot = matched_slots[idx];
+                    }
+                    (nh, nm, smp, ns)
                 }
             };
 
-            batch_hits += n_hits;
-            #[cfg(test)]
-            {
-                self.total_hits += n_hits;
+            for &slot in &samples[..n_samples] {
+                self.straggler.record(slot);
             }
-            if has_batch_states && n_hits > 0 {
-                for &slot in &chunk_hit_slots[..n_hits] {
-                    self.mark_dirty(slot as usize)?;
+
+            let mut chunk_extra_hits = 0usize;
+            let bypass_slice: &[u32] = match self.phase {
+                TablePhase::Frozen => {
+                    #[cfg(test)]
+                    {
+                        self.total_hits += n_hits;
+                        self.total_misses += n_misses;
+                        self.total_bypasses += n_misses;
+                    }
+                    self.window_rows = self.window_rows.saturating_add(chunk_len);
+                    self.window_hits = self.window_hits.saturating_add(n_hits);
+                    &chunk_miss_rows[..n_misses]
                 }
-            }
-            if n_misses == 0 {
-                continue;
-            }
+                TablePhase::Warmup { target_rows, mut seen_rows, mut hits } => {
+                    let mut n_bypass = 0usize;
+                    if n_misses > 0 {
+                        let tags_mut = self.tags.ptr() as *mut u16;
+                        // SAFETY: `ensure_doorkeeper` succeeded at start of `push_batch`.
+                        let dk = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                self.doorkeeper.ptr() as *mut u64,
+                                DOORKEEPER_WORDS,
+                            )
+                        };
+                        for &row_u32 in &chunk_miss_rows[..n_misses] {
+                            let r = row_u32 as usize;
+                            // SAFETY: `r < rows <= hashes.len()`.
+                            let hash = unsafe { *keys.hashes().get_unchecked(r) };
+                            let set = (hash as usize) & set_mask;
+                            let tag = evict_tag(hash);
+                            let set_slot_base = set * WAYS;
+                            // SAFETY: `set < self.num_sets`.
+                            let tags_v = u16x4::from_array(unsafe {
+                                (tags_mut.add(set_slot_base) as *const [u16; WAYS]).read()
+                            });
 
-            // Step 2: Resolve misses in `chunk_miss_rows[..n_misses]`, buffering victims in
-            // `self.evict_stage` until `EVICT_FLUSH_THRESHOLD` rows accumulate.
-            let tags_mut = self.tags.ptr() as *mut u16;
-            let clock_mut = self.clock.ptr();
-            let chunk_end = chunk_start + chunk_len;
-
-            for &row_u32 in &chunk_miss_rows[..n_misses] {
-                let r = row_u32 as usize;
-                // SAFETY: `r < rows <= hashes.len()`.
-                let hash = unsafe { *keys.hashes().get_unchecked(r) };
-                let set = (hash as usize) & set_mask;
-                let tag = evict_tag(hash);
-                let set_slot_base = set * WAYS;
-                // SAFETY: `set < self.num_sets`.
-                let tags_v = u16x4::from_array(unsafe {
-                    (tags_mut.add(set_slot_base) as *const [u16; WAYS]).read()
-                });
-
-                // Re-probe set: an earlier miss in this same chunk may have installed `r`'s key.
-                let mut mk = eq_tags_mask(tags_v, tag);
-                let mut hit_slot = usize::MAX;
-                let mut hit_way = 0usize;
-                while mk != 0 {
-                    let w = (mk.trailing_zeros() >> 4) as usize;
-                    mk &= !(0xFFFFu64 << (w << 4));
-                    let slot = set_slot_base + w;
-                    let slot_addr = self.row_addr(slot);
-                    // SAFETY: `slot_addr` holds an occupied key of `self.mode`.
-                    let is_eq = unsafe {
-                        match self.mode {
-                            EvictKeyMode::Word32 => {
-                                (slot_addr as *const u32).read_unaligned()
-                                    == (*keys.words().get_unchecked(r)) as u32
-                            }
-                            EvictKeyMode::Word64 => {
-                                (slot_addr as *const u64).read_unaligned()
-                                    == *keys.words().get_unchecked(r)
-                            }
-                            EvictKeyMode::Pair => {
-                                ((slot_addr + 8) as *const [u64; 2]).read_unaligned()
-                                    == *keys.pairs().get_unchecked(r)
-                            }
-                            EvictKeyMode::Generic => {
-                                if (slot_addr as *const u64).read_unaligned() != hash {
-                                    false
-                                } else if let Some(fast) = fast_key {
-                                    compare_fast_key(fast, r, slot_addr)
-                                } else if let Some(dc) = direct_cols.as_ref() {
-                                    dc.compare_one(r, slot_addr)
-                                } else {
-                                    let mut eq = [true];
-                                    keys.compare(
-                                        &key_spec.layout,
-                                        tier,
-                                        &[row_u32],
-                                        &[slot_addr],
-                                        &mut eq,
-                                    )?;
-                                    eq[0]
+                            // Re-probe set: an earlier miss in this chunk may have admitted `r`.
+                            let mut mk = eq_tags_mask(tags_v, tag);
+                            let mut hit_slot = usize::MAX;
+                            while mk != 0 {
+                                let w = (mk.trailing_zeros() >> 4) as usize;
+                                mk &= !(0xFFFFu64 << (w << 4));
+                                let slot = set_slot_base + w;
+                                let slot_addr = self.row_addr(slot);
+                                // SAFETY: `slot_addr` holds an occupied key of `self.mode`.
+                                let is_eq = unsafe {
+                                    match self.mode {
+                                        EvictKeyMode::Word32 => {
+                                            (slot_addr as *const u32).read_unaligned()
+                                                == (*keys.words().get_unchecked(r)) as u32
+                                        }
+                                        EvictKeyMode::Word64 => {
+                                            (slot_addr as *const u64).read_unaligned()
+                                                == *keys.words().get_unchecked(r)
+                                        }
+                                        EvictKeyMode::Pair => {
+                                            ((slot_addr + 8) as *const [u64; 2]).read_unaligned()
+                                                == *keys.pairs().get_unchecked(r)
+                                        }
+                                        EvictKeyMode::Generic => {
+                                            if (slot_addr as *const u64).read_unaligned() != hash {
+                                                false
+                                            } else if let Some(fast) = fast_key {
+                                                compare_fast_key(fast, r, slot_addr)
+                                            } else if let Some(dc) = direct_cols.as_ref() {
+                                                dc.compare_one(r, slot_addr)
+                                            } else {
+                                                let mut eq = [true];
+                                                keys.compare(
+                                                    &key_spec.layout,
+                                                    tier,
+                                                    &[row_u32],
+                                                    &[slot_addr],
+                                                    &mut eq,
+                                                )?;
+                                                eq[0]
+                                            }
+                                        }
+                                    }
+                                };
+                                if is_eq {
+                                    hit_slot = slot;
+                                    break;
                                 }
                             }
-                        }
-                    };
-                    if is_eq {
-                        hit_slot = slot;
-                        hit_way = w;
-                        break;
-                    }
-                }
 
-                if hit_slot != usize::MAX {
-                    batch_hits += 1;
-                    #[cfg(test)]
-                    {
-                        self.total_hits += 1;
-                    }
-                    let ref_bit = 1u8 << (4 + hit_way);
-                    // SAFETY: `set < self.num_sets`.
-                    let c = unsafe { *clock_mut.add(set) };
-                    if (c & ref_bit) == 0 {
-                        unsafe { *clock_mut.add(set) = c | ref_bit };
-                    }
-                    let state_addr = self.row_addr(hit_slot) + key_size as u64;
-                    if is_sole_count_star {
-                        // SAFETY: sole `COUNT(*)` stores `i64` at `key_size`.
-                        unsafe {
-                            let dst = state_addr as *mut i64;
-                            dst.write_unaligned(dst.read_unaligned() + 1);
-                        }
-                    } else if let Some((count_off, sum_off, vals)) = fast_count_sum {
-                        // SAFETY: `r < rows` and `state_addr` holds initialized states.
-                        unsafe {
-                            let cp = (state_addr + count_off) as *mut i64;
-                            cp.write_unaligned(cp.read_unaligned() + 1);
-                            let v = *vals.add(r);
-                            let is_val = v != i64::MIN;
-                            let sp = (state_addr + sum_off) as *mut [i64; 2];
-                            let [sum, cnt] = sp.read_unaligned();
-                            let delta = select_unpredictable(is_val, v, 0);
-                            sp.write_unaligned([sum.wrapping_add(delta), cnt + i64::from(is_val)]);
-                        }
-                    } else if let Some(inline) = inline_aggs {
-                        // SAFETY: `r < rows` and `state_addr` is initialized.
-                        unsafe { inline.update_one(r, state_addr) };
-                    } else if has_batch_states {
-                        // SAFETY: `r < rows <= self.batch_states.len()`.
-                        unsafe { *self.batch_states.get_unchecked_mut(r) = state_addr };
-                        self.mark_dirty(hit_slot)?;
-                    }
-                    continue;
-                }
-
-                #[cfg(test)]
-                {
-                    self.total_misses += 1;
-                }
-                let empty_mk = eq_tags_mask(tags_v, 0);
-                let (way, is_evicting) = if empty_mk != 0 {
-                    let w = (empty_mk.trailing_zeros() >> 4) as usize;
-                    // Newly installed keys always start cold (`ref = 0`).
-                    // SAFETY: `set < self.num_sets`.
-                    unsafe {
-                        let clock_ptr = clock_mut.add(set);
-                        *clock_ptr &= !(1u8 << (4 + w));
-                    }
-                    (w, false)
-                } else {
-                    // Second-Chance CLOCK: sweep past referenced (hot) ways, clearing their ref
-                    // bit on pass 1 and evicting the first unreferenced (cold) way.
-                    // SAFETY: `set < self.num_sets`.
-                    let clock_ptr = unsafe { clock_mut.add(set) };
-                    let c = unsafe { *clock_ptr };
-                    let mut hand = (c & 3) as usize;
-                    let mut refs = c >> 4;
-                    let victim = loop {
-                        let bit = 1u8 << hand;
-                        if (refs & bit) == 0 {
-                            break hand;
-                        }
-                        refs &= !bit;
-                        hand = (hand + 1) & 3;
-                    };
-                    let next_hand = ((victim + 1) & 3) as u8;
-                    unsafe { *clock_ptr = (refs << 4) | next_hand };
-                    (victim, true)
-                };
-                let slot = set_slot_base + way;
-                let slot_addr = self.row_addr(slot);
-
-                if is_evicting {
-                    // Flush pending batch updates ONLY if this exact victim slot is dirty.
-                    if has_batch_states && self.is_dirty(slot) {
-                        // SAFETY: forwarded from caller.
-                        unsafe {
-                            self.flush_pending_range(
-                                spec,
-                                input,
-                                min_pending,
-                                chunk_end,
-                                inputs,
-                                heaps,
-                            )?;
-                        }
-                        has_mid_flush = true;
-                        min_pending = chunk_start;
-                    }
-                    // Stage the victim row into the cross-batch victim buffer.
-                    // SAFETY: `slot_addr` holds an occupied `row_size`-byte row and
-                    // `self.evict_count < EVICT_FLUSH_THRESHOLD + CHUNK`.
-                    unsafe {
-                        let victim_hash = self.stored_hash(slot_addr);
-                        let idx = self.evict_count;
-                        let stage_dst =
-                            self.evict_stage.as_mut_ptr() as u64 + (idx * row_size) as u64;
-                        copy_row(slot_addr, stage_dst, row_size);
-                        *self.evict_hashes.get_unchecked_mut(idx) = victim_hash;
-                        self.evict_count = idx + 1;
-                        // Clear victim tag BEFORE `store_one` (which may OOM in `texts`) so no
-                        // stale victim tag remains if key installation fails.
-                        *tags_mut.add(slot) = 0;
-                    }
-                    self.occupied = self.occupied.saturating_sub(1);
-                    #[cfg(test)]
-                    {
-                        self.total_evictions += 1;
-                    }
-                }
-
-                // Install the new key and initial state into `slot`.
-                // SAFETY: `slot_addr` holds `row_size` writable bytes; `r < rows`.
-                unsafe {
-                    match self.mode {
-                        EvictKeyMode::Word32 => {
-                            let w32 = (*keys.words().get_unchecked(r)) as u32;
-                            (slot_addr as *mut u64).write_unaligned(w32 as u64);
-                        }
-                        EvictKeyMode::Word64 => {
-                            (slot_addr as *mut u64).write_unaligned(*keys.words().get_unchecked(r));
-                        }
-                        EvictKeyMode::Pair => {
-                            let pair = *keys.pairs().get_unchecked(r);
-                            debug_assert!(key_size >= 24);
-                            (slot_addr as *mut [u64; 3]).write_unaligned([hash, pair[0], pair[1]]);
-                            if key_size >= 32 {
-                                ((slot_addr + 24) as *mut u64).write_unaligned(0);
+                            if hit_slot != usize::MAX {
+                                chunk_extra_hits += 1;
+                                let state_addr = self.row_addr(hit_slot) + key_size as u64;
+                                if is_sole_count_star {
+                                    // SAFETY: sole `COUNT(*)` stores `i64` at `key_size`.
+                                    unsafe {
+                                        let dst = state_addr as *mut i64;
+                                        dst.write_unaligned(dst.read_unaligned() + 1);
+                                    }
+                                } else if let Some((count_off, sum_off, vals)) = fast_count_sum {
+                                    // SAFETY: `r < rows` and `state_addr` holds initialized states.
+                                    unsafe {
+                                        let cp = (state_addr + count_off) as *mut i64;
+                                        cp.write_unaligned(cp.read_unaligned() + 1);
+                                        let v = *vals.add(r);
+                                        let is_val = v != i64::MIN;
+                                        let sp = (state_addr + sum_off) as *mut [i64; 2];
+                                        let [sum, cnt] = sp.read_unaligned();
+                                        let delta = select_unpredictable(is_val, v, 0);
+                                        sp.write_unaligned([
+                                            sum.wrapping_add(delta),
+                                            cnt + i64::from(is_val),
+                                        ]);
+                                    }
+                                } else if let Some(inline) = inline_aggs {
+                                    // SAFETY: `r < rows` and `state_addr` is initialized.
+                                    unsafe { inline.update_one(r, state_addr) };
+                                } else if has_batch_states {
+                                    // SAFETY: `r - chunk_start < chunk_len <= CHUNK`.
+                                    unsafe {
+                                        *chunk_state_addrs.get_unchecked_mut(r - chunk_start) =
+                                            state_addr;
+                                    }
+                                }
+                                continue;
                             }
-                        }
-                        EvictKeyMode::Generic => {
-                            if let Some(fast) = fast_key {
-                                store_fast_key(fast, r, hash, slot_addr, texts)?;
-                            } else if let Some(dc) = direct_cols.as_ref() {
-                                dc.store_one(r, hash, slot_addr, Some(texts))?;
+
+                            // Genuine miss: 2-hit doorkeeper admits ONLY repeat keys into empty ways.
+                            #[cfg(test)]
+                            {
+                                self.total_misses += 1;
+                            }
+                            let is_seen_before = doorkeeper_check_and_set(dk, hash);
+                            let empty_mk = if is_seen_before && self.occupied < self.max_admit {
+                                eq_tags_mask(tags_v, 0)
                             } else {
-                                keys.store(
-                                    &key_spec.layout,
-                                    &[row_u32],
-                                    &[slot_addr],
-                                    Some(texts),
-                                )?;
+                                0
+                            };
+                            if empty_mk != 0 {
+                                let way = (empty_mk.trailing_zeros() >> 4) as usize;
+                                let slot = set_slot_base + way;
+                                let slot_addr = self.row_addr(slot);
+                                // SAFETY: `slot_addr` holds `row_size` writable bytes; `r < rows`.
+                                unsafe {
+                                    Self::store_key_into(
+                                        self.mode,
+                                        fast_key,
+                                        direct_cols.as_ref(),
+                                        key_spec,
+                                        keys,
+                                        false,
+                                        key_size,
+                                        r,
+                                        hash,
+                                        slot_addr,
+                                        texts,
+                                    )?;
+                                    // Commit tag + occupancy ONLY after key storage succeeds (OOM-safe).
+                                    *tags_mut.add(slot) = tag;
+                                    self.occupied += 1;
+                                    let state_addr = slot_addr + key_size as u64;
+                                    if is_sole_count_star {
+                                        (state_addr as *mut i64).write_unaligned(1);
+                                    } else if let Some((count_off, sum_off, vals)) = fast_count_sum
+                                    {
+                                        ((state_addr + count_off) as *mut i64).write_unaligned(1);
+                                        let v = *vals.add(r);
+                                        let is_val = v != i64::MIN;
+                                        let sum = select_unpredictable(is_val, v, 0);
+                                        ((state_addr + sum_off) as *mut [i64; 2])
+                                            .write_unaligned([sum, i64::from(is_val)]);
+                                    } else if let Some(inline) = inline_aggs {
+                                        inline.init_one(r, state_addr);
+                                    } else if has_state {
+                                        copy_row(
+                                            spec.empty.as_ptr() as u64,
+                                            state_addr,
+                                            state_size,
+                                        );
+                                        if has_batch_states {
+                                            *chunk_state_addrs.get_unchecked_mut(r - chunk_start) =
+                                                state_addr;
+                                        }
+                                    }
+                                }
+                            } else {
+                                // First occurrence, full 4-way set, or >= 75% load: zero-write bypass!
+                                // SAFETY: `n_bypass < n_misses <= CHUNK`.
+                                unsafe { *chunk_bypass_rows.get_unchecked_mut(n_bypass) = row_u32 };
+                                n_bypass += 1;
                             }
                         }
                     }
-                    // Commit tag + occupancy only after key installation succeeds.
-                    *tags_mut.add(slot) = tag;
-                    self.occupied += 1;
-                    let state_addr = slot_addr + key_size as u64;
-                    if is_sole_count_star {
-                        (state_addr as *mut i64).write_unaligned(1);
-                    } else if let Some((count_off, sum_off, vals)) = fast_count_sum {
-                        ((state_addr + count_off) as *mut i64).write_unaligned(1);
-                        let v = *vals.add(r);
-                        let is_val = v != i64::MIN;
-                        let sum = select_unpredictable(is_val, v, 0);
-                        ((state_addr + sum_off) as *mut [i64; 2])
-                            .write_unaligned([sum, i64::from(is_val)]);
-                    } else if let Some(inline) = inline_aggs {
-                        inline.init_one(r, state_addr);
-                    } else if has_state {
-                        copy_row(spec.empty.as_ptr() as u64, state_addr, state_size);
+                    #[cfg(test)]
+                    {
+                        self.total_hits += n_hits + chunk_extra_hits;
+                        self.total_bypasses += n_bypass;
                     }
+                    seen_rows = seen_rows.saturating_add(chunk_len);
+                    hits = hits.saturating_add(n_hits + chunk_extra_hits);
+                    if seen_rows >= target_rows || self.occupied >= self.max_admit {
+                        if self.occupied < self.max_admit
+                            && hits.saturating_mul(8) < seen_rows
+                            && !self.straggler.has_straggler(drivers)
+                        {
+                            should_exit_early = true;
+                        }
+                        self.phase = TablePhase::Frozen;
+                        self.doorkeeper.free();
+                        self.window_rows = 0;
+                        self.window_hits = 0;
+                        self.straggler.clear();
+                    } else {
+                        self.phase = TablePhase::Warmup { target_rows, seen_rows, hits };
+                    }
+                    &chunk_bypass_rows[..n_bypass]
                 }
-                if has_batch_states {
-                    // SAFETY: `r < rows <= self.batch_states.len()`.
-                    unsafe {
-                        *self.batch_states.get_unchecked_mut(r) = slot_addr + key_size as u64
-                    };
-                    self.mark_dirty(slot)?;
-                }
-            }
+            };
 
-            if self.evict_count >= flush_threshold {
-                let count = self.evict_count;
-                // SAFETY: `self.evict_stage` holds `count * row_size` valid victim rows.
+            if !bypass_slice.is_empty() {
+                // SAFETY: every row in `bypass_slice` is `< rows` and `keys`/`inputs`/`texts` are valid.
                 unsafe {
-                    self.flush_staged_victims(
+                    Self::scatter_bypass_chunk(
+                        self.mode,
+                        spec,
+                        arg_row,
+                        bypass_plan,
                         tier,
                         partitioning,
-                        &self.evict_hashes[..count],
-                        count,
-                        partitions,
-                        &mut swwc,
-                        spilled_bytes,
+                        keys,
+                        inputs,
+                        fast_key,
+                        direct_cols.as_ref(),
+                        is_sole_count_star,
+                        fast_count_sum,
+                        inline_aggs,
+                        bypass_slice,
+                        chunk_start,
+                        &mut chunk_state_addrs,
+                        &mut self.stage_buf,
+                        spilled,
+                        texts,
+                        allocator,
                     )?;
                 }
-                self.evict_count = 0;
             }
-        }
 
-        if has_batch_states {
-            if !has_mid_flush {
-                // Fast path: every row `0..rows` resolved without evicting a dirty slot -> one
-                // contiguous `Sel::All(rows)` aggregate pass for the whole batch!
-                // SAFETY: `self.batch_states[..rows]` holds initialized live state addresses.
-                unsafe {
-                    inputs.add_all_each(spec, input, &self.batch_states[..rows], heaps)?;
-                }
-                self.clear_dirty();
-            } else {
-                // SAFETY: forwarded from caller.
-                unsafe {
-                    self.flush_pending_range(spec, input, min_pending, rows, inputs, heaps)?;
+            if has_batch_states {
+                for (i, &addr) in chunk_state_addrs[..chunk_len].iter().enumerate() {
+                    if addr != 0 {
+                        self.flush_rows.push((chunk_start + i) as u32)?;
+                        self.flush_states.push(addr)?;
+                    }
                 }
             }
         }
 
-        self.window_rows = self.window_rows.saturating_add(rows);
-        self.window_hits = self.window_hits.saturating_add(batch_hits);
-        let is_low_hit = if self.window_rows >= EVAL_WINDOW_ROWS {
-            let is_low = self.window_hits.saturating_mul(4) < self.window_rows;
+        if has_batch_states && !self.flush_rows.is_empty() {
+            // SAFETY: `self.flush_rows` is strictly ascending and every slot in `HeavyHitterTable`
+            // (and any pinned `StateDeferred` `RowBuffer` slot) stays live with zero evictions.
+            unsafe {
+                inputs.add_selected_each(
+                    spec,
+                    input,
+                    &self.flush_rows,
+                    &self.flush_states,
+                    heaps,
+                )?;
+            }
+            self.flush_rows.clear();
+            self.flush_states.clear();
+        }
+
+        if should_exit_early {
+            return Ok(EvictBatchOutcome { is_low_hit: true });
+        }
+
+        let is_low_hit = if self.phase == TablePhase::Frozen && self.window_rows >= EVAL_WINDOW_ROWS
+        {
+            let is_productive = self.window_hits.saturating_mul(100)
+                >= self.window_rows.saturating_mul(self.min_hit_pct)
+                || self.straggler.has_straggler(drivers);
             self.window_rows = 0;
             self.window_hits = 0;
-            is_low
+            self.straggler.clear();
+            if is_productive {
+                self.productive_windows = self.productive_windows.saturating_add(1);
+                false
+            } else {
+                let min_windows = if self.reseed_count == 0 {
+                    FIRST_RESEED_MIN_WINDOWS
+                } else {
+                    NEXT_RESEED_MIN_WINDOWS
+                };
+                if self.productive_windows >= min_windows {
+                    // Bounded drift re-seed: flush stale heavy hitters into `spilled.rows`
+                    // (states are 100% up-to-date after `add_selected_each` above) and re-warm!
+                    let (rows_spread, swwc, spilled_bytes) = spilled.ensure_rows_with_swwc(
+                        partitioning,
+                        self.row_size,
+                        !spec.merges_in_order,
+                        allocator,
+                    )?;
+                    self.flush_resident_rows(tier, partitioning, rows_spread, swwc, spilled_bytes)?;
+                    self.productive_windows = 0;
+                    self.reseed_count = self.reseed_count.saturating_add(1);
+                    if self.ensure_doorkeeper(allocator)? {
+                        // SAFETY: `self.doorkeeper` has at least `DOORKEEPER_BYTES` writable bytes.
+                        unsafe { ptr::write_bytes(self.doorkeeper.ptr(), 0, DOORKEEPER_BYTES) };
+                        self.phase =
+                            TablePhase::Warmup { target_rows: REWARM_ROWS, seen_rows: 0, hits: 0 };
+                        false
+                    } else {
+                        // Tight memory on doorkeeper re-alloc: exit cleanly to `Pass::Skip`.
+                        true
+                    }
+                } else {
+                    true
+                }
+            }
         } else {
             false
         };
         Ok(EvictBatchOutcome { is_low_hit })
     }
 
-    /// Flushes every occupied slot in this evicting table into `partitions` (via `swwc` when
-    /// active) in batched chunks and resets the table to empty.
-    pub(super) fn flush_all(
+    /// Flushes every occupied slot in this table into `partitions` (via `swwc` when active) and
+    /// zeroes `tags` without resetting `reseed_count`.
+    fn flush_resident_rows(
         &mut self,
         tier: Tier,
         partitioning: Partitioning,
@@ -1563,30 +2654,19 @@ impl EvictingTable {
         mut swwc: Option<&mut SwwcBuffer>,
         spilled_bytes: &mut usize,
     ) -> KernelResult<()> {
-        if self.evict_count > 0 {
-            let count = self.evict_count;
-            // SAFETY: `self.evict_stage` holds `count * self.row_size` valid victim rows.
-            unsafe {
-                self.flush_staged_victims(
-                    tier,
-                    partitioning,
-                    &self.evict_hashes[..count],
-                    count,
-                    partitions,
-                    &mut swwc,
-                    spilled_bytes,
-                )?;
-            }
-            self.evict_count = 0;
-        }
         if self.occupied == 0 || self.num_sets == 0 {
-            self.clear_metadata();
+            if self.num_sets > 0 {
+                let total_slots = self.num_sets * WAYS;
+                // SAFETY: `self.tags` holds `total_slots` tags.
+                unsafe { ptr::write_bytes(self.tags.ptr(), 0, total_slots * size_of::<u16>()) };
+            }
+            self.occupied = 0;
             return Ok(());
         }
         let row_size = self.row_size;
         let stage_need = CHUNK.saturating_mul(row_size);
-        if self.evict_stage.len() < stage_need {
-            self.evict_stage.resize(stage_need, 0)?;
+        if self.stage_buf.len() < stage_need {
+            self.stage_buf.resize(stage_need, 0)?;
         }
         let total_slots = self.num_sets * WAYS;
         let tags_base = self.tags.ptr() as *mut u16;
@@ -1602,16 +2682,18 @@ impl EvictingTable {
             // SAFETY: `addr` holds an occupied `(key, state)` row and `count < CHUNK`.
             unsafe {
                 hashes[count] = self.stored_hash(addr);
-                let dst = self.evict_stage.as_mut_ptr() as u64 + (count * row_size) as u64;
+                let dst = self.stage_buf.as_mut_ptr() as u64 + (count * row_size) as u64;
                 copy_row(addr, dst, row_size);
                 *tags_base.add(slot) = 0;
             }
             count += 1;
             self.occupied = self.occupied.saturating_sub(1);
             if count == CHUNK {
-                // SAFETY: `self.evict_stage` holds `CHUNK * row_size` valid rows.
+                // SAFETY: `self.stage_buf` holds `CHUNK * row_size` valid rows.
                 unsafe {
-                    self.flush_staged_victims(
+                    Self::flush_staged_rows(
+                        self.stage_buf.as_ptr(),
+                        row_size,
                         tier,
                         partitioning,
                         &hashes[..count],
@@ -1625,9 +2707,11 @@ impl EvictingTable {
             }
         }
         if count > 0 {
-            // SAFETY: `self.evict_stage` holds `count * row_size` valid rows.
+            // SAFETY: `self.stage_buf` holds `count * row_size` valid rows.
             unsafe {
-                self.flush_staged_victims(
+                Self::flush_staged_rows(
+                    self.stage_buf.as_ptr(),
+                    row_size,
                     tier,
                     partitioning,
                     &hashes[..count],
@@ -1639,18 +2723,26 @@ impl EvictingTable {
             }
         }
         debug_assert_eq!(self.occupied, 0);
-        // SAFETY: `self.clock` holds `self.num_sets` bytes.
-        unsafe { ptr::write_bytes(self.clock.ptr(), 0, self.num_sets) };
-        self.clear_dirty();
-        self.flush_rows.clear();
-        self.flush_states.clear();
-        self.window_rows = 0;
-        self.window_hits = 0;
+        Ok(())
+    }
+
+    /// Flushes every occupied slot into `partitions` (via `swwc` when active) and resets the table
+    /// to empty (ready for fresh warmup if continued after compaction, or clean release at finish).
+    pub(super) fn flush_all(
+        &mut self,
+        tier: Tier,
+        partitioning: Partitioning,
+        partitions: &mut Spread,
+        swwc: Option<&mut SwwcBuffer>,
+        spilled_bytes: &mut usize,
+    ) -> KernelResult<()> {
+        self.flush_resident_rows(tier, partitioning, partitions, swwc, spilled_bytes)?;
+        self.clear_metadata();
         Ok(())
     }
 }
 
-/// Zero-cost monomorphic key probe used inside [`EvictProbeTask`] (zero closures, zero dynamic dispatch).
+/// Zero-cost monomorphic key probe used inside [`HeavyHitterProbeTask`].
 trait EvictKeyProbe {
     const HAS_TEXT_PREFETCH: bool;
 
@@ -1662,14 +2754,14 @@ trait EvictKeyProbe {
     /// Prefetches variable-width payloads of stored row `slot_addr` when `HAS_TEXT_PREFETCH` is true.
     ///
     /// # Safety
-    /// `slot_addr` points to an occupied row in `EvictingTable::rows`.
+    /// `slot_addr` points to an occupied row in `HeavyHitterTable::rows`.
     #[inline(always)]
     unsafe fn prefetch_text(&self, _slot_addr: u64) {}
 
     /// Compares batch row `row` (with precomputed `hash`) against occupied row `slot_addr`.
     ///
     /// # Safety
-    /// `row` is within batch bounds and `slot_addr` points to an occupied row in `EvictingTable::rows`.
+    /// `row` is within batch bounds and `slot_addr` points to an occupied row in `HeavyHitterTable::rows`.
     unsafe fn is_match(&self, row: usize, hash: u64, slot_addr: u64) -> bool;
 }
 
@@ -1862,27 +2954,27 @@ impl EvictKeyProbe for DirectGenericProbe {
     }
 }
 
-/// Zero-cost monomorphic hit-state updater hoisted outside [`EvictProbeTask`]'s inner loop.
+/// Zero-cost monomorphic hit-state updater hoisted outside [`HeavyHitterProbeTask`]'s inner loop.
 trait EvictStateUpdater {
-    /// Applies batch row `row`'s hit on `slot` (with state at `state_addr`, hit index `hit_idx`).
+    /// Applies batch row `row` (chunk offset `chunk_idx`) hitting `state_addr`.
     ///
     /// # Safety
-    /// `row < rows`, `hit_idx < CHUNK`, and `state_addr` points to an initialized state row.
-    unsafe fn on_hit(&mut self, row: usize, slot: usize, state_addr: u64, hit_idx: usize);
+    /// `row < rows`, `chunk_idx < CHUNK`, and `state_addr` points to an initialized state row.
+    unsafe fn on_hit(&mut self, row: usize, chunk_idx: usize, state_addr: u64);
 }
 
 struct NoStateUpdater;
 
 impl EvictStateUpdater for NoStateUpdater {
     #[inline(always)]
-    unsafe fn on_hit(&mut self, _row: usize, _slot: usize, _state_addr: u64, _hit_idx: usize) {}
+    unsafe fn on_hit(&mut self, _row: usize, _chunk_idx: usize, _state_addr: u64) {}
 }
 
 struct SoleCountStarUpdater;
 
 impl EvictStateUpdater for SoleCountStarUpdater {
     #[inline(always)]
-    unsafe fn on_hit(&mut self, _row: usize, _slot: usize, state_addr: u64, _hit_idx: usize) {
+    unsafe fn on_hit(&mut self, _row: usize, _chunk_idx: usize, state_addr: u64) {
         // SAFETY: sole `COUNT(*)` stores `i64` at `state_addr`.
         unsafe {
             let dst = state_addr as *mut i64;
@@ -1899,9 +2991,8 @@ struct CountAndSumI64Updater {
 
 impl EvictStateUpdater for CountAndSumI64Updater {
     #[inline(always)]
-    unsafe fn on_hit(&mut self, row: usize, _slot: usize, state_addr: u64, _hit_idx: usize) {
-        // SAFETY: `row < rows` validated in `InlineAggBatch::try_prepare`; offsets point at
-        // `CountRows` (`i64`) and `SumCounted<i64>` (`[sum: i64, count: i64]`).
+    unsafe fn on_hit(&mut self, row: usize, _chunk_idx: usize, state_addr: u64) {
+        // SAFETY: `row < rows` validated in `InlineAggBatch::try_prepare`.
         unsafe {
             let cp = (state_addr + self.count_off) as *mut i64;
             cp.write_unaligned(cp.read_unaligned() + 1);
@@ -1919,48 +3010,46 @@ struct InlineBatchUpdater(InlineAggBatch);
 
 impl EvictStateUpdater for InlineBatchUpdater {
     #[inline(always)]
-    unsafe fn on_hit(&mut self, row: usize, _slot: usize, state_addr: u64, _hit_idx: usize) {
+    unsafe fn on_hit(&mut self, row: usize, _chunk_idx: usize, state_addr: u64) {
         // SAFETY: forwarded from caller.
         unsafe { self.0.update_one(row, state_addr) };
     }
 }
 
-struct BatchStatesUpdater<'a> {
-    batch_states: *mut u64,
-    hit_slots: &'a mut [u32; CHUNK],
+struct ChunkStatesUpdater<'a> {
+    chunk_state_addrs: &'a mut [u64; CHUNK],
 }
 
-impl EvictStateUpdater for BatchStatesUpdater<'_> {
+impl EvictStateUpdater for ChunkStatesUpdater<'_> {
     #[inline(always)]
-    unsafe fn on_hit(&mut self, row: usize, slot: usize, state_addr: u64, hit_idx: usize) {
-        // SAFETY: `row < rows` and `hit_idx < CHUNK`.
+    unsafe fn on_hit(&mut self, _row: usize, chunk_idx: usize, state_addr: u64) {
+        // SAFETY: `chunk_idx < CHUNK`.
         unsafe {
-            *self.batch_states.add(row) = state_addr;
-            *self.hit_slots.get_unchecked_mut(hit_idx) = slot as u32;
+            *self.chunk_state_addrs.get_unchecked_mut(chunk_idx) = state_addr;
         }
     }
 }
 
-struct EvictProbeTask<'a, P: EvictKeyProbe, U: EvictStateUpdater> {
+struct HeavyHitterProbeTask<'a, P: EvictKeyProbe, U: EvictStateUpdater> {
     probe: P,
     updater: U,
     hashes: &'a [u64],
     chunk_start: usize,
     chunk_len: usize,
     tags_base: *const u16,
-    clock_base: *mut u8,
     rows_base: *const u8,
     set_mask: usize,
     row_size: usize,
     key_size: usize,
+    sample_cursor: usize,
     miss_rows: &'a mut [u32; CHUNK],
 }
 
-impl<P: EvictKeyProbe, U: EvictStateUpdater> SimdTask for EvictProbeTask<'_, P, U> {
-    type Output = (usize, usize);
+impl<P: EvictKeyProbe, U: EvictStateUpdater> SimdTask for HeavyHitterProbeTask<'_, P, U> {
+    type Output = (usize, usize, [u32; SAMPLES_PER_CHUNK], usize);
 
     #[inline(always)]
-    fn run<S: Simd>(self, _simd: S) -> (usize, usize) {
+    fn run<S: Simd>(self, _simd: S) -> (usize, usize, [u32; SAMPLES_PER_CHUNK], usize) {
         let Self {
             probe,
             mut updater,
@@ -1968,16 +3057,15 @@ impl<P: EvictKeyProbe, U: EvictStateUpdater> SimdTask for EvictProbeTask<'_, P, 
             chunk_start,
             chunk_len,
             tags_base,
-            clock_base,
             rows_base,
             set_mask,
             row_size,
             key_size,
+            sample_cursor,
             miss_rows,
         } = self;
 
-        // Pass 1a: SIMD 4x`u16` tag check (`cmeq.4h + fmov` / `vpcmpeqw + vmovq`), storing the
-        // candidate slot index (with bit 31 flagging rare multi-way tag collisions) and
+        // Pass 1a: Read-only L1d SIMD 4x`u16` tag check (`cmeq.4h + fmov` / `vpcmpeqw + vmovq`),
         // prefetching ONLY the matched row slot (zero row prefetches wasted on cold misses).
         let mut cand_slots = [CAND_MISS; CHUNK];
         for i in 0..chunk_len {
@@ -2004,8 +3092,8 @@ impl<P: EvictKeyProbe, U: EvictStateUpdater> SimdTask for EvictProbeTask<'_, P, 
             }
         }
 
-        // Pass 1b (variable-width keys only): prefetch out-of-line text payloads directly from the
-        // cached candidate slot without reloading hashes or re-computing set indices.
+        // Pass 1b (variable-width keys only): prefetch out-of-line text payloads directly from
+        // cached candidate slots.
         if P::HAS_TEXT_PREFETCH && probe.has_text_prefetch() {
             for i in 0..chunk_len {
                 // SAFETY: `i < chunk_len <= CHUNK`.
@@ -2019,8 +3107,8 @@ impl<P: EvictKeyProbe, U: EvictStateUpdater> SimdTask for EvictProbeTask<'_, P, 
             }
         }
 
-        // Pass 2: verify exact key directly from cached candidate slot, update CLOCK ref bit only
-        // if `0`, and apply fused state updates while the row is hot in L1 registers.
+        // Pass 2: verify exact key directly from cached candidate slot and fold state in-place.
+        // Zero CLOCK reads/writes; misses append to `miss_rows` with zero table writes!
         let mut n_hits = 0usize;
         let mut n_misses = 0usize;
         for i in 0..chunk_len {
@@ -2028,7 +3116,6 @@ impl<P: EvictKeyProbe, U: EvictStateUpdater> SimdTask for EvictProbeTask<'_, P, 
             // SAFETY: `i < chunk_len <= CHUNK`.
             let cand = unsafe { *cand_slots.get_unchecked(i) };
             let mut matched_addr = 0u64;
-            let mut matched_slot = 0usize;
             if cand != CAND_MISS {
                 // SAFETY: `r < hashes.len()`.
                 let hash = unsafe { *hashes.get_unchecked(r) };
@@ -2037,9 +3124,7 @@ impl<P: EvictKeyProbe, U: EvictStateUpdater> SimdTask for EvictProbeTask<'_, P, 
                 // SAFETY: `first_addr` is an occupied row matching `probe`.
                 if unsafe { probe.is_match(r, hash, first_addr) } {
                     matched_addr = first_addr;
-                    matched_slot = first_slot;
                 } else if (cand & CAND_MULTI_BIT) != 0 {
-                    // Rare (~1 in 32,768) multi-way tag collision: check remaining ways in the set.
                     let base_slot = first_slot & !3;
                     let tag = evict_tag(hash);
                     // SAFETY: `base_slot < num_sets * WAYS`.
@@ -2056,23 +3141,15 @@ impl<P: EvictKeyProbe, U: EvictStateUpdater> SimdTask for EvictProbeTask<'_, P, 
                         // SAFETY: `slot_addr` is an occupied row matching `probe`.
                         if unsafe { probe.is_match(r, hash, slot_addr) } {
                             matched_addr = slot_addr;
-                            matched_slot = slot;
                             break;
                         }
                     }
                 }
             }
             if matched_addr != 0 {
-                let matched_set = matched_slot >> 2;
-                let ref_bit = 1u8 << (4 + (matched_slot & 3));
-                // SAFETY: `matched_set < num_sets`.
-                let c = unsafe { *clock_base.add(matched_set) };
-                if (c & ref_bit) == 0 {
-                    unsafe { *clock_base.add(matched_set) = c | ref_bit };
-                }
                 let state_addr = matched_addr + key_size as u64;
-                // SAFETY: `r < rows`, `n_hits < CHUNK`, `state_addr` is initialized.
-                unsafe { updater.on_hit(r, matched_slot, state_addr, n_hits) };
+                // SAFETY: `r < rows`, `i < CHUNK`, `state_addr` is initialized.
+                unsafe { updater.on_hit(r, i, state_addr) };
                 n_hits += 1;
             } else {
                 // SAFETY: `n_misses < chunk_len <= CHUNK`.
@@ -2080,13 +3157,53 @@ impl<P: EvictKeyProbe, U: EvictStateUpdater> SimdTask for EvictProbeTask<'_, P, 
                 n_misses += 1;
             }
         }
-        (n_hits, n_misses)
+
+        // Zero-inner-loop straggler sampling: inspect `<= 4` coprime positions outside Pass 2.
+        let n_samples = SAMPLES_PER_CHUNK.min(chunk_len);
+        let mut samples = [u32::MAX; SAMPLES_PER_CHUNK];
+        for (k, out_slot) in samples[..n_samples].iter_mut().enumerate() {
+            let idx = sample_cursor.wrapping_add(k * SAMPLE_STRIDE) % chunk_len;
+            // SAFETY: `idx < chunk_len <= CHUNK`.
+            let cand = unsafe { *cand_slots.get_unchecked(idx) };
+            if cand != CAND_MISS {
+                let r = chunk_start + idx;
+                // SAFETY: `r < hashes.len()`.
+                let hash = unsafe { *hashes.get_unchecked(r) };
+                let first_slot = (cand & !CAND_MULTI_BIT) as usize;
+                let first_addr = rows_base as u64 + (first_slot * row_size) as u64;
+                // SAFETY: `first_addr` is an occupied row matching `probe`.
+                if unsafe { probe.is_match(r, hash, first_addr) } {
+                    *out_slot = first_slot as u32;
+                } else if (cand & CAND_MULTI_BIT) != 0 {
+                    let base_slot = first_slot & !3;
+                    let tag = evict_tag(hash);
+                    // SAFETY: `base_slot < num_sets * WAYS`.
+                    let tags_v = u16x4::from_array(unsafe {
+                        (tags_base.add(base_slot) as *const [u16; WAYS]).read()
+                    });
+                    let first_w = first_slot & 3;
+                    let mut rest = eq_tags_mask(tags_v, tag) & !(0xFFFFu64 << (first_w << 4));
+                    while rest != 0 {
+                        let w = (rest.trailing_zeros() >> 4) as usize;
+                        rest &= !(0xFFFFu64 << (w << 4));
+                        let slot = base_slot + w;
+                        let slot_addr = rows_base as u64 + (slot * row_size) as u64;
+                        // SAFETY: `slot_addr` is an occupied row matching `probe`.
+                        if unsafe { probe.is_match(r, hash, slot_addr) } {
+                            *out_slot = slot as u32;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        (n_hits, n_misses, samples, n_samples)
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn dispatch_evict_probe<P: EvictKeyProbe>(
+fn dispatch_probe<P: EvictKeyProbe>(
     tier: Tier,
     is_sole_count_star: bool,
     inline_aggs: Option<InlineAggBatch>,
@@ -2096,30 +3213,29 @@ fn dispatch_evict_probe<P: EvictKeyProbe>(
     chunk_start: usize,
     chunk_len: usize,
     tags_base: *const u16,
-    clock_base: *mut u8,
     rows_base: *const u8,
     set_mask: usize,
     row_size: usize,
     key_size: usize,
-    batch_states: *mut u64,
-    hit_slots: &mut [u32; CHUNK],
+    sample_cursor: usize,
+    chunk_state_addrs: &mut [u64; CHUNK],
     miss_rows: &mut [u32; CHUNK],
-) -> (usize, usize) {
+) -> (usize, usize, [u32; SAMPLES_PER_CHUNK], usize) {
     if is_sole_count_star {
         dispatch(
             tier,
-            EvictProbeTask {
+            HeavyHitterProbeTask {
                 probe,
                 updater: SoleCountStarUpdater,
                 hashes,
                 chunk_start,
                 chunk_len,
                 tags_base,
-                clock_base,
                 rows_base,
                 set_mask,
                 row_size,
                 key_size,
+                sample_cursor,
                 miss_rows,
             },
         )
@@ -2127,36 +3243,36 @@ fn dispatch_evict_probe<P: EvictKeyProbe>(
         if let Some((count_off, sum_off, vals)) = inline.as_count_and_sum_i64() {
             dispatch(
                 tier,
-                EvictProbeTask {
+                HeavyHitterProbeTask {
                     probe,
                     updater: CountAndSumI64Updater { count_off, sum_off, vals },
                     hashes,
                     chunk_start,
                     chunk_len,
                     tags_base,
-                    clock_base,
                     rows_base,
                     set_mask,
                     row_size,
                     key_size,
+                    sample_cursor,
                     miss_rows,
                 },
             )
         } else {
             dispatch(
                 tier,
-                EvictProbeTask {
+                HeavyHitterProbeTask {
                     probe,
                     updater: InlineBatchUpdater(inline),
                     hashes,
                     chunk_start,
                     chunk_len,
                     tags_base,
-                    clock_base,
                     rows_base,
                     set_mask,
                     row_size,
                     key_size,
+                    sample_cursor,
                     miss_rows,
                 },
             )
@@ -2164,36 +3280,36 @@ fn dispatch_evict_probe<P: EvictKeyProbe>(
     } else if has_batch_states {
         dispatch(
             tier,
-            EvictProbeTask {
+            HeavyHitterProbeTask {
                 probe,
-                updater: BatchStatesUpdater { batch_states, hit_slots },
+                updater: ChunkStatesUpdater { chunk_state_addrs },
                 hashes,
                 chunk_start,
                 chunk_len,
                 tags_base,
-                clock_base,
                 rows_base,
                 set_mask,
                 row_size,
                 key_size,
+                sample_cursor,
                 miss_rows,
             },
         )
     } else {
         dispatch(
             tier,
-            EvictProbeTask {
+            HeavyHitterProbeTask {
                 probe,
                 updater: NoStateUpdater,
                 hashes,
                 chunk_start,
                 chunk_len,
                 tags_base,
-                clock_base,
                 rows_base,
                 set_mask,
                 row_size,
                 key_size,
+                sample_cursor,
                 miss_rows,
             },
         )

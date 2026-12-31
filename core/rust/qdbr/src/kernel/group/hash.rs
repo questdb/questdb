@@ -52,7 +52,7 @@ use crate::kernel::expr::errors::{CellError, CellErrors};
 use crate::kernel::expr::input::layout;
 use crate::kernel::group::apart::Apart;
 use crate::kernel::group::capped;
-use crate::kernel::group::evict::{is_evicting_eligible, EvictingTable};
+use crate::kernel::group::evict::{is_evicting_eligible, HeavyHitterTable};
 use crate::kernel::group::fused::{
     ConsumeCursor, ConsumeStep, ConsumerKind, FinishProgress, FusedConsumer, FusedOuterAgg,
     FusedTopN,
@@ -215,8 +215,13 @@ const SCATTER_MEDIUM_BITS: u32 = 10;
 const SCATTER_LARGE_BITS: u32 = 11;
 /// Guard 1: filtered row threshold for scaling up to 1,024 partitions.
 const SCATTER_FILTERED_MIN_ROWS: u64 = 20_000_000;
-/// Guard 2: fixed 64B-aligned 8 KiB chunk cap on `RowBuffer` when `bits >= 10`.
+/// Guard 2: fixed 64B-aligned 8 KiB chunk cap on `RowBuffer` when `bits >= 10` under a query limit.
 const SCATTER_FIXED_CHUNK_BYTES: u32 = 8 << 10;
+/// Unlimited chunk cap for narrow (`stride <= 16`) rows when `bits >= 10` (`16 KiB`).
+const SCATTER_FIXED_CHUNK_NARROW_BYTES: u32 = 16 << 10;
+/// Unlimited chunk cap for wide (`stride >= 24`) rows when `bits >= 10` (`32 KiB`, matching
+/// jemalloc's default 32 KiB tcache ceiling so cross-thread chunks recycle without extent contention).
+const SCATTER_FIXED_CHUNK_WIDE_BYTES: u32 = 32 << 10;
 /// Minimum local-table spills before switching a skewed stream into `Pass::Evict`.
 const EVICT_MIN_SPILLS: u32 = 2;
 /// Unlimited per-driver text-arena threshold (`32 MiB`) before `Pass::Evict` triggers compaction
@@ -232,13 +237,26 @@ fn evict_text_cap(drivers: usize, query_limit: Option<usize>) -> usize {
     }
 }
 
-/// Returns the Guard 2 fixed chunk byte size (`8 KiB` when `bits >= 10`, `0` otherwise).
+/// Returns the Guard 2 fixed chunk byte size (`0` when `bits < 10`).
+/// Under a query memory limit, stays at `8 KiB` to preserve tight-memory Guard 2 bounds.
+/// When unlimited (`query_limit.is_none()`), scales to `16 KiB` for `stride <= 16` and `32 KiB`
+/// for `stride >= 24` to cut jemalloc extent-heap contention across parallel workers.
 #[inline(always)]
-fn fixed_chunk_for(partitioning: Partitioning) -> u32 {
-    if partitioning.bits >= 10 {
-        SCATTER_FIXED_CHUNK_BYTES
+pub(super) fn fixed_chunk_for(
+    partitioning: Partitioning,
+    stride: usize,
+    query_limit: Option<usize>,
+) -> u32 {
+    if partitioning.bits < 10 {
+        return 0;
+    }
+    if query_limit.is_some() {
+        return SCATTER_FIXED_CHUNK_BYTES;
+    }
+    if stride <= 16 {
+        SCATTER_FIXED_CHUNK_NARROW_BYTES
     } else {
-        0
+        SCATTER_FIXED_CHUNK_WIDE_BYTES
     }
 }
 
@@ -299,7 +317,7 @@ enum Pass {
     /// Makes a group of each run in the next `rows` rows, for its partition: see [`Apart`].
     /// `limit` records the dynamic table size cap to restore when [`Sample::finds_repeats`] fires.
     Skip { rows: usize, limit: usize },
-    /// Fixed-size 4-way set-associative evicting group table with Second-Chance CLOCK eviction.
+    /// Cross-CPU L1d/L2 frozen heavy-hitter table with 2-hit doorkeeper warmup and zero-write bypass.
     /// `limit` records the sample limit if hit rate drops below threshold and exits to `Pass::Skip`.
     Evict { limit: usize },
 }
@@ -307,7 +325,7 @@ enum Pass {
 /// Spilled per-partition rows of a driver that left its local table. Boxed lazily on [`Collected`]
 /// so queries that stay in the local table pay only a single nullable pointer instead of inline
 /// [`Spread`] / [`SwwcBuffer`] structs.
-struct Spilled {
+pub(super) struct Spilled {
     /// Packed `(key, state)` rows by partition.
     rows: Option<Spread>,
     /// Optional SWWC write-combining buffer for `rows` (Guards 3 & 4, active at `bits >= 10`).
@@ -365,22 +383,43 @@ impl Spilled {
         Ok(())
     }
 
-    fn ensure_rows(
+    pub(super) fn ensure_rows(
         &mut self,
         partitioning: Partitioning,
+        stride: usize,
         allocator: &QdbAllocator,
     ) -> KernelResult<&mut Spread> {
         Ok(match &mut self.rows {
             Some(rows) => rows,
             none => none.insert(Spread::of_partitions_fixed_chunk(
                 partitioning,
-                fixed_chunk_for(partitioning),
+                fixed_chunk_for(partitioning, stride, allocator.query_limit()),
                 allocator,
             )?),
         })
     }
 
-    fn ensure_rows_with_swwc(
+    pub(super) fn ensure_rows_direct(
+        &mut self,
+        partitioning: Partitioning,
+        stride: usize,
+        allocator: &QdbAllocator,
+    ) -> KernelResult<(&mut Spread, &mut usize)> {
+        if self.rows.is_none() {
+            self.rows = Some(Spread::of_partitions_fixed_chunk(
+                partitioning,
+                fixed_chunk_for(partitioning, stride, allocator.query_limit()),
+                allocator,
+            )?);
+        }
+        let rows = self
+            .rows
+            .as_mut()
+            .ok_or_else(|| KernelError::invalid("missing spilled rows spread"))?;
+        Ok((rows, &mut self.spilled_bytes))
+    }
+
+    pub(super) fn ensure_rows_with_swwc(
         &mut self,
         partitioning: Partitioning,
         stride: usize,
@@ -390,7 +429,7 @@ impl Spilled {
         if self.rows.is_none() {
             self.rows = Some(Spread::of_partitions_fixed_chunk(
                 partitioning,
-                fixed_chunk_for(partitioning),
+                fixed_chunk_for(partitioning, stride, allocator.query_limit()),
                 allocator,
             )?);
         }
@@ -413,7 +452,7 @@ impl Spilled {
         Ok((rows, swwc, &mut self.spilled_bytes))
     }
 
-    fn ensure_arg_rows_with_swwc(
+    pub(super) fn ensure_arg_rows_with_swwc(
         &mut self,
         partitioning: Partitioning,
         stride: usize,
@@ -423,7 +462,7 @@ impl Spilled {
         if self.arg_rows.is_none() {
             self.arg_rows = Some(Spread::of_partitions_fixed_chunk(
                 partitioning,
-                fixed_chunk_for(partitioning),
+                fixed_chunk_for(partitioning, stride, allocator.query_limit()),
                 allocator,
             )?);
         }
@@ -723,15 +762,15 @@ pub struct GroupDriver {
     distinct_filter: Option<Box<L1PairFilter, QdbAllocator>>,
     /// Lazily allocated reusable dedup scratch for distinct-partition merge tasks.
     distinct_scratch: Option<Box<PartDistinctScratch, QdbAllocator>>,
-    /// Lazily allocated fixed-size 4-way evicting group table for skewed high-cardinality streams.
-    evicting: Option<Box<EvictingTable, QdbAllocator>>,
+    /// Lazily allocated cross-CPU L1d/L2 frozen heavy-hitter table for skewed high-cardinality streams.
+    evicting: Option<Box<HeavyHitterTable, QdbAllocator>>,
     /// Number of local-table spills in this execution (`>= EVICT_MIN_SPILLS` gates `Pass::Evict`).
     spill_count: u32,
     /// `groups.texts().allocated()` threshold at which `Pass::Evict` triggers compaction to bound
-    /// non-lasting out-of-line text arena growth under eviction churn.
+    /// non-lasting out-of-line text arena growth under cold-miss bypass.
     evict_text_compact_at: usize,
-    /// Set by `EvictingTable::push_batch` when hit rate falls below 25%, triggering exit to
-    /// `Pass::Skip`.
+    /// Set by `HeavyHitterTable::push_batch` when hit rate falls below the physical cost-model
+    /// threshold (without straggler skew or bounded drift re-seed), triggering exit to `Pass::Skip`.
     is_exiting_evict: bool,
     /// Set while `Pass::Evict` is active and non-lasting text arena growth reached
     /// `evict_text_compact_at`, triggering compaction (advancing the threshold if compaction skips).
@@ -779,6 +818,30 @@ struct MergeInput {
     /// The rows of all merges.
     #[cfg(test)]
     merged_rows: usize,
+}
+
+impl Renew for MergeInput {
+    fn renew(&mut self, excess: &mut Excess) {
+        self.reset_partition();
+        self.buffers.renew(excess);
+        self.arg_buffers.renew(excess);
+        self.runs.renew(excess);
+        self.arg_runs.renew(excess);
+        self.work.renew(excess);
+        self.last = None;
+        #[cfg(test)]
+        {
+            self.merged_rows = 0;
+        }
+    }
+}
+
+impl Renew for Merger {
+    fn renew(&mut self, excess: &mut Excess) {
+        self.groups.renew(excess);
+        self.input.renew(excess);
+        self.inplace.renew(excess);
+    }
 }
 
 impl Merger {
@@ -1121,7 +1184,7 @@ impl Collected {
         let allocator = self.heaps.allocator().clone();
         let spilled = self.spilled_mut()?;
         let row_count = groups.len();
-        let rows = spilled.ensure_rows(partitioning, &allocator)?;
+        let rows = spilled.ensure_rows(partitioning, spec.row_size(), &allocator)?;
         groups.spread(spec, partitioning, most, rows)?;
         spilled.spilled_bytes = spilled
             .spilled_bytes
@@ -1132,7 +1195,14 @@ impl Collected {
 
 impl GroupDriver {
     pub fn new(spec: Arc<GroupSpec, QdbAllocator>, allocator: &QdbAllocator) -> KernelResult<Self> {
-        let tier = Tier::detect();
+        Self::new_with_tier(spec, Tier::detect(), allocator)
+    }
+
+    pub(super) fn new_with_tier(
+        spec: Arc<GroupSpec, QdbAllocator>,
+        tier: Tier,
+        allocator: &QdbAllocator,
+    ) -> KernelResult<Self> {
         let new_keys = |key: &KeySpec| KeyReader::new(&key.shape, allocator);
         Ok(Self {
             tier,
@@ -1191,7 +1261,12 @@ impl GroupDriver {
         self.scanned_rows = 0;
         self.prev_est_groups = 0;
         self.compact_state = None;
-        self.merger = None;
+        if let Some(merger) = &mut self.merger {
+            merger.renew(excess);
+            if excess.takes(size_of::<Merger>()) {
+                self.merger = None;
+            }
+        }
         self.counted.renew(excess);
         self.is_ended = false;
         self.failure.renew(excess);
@@ -1218,7 +1293,7 @@ impl GroupDriver {
             cache.renew(excess);
             if !cache.is_allocated()
                 || !cache.matches_budget(grouping.drivers, self.counted.allocator().query_limit())
-                || excess.takes(size_of::<EvictingTable>())
+                || excess.takes(size_of::<HeavyHitterTable>())
             {
                 self.evicting = None;
             }
@@ -1506,9 +1581,41 @@ impl GroupDriver {
     #[cfg(test)]
     pub(super) fn evicting_stats(&self) -> Option<(usize, usize, usize, usize)> {
         self.evicting.as_deref().map(|c| {
-            let (hits, misses, evictions) = c.stats();
-            (c.capacity(), hits, misses, evictions)
+            let (hits, misses, bypasses) = c.stats();
+            (c.capacity(), hits, misses, bypasses)
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn evicting_reseed_count(&self) -> Option<u32> {
+        self.evicting.as_deref().map(HeavyHitterTable::reseed_count)
+    }
+
+    #[cfg(test)]
+    pub(super) fn evicting_is_frozen(&self) -> Option<bool> {
+        self.evicting.as_deref().map(HeavyHitterTable::is_frozen)
+    }
+
+    #[cfg(test)]
+    pub(super) fn evicting_occupied(&self) -> Option<usize> {
+        self.evicting.as_deref().map(HeavyHitterTable::occupied)
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_merger(&self) -> bool {
+        self.merger.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn spilled_arg_info(&self) -> (usize, bool) {
+        self.source
+            .as_deref()
+            .and_then(|s| s.collected.spilled.as_deref())
+            .map_or((0, false), |sp| {
+                let rows = sp.arg_rows.as_ref().map_or(0, Spread::rows)
+                    + sp.arg_swwc.as_ref().map_or(0, SwwcBuffer::pending_rows);
+                (rows, sp.arg_swwc.is_some())
+            })
     }
 
     /// Flushes all resident entries from `self.evicting` into `source.collected.spilled.rows`.
@@ -1945,26 +2052,20 @@ impl GroupDriver {
                     let spilled = spilled
                         .as_deref_mut()
                         .ok_or_else(|| KernelError::invalid("missing spilled buffer"))?;
-                    let (partitions, swwc, spilled_bytes) = spilled.ensure_rows_with_swwc(
-                        partitioning,
-                        spec.row_size(),
-                        !spec.merges_in_order,
-                        allocator,
-                    )?;
                     // SAFETY: `keys` and `inputs` are intact for `input`; `texts` outlives cache & spill.
                     let outcome = unsafe {
                         cache.push_batch(
                             spec,
                             *tier,
                             partitioning,
+                            grouping.drivers,
                             keys,
                             inputs,
                             input,
-                            partitions,
-                            swwc,
-                            spilled_bytes,
+                            spilled,
                             texts,
                             heaps,
+                            allocator,
                         )?
                     };
                     *is_exiting_evict = outcome.is_low_hit;
@@ -1976,7 +2077,7 @@ impl GroupDriver {
             }
             // Unequal key rows (e.g. sub-microsecond TIMESTAMP_NANO converted to TIMESTAMP) must
             // never fall through to `groups.find` while `Pass::Evict` is active (since `groups`
-            // was freed and `compact_step` clears `groups.texts()`). Flush resident evicting
+            // was freed and `compact_step` clears `groups.texts()`). Flush resident heavy-hitter
             // entries and route this batch through `apart.add` into spilled partitions.
             if let Some(cache) = evicting.as_deref_mut() {
                 if !cache.is_empty() {
@@ -1992,7 +2093,7 @@ impl GroupDriver {
             }
             let texts = groups.texts();
             let spilled = collected.spilled_mut()?;
-            let partitions = spilled.ensure_rows(partitioning, allocator)?;
+            let partitions = spilled.ensure_rows(partitioning, spec.row_size(), allocator)?;
             let target = unsafe { apart.add(spec, partitioning, keys, rows, partitions, texts) }?;
             return unsafe { inputs.add(spec, input, target, &mut collected.heaps) };
         }
@@ -2022,7 +2123,7 @@ impl GroupDriver {
                 let partitioning = grouping.effective_partitioning();
                 let texts = groups.texts();
                 let spilled = collected.spilled_mut()?;
-                let partitions = spilled.ensure_rows(partitioning, allocator)?;
+                let partitions = spilled.ensure_rows(partitioning, spec.row_size(), allocator)?;
                 let target =
                     unsafe { apart.add(spec, partitioning, keys, rows, partitions, texts) }?;
                 let err = unsafe {
@@ -2119,7 +2220,7 @@ impl GroupDriver {
                     return Ok(None);
                 }
                 let spilled = collected.spilled_mut()?;
-                let partitions = spilled.ensure_rows(partitioning, allocator)?;
+                let partitions = spilled.ensure_rows(partitioning, spec.row_size(), allocator)?;
                 let target =
                     unsafe { apart.add_filled(spec, partitioning, keys, rows, partitions, texts) }?;
                 return unsafe { inputs.add(spec, input, target, &mut collected.heaps) };
@@ -2150,13 +2251,13 @@ impl GroupDriver {
                 }
                 return Ok(None);
             }
-            let partitions = spilled.ensure_rows(partitioning, allocator)?;
+            let partitions = spilled.ensure_rows(partitioning, spec.row_size(), allocator)?;
             let target =
                 unsafe { apart.add_filled(spec, partitioning, keys, rows, partitions, texts) }?;
             return unsafe { inputs.add(spec, input, target, &mut collected.heaps) };
         }
         let spilled = collected.spilled_mut()?;
-        let partitions = spilled.ensure_rows(partitioning, allocator)?;
+        let partitions = spilled.ensure_rows(partitioning, spec.row_size(), allocator)?;
         let target = unsafe { apart.add(spec, partitioning, keys, rows, partitions, texts) }?;
         unsafe { inputs.add(spec, input, target, &mut collected.heaps) }
     }
@@ -2382,7 +2483,7 @@ impl GroupDriver {
                                 }
                                 _ => {
                                     *evicting = None;
-                                    match EvictingTable::try_new(
+                                    match HeavyHitterTable::try_new(
                                         spec,
                                         grouping.drivers,
                                         &allocator,
@@ -4404,7 +4505,7 @@ impl Merge {
                     Some(rows) => rows,
                     None => Spread::of_partitions_fixed_chunk(
                         partitioning,
-                        fixed_chunk_for(partitioning),
+                        fixed_chunk_for(partitioning, spec.row_size(), allocator.query_limit()),
                         allocator,
                     )?,
                 };
@@ -5526,6 +5627,7 @@ unsafe fn merge_buffers_inplace_streaming(
                 consumer.consume_inplace_arg(spec, arg_row, &in_place, worker_id, fused_failure)?
             };
             drop(consumer);
+            scratch.recycle_arg_groups(in_place);
             return Ok((count, step == ConsumeStep::CellFailed));
         }
     }
@@ -5540,6 +5642,7 @@ unsafe fn merge_buffers_inplace_streaming(
     let step =
         unsafe { consumer.consume_inplace_state(spec, &in_place, worker_id, fused_failure)? };
     drop(consumer);
+    scratch.recycle_state_groups(in_place);
     Ok((count, step == ConsumeStep::CellFailed))
 }
 

@@ -737,76 +737,10 @@ impl Inputs {
         Ok(first)
     }
 
-    /// Adds every row `0..input.rows` of `input` (which has no failed cells) to its corresponding
-    /// state address `state_addrs[r]` (`state_addrs.len() == input.rows`), avoiding any indirect
-    /// row-index array on unfiltered aggregates.
-    ///
-    /// # Safety
-    /// As for [`Inputs::add`], `state_addrs.len() == input.rows`, and every address in
-    /// `state_addrs` points to an initialized state row of `spec` that no one else accesses.
-    pub(super) unsafe fn add_all_each(
-        &mut self,
-        spec: &GroupSpec,
-        input: &GroupInput,
-        state_addrs: &[u64],
-        heaps: &mut [Heap],
-    ) -> KernelResult<()> {
-        let len = input.rows;
-        if len == 0 {
-            return Ok(());
-        }
-        debug_assert_eq!(len, state_addrs.len());
-        for (aggregation, heap) in spec.aggregations.iter().zip(heaps) {
-            let kept = aggregation
-                .condition
-                .and_then(|index| self.kept.get(index as usize))
-                .filter(|kept| kept.count < len);
-            if let Some(kept) = kept {
-                let cond_rows = kept.rows.get(..kept.count).unwrap_or_default();
-                if cond_rows.is_empty() {
-                    continue;
-                }
-                self.route.range_addrs.clear();
-                self.route.range_addrs.reserve(cond_rows.len())?;
-                for &r in cond_rows {
-                    // SAFETY: `r < input.rows == state_addrs.len()`.
-                    let addr = unsafe { *state_addrs.get_unchecked(r as usize) };
-                    self.route.range_addrs.push(addr)?;
-                }
-                // SAFETY: forwarded to the caller.
-                unsafe {
-                    self.values.add_to_each(
-                        spec,
-                        aggregation,
-                        input,
-                        Sel::Rows(cond_rows),
-                        &self.route.range_addrs,
-                        0,
-                        heap,
-                    )?;
-                }
-                continue;
-            }
-            // SAFETY: forwarded to the caller.
-            unsafe {
-                self.values.add_to_each(
-                    spec,
-                    aggregation,
-                    input,
-                    Sel::All(len),
-                    state_addrs,
-                    0,
-                    heap,
-                )?;
-            }
-        }
-        Ok(())
-    }
-
     /// Adds the strictly ascending selected row indices `row_indices` of `input` (which has no
     /// failed cells) to the per-row state addresses `state_addrs` (`state_addrs.len() ==
-    /// row_indices.len()`). Used by G-2 [`EvictingTable`](super::evict::EvictingTable) to flush
-    /// hit batches and miss batches without per-row virtual dispatch.
+    /// row_indices.len()`). Used by G-2 [`HeavyHitterTable`](super::evict::HeavyHitterTable) to
+    /// flush non-inline aggregate hits and deferred bypasses without per-row virtual dispatch.
     ///
     /// # Safety
     /// As for [`Inputs::add`], every row index in `row_indices` is `< input.rows` in strictly

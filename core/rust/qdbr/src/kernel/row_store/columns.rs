@@ -1572,6 +1572,121 @@ pub(crate) unsafe fn scatter_arg_columns(
     Ok(())
 }
 
+/// Scatters arbitrary selected row indices `row_indices` of `vectors` into `fields` of `rows`
+/// (`rows.len() == row_indices.len()`), handling dense fixed-width columns, scalar columns, and
+/// compact 64-bit decimal columns.
+///
+/// # Safety
+/// `fields.len() == vectors.len()` and `row_indices.len() == rows.len()`. Every row address in
+/// `rows` has writable storage for every field in `fields`, non-overlapping with `vectors`.
+pub(crate) unsafe fn scatter_arg_columns_selected(
+    tier: Tier,
+    fields: &[Field],
+    vectors: &[&Vector],
+    row_indices: &[u32],
+    rows: &[u64],
+) -> KernelResult<()> {
+    if fields.len() != vectors.len() || row_indices.len() != rows.len() {
+        return Err(KernelError::invalid(
+            "scatter_arg_columns_selected bounds mismatch",
+        ));
+    }
+    if rows.is_empty() || fields.is_empty() {
+        return Ok(());
+    }
+    let max_row = row_indices.iter().copied().max().unwrap_or(0) as usize;
+    for (&field, &vector) in fields.iter().zip(vectors) {
+        if vector.is_compact() {
+            let all: &[i64] = vector.values()?;
+            if vector.is_scalar() {
+                let Some(&v) = all.first() else {
+                    return Err(KernelError::invalid("empty scalar vector in scatter"));
+                };
+                match field.width {
+                    16 => {
+                        let wide = widen_compact_128(v);
+                        for &dst in rows {
+                            // SAFETY: forwarded from caller.
+                            unsafe {
+                                ((dst as usize + field.offset) as *mut [u64; 2])
+                                    .write_unaligned(wide);
+                            }
+                        }
+                    }
+                    32 => {
+                        let wide = widen_compact_256(v);
+                        for &dst in rows {
+                            // SAFETY: forwarded from caller.
+                            unsafe {
+                                ((dst as usize + field.offset) as *mut [u64; 4])
+                                    .write_unaligned(wide);
+                            }
+                        }
+                    }
+                    width => {
+                        return Err(KernelError::invalid(format!(
+                            "compact decimal cannot widen into {width} bytes"
+                        )));
+                    }
+                }
+            } else {
+                if max_row >= all.len() {
+                    return Err(KernelError::invalid("compact decimal index out of bounds"));
+                }
+                match field.width {
+                    16 => {
+                        for (&r, &dst) in row_indices.iter().zip(rows) {
+                            // SAFETY: `r <= max_row < all.len()` and `dst` has 16 writable bytes.
+                            unsafe {
+                                let wide = widen_compact_128(*all.get_unchecked(r as usize));
+                                ((dst as usize + field.offset) as *mut [u64; 2])
+                                    .write_unaligned(wide);
+                            }
+                        }
+                    }
+                    32 => {
+                        for (&r, &dst) in row_indices.iter().zip(rows) {
+                            // SAFETY: `r <= max_row < all.len()` and `dst` has 32 writable bytes.
+                            unsafe {
+                                let wide = widen_compact_256(*all.get_unchecked(r as usize));
+                                ((dst as usize + field.offset) as *mut [u64; 4])
+                                    .write_unaligned(wide);
+                            }
+                        }
+                    }
+                    width => {
+                        return Err(KernelError::invalid(format!(
+                            "compact decimal cannot widen into {width} bytes"
+                        )));
+                    }
+                }
+            }
+            continue;
+        }
+        if vector.is_scalar() {
+            // SAFETY: forwarded to the caller.
+            unsafe { scatter_broadcast_field(tier, field, vector, rows) }?;
+            continue;
+        }
+        with_value!(field.width, T => {
+            let vals: &[T] = vector.values()?;
+            if max_row >= vals.len() {
+                return Err(KernelError::invalid("arg column index out of bounds"));
+            }
+            let off = field.offset;
+            for (&r, &dst) in row_indices.iter().zip(rows) {
+                // SAFETY: `r <= max_row < vals.len()` and `dst + off` holds `size_of::<T>()` writable bytes.
+                unsafe {
+                    let v = *vals.get_unchecked(r as usize);
+                    ((dst as usize + off) as *mut T).write_unaligned(v);
+                }
+            }
+            Ok::<(), KernelError>(())
+        })?;
+    }
+    Ok(())
+}
+
 /// Fused 4-way unrolled scatter for `KeyForm::Word32` + 0 arg columns (writes low 4 bytes of each
 /// key word zero-extended to 8 bytes so trailing padding bytes `4..8` are initialized).
 ///

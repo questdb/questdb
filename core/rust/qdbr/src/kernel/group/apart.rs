@@ -1110,7 +1110,7 @@ fn scatter_arg_fields(
 /// Collects 1..=4 dense, non-scalar, non-compact fixed-width arg columns that fit strictly within
 /// the 8-byte payload word `[base_offset..base_offset + 8)`, ordered widest-first so common pairs
 /// like `(2B, 1B)` match specialized zero-branch scatter loops.
-fn collect_packed8_args(
+pub(super) fn collect_packed8_args(
     spec: &GroupSpec,
     inputs: &Inputs,
     fields: &[Field],
@@ -1122,7 +1122,7 @@ fn collect_packed8_args(
 
 /// Collects 1..=4 dense, non-scalar, non-compact fixed-width arg columns that fit strictly within
 /// `[base_offset..base_offset + span_bytes)`, ordered widest-first.
-fn collect_packed_args(
+pub(super) fn collect_packed_args(
     spec: &GroupSpec,
     inputs: &Inputs,
     fields: &[Field],

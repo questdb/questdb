@@ -62,7 +62,7 @@ impl AggregateCall<'_> {
     }
 }
 
-/// Inline state-update op for G-2 [`EvictingTable`](super::evict::EvictingTable), allowing hot
+/// Inline state-update op for G-2 [`HeavyHitterTable`](super::evict::HeavyHitterTable), allowing hot
 /// hits and fresh miss installs to update fixed-width aggregate states in the same L1 cache line
 /// as the matched key without a second scatter pass.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -160,7 +160,7 @@ pub(super) struct Aggregation {
     pub is_non_null_count: bool,
     /// Whether this aggregation supports cooperative bounded `merge_step` (e.g., `mode()`).
     pub is_stepped_merge: bool,
-    /// Optional fused inline update descriptor for [`EvictingTable`](super::evict::EvictingTable).
+    /// Optional fused inline update descriptor for [`HeavyHitterTable`](super::evict::HeavyHitterTable).
     pub inline_evict: Option<InlineEvictOp>,
     /// The condition, by its place in [`GroupSpec::conditions`].
     pub condition: Option<u32>,

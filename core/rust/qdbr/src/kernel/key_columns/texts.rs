@@ -82,7 +82,7 @@ use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier, CHUNK};
 use std::hint::select_unpredictable;
 use std::simd::cmp::{SimdOrd, SimdPartialEq};
 use std::simd::num::SimdUint;
-use std::simd::{simd_swizzle, u32x8, u64x2, u64x4, u64x8, u8x16};
+use std::simd::{simd_swizzle, u32x8, u64x2, u64x4, u64x8, u8x16, u8x32};
 use std::slice;
 
 /// The bytes that a view has of its text.
@@ -752,6 +752,24 @@ pub unsafe fn equal_view_bytes(a: *const u8, b: *const u8, len: usize) -> bool {
     }
     // SAFETY: caller guarantees `a` and `b` point to at least `len` readable bytes.
     unsafe {
+        if len >= 32 {
+            let mut i = 0usize;
+            while i + 32 <= len {
+                let va = u8x32::from_array((a.add(i) as *const [u8; 32]).read_unaligned());
+                let vb = u8x32::from_array((b.add(i) as *const [u8; 32]).read_unaligned());
+                if va != vb {
+                    return false;
+                }
+                i += 32;
+            }
+            if i < len {
+                let tail = len - 32;
+                let va = u8x32::from_array((a.add(tail) as *const [u8; 32]).read_unaligned());
+                let vb = u8x32::from_array((b.add(tail) as *const [u8; 32]).read_unaligned());
+                return va == vb;
+            }
+            return true;
+        }
         if len >= 16 {
             let mut i = 0usize;
             while i + 16 <= len {

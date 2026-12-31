@@ -625,6 +625,394 @@ impl SwwcBuffer {
         }
     }
 
+    /// Validates that `spread` has enough partitions and every row index in `rows` is `< limit`.
+    #[inline(always)]
+    fn validate_indexed(&self, rows: &[u32], limit: usize, spread: &Spread) -> KernelResult<()> {
+        if spread.part_count() < self.part_count {
+            return Err(KernelError::invalid("swwc scatter bounds mismatch"));
+        }
+        let max_row = rows.iter().copied().max().unwrap_or(0) as usize;
+        if max_row >= limit {
+            return Err(KernelError::invalid("swwc indexed row out of bounds"));
+        }
+        Ok(())
+    }
+
+    /// Fused indexed scatter for selected `Word64` (8B) rows directly into SWWC.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scatter_word64_0_indexed(
+        &mut self,
+        tier: Tier,
+        partitioning: Partitioning,
+        hashes: &[u64],
+        words: &[u64],
+        rows: &[u32],
+        spread: &mut Spread,
+        spilled_bytes: &mut usize,
+    ) -> KernelResult<()> {
+        debug_assert_eq!(self.stride, 8);
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let n = hashes.len().min(words.len());
+        self.validate_indexed(rows, n, spread)?;
+        self.run_emitter_indexed(
+            tier,
+            partitioning,
+            &hashes[..n],
+            rows,
+            Word64ZeroEmitter { words: &words[..n] },
+            spread,
+            spilled_bytes,
+        )
+    }
+
+    /// Fused indexed scatter for selected `Word32` (8B zero-padded) rows directly into SWWC.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scatter_word32_0_indexed(
+        &mut self,
+        tier: Tier,
+        partitioning: Partitioning,
+        hashes: &[u64],
+        words: &[u64],
+        rows: &[u32],
+        spread: &mut Spread,
+        spilled_bytes: &mut usize,
+    ) -> KernelResult<()> {
+        debug_assert_eq!(self.stride, 8);
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let n = hashes.len().min(words.len());
+        self.validate_indexed(rows, n, spread)?;
+        self.run_emitter_indexed(
+            tier,
+            partitioning,
+            &hashes[..n],
+            rows,
+            Word32ZeroEmitter { words: &words[..n] },
+            spread,
+            spilled_bytes,
+        )
+    }
+
+    /// Fused indexed scatter for selected 8-byte `Word32 + packed4` rows directly into SWWC.
+    ///
+    /// # Safety
+    /// Each `args[k].ptr` has at least `hashes.len() * args[k].width` readable bytes disjoint
+    /// from `self` and `spread`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn scatter_word32_packed4_indexed(
+        &mut self,
+        tier: Tier,
+        partitioning: Partitioning,
+        hashes: &[u64],
+        words: &[u64],
+        args: &[PackedArg],
+        rows: &[u32],
+        spread: &mut Spread,
+        spilled_bytes: &mut usize,
+    ) -> KernelResult<()> {
+        debug_assert_eq!(self.stride, 8);
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let n = hashes.len().min(words.len());
+        self.validate_indexed(rows, n, spread)?;
+        let hashes = &hashes[..n];
+        let words = &words[..n];
+        match args {
+            [a0] => self.run_emitter_indexed(
+                tier,
+                partitioning,
+                hashes,
+                rows,
+                Word32Packed4OneEmitter { words, a0: *a0 },
+                spread,
+                spilled_bytes,
+            ),
+            [a0, a1] => self.run_emitter_indexed(
+                tier,
+                partitioning,
+                hashes,
+                rows,
+                Word32Packed4TwoEmitter { words, a0: *a0, a1: *a1 },
+                spread,
+                spilled_bytes,
+            ),
+            _ => self.run_emitter_indexed(
+                tier,
+                partitioning,
+                hashes,
+                rows,
+                Word32Packed4AnyEmitter { words, args },
+                spread,
+                spilled_bytes,
+            ),
+        }
+    }
+
+    /// Fused indexed scatter for selected 16-byte `Word64 + 1x8` rows directly into SWWC.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scatter_word64_1x8_indexed(
+        &mut self,
+        tier: Tier,
+        partitioning: Partitioning,
+        hashes: &[u64],
+        words: &[u64],
+        v0: &[u64],
+        rows: &[u32],
+        spread: &mut Spread,
+        spilled_bytes: &mut usize,
+    ) -> KernelResult<()> {
+        debug_assert_eq!(self.stride, 16);
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let n = hashes.len().min(words.len()).min(v0.len());
+        self.validate_indexed(rows, n, spread)?;
+        self.run_emitter_indexed(
+            tier,
+            partitioning,
+            &hashes[..n],
+            rows,
+            Word64OneEmitter { words: &words[..n], v0: &v0[..n] },
+            spread,
+            spilled_bytes,
+        )
+    }
+
+    /// Fused indexed scatter for selected 16-byte `Word64 + packed8` rows directly into SWWC.
+    ///
+    /// # Safety
+    /// Each `args[k].ptr` has at least `hashes.len() * args[k].width` readable bytes disjoint
+    /// from `self` and `spread`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn scatter_word64_packed8_indexed(
+        &mut self,
+        tier: Tier,
+        partitioning: Partitioning,
+        hashes: &[u64],
+        words: &[u64],
+        args: &[PackedArg],
+        rows: &[u32],
+        spread: &mut Spread,
+        spilled_bytes: &mut usize,
+    ) -> KernelResult<()> {
+        debug_assert_eq!(self.stride, 16);
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let n = hashes.len().min(words.len());
+        self.validate_indexed(rows, n, spread)?;
+        let hashes = &hashes[..n];
+        let words = &words[..n];
+        match args {
+            [a0] => self.run_emitter_indexed(
+                tier,
+                partitioning,
+                hashes,
+                rows,
+                Word64Packed8OneEmitter { words, a0: *a0 },
+                spread,
+                spilled_bytes,
+            ),
+            [a0, a1] => self.run_emitter_indexed(
+                tier,
+                partitioning,
+                hashes,
+                rows,
+                Word64Packed8TwoEmitter { words, a0: *a0, a1: *a1 },
+                spread,
+                spilled_bytes,
+            ),
+            _ => self.run_emitter_indexed(
+                tier,
+                partitioning,
+                hashes,
+                rows,
+                Word64Packed8AnyEmitter { words, args },
+                spread,
+                spilled_bytes,
+            ),
+        }
+    }
+
+    /// Fused indexed scatter for selected 16-byte hashless compact pair rows directly into SWWC.
+    ///
+    /// # Safety
+    /// `pairs.len() >= hashes.len()`, and each `args[k].ptr` has at least
+    /// `hashes.len() * args[k].width` readable bytes disjoint from `self` and `spread`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn scatter_compact_pair_16_indexed(
+        &mut self,
+        tier: Tier,
+        partitioning: Partitioning,
+        hashes: &[u64],
+        pairs: &[[u64; 2]],
+        args: &[PackedArg],
+        rows: &[u32],
+        spread: &mut Spread,
+        spilled_bytes: &mut usize,
+    ) -> KernelResult<()> {
+        debug_assert_eq!(self.stride, 16);
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let n = hashes.len().min(pairs.len());
+        self.validate_indexed(rows, n, spread)?;
+        let hashes = &hashes[..n];
+        let pairs = &pairs[..n];
+        match args {
+            [] => self.run_emitter_indexed(
+                tier,
+                partitioning,
+                hashes,
+                rows,
+                CompactPair16ZeroEmitter { pairs },
+                spread,
+                spilled_bytes,
+            ),
+            [a0] => self.run_emitter_indexed(
+                tier,
+                partitioning,
+                hashes,
+                rows,
+                CompactPair16OneEmitter { pairs, a0: *a0 },
+                spread,
+                spilled_bytes,
+            ),
+            [a0, a1] => self.run_emitter_indexed(
+                tier,
+                partitioning,
+                hashes,
+                rows,
+                CompactPair16TwoEmitter { pairs, a0: *a0, a1: *a1 },
+                spread,
+                spilled_bytes,
+            ),
+            _ => self.run_emitter_indexed(
+                tier,
+                partitioning,
+                hashes,
+                rows,
+                CompactPair16AnyEmitter { pairs, args },
+                spread,
+                spilled_bytes,
+            ),
+        }
+    }
+
+    /// Fused indexed scatter for selected 32-byte hashed pair rows directly into SWWC.
+    ///
+    /// # Safety
+    /// `pairs.len() >= hashes.len()`, and each `args[k].ptr` has at least
+    /// `hashes.len() * args[k].width` readable bytes disjoint from `self` and `spread`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn scatter_pair_32_indexed(
+        &mut self,
+        tier: Tier,
+        partitioning: Partitioning,
+        hashes: &[u64],
+        pairs: &[[u64; 2]],
+        args: &[PackedArg],
+        rows: &[u32],
+        spread: &mut Spread,
+        spilled_bytes: &mut usize,
+    ) -> KernelResult<()> {
+        debug_assert_eq!(self.stride, 32);
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let n = hashes.len().min(pairs.len());
+        self.validate_indexed(rows, n, spread)?;
+        let hashes = &hashes[..n];
+        let pairs = &pairs[..n];
+        match args {
+            [] => self.run_emitter_indexed(
+                tier,
+                partitioning,
+                hashes,
+                rows,
+                Pair32ZeroEmitter { hashes, pairs },
+                spread,
+                spilled_bytes,
+            ),
+            [a0] => self.run_emitter_indexed(
+                tier,
+                partitioning,
+                hashes,
+                rows,
+                Pair32OneEmitter { hashes, pairs, a0: *a0 },
+                spread,
+                spilled_bytes,
+            ),
+            [a0, a1] => self.run_emitter_indexed(
+                tier,
+                partitioning,
+                hashes,
+                rows,
+                Pair32TwoEmitter { hashes, pairs, a0: *a0, a1: *a1 },
+                spread,
+                spilled_bytes,
+            ),
+            _ => self.run_emitter_indexed(
+                tier,
+                partitioning,
+                hashes,
+                rows,
+                Pair32AnyEmitter { hashes, pairs, args },
+                spread,
+                spilled_bytes,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn run_emitter_indexed<E: SwwcRowEmitter>(
+        &mut self,
+        tier: Tier,
+        partitioning: Partitioning,
+        hashes: &[u64],
+        rows: &[u32],
+        emitter: E,
+        spread: &mut Spread,
+        spilled_bytes: &mut usize,
+    ) -> KernelResult<()> {
+        let is_above_threshold = *spilled_bytes >= NT_STORE_THRESHOLD_BYTES;
+        let is_nt = HAS_FULL_LINE_64_NT && is_above_threshold;
+        if is_nt {
+            dispatch(
+                tier,
+                SwwcScatterIndexedTask::<E, true> {
+                    swwc: self,
+                    partitioning,
+                    hashes,
+                    rows,
+                    emitter,
+                    spread,
+                    spilled_bytes,
+                    is_above_threshold,
+                },
+            )
+        } else {
+            dispatch(
+                tier,
+                SwwcScatterIndexedTask::<E, false> {
+                    swwc: self,
+                    partitioning,
+                    hashes,
+                    rows,
+                    emitter,
+                    spread,
+                    spilled_bytes,
+                    is_above_threshold,
+                },
+            )
+        }
+    }
+
     #[inline(always)]
     fn run_emitter<E: SwwcRowEmitter>(
         &mut self,
@@ -860,6 +1248,79 @@ impl<E: SwwcRowEmitter, const USE_NT: bool> SimdTask for SwwcScatterTask<'_, E, 
             spilled_bytes,
             E::ROWS_PER_LINE,
             n,
+            flushed_lines,
+            is_above_threshold,
+        );
+        Ok(())
+    }
+}
+
+struct SwwcScatterIndexedTask<'a, E: SwwcRowEmitter, const USE_NT: bool> {
+    swwc: &'a mut SwwcBuffer,
+    partitioning: Partitioning,
+    hashes: &'a [u64],
+    rows: &'a [u32],
+    emitter: E,
+    spread: &'a mut Spread,
+    spilled_bytes: &'a mut usize,
+    is_above_threshold: bool,
+}
+
+impl<E: SwwcRowEmitter, const USE_NT: bool> SimdTask for SwwcScatterIndexedTask<'_, E, USE_NT> {
+    type Output = KernelResult<()>;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, simd: S) -> KernelResult<()> {
+        let Self {
+            swwc,
+            partitioning,
+            hashes,
+            rows,
+            emitter,
+            spread,
+            spilled_bytes,
+            is_above_threshold,
+        } = self;
+        let shift = u64::BITS - partitioning.prior_bits - partitioning.bits;
+        let mask = partitioning.count() - 1;
+        let lines_ptr = swwc.lines.ptr();
+        let counts_ptr = swwc.counts.as_mut_ptr();
+        let mut flushed_lines = 0usize;
+        for (k, &row_u32) in rows.iter().enumerate() {
+            let r = row_u32 as usize;
+            // SAFETY: `r < hashes.len()` and bounds validated before dispatch.
+            let res = unsafe {
+                let part_idx = (*hashes.get_unchecked(r)).wrapping_shr(shift) as usize & mask;
+                let row = emitter.emit(r);
+                append_typed_raw::<S, E::Row, USE_NT>(
+                    simd,
+                    lines_ptr,
+                    counts_ptr,
+                    spread,
+                    part_idx,
+                    row,
+                    &mut flushed_lines,
+                )
+            };
+            if let Err(err) = res {
+                commit_swwc_batch::<USE_NT>(
+                    swwc,
+                    spread,
+                    spilled_bytes,
+                    E::ROWS_PER_LINE,
+                    k,
+                    flushed_lines,
+                    is_above_threshold,
+                );
+                return Err(err);
+            }
+        }
+        commit_swwc_batch::<USE_NT>(
+            swwc,
+            spread,
+            spilled_bytes,
+            E::ROWS_PER_LINE,
+            rows.len(),
             flushed_lines,
             is_above_threshold,
         );
