@@ -901,6 +901,192 @@ public class RuntimeIntervalModelTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testStaticUpperBoundContract() {
+        final long day1Start = MicrosFormatUtils.parseTimestamp("2024-01-15T00:00:00.000000Z");
+        final long day1Mid1 = MicrosFormatUtils.parseTimestamp("2024-01-15T08:00:00.000000Z");
+        final long day1Mid2 = MicrosFormatUtils.parseTimestamp("2024-01-15T16:00:00.000000Z");
+        final long day1End = MicrosFormatUtils.parseTimestamp("2024-01-15T23:59:59.999999Z");
+        final long day2Start = MicrosFormatUtils.parseTimestamp("2024-01-16T00:00:00.000000Z");
+        final long day2End = MicrosFormatUtils.parseTimestamp("2024-01-16T23:59:59.999999Z");
+        final TimestampDriver driver = ColumnType.getTimestampDriver(ColumnType.TIMESTAMP);
+
+        // Static model with null intervals
+        try (RuntimeIntervalModel nullStatic = new RuntimeIntervalModel(driver, PartitionBy.DAY, null)) {
+            Assert.assertNull(nullStatic.getStaticUpperBoundIntervals());
+            Assert.assertEquals(0, nullStatic.getStaticUpperBoundLimit());
+            Assert.assertFalse(nullStatic.allIntervalsHitOnePartition());
+        }
+
+        // Static model with empty intervals
+        try (RuntimeIntervalModel emptyStatic = new RuntimeIntervalModel(driver, PartitionBy.DAY, new LongList())) {
+            Assert.assertNotNull(emptyStatic.getStaticUpperBoundIntervals());
+            Assert.assertEquals(0, emptyStatic.getStaticUpperBoundLimit());
+            Assert.assertTrue(emptyStatic.allIntervalsHitOnePartition());
+        }
+
+        // Static model with non-empty intervals (single-day and multi-day)
+        final LongList singleDayStaticIntervals = new LongList(new long[]{day1Start, day1Mid1, day1Mid2, day1End});
+        try (RuntimeIntervalModel singleDayStatic = new RuntimeIntervalModel(driver, PartitionBy.DAY, singleDayStaticIntervals)) {
+            final LongList upper = singleDayStatic.getStaticUpperBoundIntervals();
+            Assert.assertSame(singleDayStaticIntervals, upper);
+            Assert.assertEquals(4, singleDayStatic.getStaticUpperBoundLimit());
+            Assert.assertTrue(singleDayStatic.allIntervalsHitOnePartition());
+        }
+        final LongList multiDayStaticIntervals = new LongList(new long[]{day1Start, day1End, day2Start, day2End});
+        try (RuntimeIntervalModel multiDayStatic = new RuntimeIntervalModel(driver, PartitionBy.DAY, multiDayStaticIntervals)) {
+            final LongList upper = multiDayStatic.getStaticUpperBoundIntervals();
+            Assert.assertSame(multiDayStaticIntervals, upper);
+            Assert.assertEquals(4, multiDayStatic.getStaticUpperBoundLimit());
+            Assert.assertFalse(multiDayStatic.allIntervalsHitOnePartition());
+        }
+
+        // Flat dynamic model: multi-interval same-day static prefix (limit == 4) + 2 dynamic INTERSECTs
+        final RuntimeIntervalModelBuilder flatIntersectBuilder = new RuntimeIntervalModelBuilder();
+        flatIntersectBuilder.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+        flatIntersectBuilder.union(day1Start, day1Mid1);
+        flatIntersectBuilder.union(day1Mid2, day1End);
+        flatIntersectBuilder.intersect(Long.MIN_VALUE, TimestampConstant.newInstance(day1End, ColumnType.TIMESTAMP), (short) 0, 0);
+        flatIntersectBuilder.intersect(TimestampConstant.newInstance(day1Start, ColumnType.TIMESTAMP), Long.MAX_VALUE, (short) 0, 0);
+        try (RuntimeIntervalModel model = (RuntimeIntervalModel) flatIntersectBuilder.build()) {
+            flatIntersectBuilder.clear();
+            final LongList upper = model.getStaticUpperBoundIntervals();
+            Assert.assertNotNull(upper);
+            Assert.assertEquals(4, model.getStaticUpperBoundLimit());
+            Assert.assertEquals(day1Start, upper.getQuick(0));
+            Assert.assertEquals(day1Mid1, upper.getQuick(1));
+            Assert.assertEquals(day1Mid2, upper.getQuick(2));
+            Assert.assertEquals(day1End, upper.getQuick(3));
+            Assert.assertTrue(model.allIntervalsHitOnePartition());
+
+            final RuntimeIntervalModelBuilder slave = new RuntimeIntervalModelBuilder();
+            slave.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            slave.merge(model, 0, 0);
+            try (RuntimeIntervalModel slaveModel = (RuntimeIntervalModel) slave.build()) {
+                slave.clear();
+                assertIntervals(slaveModel.getStaticIntervals(), day1Start, day1Mid1, day1Mid2, day1End);
+            }
+        }
+
+        // Flat dynamic model: multi-interval multi-day static prefix (limit == 4) + 2 dynamic INTERSECTs
+        final RuntimeIntervalModelBuilder flatMultiDayBuilder = new RuntimeIntervalModelBuilder();
+        flatMultiDayBuilder.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+        flatMultiDayBuilder.union(day1Start, day1End);
+        flatMultiDayBuilder.union(day2Start, day2End);
+        flatMultiDayBuilder.intersect(Long.MIN_VALUE, TimestampConstant.newInstance(day2End, ColumnType.TIMESTAMP), (short) 0, 0);
+        flatMultiDayBuilder.intersect(TimestampConstant.newInstance(day1Start, ColumnType.TIMESTAMP), Long.MAX_VALUE, (short) 0, 0);
+        try (RuntimeIntervalModel model = (RuntimeIntervalModel) flatMultiDayBuilder.build()) {
+            flatMultiDayBuilder.clear();
+            final LongList upper = model.getStaticUpperBoundIntervals();
+            Assert.assertNotNull(upper);
+            Assert.assertEquals(4, model.getStaticUpperBoundLimit());
+            Assert.assertEquals(day1Start, upper.getQuick(0));
+            Assert.assertEquals(day1End, upper.getQuick(1));
+            Assert.assertEquals(day2Start, upper.getQuick(2));
+            Assert.assertEquals(day2End, upper.getQuick(3));
+            Assert.assertFalse(model.allIntervalsHitOnePartition());
+
+            final RuntimeIntervalModelBuilder slave = new RuntimeIntervalModelBuilder();
+            slave.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            slave.merge(model, 0, 0);
+            try (RuntimeIntervalModel slaveModel = (RuntimeIntervalModel) slave.build()) {
+                slave.clear();
+                assertIntervals(slaveModel.getStaticIntervals(), day1Start, day1End, day2Start, day2End);
+            }
+        }
+
+        // Flat dynamic model: static prefix + INTERSECT + UNION has no static upper bound (limit must be 0)
+        final RuntimeIntervalModelBuilder flatUnionBuilder = new RuntimeIntervalModelBuilder();
+        flatUnionBuilder.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+        flatUnionBuilder.intersect(day1Start, day1End);
+        flatUnionBuilder.intersect(Long.MIN_VALUE, TimestampConstant.newInstance(day1End, ColumnType.TIMESTAMP), (short) 0, 0);
+        flatUnionBuilder.unionRuntimeTimestamp(TimestampConstant.newInstance(day2End, ColumnType.TIMESTAMP), 0);
+        try (RuntimeIntervalModel model = (RuntimeIntervalModel) flatUnionBuilder.build()) {
+            flatUnionBuilder.clear();
+            Assert.assertNull(model.getStaticUpperBoundIntervals());
+            Assert.assertEquals(0, model.getStaticUpperBoundLimit());
+            Assert.assertFalse(model.allIntervalsHitOnePartition());
+
+            // Window-join slave merge must stay unconstrained when master has no static upper bound
+            final RuntimeIntervalModelBuilder slave = new RuntimeIntervalModelBuilder();
+            slave.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            slave.merge(model, 0, 0);
+            Assert.assertFalse(slave.hasIntervalFilters());
+            slave.clear();
+        }
+
+        // Flat dynamic model with no static prefix (dynamicStart == 0)
+        final RuntimeIntervalModelBuilder flatDynamicOnlyBuilder = new RuntimeIntervalModelBuilder();
+        flatDynamicOnlyBuilder.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+        flatDynamicOnlyBuilder.intersect(Long.MIN_VALUE, TimestampConstant.newInstance(day1End, ColumnType.TIMESTAMP), (short) 0, 0);
+        try (RuntimeIntervalModel model = (RuntimeIntervalModel) flatDynamicOnlyBuilder.build()) {
+            flatDynamicOnlyBuilder.clear();
+            Assert.assertNull(model.getStaticUpperBoundIntervals());
+            Assert.assertEquals(0, model.getStaticUpperBoundLimit());
+            Assert.assertFalse(model.allIntervalsHitOnePartition());
+        }
+
+        // Tree-mode AndExpr without static intervals (staticIntervals == null) has no static upper bound
+        final RuntimeIntervalModelBuilder treeAndNoStaticBuilder = new RuntimeIntervalModelBuilder();
+        treeAndNoStaticBuilder.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+        treeAndNoStaticBuilder.intersect(Long.MIN_VALUE, TimestampConstant.newInstance(day1End, ColumnType.TIMESTAMP), (short) 0, 0);
+        final RuntimeIntervalModelBuilder noStaticOrBranch1 = new RuntimeIntervalModelBuilder();
+        noStaticOrBranch1.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+        noStaticOrBranch1.intersectRuntimeTimestamp(TimestampConstant.newInstance(day1Start + 10, ColumnType.TIMESTAMP), 0);
+        final RuntimeIntervalModelBuilder noStaticOrBranch2 = new RuntimeIntervalModelBuilder();
+        noStaticOrBranch2.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+        noStaticOrBranch2.intersectRuntimeTimestamp(TimestampConstant.newInstance(day1Start + 20, ColumnType.TIMESTAMP), 0);
+        noStaticOrBranch1.unionBuilder(noStaticOrBranch2, 0);
+        treeAndNoStaticBuilder.intersectBuilder(noStaticOrBranch1);
+        try (RuntimeIntervalModel model = (RuntimeIntervalModel) treeAndNoStaticBuilder.build()) {
+            treeAndNoStaticBuilder.clear();
+            Assert.assertFalse(model.isStatic());
+            Assert.assertNull(model.getStaticUpperBoundIntervals());
+            Assert.assertEquals(0, model.getStaticUpperBoundLimit());
+            Assert.assertFalse(model.allIntervalsHitOnePartition());
+        }
+
+        // Tree-mode AndExpr with static intervals keeps them as static upper bound
+        final RuntimeIntervalModelBuilder treeAndBuilder = new RuntimeIntervalModelBuilder();
+        treeAndBuilder.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+        treeAndBuilder.union(day1Start, day1Mid1);
+        treeAndBuilder.union(day1Mid2, day1End);
+        final RuntimeIntervalModelBuilder orBranch1 = new RuntimeIntervalModelBuilder();
+        orBranch1.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+        orBranch1.intersectRuntimeTimestamp(TimestampConstant.newInstance(day1Start + 10, ColumnType.TIMESTAMP), 0);
+        final RuntimeIntervalModelBuilder orBranch2 = new RuntimeIntervalModelBuilder();
+        orBranch2.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+        orBranch2.intersectRuntimeTimestamp(TimestampConstant.newInstance(day1Start + 20, ColumnType.TIMESTAMP), 0);
+        orBranch1.unionBuilder(orBranch2, 0);
+        treeAndBuilder.intersectBuilder(orBranch1);
+        try (RuntimeIntervalModel model = (RuntimeIntervalModel) treeAndBuilder.build()) {
+            treeAndBuilder.clear();
+            final LongList upper = model.getStaticUpperBoundIntervals();
+            Assert.assertNotNull(upper);
+            Assert.assertEquals(4, model.getStaticUpperBoundLimit());
+            Assert.assertEquals(day1Start, upper.getQuick(0));
+            Assert.assertEquals(day1Mid1, upper.getQuick(1));
+            Assert.assertEquals(day1Mid2, upper.getQuick(2));
+            Assert.assertEquals(day1End, upper.getQuick(3));
+            Assert.assertTrue(model.allIntervalsHitOnePartition());
+        }
+
+        // Tree-mode OrExpr has no static upper bound
+        final RuntimeIntervalModelBuilder treeOrBuilder = new RuntimeIntervalModelBuilder();
+        treeOrBuilder.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+        treeOrBuilder.intersectRuntimeTimestamp(TimestampConstant.newInstance(day1Start + 10, ColumnType.TIMESTAMP), 0);
+        final RuntimeIntervalModelBuilder treeOrRight = new RuntimeIntervalModelBuilder();
+        treeOrRight.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+        treeOrRight.intersectRuntimeTimestamp(TimestampConstant.newInstance(day1Start + 20, ColumnType.TIMESTAMP), 0);
+        treeOrBuilder.unionBuilder(treeOrRight, 0);
+        try (RuntimeIntervalModel model = (RuntimeIntervalModel) treeOrBuilder.build()) {
+            treeOrBuilder.clear();
+            Assert.assertNull(model.getStaticUpperBoundIntervals());
+            Assert.assertEquals(0, model.getStaticUpperBoundLimit());
+            Assert.assertFalse(model.allIntervalsHitOnePartition());
+        }
+    }
+
+    @Test
     public void testStaticUpperBoundSinglePartition() throws Exception {
         assertMemoryLeak(() -> {
             final long day1Start = MicrosFormatUtils.parseTimestamp("2024-01-15T00:00:00.000000Z");

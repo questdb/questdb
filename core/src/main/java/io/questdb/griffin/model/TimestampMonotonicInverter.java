@@ -198,11 +198,6 @@ public class TimestampMonotonicInverter extends UntypedFunction {
         return ColumnType.UNDEFINED;
     }
 
-    public boolean hasSharedBoundHolder() {
-        return (loBound instanceof ScalarSubQueryTimestampFunction loSsf && loSsf.hasPublishHolder())
-                || (hiBound instanceof ScalarSubQueryTimestampFunction hiSsf && hiSsf.hasPublishHolder());
-    }
-
     @Override
     public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
         if (loBound != null) {

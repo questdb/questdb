@@ -1387,7 +1387,10 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
     @Test
     public void testBuilderStaticUpperBoundHelpers() {
         final long day1Start = MicrosFormatUtils.parseTimestamp("2024-01-15T00:00:00.000000Z");
+        final long day1Mid1 = MicrosFormatUtils.parseTimestamp("2024-01-15T08:00:00.000000Z");
+        final long day1Mid2 = MicrosFormatUtils.parseTimestamp("2024-01-15T16:00:00.000000Z");
         final long day1End = MicrosFormatUtils.parseTimestamp("2024-01-15T23:59:59.999999Z");
+        final long day2Start = MicrosFormatUtils.parseTimestamp("2024-01-16T00:00:00.000000Z");
         final long day2End = MicrosFormatUtils.parseTimestamp("2024-01-16T23:59:59.999999Z");
 
         // Unconstrained builder has no static upper bound
@@ -1414,6 +1417,8 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         dirty.appendOrBranch(d1, 0);
         dirty.appendOrBranch(d2, 0);
         Assert.assertFalse(dirty.hasStaticUpperBound());
+        Assert.assertNull(dirty.getStaticUpperBoundIntervals());
+        Assert.assertEquals(0, dirty.getStaticUpperBoundLimit());
         Assert.assertFalse(dirty.allIntervalsHitOnePartition(PartitionBy.DAY));
         dirty.finishOrUnion();
         Assert.assertTrue(dirty.hasStaticUpperBound());
@@ -1421,17 +1426,75 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         Assert.assertTrue(dirty.allIntervalsHitOnePartition(PartitionBy.DAY));
         dirty.clear();
 
-        // Flat dynamic prefix + INTERSECT keeps static upper bound; + UNION drops it
+        // Flat dynamic: multi-interval same-day static prefix (limit == 4) + 2 INTERSECTs keeps
+        // prefix as static upper bound; appending a UNION drops it
         final RuntimeIntervalModelBuilder flat = newBuilder();
-        flat.intersect(day1Start, day1End);
-        flat.intersect(Long.MIN_VALUE, new CloseCountingFunction(day1Start + 100), (short) 0, 0);
+        flat.union(day1Start, day1Mid1);
+        flat.union(day1Mid2, day1End);
+        flat.intersect(Long.MIN_VALUE, new CloseCountingFunction(day1End), (short) 0, 0);
+        flat.intersect(new CloseCountingFunction(day1Start), Long.MAX_VALUE, (short) 0, 0);
         Assert.assertTrue(flat.hasStaticUpperBound());
-        Assert.assertEquals(2, flat.getStaticUpperBoundLimit());
+        final LongList flatUpper = flat.getStaticUpperBoundIntervals();
+        Assert.assertNotNull(flatUpper);
+        Assert.assertEquals(4, flat.getStaticUpperBoundLimit());
+        Assert.assertEquals(day1Start, flatUpper.getQuick(0));
+        Assert.assertEquals(day1Mid1, flatUpper.getQuick(1));
+        Assert.assertEquals(day1Mid2, flatUpper.getQuick(2));
+        Assert.assertEquals(day1End, flatUpper.getQuick(3));
         Assert.assertTrue(flat.allIntervalsHitOnePartition(PartitionBy.DAY));
         flat.unionRuntimeTimestamp(new CloseCountingFunction(day2End), 0);
         Assert.assertFalse(flat.hasStaticUpperBound());
+        Assert.assertNull(flat.getStaticUpperBoundIntervals());
+        Assert.assertEquals(0, flat.getStaticUpperBoundLimit());
         Assert.assertFalse(flat.allIntervalsHitOnePartition(PartitionBy.DAY));
         flat.clear();
+
+        // Flat dynamic: multi-interval multi-day static prefix (limit == 4) + 2 INTERSECTs spans > 1 partition
+        final RuntimeIntervalModelBuilder flatMultiDay = newBuilder();
+        flatMultiDay.union(day1Start, day1End);
+        flatMultiDay.union(day2Start, day2End);
+        flatMultiDay.intersect(Long.MIN_VALUE, new CloseCountingFunction(day2End), (short) 0, 0);
+        flatMultiDay.intersect(new CloseCountingFunction(day1Start), Long.MAX_VALUE, (short) 0, 0);
+        Assert.assertTrue(flatMultiDay.hasStaticUpperBound());
+        final LongList flatMultiDayUpper = flatMultiDay.getStaticUpperBoundIntervals();
+        Assert.assertNotNull(flatMultiDayUpper);
+        Assert.assertEquals(4, flatMultiDay.getStaticUpperBoundLimit());
+        Assert.assertEquals(day1Start, flatMultiDayUpper.getQuick(0));
+        Assert.assertEquals(day1End, flatMultiDayUpper.getQuick(1));
+        Assert.assertEquals(day2Start, flatMultiDayUpper.getQuick(2));
+        Assert.assertEquals(day2End, flatMultiDayUpper.getQuick(3));
+        Assert.assertFalse(flatMultiDay.allIntervalsHitOnePartition(PartitionBy.DAY));
+        flatMultiDay.clear();
+
+        // Flat dynamic without static prefix has no static upper bound
+        final RuntimeIntervalModelBuilder flatDynamicOnly = newBuilder();
+        flatDynamicOnly.intersect(Long.MIN_VALUE, new CloseCountingFunction(day1Start + 100), (short) 0, 0);
+        Assert.assertFalse(flatDynamicOnly.hasStaticUpperBound());
+        Assert.assertNull(flatDynamicOnly.getStaticUpperBoundIntervals());
+        Assert.assertEquals(0, flatDynamicOnly.getStaticUpperBoundLimit());
+        Assert.assertFalse(flatDynamicOnly.allIntervalsHitOnePartition(PartitionBy.DAY));
+        flatDynamicOnly.clear();
+
+        // Tree-mode OrExpr has no static upper bound
+        final RuntimeIntervalModelBuilder treeOr = newBuilder();
+        addDynamicOr(treeOr, new CloseCountingFunction(day1Start + 10), new CloseCountingFunction(day1Start + 20));
+        Assert.assertFalse(treeOr.hasStaticUpperBound());
+        Assert.assertNull(treeOr.getStaticUpperBoundIntervals());
+        Assert.assertEquals(0, treeOr.getStaticUpperBoundLimit());
+        Assert.assertFalse(treeOr.allIntervalsHitOnePartition(PartitionBy.DAY));
+        treeOr.clear();
+
+        // Tree-mode AndExpr without static intervals has no static upper bound
+        final RuntimeIntervalModelBuilder treeAndNoStatic = newBuilder();
+        treeAndNoStatic.intersect(Long.MIN_VALUE, new CloseCountingFunction(day1End), (short) 0, 0);
+        final RuntimeIntervalModelBuilder dynOrNoStatic = newBuilder();
+        addDynamicOr(dynOrNoStatic, new CloseCountingFunction(day1Start + 10), new CloseCountingFunction(day1Start + 20));
+        treeAndNoStatic.intersectBuilder(dynOrNoStatic);
+        Assert.assertFalse(treeAndNoStatic.hasStaticUpperBound());
+        Assert.assertNull(treeAndNoStatic.getStaticUpperBoundIntervals());
+        Assert.assertEquals(0, treeAndNoStatic.getStaticUpperBoundLimit());
+        Assert.assertFalse(treeAndNoStatic.allIntervalsHitOnePartition(PartitionBy.DAY));
+        treeAndNoStatic.clear();
 
         // Tree-mode AndExpr keeps static upper bound across dynamic OR children
         final RuntimeIntervalModelBuilder treeAnd = newBuilder();
@@ -1490,9 +1553,15 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         final CloseCountingFunction plainLo = new CloseCountingFunction(100);
         final CloseCountingFunction plainHi = new CloseCountingFunction(200);
         try (TimestampMonotonicInverter inv = newMonotonicInverter(new ShiftMonotonicFunction(0), plainLo, plainHi, true)) {
-            Assert.assertFalse(inv.hasSharedBoundHolder());
             inv.initSharedBoundHolders(sqlExecutionContext);
+            Assert.assertEquals(0, plainLo.initCount);
+            Assert.assertEquals(0, plainHi.initCount);
+            inv.cursorClosed();
+            Assert.assertEquals(1, plainLo.cursorClosedCount);
+            Assert.assertEquals(1, plainHi.cursorClosedCount);
         }
+        Assert.assertEquals(1, plainLo.closeCount);
+        Assert.assertEquals(1, plainHi.closeCount);
 
         // 2. ScalarSubQueryTimestampFunction bounds without publish holders
         final CloseCountingCursorFunction loCursorNoHolder = new CloseCountingCursorFunction(tsMetadata);
@@ -1500,7 +1569,6 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         final ScalarSubQueryTimestampFunction loNoHolder = new ScalarSubQueryTimestampFunction(loCursorNoHolder, 0);
         final ScalarSubQueryTimestampFunction hiNoHolder = new ScalarSubQueryTimestampFunction(hiCursorNoHolder, 0);
         try (TimestampMonotonicInverter inv = newMonotonicInverter(new ShiftMonotonicFunction(0), loNoHolder, hiNoHolder, true)) {
-            Assert.assertFalse(inv.hasSharedBoundHolder());
             inv.initSharedBoundHolders(sqlExecutionContext);
             Assert.assertEquals(0, loCursorNoHolder.initCount);
             Assert.assertEquals(0, hiCursorNoHolder.initCount);
@@ -1512,7 +1580,6 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         final ScalarTimestampBoundHolder hiOnlyHolder = new ScalarTimestampBoundHolder(ColumnType.TIMESTAMP);
         hiOnly.setPublishHolder(hiOnlyHolder);
         try (TimestampMonotonicInverter inv = newMonotonicInverter(new ShiftMonotonicFunction(0), null, hiOnly, false)) {
-            Assert.assertTrue(inv.hasSharedBoundHolder());
             inv.initSharedBoundHolders(sqlExecutionContext);
             Assert.assertTrue(hiOnlyHolder.isPublished());
             Assert.assertEquals(1, hiOnlyCursor.initCount);
@@ -1527,7 +1594,6 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         final ScalarTimestampBoundHolder loOnlyHolder = new ScalarTimestampBoundHolder(ColumnType.TIMESTAMP);
         loOnly.setPublishHolder(loOnlyHolder);
         try (TimestampMonotonicInverter inv = newMonotonicInverter(new ShiftMonotonicFunction(0), loOnly, null, false)) {
-            Assert.assertTrue(inv.hasSharedBoundHolder());
             inv.initSharedBoundHolders(sqlExecutionContext);
             Assert.assertTrue(loOnlyHolder.isPublished());
             Assert.assertEquals(1, loOnlyCursor.initCount);
@@ -1546,7 +1612,6 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         bothLo.setPublishHolder(bothLoHolder);
         bothHi.setPublishHolder(bothHiHolder);
         try (TimestampMonotonicInverter inv = newMonotonicInverter(new ShiftMonotonicFunction(0), bothLo, bothHi, true)) {
-            Assert.assertTrue(inv.hasSharedBoundHolder());
             inv.initSharedBoundHolders(sqlExecutionContext);
             Assert.assertTrue(bothLoHolder.isPublished());
             Assert.assertTrue(bothHiHolder.isPublished());
@@ -1565,7 +1630,6 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         final ScalarTimestampBoundHolder aliasHolder = new ScalarTimestampBoundHolder(ColumnType.TIMESTAMP);
         aliasBound.setPublishHolder(aliasHolder);
         try (TimestampMonotonicInverter inv = newMonotonicInverter(new ShiftMonotonicFunction(0), aliasBound, aliasBound, false)) {
-            Assert.assertTrue(inv.hasSharedBoundHolder());
             inv.initSharedBoundHolders(sqlExecutionContext);
             Assert.assertTrue(aliasHolder.isPublished());
             Assert.assertEquals(1, aliasCursor.initCount);
@@ -3858,6 +3922,7 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
     private static class CloseCountingFunction extends TimestampFunction {
         int closeCount;
         int cursorClosedCount;
+        int initCount;
         long value;
 
         CloseCountingFunction() {
@@ -3882,6 +3947,11 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         @Override
         public long getTimestamp(Record rec) {
             return value;
+        }
+
+        @Override
+        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+            initCount++;
         }
 
         @Override

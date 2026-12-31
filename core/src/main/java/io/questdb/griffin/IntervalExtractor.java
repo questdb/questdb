@@ -147,9 +147,7 @@ public final class IntervalExtractor implements Mutable {
         for (int i = 0, n = builderPool.size(); i < n; i++) {
             failure = Misc.clearBestEffort(failure, builderPool.getQuick(i));
         }
-        if (builderPool.size() > MAX_RETAINED_BUILDERS) {
-            builderPool.setPos(MAX_RETAINED_BUILDERS);
-        }
+        assert builderPool.size() <= MAX_RETAINED_BUILDERS;
         failure = Misc.clearBestEffort(failure, rootIntervals);
         failure = Misc.clearBestEffort(failure, analysis);
         CairoException.rethrowCleanupFailure(failure);
@@ -581,7 +579,6 @@ public final class IntervalExtractor implements Mutable {
                     }
 
                     intervals = prevIntervals;
-                    isIntrinsicFalse = prevIntrinsicFalse;
 
                     if (isAnyTautology) {
                         bounds.rollbackSharedBounds(sharedMark, !isAllExact);
@@ -591,7 +588,6 @@ public final class IntervalExtractor implements Mutable {
                     if (!isAnyNonEmpty) {
                         bounds.rollbackSharedBounds(sharedMark, !isAllExact);
                         intervals.intersectEmpty();
-                        isIntrinsicFalse = true;
                         return isAllExact ? BRANCH_EMPTY_EXACT : BRANCH_EMPTY_INEXACT;
                     }
 
@@ -608,7 +604,6 @@ public final class IntervalExtractor implements Mutable {
                     isMerged = true;
                     if (intervals.isEmptySet()) {
                         bounds.rollbackSharedBounds(sharedMark, !isAllExact);
-                        isIntrinsicFalse = true;
                         return isAllExact ? BRANCH_EMPTY_EXACT : BRANCH_EMPTY_INEXACT;
                     }
                     return isAllExact ? BRANCH_EXACT : BRANCH_SUPERSET;
@@ -1059,14 +1054,9 @@ public final class IntervalExtractor implements Mutable {
                 }
             }
         }
-        if (!predicate.isPolicyPredicate() && column.isDirectReference() && column.getDataType() == timestampType
-                && FunctionResolver.isOrderingOperator(operator)) {
-            if (!isInOrSubtree) {
-                validateRangeBound(bound);
-            } else if (bound instanceof ConstantExpression constant && constant.getSource() == null
-                    && constant.getLiteralText() != null && ColumnType.isVarcharOrString(constant.getDataType())) {
-                throw SqlException.invalidDate(constant.getLiteralText(), bound.getPosition());
-            }
+        if (!isInOrSubtree && !predicate.isPolicyPredicate() && column.isDirectReference()
+                && column.getDataType() == timestampType && FunctionResolver.isOrderingOperator(operator)) {
+            validateRangeBound(bound);
         }
         final boolean isNullConstant = bound instanceof ConstantExpression && bound.getDataType() == ColumnType.NULL;
         final boolean isIntegralBound = bound instanceof ConstantExpression && column.isDirectReference()

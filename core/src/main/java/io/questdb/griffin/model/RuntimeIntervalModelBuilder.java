@@ -113,7 +113,7 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         if (upperBound == null) {
             return false;
         }
-        return RuntimeIntervalModel.allIntervalsHitOnePartition(timestampDriver, partitionBy, upperBound, getStaticUpperBoundLimit());
+        return RuntimeIntervalModel.allIntervalsHitOnePartition(timestampDriver, partitionBy, upperBound, staticUpperBoundLimit(upperBound));
     }
 
     /**
@@ -334,10 +334,6 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         return failure;
     }
 
-    public int getStaticIntervalCount() {
-        return staticIntervals.size() / 2;
-    }
-
     /**
      * The accumulated intervals: plain [lo, hi] pairs while {@link #isStatic()}, followed by the encoded
      * dynamic entries otherwise.
@@ -379,24 +375,13 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         return staticIntervals;
     }
 
+    /**
+     * Returns the prefix length of {@link #getStaticUpperBoundIntervals()} to read, or {@code 0}
+     * when no static upper bound exists (or when the static upper bound is the empty set).
+     */
     public int getStaticUpperBoundLimit() {
-        if (!intervalApplied) {
-            return 0;
-        }
-        if (isStatic()) {
-            return isStaticOrDirty ? 0 : staticIntervals.size();
-        }
-        if (intervalExpr != null) {
-            if (intervalExpr instanceof IntervalExpr.AndExpr andExpr && andExpr.staticIntervals != null) {
-                return andExpr.staticIntervals.size();
-            }
-            if (intervalExpr instanceof IntervalExpr.StaticIntervalsExpr staticExpr) {
-                return staticExpr.intervals.size();
-            }
-            return 0;
-        }
-        final int dynamicStart = staticIntervals.size() - dynamicRangeList.size() * IntervalUtils.STATIC_LONGS_PER_DYNAMIC_INTERVAL;
-        return Math.max(0, dynamicStart);
+        final LongList upperBound = getStaticUpperBoundIntervals();
+        return upperBound != null ? staticUpperBoundLimit(upperBound) : 0;
     }
 
     public boolean hasIntervalFilters() {
@@ -659,7 +644,7 @@ public class RuntimeIntervalModelBuilder implements Mutable {
             return;
         }
         final LongList modelIntervals = model.getStaticUpperBoundIntervals();
-        final int modelLimit = model.getStaticUpperBoundLimit();
+        final int modelLimit = modelIntervals != null ? model.staticUpperBoundLimit(modelIntervals) : 0;
         merge(model.getTimestampDriver(), modelIntervals, modelLimit, loOffset, hiOffset);
     }
 
@@ -2010,6 +1995,12 @@ public class RuntimeIntervalModelBuilder implements Mutable {
             orExpr.sortStaticInPlace();
         }
         return acc != null ? acc : IntervalExpr.StaticIntervalsExpr.EMPTY;
+    }
+
+    private int staticUpperBoundLimit(LongList upperBound) {
+        return intervalExpr == null && !isStatic()
+                ? staticIntervals.size() - dynamicRangeList.size() * IntervalUtils.STATIC_LONGS_PER_DYNAMIC_INTERVAL
+                : upperBound.size();
     }
 
     private void subtractParsedIntervals() {

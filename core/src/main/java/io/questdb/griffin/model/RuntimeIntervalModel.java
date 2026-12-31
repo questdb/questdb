@@ -149,7 +149,13 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
 
     @Override
     public boolean allIntervalsHitOnePartition() {
-        return allIntervalsHitOnePartition(timestampDriver, partitionBy, getStaticUpperBoundIntervals(), getStaticUpperBoundLimit());
+        final LongList upperBound = getStaticUpperBoundIntervals();
+        return allIntervalsHitOnePartition(
+                timestampDriver,
+                partitionBy,
+                upperBound,
+                upperBound != null ? staticUpperBoundLimit(upperBound) : 0
+        );
     }
 
     @Override
@@ -265,20 +271,13 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
         return intervals;
     }
 
+    /**
+     * Returns the prefix length of {@link #getStaticUpperBoundIntervals()} to read, or {@code 0}
+     * when no static upper bound exists (or when the static upper bound is the empty set).
+     */
     public int getStaticUpperBoundLimit() {
-        if (isStatic()) {
-            return intervals != null ? intervals.size() : 0;
-        }
-        if (intervalExpr != null) {
-            if (intervalExpr instanceof IntervalExpr.AndExpr andExpr && andExpr.staticIntervals != null) {
-                return andExpr.staticIntervals.size();
-            }
-            if (intervalExpr instanceof IntervalExpr.StaticIntervalsExpr staticExpr) {
-                return staticExpr.intervals.size();
-            }
-            return 0;
-        }
-        return intervals != null ? intervals.size() - dynamicRangeList.size() * STATIC_LONGS_PER_DYNAMIC_INTERVAL : 0;
+        final LongList upperBound = getStaticUpperBoundIntervals();
+        return upperBound != null ? staticUpperBoundLimit(upperBound) : 0;
     }
 
     @Override
@@ -725,5 +724,11 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
         final long value = dynamicFunction.getTimestamp(null);
         dynamicCeil = timestampDriver.ceilOf(dynamicFunction, value, valueType);
         dynamicFloor = timestampDriver.floorFrom(value, valueType);
+    }
+
+    int staticUpperBoundLimit(LongList upperBound) {
+        return intervalExpr == null && !isStatic()
+                ? intervals.size() - dynamicRangeList.size() * STATIC_LONGS_PER_DYNAMIC_INTERVAL
+                : upperBound.size();
     }
 }
