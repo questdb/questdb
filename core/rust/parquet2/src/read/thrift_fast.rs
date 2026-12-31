@@ -1458,9 +1458,9 @@ impl CompactSliceReader<'_> {
                         let init_cap = self.bounded_initial_cap(count_usize, 8).saturating_add(1);
                         chunk_offsets.try_reserve(init_cap)?;
                         if page_index_mark == 0 {
-                            // Bound total hint by physical wire minimum (~16 bytes/ColumnChunk)
+                            // Bound total hint by physical wire minimum (>= 21 bytes/ColumnChunk)
                             // so a forged rg_count/col_count can never trigger huge upfront malloc.
-                            let max_possible = self.remaining_input() / 16;
+                            let max_possible = self.remaining_input() / 21;
                             let hint = rg_count_hint.saturating_mul(count_usize).min(max_possible);
                             page_index_sink.hint_total_chunks(hint);
                         }
@@ -2344,8 +2344,8 @@ pub fn deserialize_metadata_projected(
     deserialize_metadata_projected_with_page_index(raw_bytes, max_size, needed_cols, &mut noop)
 }
 
-/// Parses a Parquet Thrift footer lazily in a single pass — simultaneously streaming
-/// [`PageIndexLocation`]s into `page_index_sink` — and optionally pre-parses only the columns
+/// Parses a Parquet Thrift footer lazily in a single pass -- simultaneously streaming
+/// [`PageIndexLocation`]s into `page_index_sink` -- and optionally pre-parses only the columns
 /// marked `true` in `needed_cols` across all row groups.
 pub fn deserialize_metadata_projected_with_page_index<S: PageIndexSink>(
     raw_bytes: SharedFooterBytes,

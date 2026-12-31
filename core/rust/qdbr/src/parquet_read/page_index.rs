@@ -354,6 +354,11 @@ impl FooterIndexDirectory {
     }
 }
 
+/// Cap on upfront [`AcPageIndexSink`] pre-reservation before wire validation (`65_536` chunks
+/// = 1.5 MiB). Covers wide real-world files (e.g. 226 RGs x 105 cols = 23,730 chunks) in a single
+/// exact allocation while bounding upfront RSS on hostile padded footers.
+const MAX_INITIAL_PAGE_INDEX_CAP: usize = 65_536;
+
 /// Memory-tracked Pass-1 [`PageIndexSink`] that captures `(row_group, column)` [`ChunkIndexLoc`]s
 /// while `parquet2` scans the Thrift footer, eliminating any redundant Pass-2 footer scan.
 ///
@@ -364,8 +369,8 @@ pub struct AcPageIndexSink {
     locs: AcVec<ChunkIndexLoc>,
     total_seen: usize,
     total_hint: usize,
-    has_any_offset_index: bool,
-    has_any_column_index: bool,
+    offset_index_count: usize,
+    column_index_count: usize,
     oom: bool,
 }
 
@@ -377,8 +382,8 @@ impl AcPageIndexSink {
             locs,
             total_seen: 0,
             total_hint: 0,
-            has_any_offset_index: false,
-            has_any_column_index: false,
+            offset_index_count: 0,
+            column_index_count: 0,
             oom: false,
         }
     }
@@ -387,8 +392,8 @@ impl AcPageIndexSink {
     fn abort_oom(&mut self) {
         let _ = take_last_alloc_error();
         self.locs = AcVec::new_in(self.allocator.clone());
-        self.has_any_offset_index = false;
-        self.has_any_column_index = false;
+        self.offset_index_count = 0;
+        self.column_index_count = 0;
         self.oom = true;
     }
 
@@ -399,8 +404,10 @@ impl AcPageIndexSink {
         row_group_count: usize,
         col_count: usize,
     ) -> Option<Arc<FilePageIndex>> {
+        let has_any_offset_index = self.offset_index_count > 0;
+        let has_any_column_index = self.column_index_count > 0;
         if self.oom
-            || (!self.has_any_offset_index && !self.has_any_column_index)
+            || (!has_any_offset_index && !has_any_column_index)
             || row_group_count == 0
             || col_count == 0
         {
@@ -414,8 +421,8 @@ impl AcPageIndexSink {
             row_group_count,
             col_count,
             locs: self.locs,
-            has_any_offset_index: self.has_any_offset_index,
-            has_any_column_index: self.has_any_column_index,
+            has_any_offset_index,
+            has_any_column_index,
         };
         FilePageIndex::with_directory(directory, self.allocator)
     }
@@ -426,9 +433,9 @@ impl PageIndexSink for AcPageIndexSink {
         self.locs.clear();
         self.total_seen = 0;
         self.total_hint = 0;
-        self.has_any_offset_index = false;
-        self.has_any_column_index = false;
-        self.oom = false;
+        self.offset_index_count = 0;
+        self.column_index_count = 0;
+        // Keep `self.oom` sticky so hostile duplicate field-4 lists cannot repeatedly trip OOM.
     }
 
     #[inline(always)]
@@ -440,16 +447,20 @@ impl PageIndexSink for AcPageIndexSink {
         if mark < self.total_seen {
             self.total_seen = mark;
             if !self.locs.is_empty() {
-                self.locs.truncate(mark);
-                let mut any_off = false;
-                let mut any_col = false;
-                for loc in self.locs.as_slice() {
-                    any_off |= loc.offset_index_offset > 0 && loc.offset_index_length > 0;
-                    any_col |= loc.column_index_offset > 0 && loc.column_index_length > 0;
+                // Scan only the discarded tail so repeated duplicate field-1 overwrites remain
+                // O(N) amortized across the entire footer.
+                if let Some(discarded) = self.locs.as_slice().get(mark..) {
+                    for loc in discarded {
+                        if loc.offset_index_offset > 0 && loc.offset_index_length > 0 {
+                            self.offset_index_count -= 1;
+                        }
+                        if loc.column_index_offset > 0 && loc.column_index_length > 0 {
+                            self.column_index_count -= 1;
+                        }
+                    }
                 }
-                self.has_any_offset_index = any_off;
-                self.has_any_column_index = any_col;
-                if !any_off && !any_col {
+                self.locs.truncate(mark);
+                if self.offset_index_count == 0 && self.column_index_count == 0 {
                     self.locs.clear();
                 }
             }
@@ -464,7 +475,7 @@ impl PageIndexSink for AcPageIndexSink {
     #[inline]
     fn push(&mut self, raw: PageIndexLocation) {
         let idx = self.total_seen;
-        self.total_seen += 1;
+        self.total_seen = self.total_seen.saturating_add(1);
         if self.oom {
             return;
         }
@@ -481,28 +492,31 @@ impl PageIndexSink for AcPageIndexSink {
             if !has_off && !has_col {
                 return;
             }
-            let cap = self.total_hint.max(idx.saturating_add(1));
-            match AcVec::with_capacity_in(cap, self.allocator.clone()) {
-                Ok(mut v) => {
-                    for _ in 0..idx {
-                        if v.push(ChunkIndexLoc::default()).is_err() {
-                            self.abort_oom();
-                            return;
-                        }
-                    }
-                    self.locs = v;
-                }
-                Err(_) => {
+            let cap = self
+                .total_hint
+                .min(idx.saturating_add(MAX_INITIAL_PAGE_INDEX_CAP))
+                .max(idx.saturating_add(1));
+            if self.locs.reserve(cap).is_err() {
+                self.abort_oom();
+                return;
+            }
+            for _ in 0..idx {
+                if self.locs.push(ChunkIndexLoc::default()).is_err() {
                     self.abort_oom();
                     return;
                 }
             }
         }
 
-        self.has_any_offset_index |= has_off;
-        self.has_any_column_index |= has_col;
         if self.locs.push(loc).is_err() {
             self.abort_oom();
+            return;
+        }
+        if has_off {
+            self.offset_index_count += 1;
+        }
+        if has_col {
+            self.column_index_count += 1;
         }
     }
 }

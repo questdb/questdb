@@ -4806,7 +4806,7 @@ mod tests {
                 // followed by the list body from `second_rg_bytes`!
                 let list_len_pos = 1usize; // byte 0 is 0x19 (field_id=1, LIST)
                                            // Find the end of field 1 in `second_rg_bytes` by encoding a copy with different total_byte_size
-                                           // — field 2 immediately follows field 1!
+                                           // -- field 2 immediately follows field 1!
                 let mut probe_rg = second_rg.clone();
                 probe_rg.total_byte_size = 0x1234_5678;
                 let mut probe_bytes = Vec::new();
@@ -4902,6 +4902,455 @@ mod tests {
                 saw_oom_degrade,
                 "expected RSS sweep to trigger graceful AcPageIndexSink OOM degradation"
             );
+        }
+
+        drop(allocator);
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn single_pass_page_index_hostile_duplicates_and_bounded_rss() {
+        use crate::parquet_read::page_index::{
+            AcPageIndexSink, ChunkIndexLoc, FooterIndexDirectory,
+        };
+        use parquet2::read::{
+            deserialize_metadata_lazy_with_page_index, deserialize_metadata_slice,
+            PageIndexLocation, PageIndexSink, SharedFooterBytes,
+        };
+        use parquet_format_safe::thrift::protocol::TCompactOutputProtocol;
+
+        let tas = TestAllocatorState::new().with_memory_tracker();
+        let allocator = tas.allocator();
+
+        // Helper: extract raw Thrift Compact bytes of field 1 (list<ColumnChunk>) body (excluding
+        // the leading 0x19 field header) from a serialized RowGroup.
+        let extract_rg_field1_body = |rg: &parquet_format_safe::RowGroup| -> Vec<u8> {
+            let mut rg_bytes = Vec::new();
+            {
+                let mut p = TCompactOutputProtocol::new(&mut rg_bytes);
+                rg.write_to_out_protocol(&mut p).unwrap();
+            }
+            let mut probe = rg.clone();
+            probe.total_byte_size ^= 0x55AA_1234;
+            let mut probe_bytes = Vec::new();
+            {
+                let mut p = TCompactOutputProtocol::new(&mut probe_bytes);
+                probe.write_to_out_protocol(&mut p).unwrap();
+            }
+            let field1_end = rg_bytes
+                .iter()
+                .zip(probe_bytes.iter())
+                .position(|(a, b)| a != b)
+                .unwrap()
+                - 1;
+            assert_eq!(rg_bytes[0], 0x19);
+            assert_eq!(rg_bytes[field1_end], 0x16);
+            rg_bytes[1..field1_end].to_vec()
+        };
+
+        // Helper: extract raw Thrift Compact bytes of field 4 (list<RowGroup>) body (excluding
+        // the field-4 header byte) from a FileMetaData with no fields after field 4.
+        let extract_meta_field4_body = |meta: &parquet_format_safe::FileMetaData| -> Vec<u8> {
+            let mut clean = meta.clone();
+            clean.key_value_metadata = None;
+            clean.created_by = None;
+            clean.column_orders = None;
+            clean.encryption_algorithm = None;
+            clean.footer_signing_key_metadata = None;
+            let full = serialize_thrift_footer(&clean);
+            // Serialize a copy with 0 row groups so the first differing byte is field 4's list header.
+            let mut empty_rgs = clean.clone();
+            empty_rgs.row_groups.clear();
+            let empty_bytes = serialize_thrift_footer(&empty_rgs);
+            let list_hdr_pos = full
+                .iter()
+                .zip(empty_bytes.iter())
+                .position(|(a, b)| a != b)
+                .unwrap();
+            // Byte immediately before `list_hdr_pos` is field 4's header (0x19: delta=1 from field 3, LIST=9).
+            assert_eq!(full[list_hdr_pos - 1], 0x19);
+            assert_eq!(*full.last().unwrap(), 0x00);
+            full[list_hdr_pos..full.len() - 1].to_vec()
+        };
+
+        // Helper: assert single-pass ParquetDecoder matches eager deserialize_metadata_slice
+        // (`FooterIndexDirectory::from_file_metadata`) bit-for-bit.
+        let assert_matches_eager = |raw: &[u8], label: &str| {
+            let max_size = raw.len().saturating_mul(2).saturating_add(1024);
+            let eager = deserialize_metadata_slice(raw, max_size).unwrap();
+            let expected = FooterIndexDirectory::from_file_metadata(&eager, allocator.clone());
+            let dec = ParquetDecoder::read_from_footer(allocator.clone(), raw).unwrap();
+            assert_eq!(dec.metadata.parsed_column_chunk_count(), 0, "{label}");
+            let actual = dec.get_or_init_page_index();
+            assert_eq!(actual.is_some(), expected.is_some(), "{label}: presence");
+            if let (Some(a), Some(e)) = (actual, expected.as_ref()) {
+                let ad = a.directory();
+                assert_eq!(ad.row_group_count(), e.row_group_count(), "{label}");
+                assert_eq!(ad.col_count(), e.col_count(), "{label}");
+                assert_eq!(
+                    ad.has_any_offset_index(),
+                    e.has_any_offset_index(),
+                    "{label}"
+                );
+                assert_eq!(
+                    ad.has_any_column_index(),
+                    e.has_any_column_index(),
+                    "{label}"
+                );
+                for rg in 0..e.row_group_count() {
+                    for col in 0..e.col_count() {
+                        assert_eq!(
+                            ad.get(rg, col),
+                            e.get(rg, col),
+                            "{label}: mismatch at ({rg}, {col})"
+                        );
+                    }
+                }
+            }
+        };
+
+        // 1. Explicit assertion: a file with NO Page Index allocates 0 bytes in AcPageIndexSink.
+        {
+            let no_pi = build_synthetic_thrift_footer(105, 16, 100, false, false);
+            let raw = serialize_thrift_footer(&no_pi);
+            let shared = SharedFooterBytes::from_vec(raw.clone());
+            let max_size = raw.len().saturating_mul(2).saturating_add(1024);
+            let rss_before = tas.rss_mem_used();
+            let mut sink = AcPageIndexSink::new(allocator.clone());
+            let meta =
+                deserialize_metadata_lazy_with_page_index(shared, max_size, &mut sink).unwrap();
+            assert_eq!(
+                tas.rss_mem_used(),
+                rss_before,
+                "AcPageIndexSink must allocate 0 bytes when file has no Page Index"
+            );
+            assert!(sink
+                .into_file_page_index(meta.row_groups.len(), meta.schema_descr.columns().len())
+                .is_none());
+            assert_eq!(tas.rss_mem_used(), rss_before);
+        }
+
+        // 2. Duplicate FileMetaData.row_groups (field 4): PI -> no-PI, no-PI -> PI, PI -> different PI.
+        {
+            let build_dup_field4 = |first: &parquet_format_safe::FileMetaData,
+                                    second: &parquet_format_safe::FileMetaData|
+             -> Vec<u8> {
+                let mut out = serialize_thrift_footer(first);
+                assert_eq!(*out.last().unwrap(), 0x00);
+                out.pop();
+                // Explicit field 4 (delta=0, type=LIST=9 -> 0x09; zigzag(4) = 0x08).
+                out.push(0x09);
+                out.push(0x08);
+                out.extend_from_slice(&extract_meta_field4_body(second));
+                out.push(0x00);
+                out
+            };
+
+            let mut pi_a = build_synthetic_thrift_footer(3, 2, 50, true, false);
+            pi_a.row_groups[0].columns[0].offset_index_offset = Some(1111);
+            pi_a.row_groups[0].columns[0].offset_index_length = Some(22);
+            let mut pi_b = build_synthetic_thrift_footer(3, 2, 50, true, false);
+            pi_b.row_groups[0].columns[0].offset_index_offset = Some(7777);
+            pi_b.row_groups[0].columns[0].offset_index_length = Some(88);
+            pi_b.row_groups[1].columns[2].column_index_offset = Some(9999);
+            pi_b.row_groups[1].columns[2].column_index_length = Some(66);
+            let no_pi = build_synthetic_thrift_footer(3, 2, 50, false, false);
+
+            let f4_pi_to_none = build_dup_field4(&pi_a, &no_pi);
+            assert_matches_eager(&f4_pi_to_none, "dup field4 PI -> no-PI");
+            let dec = ParquetDecoder::read_from_footer(allocator.clone(), &f4_pi_to_none).unwrap();
+            assert!(!dec.has_page_index());
+
+            let f4_none_to_pi = build_dup_field4(&no_pi, &pi_b);
+            assert_matches_eager(&f4_none_to_pi, "dup field4 no-PI -> PI");
+
+            let f4_pi_to_diff = build_dup_field4(&pi_a, &pi_b);
+            assert_matches_eager(&f4_pi_to_diff, "dup field4 PI_a -> PI_b");
+            let dec = ParquetDecoder::read_from_footer(allocator.clone(), &f4_pi_to_diff).unwrap();
+            assert_eq!(
+                dec.get_or_init_page_index()
+                    .unwrap()
+                    .directory()
+                    .get(0, 0)
+                    .unwrap()
+                    .offset_index_offset,
+                7777
+            );
+        }
+
+        // 3. Multi-RG duplicate RowGroup.columns (field 1) with mark > 0 AND 500-duplicate O(N) test.
+        {
+            let splice_rg_dup_field1 = |base: &parquet_format_safe::FileMetaData,
+                                        rg_idx: usize,
+                                        extra_rgs: &[&parquet_format_safe::RowGroup]|
+             -> Vec<u8> {
+                let mut orig_rg_bytes = Vec::new();
+                {
+                    let mut p = TCompactOutputProtocol::new(&mut orig_rg_bytes);
+                    base.row_groups[rg_idx]
+                        .write_to_out_protocol(&mut p)
+                        .unwrap();
+                }
+                let mut mod_rg_bytes = orig_rg_bytes.clone();
+                assert_eq!(*mod_rg_bytes.last().unwrap(), 0x00);
+                mod_rg_bytes.pop();
+                for extra in extra_rgs {
+                    // Explicit field 1: delta=0, type=LIST=9 -> 0x09; zigzag(1) = 0x02.
+                    mod_rg_bytes.push(0x09);
+                    mod_rg_bytes.push(0x02);
+                    mod_rg_bytes.extend_from_slice(&extract_rg_field1_body(extra));
+                }
+                mod_rg_bytes.push(0x00);
+
+                // Find the rg_idx-th RowGroup occurrence in serialized `base`.
+                let base_bytes = serialize_thrift_footer(base);
+                let mut search_start = 0usize;
+                let mut found_pos = 0usize;
+                for rg in base.row_groups.iter().take(rg_idx + 1) {
+                    let mut cur_bytes = Vec::new();
+                    {
+                        let mut p = TCompactOutputProtocol::new(&mut cur_bytes);
+                        rg.write_to_out_protocol(&mut p).unwrap();
+                    }
+                    let rel = base_bytes[search_start..]
+                        .windows(cur_bytes.len())
+                        .position(|w| w == cur_bytes.as_slice())
+                        .unwrap();
+                    found_pos = search_start + rel;
+                    search_start = found_pos + cur_bytes.len();
+                }
+                let mut out = Vec::with_capacity(base_bytes.len() + mod_rg_bytes.len());
+                out.extend_from_slice(&base_bytes[..found_pos]);
+                out.extend_from_slice(&mod_rg_bytes);
+                out.extend_from_slice(&base_bytes[found_pos + orig_rg_bytes.len()..]);
+                out
+            };
+
+            // 3a: 3 RGs (RG 0 has PI so mark == 2 > 0 at RG 1), RG 1 overwrites PI -> no-PI, RG 2 has PI.
+            let mut base_3rg = build_synthetic_thrift_footer(2, 3, 20, true, false);
+            let rg_no_pi = build_synthetic_thrift_footer(2, 1, 20, false, false)
+                .row_groups
+                .remove(0);
+            let raw_3a = splice_rg_dup_field1(&base_3rg, 1, &[&rg_no_pi]);
+            assert_matches_eager(&raw_3a, "multi-RG mark>0 RG1 PI -> no-PI");
+            let dec_3a = ParquetDecoder::read_from_footer(allocator.clone(), &raw_3a).unwrap();
+            let d3a = dec_3a.get_or_init_page_index().unwrap().directory();
+            assert!(d3a.get(0, 0).unwrap().offset_index_offset > 0);
+            assert_eq!(d3a.get(1, 0).unwrap(), ChunkIndexLoc::default());
+            assert_eq!(d3a.get(1, 1).unwrap(), ChunkIndexLoc::default());
+            assert!(d3a.get(2, 0).unwrap().offset_index_offset > 0);
+
+            // 3b: 3 RGs (RG 0 has PI, RG 1 starts with no-PI and overwrites -> PI, RG 2 has PI).
+            base_3rg.row_groups[1] = rg_no_pi.clone();
+            let rg_with_pi = build_synthetic_thrift_footer(2, 1, 20, true, false)
+                .row_groups
+                .remove(0);
+            let raw_3b = splice_rg_dup_field1(&base_3rg, 1, &[&rg_with_pi]);
+            assert_matches_eager(&raw_3b, "multi-RG mark>0 RG1 no-PI -> PI");
+
+            // 3c: RG 0 has no-PI, RG 1 starts with PI (materializes locs) then overwrites -> no-PI
+            //     (counts drop to 0, clears locs), RG 2 has no-PI -> has_page_index() == false.
+            let mut base_clear = build_synthetic_thrift_footer(2, 3, 20, false, false);
+            base_clear.row_groups[1] = rg_with_pi.clone();
+            let raw_3c = splice_rg_dup_field1(&base_clear, 1, &[&rg_no_pi]);
+            assert_matches_eager(&raw_3c, "multi-RG mark>0 RG1 PI -> no-PI clears all");
+            let dec_3c = ParquetDecoder::read_from_footer(allocator.clone(), &raw_3c).unwrap();
+            assert!(!dec_3c.has_page_index());
+
+            // 3d: Many duplicate field-1 overwrites on the last RG of a 64-RG file (O(N) regression).
+            let many_rg = build_synthetic_thrift_footer(4, 64, 10, true, false);
+            let dup_rg_a = build_synthetic_thrift_footer(4, 1, 10, false, false)
+                .row_groups
+                .remove(0);
+            let mut dup_rg_b = build_synthetic_thrift_footer(4, 1, 10, true, false)
+                .row_groups
+                .remove(0);
+            dup_rg_b.columns[3].offset_index_offset = Some(42_424);
+            dup_rg_b.columns[3].offset_index_length = Some(77);
+            let mut extras: Vec<&parquet_format_safe::RowGroup> = Vec::with_capacity(500);
+            for i in 0..499 {
+                extras.push(if i % 2 == 0 { &dup_rg_a } else { &dup_rg_b });
+            }
+            extras.push(&dup_rg_b);
+            let raw_many = splice_rg_dup_field1(&many_rg, 63, &extras);
+            assert_matches_eager(&raw_many, "64-RG x 500 dup field-1 O(N)");
+            let dec_many = ParquetDecoder::read_from_footer(allocator.clone(), &raw_many).unwrap();
+            assert_eq!(
+                dec_many
+                    .get_or_init_page_index()
+                    .unwrap()
+                    .directory()
+                    .get(63, 3)
+                    .unwrap()
+                    .offset_index_offset,
+                42_424
+            );
+        }
+
+        // 4. Duplicate ColumnChunk fields 4/5/6/7 (last-write-wins parity with FileMetaData).
+        {
+            let write_zigzag_varint = |out: &mut Vec<u8>, v: i64| {
+                let mut u = ((v << 1) ^ (v >> 63)) as u64;
+                loop {
+                    let mut b = (u & 0x7F) as u8;
+                    u >>= 7;
+                    if u != 0 {
+                        b |= 0x80;
+                    }
+                    out.push(b);
+                    if u == 0 {
+                        break;
+                    }
+                }
+            };
+            let append_dup_cc_fields = |base: &parquet_format_safe::FileMetaData,
+                                        off_off: i64,
+                                        off_len: i32,
+                                        col_off: i64,
+                                        col_len: i32|
+             -> Vec<u8> {
+                let mut orig_cc = Vec::new();
+                {
+                    let mut p = TCompactOutputProtocol::new(&mut orig_cc);
+                    base.row_groups[0].columns[0]
+                        .write_to_out_protocol(&mut p)
+                        .unwrap();
+                }
+                let mut mod_cc = orig_cc.clone();
+                assert_eq!(*mod_cc.last().unwrap(), 0x00);
+                mod_cc.pop();
+                // Explicit field 4 (I64=6): [0x06, zigzag(4)=0x08] + zigzag(off_off)
+                mod_cc.extend_from_slice(&[0x06, 0x08]);
+                write_zigzag_varint(&mut mod_cc, off_off);
+                // Explicit field 5 (I32=5): [0x05, zigzag(5)=0x0A] + zigzag(off_len)
+                mod_cc.extend_from_slice(&[0x05, 0x0A]);
+                write_zigzag_varint(&mut mod_cc, off_len as i64);
+                // Explicit field 6 (I64=6): [0x06, zigzag(6)=0x0C] + zigzag(col_off)
+                mod_cc.extend_from_slice(&[0x06, 0x0C]);
+                write_zigzag_varint(&mut mod_cc, col_off);
+                // Explicit field 7 (I32=5): [0x05, zigzag(7)=0x0E] + zigzag(col_len)
+                mod_cc.extend_from_slice(&[0x05, 0x0E]);
+                write_zigzag_varint(&mut mod_cc, col_len as i64);
+                mod_cc.push(0x00);
+
+                let base_bytes = serialize_thrift_footer(base);
+                let pos = base_bytes
+                    .windows(orig_cc.len())
+                    .position(|w| w == orig_cc.as_slice())
+                    .unwrap();
+                let mut out = Vec::with_capacity(base_bytes.len() + mod_cc.len());
+                out.extend_from_slice(&base_bytes[..pos]);
+                out.extend_from_slice(&mod_cc);
+                out.extend_from_slice(&base_bytes[pos + orig_cc.len()..]);
+                out
+            };
+
+            let base_cc = build_synthetic_thrift_footer(1, 1, 10, true, false);
+            let overwritten_pos = append_dup_cc_fields(&base_cc, 5555, 66, 7777, 88);
+            assert_matches_eager(&overwritten_pos, "dup ColumnChunk fields 4/5/6/7 positive");
+            let dec_pos =
+                ParquetDecoder::read_from_footer(allocator.clone(), &overwritten_pos).unwrap();
+            assert_eq!(
+                dec_pos
+                    .get_or_init_page_index()
+                    .unwrap()
+                    .directory()
+                    .get(0, 0)
+                    .unwrap(),
+                ChunkIndexLoc {
+                    offset_index_offset: 5555,
+                    offset_index_length: 66,
+                    column_index_offset: 7777,
+                    column_index_length: 88,
+                }
+            );
+
+            // Overwriting positive page index fields with 0 disables page index cleanly.
+            let overwritten_zero = append_dup_cc_fields(&base_cc, 0, 0, 0, 0);
+            assert_matches_eager(&overwritten_zero, "dup ColumnChunk fields 4/5/6/7 -> zero");
+            let dec_zero =
+                ParquetDecoder::read_from_footer(allocator.clone(), &overwritten_zero).unwrap();
+            assert!(!dec_zero.has_page_index());
+        }
+
+        // 5. Hostile padded footer with forged rg_count/col_count asserts bounded upfront RSS
+        //    AND sticky OOM across duplicate field-4 clear().
+        {
+            // 5a: Direct AcPageIndexSink cap test: huge hint (10_000_000) caps upfront reserve
+            //     at MAX_INITIAL_PAGE_INDEX_CAP (65_536 * 24B = 1.5 MiB < 2 MiB limit).
+            let rss_before = tas.rss_mem_used();
+            tas.set_mem_rss_limit(rss_before + 2 * 1024 * 1024);
+            let mut sink = AcPageIndexSink::new(allocator.clone());
+            sink.hint_total_chunks(10_000_000);
+            sink.push(PageIndexLocation {
+                offset_index_offset: 100,
+                offset_index_length: 20,
+                column_index_offset: 120,
+                column_index_length: 20,
+            });
+            let rss_peak = tas.rss_mem_used() - rss_before;
+            assert!(
+                rss_peak > 0 && rss_peak <= 2 * 1024 * 1024,
+                "upfront allocation must stay capped <= 2 MiB, got {rss_peak}"
+            );
+            assert!(sink.into_file_page_index(1, 1).is_some());
+            tas.set_mem_rss_limit(usize::MAX);
+            assert_eq!(tas.rss_mem_used(), rss_before);
+
+            // 5b: Sticky OOM across clear(): once OOM triggers, subsequent clear() + push()
+            //     must NOT re-attempt allocation or clear sticky OOM.
+            tas.set_mem_rss_limit(rss_before + 64);
+            let mut oom_sink = AcPageIndexSink::new(allocator.clone());
+            oom_sink.hint_total_chunks(1024);
+            oom_sink.push(PageIndexLocation {
+                offset_index_offset: 100,
+                offset_index_length: 20,
+                column_index_offset: 0,
+                column_index_length: 0,
+            });
+            tas.set_mem_rss_limit(usize::MAX);
+            assert!(crate::allocator::take_last_alloc_error().is_none());
+            oom_sink.clear();
+            oom_sink.push(PageIndexLocation {
+                offset_index_offset: 200,
+                offset_index_length: 20,
+                column_index_offset: 0,
+                column_index_length: 0,
+            });
+            assert_eq!(tas.rss_mem_used(), rss_before);
+            assert!(oom_sink.into_file_page_index(1, 1).is_none());
+
+            // 5c: Hostile 2 MiB padded Thrift footer forging rg_count = 100_000 in field 4,
+            //     with one valid ColumnChunk carrying a Page Index followed by truncated bytes.
+            let sample = build_synthetic_thrift_footer(1, 1, 10, true, false);
+            let mut sample_cc = Vec::new();
+            {
+                let mut p = TCompactOutputProtocol::new(&mut sample_cc);
+                sample.row_groups[0].columns[0]
+                    .write_to_out_protocol(&mut p)
+                    .unwrap();
+            }
+            let mut hostile = Vec::new();
+            // FileMetaData field 1 (version = 2): delta=1, I32=5 -> 0x15, zigzag(2)=0x04
+            hostile.extend_from_slice(&[0x15, 0x04]);
+            // Field 4 (row_groups, delta=3 from 1, LIST=9 -> 0x39), elem_type=STRUCT(0x0C),
+            // extended len nibble 0xF -> 0xFC, varint u32(100_000) = [0xA0, 0x8D, 0x06].
+            hostile.extend_from_slice(&[0x39, 0xFC, 0xA0, 0x8D, 0x06]);
+            // RG 0 field 1 (columns, delta=1, LIST=9 -> 0x19), elem_type=STRUCT(0x0C),
+            // extended len nibble 0xF -> 0xFC, varint u32(100_000) = [0xA0, 0x8D, 0x06].
+            hostile.extend_from_slice(&[0x19, 0xFC, 0xA0, 0x8D, 0x06]);
+            // First valid ColumnChunk triggers AcPageIndexSink pre-reserve, then 2 MiB of zeros fails parse.
+            hostile.extend_from_slice(&sample_cc);
+            hostile.resize(2 * 1024 * 1024, 0x00);
+
+            // Limit RSS to raw_footer (2 MiB) + 2 MiB headroom (4 MiB total): must reject cleanly
+            // without ever attempting a multi-hundred-MiB allocation, and leak 0 bytes.
+            tas.set_mem_rss_limit(rss_before + hostile.len() + 2 * 1024 * 1024);
+            let err = ParquetDecoder::read_from_footer(allocator.clone(), &hostile);
+            tas.set_mem_rss_limit(usize::MAX);
+            assert!(err.is_err());
+            assert!(crate::allocator::take_last_alloc_error().is_none());
+            assert_eq!(tas.rss_mem_used(), rss_before);
         }
 
         drop(allocator);

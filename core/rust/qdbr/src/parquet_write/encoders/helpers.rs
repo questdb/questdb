@@ -242,6 +242,17 @@ mod tests {
         // Explicit large data_page_size overrides without applying DEFAULT_PRIMITIVE_PAGE_ROWS.
         opts.data_page_size = Some(2 * 1024 * 1024);
         assert_eq!(rows_per_page(&opts, 8), (2 * 1024 * 1024) / 8);
+
+        // Extreme explicit boundaries: Some(0), Some(1), Some(usize::MAX).
+        opts.data_page_size = Some(0);
+        assert_eq!(rows_per_page(&opts, 8), 1);
+        assert_eq!(rows_per_page(&opts, 0), 1);
+        opts.data_page_size = Some(1);
+        assert_eq!(rows_per_page(&opts, 8), 1);
+        assert_eq!(rows_per_page(&opts, 1), 1);
+        opts.data_page_size = Some(usize::MAX);
+        assert_eq!(rows_per_page(&opts, 8), usize::MAX / 8);
+        assert_eq!(rows_per_page(&opts, 1), usize::MAX);
     }
 
     #[test]
@@ -330,6 +341,23 @@ mod tests {
             rows_per_primitive_page(&explicit_2m, PhysicalType::FixedLenByteArray(32)),
             (2 * 1024 * 1024) / 32
         );
+
+        // Extreme explicit boundaries on rows_per_primitive_page: Some(0), Some(1), Some(usize::MAX).
+        for (size, expected_i64, expected_flba16) in [
+            (0usize, 1usize, 1usize),
+            (1, 1, 1),
+            (usize::MAX, usize::MAX / 8, usize::MAX / 16),
+        ] {
+            let edge_opts = WriteOptions { data_page_size: Some(size), ..auto_opts };
+            assert_eq!(
+                rows_per_primitive_page(&edge_opts, PhysicalType::Int64),
+                expected_i64
+            );
+            assert_eq!(
+                rows_per_primitive_page(&edge_opts, PhysicalType::FixedLenByteArray(16)),
+                expected_flba16
+            );
+        }
     }
 
     #[test]
@@ -350,9 +378,19 @@ mod tests {
         assert_eq!(varlen_max_page_size(&auto_opts), DEFAULT_VARLEN_PAGE_SIZE);
         assert_eq!(rows_per_page(&auto_opts, 8), DEFAULT_PRIMITIVE_PAGE_ROWS);
         let arr_1d = encode_array_type(ColumnTypeTag::Double, 1).unwrap();
+        let arr_2d = encode_array_type(ColumnTypeTag::Double, 2).unwrap();
+        let arr_3d = encode_array_type(ColumnTypeTag::Double, 3).unwrap();
         assert_eq!(
             rows_per_group_page(&auto_opts, arr_1d).unwrap(),
             DEFAULT_VARLEN_PAGE_SIZE / 8
+        );
+        assert_eq!(
+            rows_per_group_page(&auto_opts, arr_2d).unwrap(),
+            DEFAULT_VARLEN_PAGE_SIZE / 16
+        );
+        assert_eq!(
+            rows_per_group_page(&auto_opts, arr_3d).unwrap(),
+            DEFAULT_VARLEN_PAGE_SIZE / 24
         );
         assert_eq!(
             rows_per_group_page(&auto_opts, ColumnType::new(ColumnTypeTag::Long, 0)).unwrap(),
@@ -366,6 +404,14 @@ mod tests {
         assert_eq!(
             rows_per_group_page(&explicit_opts, arr_1d).unwrap(),
             65_536 / 8
+        );
+        assert_eq!(
+            rows_per_group_page(&explicit_opts, arr_2d).unwrap(),
+            65_536 / 16
+        );
+        assert_eq!(
+            rows_per_group_page(&explicit_opts, arr_3d).unwrap(),
+            65_536 / 24
         );
         assert_eq!(
             rows_per_group_page(&explicit_opts, ColumnType::new(ColumnTypeTag::Long, 0)).unwrap(),

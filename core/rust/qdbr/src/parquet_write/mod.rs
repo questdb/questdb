@@ -6761,6 +6761,16 @@ mod tests {
                 .as_any()
                 .downcast_ref::<arrow::array::Int64Array>()
                 .unwrap();
+            let c2 = batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<arrow::array::TimestampMicrosecondArray>()
+                .unwrap();
+            let c3 = batch
+                .column(3)
+                .as_any()
+                .downcast_ref::<arrow::array::Float64Array>()
+                .unwrap();
             let c4 = batch
                 .column(4)
                 .as_any()
@@ -6774,6 +6784,8 @@ mod tests {
             for j in 0..batch.num_rows() {
                 assert_eq!(c0.value(j), ints[seen]);
                 assert_eq!(c1.value(j), longs[seen]);
+                assert_eq!(c2.value(j), timestamps[seen]);
+                assert_eq!(c3.value(j).to_bits(), doubles[seen].to_bits());
                 // UUID is stored big-endian (byte-reversed) in Parquet.
                 let mut rev_uuid = uuids[seen];
                 rev_uuid.reverse();
