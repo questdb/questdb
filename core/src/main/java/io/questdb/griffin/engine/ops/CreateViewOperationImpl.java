@@ -223,7 +223,7 @@ public class CreateViewOperationImpl implements CreateViewOperation {
         assert positions.size() == metadata.getColumnCount();
         final CreateTableColumnModel timestampModel = createTableOperation.initColumnModels(createColumnModelMap, metadata, positions, createTableOperation.getAugmentedColumnMetadata());
         if (timestampModel != null) {
-            timestampModel.setIsDedupKey(); // set dedup for timestamp column
+            timestampModel.setIsDedupKey(-1); // set dedup for timestamp column
         }
         // Don't forget to reset augmented columns in create table op with what we have scraped.
         createTableOperation.initColumnMetadata(createColumnModelMap);
@@ -239,3 +239,4 @@ public class CreateViewOperationImpl implements CreateViewOperation {
         );
     }
 }
+
