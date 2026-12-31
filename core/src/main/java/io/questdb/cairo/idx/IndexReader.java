@@ -291,6 +291,15 @@ public interface IndexReader extends Closeable {
         return true;
     }
 
+    /**
+     * Returns the underlying posting index reader when this reader is backed solely by a
+     * standard posting index (no residual Delta runs or dedup merge), allowing parallel
+     * detached frozen reads and O(genCount) metadata counts; null otherwise.
+     */
+    default @Nullable AbstractPostingIndexReader unwrapBasePostingReader() {
+        return this instanceof AbstractPostingIndexReader posting ? posting : null;
+    }
+
     boolean isOpen();
 
     /**

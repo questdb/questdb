@@ -175,6 +175,27 @@ public abstract class PhysicalTableScan extends PhysicalNode<MorselScan> {
     public abstract boolean isIndexed();
 
     /**
+     * Whether this indexed scan can count matching rows from index metadata without reading table rows.
+     */
+    public boolean canCountIndexedRows() {
+        return false;
+    }
+
+    /**
+     * Requests a pinned table reader snapshot so negative {@code LIMIT -N} tail scans can open a reverse cursor
+     * at the same transaction snapshot.
+     */
+    public void requireTailSnapshot() {
+    }
+
+    /**
+     * Marks this scan as count-only (serving {@code COUNT(*)}), allowing index open to skip eager row sampling
+     * unless {@link TableScan#calculateSize()} falls back to scanning.
+     */
+    public void setCountOnly() {
+    }
+
+    /**
      * Whether the scans can read frames of Parquet files.
      */
     public abstract boolean isParquetRead();

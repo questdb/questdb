@@ -27,9 +27,14 @@ package io.questdb.griffin.batch.scan;
 import io.questdb.griffin.batch.BatchDelivery;
 import io.questdb.griffin.batch.BatchRuntime;
 import io.questdb.griffin.batch.PlanAnalysis;
+import io.questdb.cairo.AbstractFullPartitionFrameCursor;
+import io.questdb.cairo.AbstractIntervalPartitionFrameCursor;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.IndexType;
+import io.questdb.cairo.ParquetMetaFileReader;
+import io.questdb.cairo.PartitionGeometry;
 import io.questdb.cairo.SymbolMapReader;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.idx.AbstractBitmapIndexReader;
 import io.questdb.cairo.idx.AbstractPostingIndexReader;
@@ -37,9 +42,13 @@ import io.questdb.cairo.idx.IndexBwdNullReader;
 import io.questdb.cairo.idx.IndexFwdNullReader;
 import io.questdb.cairo.idx.IndexReader;
 import io.questdb.cairo.idx.PostingIndexUtils;
+import io.questdb.cairo.idx.SourceRowCursor;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PartitionFormat;
+import io.questdb.cairo.sql.PartitionFrame;
+import io.questdb.cairo.sql.PartitionFrameCursor;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
@@ -51,11 +60,14 @@ import io.questdb.griffin.engine.functions.regex.SymbolKeySetProvider;
 import io.questdb.griffin.engine.table.CoveringIndexRecordCursorFactory;
 import io.questdb.griffin.engine.table.ListedSymbolKeyFunction;
 import io.questdb.griffin.engine.table.TablePageFrameCursor;
+import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
+import io.questdb.std.ByteList;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
@@ -98,29 +110,49 @@ public final class IndexScan implements QuietCloseable {
     // the partitions, and the rows in them, after which an open no longer counts the rows of the keys
     private static final int MAX_COUNTED_PARTITIONS = 64;
     private static final int MAX_COUNTED_ROWS = 64 * BatchRuntime.BATCH_ROW_COUNT;
+    private static final int MAX_COUNT_PROBES_PER_RANGE = 4096;
     private static final int MAX_ESTIMATE_PROBES = 256;
     private static final int MULTI_KEY_SHARE_DIVISOR = 20;
     private static final int SINGLE_KEY_SHARE_DIVISOR = 4;
+    // Adaptive covering SYMBOL_PATTERN selectivity thresholds (denominator of row share)
+    private static final int COVERING_PATTERN_SINGLE_KEY_SHARE_DIVISOR = 2;
+    private static final int COVERING_PATTERN_SINGLE_KEY_WIDE_DIVISOR = 3;
+    private static final int COVERING_PATTERN_PARQUET_MULTI_DIVISOR = 5;
+    private static final int COVERING_PATTERN_NATIVE_MULTI_DIVISOR = 10;
+    private static final int COVERING_PATTERN_NATIVE_MULTI_WIDE_DIVISOR = 20;
     private static final int HEAP_KEY_BITS_MAX_KEYS = 4096;
+    private static final byte PARTITION_UNINIT = 0;
+    private static final byte PARTITION_READY = 1;
+    private static final byte PARTITION_DELTA_COVERED = 2;
+    private static final byte PARTITION_KEY_FILTER_FALLBACK = 3;
+    private final IntList complementKeys = new IntList(0);
     private LongList countedFrames = new LongList();
     private final @Nullable int[] coveringMapping;
     private final AtomicInteger foundCount = new AtomicInteger();
     // the serial of the newest frame that found the key of each position of a latest read, or Integer.MAX_VALUE
     private final DirectIntList foundSerials = new DirectIntList(0, MemoryTag.NATIVE_DEFAULT, true);
     private final ObjList<AbstractPostingIndexReader> frozenPostingReaders = new ObjList<>();
+    private final ByteList partitionModes = new ByteList(0);
+    private final DirectIntList singleKeyFilter = new DirectIntList(0, MemoryTag.NATIVE_DEFAULT, true);
     private final AtomicInteger singleUnitMissing = new AtomicInteger();
+    private @Nullable SourceRowCursor activeSourceCursor;
+    private int complementSymbolCount = -1;
+    private int @Nullable [] deltaKeysScratch;
     private @Nullable long[] heapKeyBits;
     private int heapKeyBitWords;
     // reusable heap storage for posting-indexed latest reads with few keys, avoiding per-execution native malloc/free
     private @Nullable int[] heapKeys;
     private @Nullable int[] heapFoundSerials;
     private int heapKeyCount;
+    private boolean isCountRowsDone;
+    private boolean isDeltaCoveredActive;
     private boolean isListedKeyOrder;
     private boolean isUsingHeapLatest;
     private final boolean isCoveringForced;
     private final boolean isKeyOrder;
     private final boolean isLatest;
     private final boolean isNegated;
+    private final boolean isPostingCountable;
     private final boolean isRankDescending;
     private final boolean isRowBackward;
     // a bit for each key, where the values of the query are more than the kernel compares symbols with
@@ -147,9 +179,16 @@ public final class IndexScan implements QuietCloseable {
     private boolean hasNullKey;
     private boolean isIndexRead;
     private int keyRank;
+    private int lastDeltaPartition = -1;
+    private long lastDeltaTsHi = Long.MAX_VALUE;
+    private long lastDeltaTsLo = Long.MIN_VALUE;
+    private int lastEffectiveDivisor;
+    private int lastMaxProbes;
     // the first key of the next unit of a latest read over the claimed frame
     private int latestKeyLo;
     private @Nullable PlanAnalysis metrics;
+    private @Nullable SqlExecutionCircuitBreaker openCircuitBreaker;
+    private @Nullable MemoryTracker openMemoryTracker;
     // the symbols of the listed keys, where a consumer asked for them, see #trackListedKeys
     private @Nullable IntList listedKeys;
     // the rows of the Parquet partitions that have rows of the keys, once these are counted
@@ -158,6 +197,14 @@ public final class IndexScan implements QuietCloseable {
     private long rowBound;
     private long sampledMatches;
     private long sampledRows;
+    private int tableKeyColumnIndex = -1;
+
+    IndexScan(int keyColumnIndex, boolean isCoveringForced, @Nullable int[] coveringMapping, int kind, ObjList<Function> values, @Nullable Function pattern, boolean isNegated,
+              @Nullable KeySubquery subquery, boolean isKeyOrder, boolean isRankDescending, boolean isRowBackward, boolean isLatest,
+              @Nullable LimitBounds limit) {
+        this(keyColumnIndex, isCoveringForced, false, coveringMapping, kind, values, pattern, isNegated, subquery, isKeyOrder,
+                isRankDescending, isRowBackward, isLatest, limit);
+    }
 
     /**
      * Owns {@code values}, {@code pattern} and {@code subquery}, the sources of the keys of {@code kind}: the key
@@ -165,14 +212,15 @@ public final class IndexScan implements QuietCloseable {
      * sub-query whose first column holds them. {@code isLatest}: a latest read, which reads backward. Owns
      * {@code limit} too, the bounds of the LIMIT that most likely ends the read early, see {@link BatchDelivery}, or null.
      */
-    IndexScan(int keyColumnIndex, boolean isCoveringForced, @Nullable int[] coveringMapping, int kind, ObjList<Function> values, @Nullable Function pattern, boolean isNegated,
-              @Nullable KeySubquery subquery, boolean isKeyOrder, boolean isRankDescending, boolean isRowBackward, boolean isLatest,
-              @Nullable LimitBounds limit) {
+    IndexScan(int keyColumnIndex, boolean isCoveringForced, boolean isPostingCountable, @Nullable int[] coveringMapping, int kind, ObjList<Function> values,
+              @Nullable Function pattern, boolean isNegated, @Nullable KeySubquery subquery, boolean isKeyOrder, boolean isRankDescending,
+              boolean isRowBackward, boolean isLatest, @Nullable LimitBounds limit) {
         assert !isLatest || !isKeyOrder && isRowBackward;
         this.keyColumnIndex = keyColumnIndex;
         this.coveringMapping = coveringMapping;
         this.requiredIncludes = coveringMapping == null ? null : CoveringIndexRecordCursorFactory.buildRequiredIncludeIndices(coveringMapping);
         this.isCoveringForced = isCoveringForced;
+        this.isPostingCountable = isPostingCountable;
         this.kind = kind;
         this.values = values;
         this.pattern = pattern;
@@ -196,6 +244,7 @@ public final class IndexScan implements QuietCloseable {
         Misc.free(foundSerials);
         Misc.free(keys);
         Misc.free(missingKeys);
+        Misc.free(singleKeyFilter);
     }
 
     /**
@@ -239,12 +288,175 @@ public final class IndexScan implements QuietCloseable {
      * Returns whether another unit reads the same rows, for other keys, which only a latest read may have and only when
      * {@code isDivisible}: its consumer orders the rows by their ids, and each unit reads its rows alone.
      */
-    boolean claim(PageFrame frame, MorselSource target, @Nullable AbstractPostingIndexReader coveredReader, boolean isDivisible) {
+    boolean claim(PageFrame frame, MorselSource target, @Nullable AbstractPostingIndexReader coveredReader, boolean isDivisible, int maxRows) {
         if (isLatest) {
-            return claimLatest(frame, target, coveredReader, isDivisible);
+            return claimLatest(frame, target, coveredReader, isDivisible, maxRows);
         }
-        claimRows(frame, target, coveredReader);
-        return false;
+        return claimRows(frame, target, coveredReader, maxRows);
+    }
+
+    /**
+     * Whether this index scan can serve a negative {@code LIMIT -N} tail scan in reverse frame order.
+     */
+    boolean canOpenTail(boolean scanBackward) {
+        return !isLatest && !isKeyOrder && isRowBackward == scanBackward;
+    }
+
+    /**
+     * Whether the current open frame is served via a residual Delta covering {@link SourceRowCursor}.
+     */
+    boolean isDeltaCoveredFrame() {
+        return isDeltaCoveredActive;
+    }
+
+    boolean isCountRowsDone() {
+        return isCountRowsDone;
+    }
+
+    boolean isPostingCountable() {
+        return isPostingCountable;
+    }
+
+    /**
+     * Finds the position of {@code indexKey} in the active latest key list, or -1 if absent.
+     */
+    int findKeyPosition(int indexKey) {
+        if (isUsingHeapLatest) {
+            if (isListedKeyOrder) {
+                for (int i = 0; i < heapKeyCount; i++) {
+                    if (heapKeys[i] == indexKey) {
+                        return i;
+                    }
+                }
+                return -1;
+            }
+            return Arrays.binarySearch(heapKeys, 0, heapKeyCount, indexKey);
+        }
+        long lo = 0;
+        long hi = keys.size() - 1;
+        while (lo <= hi) {
+            final long mid = (lo + hi) >>> 1;
+            final int v = keys.get(mid);
+            if (v < indexKey) {
+                lo = mid + 1;
+            } else if (v > indexKey) {
+                hi = mid - 1;
+            } else {
+                return (int) mid;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * Exact O(genCount) metadata-only row count across all partitions and intervals of {@code cursor}, or {@code -1}
+     * when any partition requires a full scan fallback (e.g., residual Delta or clipped legacy unranked EF).
+     */
+    long calculateSize(TablePageFrameCursor cursor, @Nullable SqlExecutionCircuitBreaker cb) {
+        if (isLatest || !isPostingCountable) {
+            return -1;
+        }
+        if (isEmpty()) {
+            return 0;
+        }
+        final TableReader reader = cursor.getTableReader();
+        if (reader == null) {
+            return -1;
+        }
+        final int tableKeyCol = tableKeyColumnIndex >= 0
+                ? tableKeyColumnIndex
+                : cursor.getColumnMapping().getColumnIndex(keyColumnIndex);
+        if (tableKeyCol < 0) {
+            return -1;
+        }
+        final int symbolCount = reader.getSymbolMapReader(tableKeyCol).getSymbolCount();
+        final PartitionFrameCursor pfc = cursor.getWholePartitionCursorAtBoundary();
+        if (pfc instanceof AbstractFullPartitionFrameCursor) {
+            long total = 0;
+            for (int pIdx = 0, partCount = reader.getPartitionCount(); pIdx < partCount; pIdx++) {
+                if (cb != null) {
+                    cb.statefulThrowExceptionIfTripped();
+                }
+                final boolean isDelta = reader.getTxFile().getPartitionHasDelta(pIdx);
+                final long partRows = isDelta
+                        ? reader.getExactDeltaPartitionRowCount(pIdx)
+                        : reader.getPartitionRowCountFromMetadata(pIdx);
+                if (partRows < 0) {
+                    return -1;
+                }
+                if (partRows == 0) {
+                    continue;
+                }
+                final long count = countPartitionRange(reader, pIdx, tableKeyCol, 0, partRows, symbolCount);
+                if (count < 0) {
+                    return -1;
+                }
+                total += count;
+            }
+            return total;
+        }
+        if (pfc instanceof AbstractIntervalPartitionFrameCursor) {
+            long total = 0;
+            try {
+                PartitionFrame pf;
+                while ((pf = pfc.next()) != null) {
+                    if (cb != null) {
+                        cb.statefulThrowExceptionIfTripped();
+                    }
+                    final long lo = pf.getRowLo();
+                    final long hi = pf.getRowHi();
+                    if (hi <= lo) {
+                        continue;
+                    }
+                    final long count = countPartitionRange(reader, pf.getPartitionIndex(), tableKeyCol, lo, hi, symbolCount);
+                    if (count < 0) {
+                        return -1;
+                    }
+                    total += count;
+                }
+                return total;
+            } finally {
+                pfc.toTop();
+                cursor.toTop();
+            }
+        }
+        // Fallback for non-standard TablePageFrameCursor implementations
+        long total = 0;
+        try {
+            PageFrame frame = cursor.next();
+            while (frame != null) {
+                if (cb != null) {
+                    cb.statefulThrowExceptionIfTripped();
+                }
+                if (frame.getPartitionFrameState() != 0 || !frame.isExactRowCount() || frame.isSkipSkeleton()) {
+                    return -1;
+                }
+                final int pIdx = frame.getPartitionIndex();
+                final IndexReader r = frame.getIndexReader(keyColumnIndex, IndexReader.DIR_FORWARD);
+                if (r.isCoveringFrameMaterializationRequired()) {
+                    return -1;
+                }
+                long rowLo = frame.getIndexRowLo();
+                long rowHi = frame.getIndexRowHi();
+                while ((frame = cursor.next()) != null
+                        && frame.getPartitionIndex() == pIdx
+                        && frame.getPartitionFrameState() == 0
+                        && frame.isExactRowCount()
+                        && !frame.isSkipSkeleton()
+                        && (frame.getIndexRowLo() == rowHi || frame.getIndexRowHi() == rowLo)) {
+                    rowLo = Math.min(rowLo, frame.getIndexRowLo());
+                    rowHi = Math.max(rowHi, frame.getIndexRowHi());
+                }
+                final long count = countIndexRange(r, rowLo, rowHi, symbolCount);
+                if (count < 0) {
+                    return -1;
+                }
+                total += count;
+            }
+            return total;
+        } finally {
+            cursor.toTop();
+        }
     }
 
     /**
@@ -313,12 +525,15 @@ public final class IndexScan implements QuietCloseable {
             return null;
         }
         if (sampledRows == 0) {
-            return keys.size() + " keys exceed the index estimate limit of " + MAX_ESTIMATE_PROBES;
+            final int probeLimit = lastMaxProbes > 0 ? lastMaxProbes : MAX_ESTIMATE_PROBES;
+            return keys.size() + " keys exceed the index estimate limit of " + probeLimit;
         }
         if (sampledMatches < 0) {
             return "index count unavailable within the sample budget";
         }
-        final int divisor = keys.size() == 1 ? SINGLE_KEY_SHARE_DIVISOR : MULTI_KEY_SHARE_DIVISOR;
+        final int divisor = lastEffectiveDivisor > 0
+                ? lastEffectiveDivisor
+                : (keys.size() == 1 ? SINGLE_KEY_SHARE_DIVISOR : MULTI_KEY_SHARE_DIVISOR);
         return "at least " + sampledMatches + " of " + sampledRows + " sampled rows, threshold 1/" + divisor;
     }
 
@@ -410,23 +625,67 @@ public final class IndexScan implements QuietCloseable {
      * Moves a read in key order to its next key; false when it has read every key, or reads in table order.
      */
     boolean nextKey() {
-        return isKeyOrder && ++keyRank < keys.size();
+        if (isKeyOrder && ++keyRank < keys.size()) {
+            closeActiveSourceCursor();
+            lastDeltaPartition = -1;
+            lastDeltaTsLo = Long.MIN_VALUE;
+            lastDeltaTsHi = Long.MAX_VALUE;
+            isDeltaCoveredActive = false;
+            return true;
+        }
+        return false;
     }
 
     /**
      * Resolves the key set against the snapshot of {@code cursor} and decides how to read it.
      */
     void open(TablePageFrameCursor cursor, SqlExecutionContext executionContext) throws SqlException {
+        openKeys(cursor, executionContext);
+        if (isLatest) {
+            initLatestState(executionContext);
+            return;
+        }
+        finishCountRows(cursor, executionContext);
+    }
+
+    /**
+     * Resolves the key set without sampling partition rows, allowing metadata-only {@link #calculateSize} to execute
+     * without opening base column files or double-counting partitions.
+     */
+    void openKeysOnly(TablePageFrameCursor cursor, SqlExecutionContext executionContext) throws SqlException {
+        assert !isLatest;
+        openKeys(cursor, executionContext);
+        isCountRowsDone = false;
+        isIndexRead = true;
+    }
+
+    /**
+     * Runs deferred row-count sampling if {@link #openKeysOnly} was used and the query falls back to scanning frames.
+     */
+    void finishCountRows(TablePageFrameCursor cursor, SqlExecutionContext executionContext) throws SqlException {
+        if (isCountRowsDone || isLatest) {
+            return;
+        }
+        isCountRowsDone = true;
+        countRows(cursor, executionContext, isIndexForced());
+    }
+
+    private boolean isIndexForced() {
+        return isKeyOrder
+                || kind == KEYS_SUBQUERY
+                || (coveringMapping != null && (kind != KEYS_PATTERN || isCoveringForced));
+    }
+
+    private void openKeys(TablePageFrameCursor cursor, SqlExecutionContext executionContext) throws SqlException {
         begin(executionContext);
         final StaticSymbolTable symbols = cursor.getSymbolTable(keyColumnIndex);
         if (listedKeys != null) {
             listedKeys.clear();
         }
         final int tableCol = cursor.getColumnMapping().getColumnIndex(keyColumnIndex);
+        this.tableKeyColumnIndex = tableCol;
         final byte indexType = cursor.getTableReader().getMetadata().getIndexType(tableCol);
-        final boolean isPosting = indexType == IndexType.POSTING
-                || indexType == IndexType.POSTING_DELTA
-                || indexType == IndexType.POSTING_EF;
+        final boolean isPosting = IndexType.isPosting(indexType);
         isUsingHeapLatest = isLatest && isPosting && !isKeyOrder && symbols.getSymbolCount() + 1 <= HEAP_KEY_BITS_MAX_KEYS;
         heapKeyCount = 0;
         if (kind == KEYS_VALUES && !isKeyOrder && values.size() <= NativeKeyRows.MAX_COMPARED_KEYS) {
@@ -474,39 +733,39 @@ public final class IndexScan implements QuietCloseable {
         } else {
             isListedKeyOrder = false;
         }
-        if (isLatest) {
-            final long count = getKeyCount();
-            if (isUsingHeapLatest) {
-                if (heapFoundSerials == null || heapFoundSerials.length < heapKeyCount) {
-                    heapFoundSerials = new int[Math.max(16, heapKeyCount)];
-                }
-                java.util.Arrays.fill(heapFoundSerials, 0, heapKeyCount, Integer.MAX_VALUE);
-            } else {
-                foundSerials.setMemoryTracker(executionContext.getMemoryTracker());
-                foundSerials.reopen();
-                foundSerials.clear();
-                foundSerials.ensureCapacity(count);
-                for (long i = 0; i < count; i++) {
-                    foundSerials.add(Integer.MAX_VALUE);
-                }
+    }
+
+    private void initLatestState(SqlExecutionContext executionContext) {
+        final long count = getKeyCount();
+        if (isUsingHeapLatest) {
+            if (heapFoundSerials == null || heapFoundSerials.length < heapKeyCount) {
+                heapFoundSerials = new int[Math.max(16, heapKeyCount)];
             }
-            foundCount.set(0);
-            if (count <= LATEST_UNIT_KEYS) {
-                singleUnitMissing.set((int) count);
-            } else {
-                missingKeys.setMemoryTracker(executionContext.getMemoryTracker());
-                missingKeys.reopen();
-                missingKeys.clear();
-                missingKeys.ensureCapacity(Numbers.ceilDiv(count, LATEST_UNIT_KEYS));
-                for (long lo = 0; lo < count; lo += LATEST_UNIT_KEYS) {
-                    missingKeys.add((int) Math.min(LATEST_UNIT_KEYS, count - lo));
-                }
+            java.util.Arrays.fill(heapFoundSerials, 0, heapKeyCount, Integer.MAX_VALUE);
+        } else {
+            foundSerials.setMemoryTracker(executionContext.getMemoryTracker());
+            foundSerials.reopen();
+            foundSerials.clear();
+            foundSerials.ensureCapacity(count);
+            for (long i = 0; i < count; i++) {
+                foundSerials.add(Integer.MAX_VALUE);
             }
-            latestKeyLo = 0;
-            isIndexRead = true;
-            return;
         }
-        countRows(cursor, executionContext, coveringMapping != null || isKeyOrder || kind == KEYS_SUBQUERY);
+        foundCount.set(0);
+        if (count <= LATEST_UNIT_KEYS) {
+            singleUnitMissing.set((int) count);
+        } else {
+            missingKeys.setMemoryTracker(executionContext.getMemoryTracker());
+            missingKeys.reopen();
+            missingKeys.clear();
+            missingKeys.ensureCapacity(Numbers.ceilDiv(count, LATEST_UNIT_KEYS));
+            for (long lo = 0; lo < count; lo += LATEST_UNIT_KEYS) {
+                missingKeys.add((int) Math.min(LATEST_UNIT_KEYS, count - lo));
+            }
+        }
+        latestKeyLo = 0;
+        isIndexRead = true;
+        isCountRowsDone = true;
     }
 
     /**
@@ -554,6 +813,7 @@ public final class IndexScan implements QuietCloseable {
             hasNullKey = key == 0;
         }
         isIndexRead = true;
+        isCountRowsDone = true;
     }
 
     /**
@@ -563,6 +823,7 @@ public final class IndexScan implements QuietCloseable {
     boolean openFrame(PageFrame frame, long partitionRows) {
         frameRows = frame.getPartitionHi() - frame.getPartitionLo();
         frameMatches = -1;
+        isDeltaCoveredActive = false;
         if (!isIndexRead) {
             return true;
         }
@@ -570,11 +831,13 @@ public final class IndexScan implements QuietCloseable {
             frameMatches = 0;
             return false;
         }
+        final int partition = frame.getPartitionIndex();
         if (isLatest || keyHi() - keyLo() > MAX_ESTIMATE_PROBES) {
-            openPartition(frame);
+            if (!openPartition(frame)) {
+                return openNonParallelFrame(frame, partition);
+            }
             return true;
         }
-        final int partition = frame.getPartitionIndex();
         final long frameLo = frame.getIndexRowLo();
         final long frameHi = frame.getIndexRowHi();
         final int cached = findCountedFrame(partition, frameLo, frameHi);
@@ -586,7 +849,7 @@ public final class IndexScan implements QuietCloseable {
             }
             if (!isKeyOrder || keys.size() == 1) {
                 if (!openPartition(frame)) {
-                    return true;
+                    return openNonParallelFrame(frame, partition);
                 }
                 final long cachedLo = countedFrames.getQuick(cached + 1);
                 final long cachedHi = countedFrames.getQuick(cached + 2);
@@ -602,10 +865,10 @@ public final class IndexScan implements QuietCloseable {
                     return frameMatches > 0;
                 }
             } else if (!openPartition(frame)) {
-                return true;
+                return openNonParallelFrame(frame, partition);
             }
         } else if (!openPartition(frame)) {
-            return true;
+            return openNonParallelFrame(frame, partition);
         }
         final int slot = partition * BitmapSnapshot.SIZE;
         final AbstractPostingIndexReader posting = frozenPostingReaders.getQuiet(partition);
@@ -650,6 +913,7 @@ public final class IndexScan implements QuietCloseable {
     }
 
     void release() {
+        closeActiveSourceCursor();
         for (int i = 0, n = frozenPostingReaders.size(); i < n; i++) {
             final AbstractPostingIndexReader reader = frozenPostingReaders.getQuick(i);
             if (reader != null) {
@@ -657,14 +921,26 @@ public final class IndexScan implements QuietCloseable {
             }
         }
         frozenPostingReaders.clear();
+        partitionModes.clear();
+        isDeltaCoveredActive = false;
+        lastDeltaPartition = -1;
+        lastDeltaTsLo = Long.MIN_VALUE;
+        lastDeltaTsHi = Long.MAX_VALUE;
         isUsingHeapLatest = false;
         isListedKeyOrder = false;
+        isCountRowsDone = false;
         metrics = null;
+        openCircuitBreaker = null;
+        openMemoryTracker = null;
+        tableKeyColumnIndex = -1;
+        complementKeys.clear();
+        complementSymbolCount = -1;
         heapKeyCount = 0;
         Misc.free(keyBits);
         Misc.free(foundSerials);
         Misc.free(keys);
         Misc.free(missingKeys);
+        Misc.free(singleKeyFilter);
         if (countedFrames.size() > MAX_COUNTED_PARTITIONS * COUNTED_ENTRY_LONGS) {
             countedFrames = new LongList();
         } else {
@@ -677,10 +953,38 @@ public final class IndexScan implements QuietCloseable {
         rowBound = -1;
         sampledMatches = 0;
         sampledRows = 0;
+        lastEffectiveDivisor = 0;
+        lastMaxProbes = 0;
+    }
+
+    /**
+     * Releases any per-partition reader/snapshot caches before switching to a reverse {@code tailCursor}.
+     */
+    void resetPartitionState() {
+        closeActiveSourceCursor();
+        for (int i = 0, n = frozenPostingReaders.size(); i < n; i++) {
+            final AbstractPostingIndexReader reader = frozenPostingReaders.getQuick(i);
+            if (reader != null) {
+                reader.setFrozen(false);
+            }
+        }
+        frozenPostingReaders.clear();
+        snapshots.clear();
+        partitionModes.clear();
+        lastDeltaPartition = -1;
+        lastDeltaTsLo = Long.MIN_VALUE;
+        lastDeltaTsHi = Long.MAX_VALUE;
+        isDeltaCoveredActive = false;
+        countedCursor = Math.max(0, countedFrames.size() - COUNTED_ENTRY_LONGS);
     }
 
     void recount(TablePageFrameCursor cursor, SqlExecutionContext executionContext) throws SqlException {
         assert !isLatest;
+        closeActiveSourceCursor();
+        lastDeltaPartition = -1;
+        lastDeltaTsLo = Long.MIN_VALUE;
+        lastDeltaTsHi = Long.MAX_VALUE;
+        isDeltaCoveredActive = false;
         if (countedFrames.size() > MAX_COUNTED_PARTITIONS * COUNTED_ENTRY_LONGS) {
             countedFrames = new LongList();
         } else {
@@ -688,15 +992,24 @@ public final class IndexScan implements QuietCloseable {
         }
         countedCursor = 0;
         snapshots.clear();
+        partitionModes.clear();
         parquetRows = 0;
         rowBound = -1;
         sampledMatches = 0;
         sampledRows = 0;
-        countRows(cursor, executionContext, coveringMapping != null || isKeyOrder || kind == KEYS_SUBQUERY);
+        lastEffectiveDivisor = 0;
+        lastMaxProbes = 0;
+        isCountRowsDone = true;
+        countRows(cursor, executionContext, isIndexForced());
     }
 
     void rewind() {
         assert !isLatest;
+        closeActiveSourceCursor();
+        lastDeltaPartition = -1;
+        lastDeltaTsLo = Long.MIN_VALUE;
+        lastDeltaTsHi = Long.MAX_VALUE;
+        isDeltaCoveredActive = false;
         keyRank = 0;
         countedCursor = 0;
     }
@@ -767,6 +1080,7 @@ public final class IndexScan implements QuietCloseable {
     }
 
     private void begin(SqlExecutionContext executionContext) {
+        closeActiveSourceCursor();
         if (countedFrames.size() > MAX_COUNTED_PARTITIONS * COUNTED_ENTRY_LONGS) {
             countedFrames = new LongList();
         } else {
@@ -774,7 +1088,17 @@ public final class IndexScan implements QuietCloseable {
         }
         countedCursor = 0;
         snapshots.clear();
-        keys.setMemoryTracker(executionContext.getMemoryTracker());
+        partitionModes.clear();
+        complementKeys.clear();
+        complementSymbolCount = -1;
+        lastDeltaPartition = -1;
+        lastDeltaTsLo = Long.MIN_VALUE;
+        lastDeltaTsHi = Long.MAX_VALUE;
+        isDeltaCoveredActive = false;
+        isCountRowsDone = false;
+        openCircuitBreaker = executionContext.getCircuitBreaker();
+        openMemoryTracker = executionContext.getMemoryTracker();
+        keys.setMemoryTracker(openMemoryTracker);
         keys.clear();
         hasNullKey = false;
         metrics = PlanAnalysis.metricsOf(executionContext);
@@ -783,14 +1107,24 @@ public final class IndexScan implements QuietCloseable {
         rowBound = -1;
         sampledMatches = 0;
         sampledRows = 0;
+        lastEffectiveDivisor = 0;
+        lastMaxProbes = 0;
     }
 
-    /**
-     * Hands a unit of a latest read of {@code frame} to {@code target}: some of the keys, or all, from the published
-     * bitmap index, read by the driver, or from its frozen backward posting reader. Other readers require a single owner.
-     * Returns whether the frame has another unit, see {@link #claim}.
-     */
-    private boolean claimLatest(PageFrame frame, MorselSource target, @Nullable AbstractPostingIndexReader coveredReader, boolean isDivisible) {
+    private void closeActiveSourceCursor() {
+        activeSourceCursor = Misc.free(activeSourceCursor);
+    }
+
+    private boolean claimLatest(PageFrame frame, MorselSource target, @Nullable AbstractPostingIndexReader coveredReader, boolean isDivisible, int maxRows) {
+        if (isDeltaCoveredActive && activeSourceCursor != null) {
+            final int drainLimit = Math.max(1, Math.min(maxRows, target.getBatchRows()));
+            target.ofDeltaCoveredLatest(activeSourceCursor, drainLimit, openCircuitBreaker, this);
+            final boolean hasMore = !isComplete() && activeSourceCursor.hasNext();
+            if (!hasMore) {
+                closeActiveSourceCursor();
+            }
+            return hasMore;
+        }
         final int partition = frame.getPartitionIndex();
         final int slot = partition * BitmapSnapshot.SIZE;
         final long indexRowLo = frame.getIndexRowLo();
@@ -822,12 +1156,34 @@ public final class IndexScan implements QuietCloseable {
         return latestKeyLo > 0;
     }
 
-    private void claimRows(PageFrame frame, MorselSource target, @Nullable AbstractPostingIndexReader coveredReader) {
+    private boolean claimRows(PageFrame frame, MorselSource target, @Nullable AbstractPostingIndexReader coveredReader, int maxRows) {
         if (!isIndexRead) {
             target.ofKeyFilter(keyColumnIndex, keys, keyBits);
-            return;
+            return false;
+        }
+        if (isDeltaCoveredActive && activeSourceCursor != null) {
+            final int drainLimit = Math.max(1, Math.min(maxRows, target.getBatchRows()));
+            target.ofDeltaCovered(activeSourceCursor, drainLimit, openCircuitBreaker);
+            final boolean hasMore = activeSourceCursor.hasNext();
+            if (!hasMore) {
+                closeActiveSourceCursor();
+            }
+            return hasMore;
         }
         final int partition = frame.getPartitionIndex();
+        if (partition < partitionModes.size() && partitionModes.getQuick(partition) == PARTITION_KEY_FILTER_FALLBACK) {
+            if (isKeyOrder) {
+                singleKeyFilter.setMemoryTracker(openMemoryTracker);
+                singleKeyFilter.reopen();
+                singleKeyFilter.clear();
+                singleKeyFilter.add(keys.get(keyRank));
+                target.ofKeyFilter(keyColumnIndex, singleKeyFilter, keyBits);
+            } else {
+                ensureKeyBitsForFallback();
+                target.ofKeyFilter(keyColumnIndex, keys, keyBits);
+            }
+            return false;
+        }
         final int slot = partition * BitmapSnapshot.SIZE;
         final AbstractPostingIndexReader posting = frozenPostingReaders.getQuiet(partition);
         assert coveredReader == null || coveredReader == posting;
@@ -837,6 +1193,26 @@ public final class IndexScan implements QuietCloseable {
             target.ofBitmap(snapshots, slot, keys, keyLo(), keyHi(), frame.getIndexRowLo());
         } else {
             target.readRows(indexReader(frame), keys, keyLo(), keyHi(), frame.getIndexRowLo());
+        }
+        return false;
+    }
+
+    private void ensureKeyBitsForFallback() {
+        final long keyCount = keys.size();
+        if (keyCount <= NativeKeyRows.MAX_COMPARED_KEYS || keyBits.size() > 0) {
+            return;
+        }
+        int maxKey = 0;
+        for (long i = 0; i < keyCount; i++) {
+            final int k = keys.get(i);
+            if (k > maxKey) {
+                maxKey = k;
+            }
+        }
+        keyBits.setMemoryTracker(openMemoryTracker);
+        clearBits(keyBits, maxKey + 1L);
+        for (long i = 0; i < keyCount; i++) {
+            setBit(keyBits.getAddress(), keys.get(i));
         }
     }
 
@@ -988,16 +1364,33 @@ public final class IndexScan implements QuietCloseable {
         final int maxProbes = kind == KEYS_PATTERN
                 ? Math.max(1, executionContext.getCairoEngine().getConfiguration().getSymbolPatternIndexThreshold())
                 : MAX_ESTIMATE_PROBES;
+        lastMaxProbes = maxProbes;
         if (keyCount > maxProbes) {
             isIndexRead = isIndexForced;
             return;
         }
-        final boolean isBrief = isBrief(cursor, executionContext);
-        if (isBrief && isIndexForced) {
+        final boolean isAdaptiveCoveringPattern = coveringMapping != null && kind == KEYS_PATTERN && !isCoveringForced;
+        final boolean isBriefFirst;
+        final boolean isBriefTail;
+        if (limit != null) {
+            limit.init(cursor, executionContext);
+            final LimitBounds.Values bounds = limit.getValues();
+            isBriefFirst = bounds.isFirstN() && BatchRuntime.isSmall(bounds.getHi());
+            final long lastRows = bounds.getLastRowCount();
+            isBriefTail = !isKeyOrder && lastRows >= 0 && BatchRuntime.isSmall(lastRows);
+        } else {
+            isBriefFirst = false;
+            isBriefTail = false;
+        }
+        final boolean isBrief = isBriefFirst || isBriefTail;
+        if ((isBrief && isIndexForced) || isBriefTail || (isBriefFirst && isAdaptiveCoveringPattern)) {
             isIndexRead = true;
             return;
         }
-        final long divisor = keyCount == 1 ? SINGLE_KEY_SHARE_DIVISOR : MULTI_KEY_SHARE_DIVISOR;
+        final int tableCols = cursor.getTableReader() != null ? cursor.getTableReader().getMetadata().getColumnCount() : 0;
+        final int projCols = coveringMapping != null ? coveringMapping.length : tableCols;
+        final boolean isWideProjection = tableCols > 0 && projCols > tableCols / 2;
+        boolean hasNativeSampled = false;
         int remainingBlockHops = maxProbes;
         try {
             PageFrame frame = cursor.next();
@@ -1009,7 +1402,72 @@ public final class IndexScan implements QuietCloseable {
                 final IndexReader reader = indexReader(frame);
                 final int partition = frame.getPartitionIndex();
                 final boolean isParquet = frame.getFormat() == PartitionFormat.PARQUET;
+                if (!isParquet) {
+                    hasNativeSampled = true;
+                }
+                final int divisor;
+                if (isAdaptiveCoveringPattern) {
+                    if (keyCount == 1) {
+                        divisor = hasNativeSampled && isWideProjection
+                                ? COVERING_PATTERN_SINGLE_KEY_WIDE_DIVISOR
+                                : COVERING_PATTERN_SINGLE_KEY_SHARE_DIVISOR;
+                    } else {
+                        divisor = !hasNativeSampled
+                                ? COVERING_PATTERN_PARQUET_MULTI_DIVISOR
+                                : isWideProjection
+                                ? COVERING_PATTERN_NATIVE_MULTI_WIDE_DIVISOR
+                                : COVERING_PATTERN_NATIVE_MULTI_DIVISOR;
+                    }
+                } else {
+                    divisor = keyCount == 1 ? SINGLE_KEY_SHARE_DIVISOR : MULTI_KEY_SHARE_DIVISOR;
+                }
+                lastEffectiveDivisor = divisor;
                 final long earlierMatches = sampledMatches;
+                if (reader.isCoveringFrameMaterializationRequired()) {
+                    final long tsLo = frame.getPartitionTimestampLo();
+                    final long tsHi = frame.getPartitionTimestampHi();
+                    long deltaRows = frame.getPartitionHi() - frame.getPartitionLo();
+                    while (!isBrief && (frame = cursor.next()) != null
+                            && frame.getPartitionIndex() == partition
+                            && frame.getPartitionTimestampLo() == tsLo
+                            && frame.getPartitionTimestampHi() == tsHi) {
+                        deltaRows += frame.getPartitionHi() - frame.getPartitionLo();
+                    }
+                    sampledRows += deltaRows;
+                    final int[] keysArr = copyKeysToScratch(0, keyCount);
+                    final long maxMatches = isIndexForced ? Long.MAX_VALUE : Math.max(1L, sampledRows / divisor) + 1L;
+                    if (metrics != null) {
+                        metrics.addMetric(PlanAnalysis.Metric.INDEX_MATCH_COUNTS, keyCount);
+                    }
+                    final long matches = reader.estimateMatches(
+                            keysArr,
+                            keyCount,
+                            tsLo,
+                            tsHi,
+                            maxMatches,
+                            remainingBlockHops,
+                            maxProbes,
+                            executionContext.getCircuitBreaker()
+                    );
+                    remainingBlockHops -= reader.getLastEstimateBlockHops();
+                    if (matches < 0) {
+                        sampledMatches = -1;
+                        isIndexRead = isIndexForced || (isAdaptiveCoveringPattern && keyCount == 1);
+                        return;
+                    }
+                    sampledMatches += matches;
+                    if (!isIndexForced && partitions < ESTIMATE_PARTITION_COUNT && sampledMatches > sampledRows / divisor) {
+                        isIndexRead = false;
+                        return;
+                    }
+                    if (isParquet && sampledMatches > earlierMatches) {
+                        parquetRows += deltaRows;
+                    }
+                    if (isBrief) {
+                        return;
+                    }
+                    continue;
+                }
                 long rowLo = frame.getIndexRowLo();
                 long rowHi = frame.getIndexRowHi();
                 // the frames that follow each other in a partition count as one, which costs least
@@ -1019,13 +1477,14 @@ public final class IndexScan implements QuietCloseable {
                     rowHi = Math.max(rowHi, frame.getIndexRowHi());
                 }
                 sampledRows += rowHi - rowLo;
+                final AbstractPostingIndexReader posting = reader.unwrapBasePostingReader();
                 for (int i = 0; i < keyCount; i++) {
                     final int key = keys.get(i);
                     if (metrics != null) {
                         metrics.addMetric(PlanAnalysis.Metric.INDEX_MATCH_COUNTS, 1);
                     }
                     final long matches;
-                    if (reader instanceof AbstractPostingIndexReader posting) {
+                    if (posting != null) {
                         matches = countMatches(posting, key, rowLo, rowHi - 1);
                     } else if (reader instanceof AbstractBitmapIndexReader bitmap) {
                         matches = bitmap.countMatchesInRange(key, rowLo, rowHi - 1, remainingBlockHops);
@@ -1037,7 +1496,7 @@ public final class IndexScan implements QuietCloseable {
                     }
                     if (matches < 0) {
                         sampledMatches = -1;
-                        isIndexRead = isIndexForced;
+                        isIndexRead = isIndexForced || (isAdaptiveCoveringPattern && keyCount == 1);
                         return;
                     }
                     sampledMatches += matches;
@@ -1062,6 +1521,264 @@ public final class IndexScan implements QuietCloseable {
             rowBound = sampledMatches;
         } finally {
             cursor.toTop();
+        }
+    }
+
+    private long countPartitionRange(
+            TableReader reader,
+            int partitionIndex,
+            int tableKeyCol,
+            long lo,
+            long hi,
+            int symbolCount
+    ) {
+        if (hi <= lo) {
+            return 0;
+        }
+        final boolean isDelta = reader.getTxFile().getPartitionHasDelta(partitionIndex);
+        final IndexReader r;
+        if (isDelta) {
+            if (reader.getExactDeltaPartitionRowCount(partitionIndex) < 0) {
+                return -1;
+            }
+            r = reader.getIndexReader(partitionIndex, tableKeyCol, IndexReader.DIR_FORWARD);
+            if (r.isCoveringFrameMaterializationRequired()) {
+                return -1;
+            }
+        } else {
+            r = reader.getIndexReaderMetadataOnly(partitionIndex, tableKeyCol, IndexReader.DIR_FORWARD);
+        }
+        final byte format = reader.getPartitionFormat(partitionIndex);
+        if (format == PartitionFormat.NATIVE) {
+            if (!reader.getTxFile().isPartitionComposite(partitionIndex)) {
+                return countIndexRange(r, lo, hi, symbolCount);
+            }
+            final PartitionGeometry geometry = reader.getGeometry(partitionIndex);
+            long total = 0;
+            long curRow = lo;
+            int piece = geometry.findPieceByRow(partitionIndex, curRow);
+            long spanLo = -1;
+            long spanHi = -1;
+            while (curRow < hi) {
+                final long pieceCumLo = geometry.getPieceCumulativeLo(partitionIndex, piece);
+                final long pieceCumHi = pieceCumLo + geometry.getPieceRowCount(partitionIndex, piece);
+                final long pieceEnd = Math.min(hi, pieceCumHi);
+                final long shift = geometry.getPieceShift(partitionIndex, piece);
+                final long iLo = curRow + shift;
+                final long iHi = pieceEnd + shift;
+                if (spanLo < 0) {
+                    spanLo = iLo;
+                    spanHi = iHi;
+                } else if (iLo == spanHi) {
+                    spanHi = iHi;
+                } else {
+                    final long c = countIndexRange(r, spanLo, spanHi, symbolCount);
+                    if (c < 0) {
+                        return -1;
+                    }
+                    total += c;
+                    spanLo = iLo;
+                    spanHi = iHi;
+                }
+                curRow = pieceEnd;
+                piece++;
+            }
+            if (spanLo >= 0) {
+                final long c = countIndexRange(r, spanLo, spanHi, symbolCount);
+                if (c < 0) {
+                    return -1;
+                }
+                total += c;
+            }
+            return total;
+        }
+        if (format == PartitionFormat.PARQUET) {
+            final ParquetPartitionDecoder decoder = reader.getAndInitParquetPartitionDecoder(partitionIndex);
+            if (decoder == null) {
+                return -1;
+            }
+            final ParquetMetaFileReader meta = decoder.metadata();
+            if (!meta.hasIndexRowMap()) {
+                return countIndexRange(r, lo, hi, symbolCount);
+            }
+            final int rgCount = meta.getRowGroupCount();
+            long rgStart = 0;
+            long spanLo = -1;
+            long spanHi = -1;
+            long total = 0;
+            for (int rg = 0; rg < rgCount && rgStart < hi; rg++) {
+                final long rgSize = meta.getRowGroupSize(rg);
+                final long rgEnd = rgStart + rgSize;
+                if (rgEnd > lo) {
+                    final long rLo = Math.max(lo, rgStart);
+                    final long rHi = Math.min(hi, rgEnd);
+                    final long shift = meta.getRowGroupIndexRowLo(rg, rgStart) - rgStart;
+                    final long iLo = rLo + shift;
+                    final long iHi = rHi + shift;
+                    if (spanLo < 0) {
+                        spanLo = iLo;
+                        spanHi = iHi;
+                    } else if (iLo == spanHi) {
+                        spanHi = iHi;
+                    } else {
+                        final long c = countIndexRange(r, spanLo, spanHi, symbolCount);
+                        if (c < 0) {
+                            return -1;
+                        }
+                        total += c;
+                        spanLo = iLo;
+                        spanHi = iHi;
+                    }
+                }
+                rgStart = rgEnd;
+            }
+            if (spanLo >= 0) {
+                final long c = countIndexRange(r, spanLo, spanHi, symbolCount);
+                if (c < 0) {
+                    return -1;
+                }
+                total += c;
+            }
+            return total;
+        }
+        return -1;
+    }
+
+    private long countIndexRange(IndexReader reader, long rowLo, long rowHi, int symbolCount) {
+        final long frameRows = rowHi - rowLo;
+        if (frameRows <= 0) {
+            return 0;
+        }
+        if (kind == KEYS_ALL) {
+            return frameRows;
+        }
+        if (reader instanceof IndexFwdNullReader || reader instanceof IndexBwdNullReader) {
+            return hasNullKey ? frameRows : 0;
+        }
+        final AbstractPostingIndexReader posting = reader.unwrapBasePostingReader();
+        if (posting == null) {
+            return -1;
+        }
+        final long callerHiInclusive = rowHi - 1;
+        final long entryMax = posting.getEntryMaxValue();
+        final long clampedMax = entryMax >= 0 ? Math.min(callerHiInclusive, entryMax) : callerHiInclusive;
+        final int totalKeys = symbolCount + 1;
+        final int included = (int) keys.size();
+        final int excluded = totalKeys - included;
+        final boolean canUseComplement = !isKeyOrder
+                && (entryMax < 0 ? posting.getColumnTop() >= rowHi : entryMax >= callerHiInclusive)
+                && posting.getKeyCount() <= totalKeys;
+        if (canUseComplement && included > excluded) {
+            if (excluded > MAX_COUNT_PROBES_PER_RANGE) {
+                return -1;
+            }
+            ensureComplementKeys(symbolCount);
+            long excludedSum = 0;
+            for (int i = 0, n = complementKeys.size(); i < n; i++) {
+                final long c = posting.countMatchesClamped(complementKeys.getQuick(i), rowLo, callerHiInclusive, clampedMax);
+                if (c < 0) {
+                    return -1;
+                }
+                excludedSum += c;
+            }
+            return frameRows - excludedSum;
+        }
+        if (included > MAX_COUNT_PROBES_PER_RANGE) {
+            return -1;
+        }
+        long total = 0;
+        for (int i = 0; i < included; i++) {
+            final long c = posting.countMatchesClamped(keys.get(i), rowLo, callerHiInclusive, clampedMax);
+            if (c < 0) {
+                return -1;
+            }
+            total += c;
+        }
+        return total;
+    }
+
+    private void ensureComplementKeys(int symbolCount) {
+        if (complementSymbolCount == symbolCount) {
+            return;
+        }
+        complementKeys.clear();
+        final int totalKeys = symbolCount + 1;
+        final long keyCount = keys.size();
+        long ki = 0;
+        for (int k = 0; k < totalKeys; k++) {
+            while (ki < keyCount && keys.get(ki) < k) {
+                ki++;
+            }
+            if (ki < keyCount && keys.get(ki) == k) {
+                ki++;
+            } else {
+                complementKeys.add(k);
+            }
+        }
+        complementSymbolCount = symbolCount;
+    }
+
+    private int[] copyKeysToScratch(int lo, int count) {
+        if (deltaKeysScratch == null || deltaKeysScratch.length < count) {
+            deltaKeysScratch = new int[Math.max(16, count)];
+        }
+        for (int i = 0; i < count; i++) {
+            deltaKeysScratch[i] = keys.get(lo + i);
+        }
+        return deltaKeysScratch;
+    }
+
+    private @Nullable SourceRowCursor openDeltaSourceCursor(IndexReader reader, long tsLo, long tsHi) {
+        if (isLatest && isUsingHeapLatest) {
+            if (heapKeyCount == 1) {
+                return reader.getSourceRowCursor(heapKeys[0], requiredIncludes, tsLo, tsHi, openCircuitBreaker);
+            }
+            return reader.getSourceRowCursor(heapKeys, heapKeyCount, requiredIncludes, tsLo, tsHi, openCircuitBreaker);
+        }
+        final int lo = isLatest ? 0 : keyLo();
+        final int hi = isLatest ? (int) keys.size() : keyHi();
+        final int count = hi - lo;
+        if (count == 1) {
+            return reader.getSourceRowCursor(keys.get(lo), requiredIncludes, tsLo, tsHi, openCircuitBreaker);
+        }
+        final int[] keysArr = copyKeysToScratch(lo, count);
+        return reader.getSourceRowCursor(keysArr, count, requiredIncludes, tsLo, tsHi, openCircuitBreaker);
+    }
+
+    private boolean openNonParallelFrame(PageFrame frame, int partition) {
+        if (partition < partitionModes.size() && partitionModes.getQuick(partition) == PARTITION_DELTA_COVERED) {
+            final long tsLo = frame.getPartitionTimestampLo();
+            final long tsHi = frame.getPartitionTimestampHi();
+            if (partition == lastDeltaPartition && tsLo == lastDeltaTsLo && tsHi == lastDeltaTsHi) {
+                frameMatches = 0;
+                return false;
+            }
+            closeActiveSourceCursor();
+            lastDeltaPartition = partition;
+            lastDeltaTsLo = tsLo;
+            lastDeltaTsHi = tsHi;
+            final IndexReader reader = indexReader(frame);
+            activeSourceCursor = openDeltaSourceCursor(reader, tsLo, tsHi);
+            if (activeSourceCursor == null || !activeSourceCursor.hasNext()) {
+                closeActiveSourceCursor();
+                frameMatches = 0;
+                return false;
+            }
+            isDeltaCoveredActive = true;
+            return true;
+        }
+        return true;
+    }
+
+    private void setPartitionMode(int partition, byte mode) {
+        final int prevSize = partitionModes.size();
+        if (partition >= prevSize) {
+            partitionModes.extendAndSet(partition, mode);
+            for (int i = prevSize; i < partition; i++) {
+                partitionModes.setQuick(i, PARTITION_UNINIT);
+            }
+        } else {
+            partitionModes.setQuick(partition, mode);
         }
     }
 
@@ -1181,18 +1898,6 @@ public final class IndexScan implements QuietCloseable {
     }
 
     /**
-     * Whether the LIMIT over the read ends it within a batch of rows, those it skips included.
-     */
-    private boolean isBrief(TablePageFrameCursor cursor, SqlExecutionContext executionContext) throws SqlException {
-        if (limit == null) {
-            return false;
-        }
-        limit.init(cursor, executionContext);
-        final LimitBounds.Values bounds = limit.getValues();
-        return bounds.isFirstN() && BatchRuntime.isSmall(bounds.getHi());
-    }
-
-    /**
      * The keys of a unit of a read, by their positions: all, or in key order one.
      */
     private int keyHi() {
@@ -1224,12 +1929,14 @@ public final class IndexScan implements QuietCloseable {
      */
     private boolean openPartition(PageFrame frame) {
         final int partition = frame.getPartitionIndex();
-        final int slot = partition * BitmapSnapshot.SIZE;
-        if (frozenPostingReaders.getQuiet(partition) != null || BitmapSnapshot.isPublished(snapshots, slot)) {
-            return true;
+        final byte mode = partition < partitionModes.size() ? partitionModes.getQuick(partition) : PARTITION_UNINIT;
+        if (mode != PARTITION_UNINIT) {
+            return mode == PARTITION_READY;
         }
+        final int slot = partition * BitmapSnapshot.SIZE;
         final IndexReader reader = indexReader(frame);
-        if (reader instanceof AbstractPostingIndexReader posting) {
+        final AbstractPostingIndexReader posting = reader.unwrapBasePostingReader();
+        if (posting != null) {
             if (isUsingHeapLatest) {
                 posting.prepareForDetachedReads(heapKeys, heapKeyCount, requiredIncludes);
             } else {
@@ -1237,21 +1944,31 @@ public final class IndexScan implements QuietCloseable {
             }
             frozenPostingReaders.extendAndSet(partition, posting);
             posting.setFrozen(true);
-        } else if (reader instanceof AbstractBitmapIndexReader bitmap) {
+            setPartitionMode(partition, PARTITION_READY);
+            return true;
+        }
+        if (reader.isCoveringFrameMaterializationRequired()) {
+            setPartitionMode(partition, coveringMapping != null ? PARTITION_DELTA_COVERED : PARTITION_KEY_FILTER_FALLBACK);
+            return false;
+        }
+        if (reader instanceof AbstractBitmapIndexReader bitmap) {
             if (isUsingHeapLatest) {
                 return false;
             }
             BitmapSnapshot.publish(bitmap, snapshots, slot);
-        } else if (reader instanceof IndexFwdNullReader || reader instanceof IndexBwdNullReader) {
+            setPartitionMode(partition, PARTITION_READY);
+            return true;
+        }
+        if (reader instanceof IndexFwdNullReader || reader instanceof IndexBwdNullReader) {
             if (isUsingHeapLatest) {
                 // Null reader on a posting-indexed table: handle in Java via readNow without native bitmap snapshot
                 return false;
             }
             BitmapSnapshot.publish(null, snapshots, slot);
-        } else {
-            return false;
+            setPartitionMode(partition, PARTITION_READY);
+            return true;
         }
-        return true;
+        return false;
     }
 
     private void readSubquery(StaticSymbolTable symbols, SqlExecutionContext executionContext) throws SqlException {

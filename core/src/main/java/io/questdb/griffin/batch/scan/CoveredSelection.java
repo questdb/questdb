@@ -28,8 +28,11 @@ import io.questdb.griffin.batch.BatchRuntime;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.BufferOwner;
 import io.questdb.griffin.batch.ExecutionMemory;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.idx.AbstractPostingIndexReader;
 import io.questdb.cairo.idx.CoveringRowCursor;
+import io.questdb.cairo.idx.SourceRowCursor;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.MemoryTracker;
@@ -53,6 +56,13 @@ final class CoveredSelection extends RowSelection {
     // whether storage.values.getIntList(0) holds row permutation places; false for dense latest output
     private boolean isIndexed;
     private boolean isLatestMode;
+    // true when storage.values was already populated under the claim lock from a residual Delta SourceRowCursor
+    private boolean isPreDrained;
+    // pending residual Delta latest candidate filtering (evaluated in next() outside the claim lock so WAL waits suspend safely)
+    private @Nullable IndexScan deltaLatestScan;
+    private int deltaLatestSerial;
+    private int deltaLatestCursor;
+    private boolean isDeltaLatestPrepared;
     private int keyHi;
     private int keyLo;
     private DirectIntList keys;
@@ -77,6 +87,9 @@ final class CoveredSelection extends RowSelection {
     @Override
     @Nullable BatchView next() {
         final MorselSource source = this.source;
+        if (deltaLatestScan != null) {
+            filterDeltaLatestCandidates();
+        }
         if (cursor != null) {
             return nextOfKey();
         }
@@ -105,11 +118,112 @@ final class CoveredSelection extends RowSelection {
         this.keyHi = keyHi;
         this.indexRowLo = indexRowLo;
         this.requiredIncludes = requiredIncludes;
+        this.isPreDrained = false;
+        this.deltaLatestScan = null;
+        this.isDeltaLatestPrepared = false;
+        return this;
+    }
+
+    /**
+     * Drains up to {@code maxRows} covered rows from a residual Delta {@link SourceRowCursor} under the scan claim
+     * lock into this driver's writable storage so downstream stages can process the chunk in parallel.
+     */
+    CoveredSelection drainSourceCursor(SourceRowCursor sourceCursor, int maxRows, @Nullable SqlExecutionCircuitBreaker cb) {
+        final MorselSource source = this.source;
+        final FrameStorages.FrameStorage storage = source.storages.storage();
+        cursor = null;
+        isIndexed = false;
+        isLatestMode = false;
+        isPreDrained = true;
+        deltaLatestScan = null;
+        isDeltaLatestPrepared = false;
+        covered.begin(storage.values);
+        final DirectIntList rows = storage.rows;
+        rows.clear();
+        final boolean isBackward = source.scan.isRowBackward();
+        int count = 0;
+        while (count < maxRows && sourceCursor.hasNext()) {
+            if ((count & 255) == 0 && cb != null) {
+                cb.statefulThrowExceptionIfTripped();
+            }
+            final long ordinal = sourceCursor.nextOrdinal();
+            covered.appendCoveringRow(storage.values, sourceCursor, sourceCursor.getCursorSymbolKey());
+            rows.add(isBackward ? Integer.MAX_VALUE - (int) ordinal : (int) ordinal);
+            count++;
+        }
+        row = 0;
+        rowHi = count;
+        return this;
+    }
+
+    /**
+     * Drains up to {@code maxRows} latest covered rows from a backward residual Delta {@link SourceRowCursor} under
+     * the scan claim lock. When {@code hasCandidatePredicate} is false, deduplicates keys directly during drain;
+     * when true, retains candidate rows for predicate filtering in {@link #next()} outside the claim lock.
+     */
+    CoveredSelection drainSourceCursorLatest(
+            SourceRowCursor sourceCursor,
+            int maxRows,
+            @Nullable SqlExecutionCircuitBreaker cb,
+            IndexScan latest,
+            int serial,
+            boolean hasCandidatePredicate
+    ) {
+        final MorselSource source = this.source;
+        final FrameStorages.FrameStorage storage = source.storages.storage();
+        cursor = null;
+        isIndexed = false;
+        isLatestMode = true;
+        isPreDrained = true;
+        deltaLatestScan = null;
+        isDeltaLatestPrepared = false;
+        covered.begin(storage.values);
+        final DirectIntList rows = storage.rows;
+        rows.clear();
+        final DirectIntList keyPositions = hasCandidatePredicate ? storage.values.getIntList(0) : null;
+        if (keyPositions != null) {
+            keyPositions.clear();
+        }
+        int count = 0;
+        while (count < maxRows && !latest.isComplete() && sourceCursor.hasNext()) {
+            if ((count & 255) == 0 && cb != null) {
+                cb.statefulThrowExceptionIfTripped();
+            }
+            final long ordinal = sourceCursor.nextOrdinal();
+            final int symbolKey = sourceCursor.getCursorSymbolKey();
+            final int pos = latest.findKeyPosition(TableUtils.toIndexKey(symbolKey));
+            if (pos < 0) {
+                continue;
+            }
+            if (!hasCandidatePredicate) {
+                if (latest.markFound(pos, serial)) {
+                    latest.addFound(pos, 1);
+                    covered.appendCoveringRow(storage.values, sourceCursor, symbolKey);
+                    rows.add(Integer.MAX_VALUE - (int) ordinal);
+                    count++;
+                }
+            } else if (!latest.isFoundBefore(pos, serial)) {
+                covered.appendCoveringRow(storage.values, sourceCursor, symbolKey);
+                rows.add(Integer.MAX_VALUE - (int) ordinal);
+                keyPositions.add(pos);
+                count++;
+            }
+        }
+        row = 0;
+        rowHi = count;
+        if (hasCandidatePredicate && count > 0) {
+            deltaLatestScan = latest;
+            deltaLatestSerial = serial;
+            deltaLatestCursor = 0;
+        }
         return this;
     }
 
     @Override
     void open() {
+        if (isPreDrained) {
+            return;
+        }
         final MorselSource source = this.source;
         if (keyHi - keyLo == 1) {
             cursor = cursorOf(keyLo);
@@ -134,6 +248,11 @@ final class CoveredSelection extends RowSelection {
         cursor = null;
         isIndexed = false;
         isLatestMode = false;
+        isPreDrained = false;
+        deltaLatestScan = null;
+        deltaLatestSerial = 0;
+        deltaLatestCursor = 0;
+        isDeltaLatestPrepared = false;
         keys = null;
         reader = null;
         requiredIncludes = null;
@@ -162,6 +281,9 @@ final class CoveredSelection extends RowSelection {
         cursor = null;
         isIndexed = true;
         isLatestMode = false;
+        isPreDrained = false;
+        deltaLatestScan = null;
+        isDeltaLatestPrepared = false;
         covered.begin(source.storages.storage().values);
         unsorted = selections.keyRows.beginSort();
         return unsorted;
@@ -178,6 +300,9 @@ final class CoveredSelection extends RowSelection {
         cursor = null;
         isIndexed = false;
         isLatestMode = true;
+        isPreDrained = false;
+        deltaLatestScan = null;
+        isDeltaLatestPrepared = false;
         final FrameStorages.FrameStorage storage = source.storages.storage();
         if (!covered.beginLatest(storage.values, expectedRows)) {
             storage.rows.clear();
@@ -276,5 +401,45 @@ final class CoveredSelection extends RowSelection {
         }
         source.publishCovered(covered, 0, 0, (int) rows.size());
         return source.batch;
+    }
+
+    /**
+     * Filters pre-drained residual Delta latest candidates through the latest candidate predicate outside the claim
+     * lock, compacting winning row indices into {@code storage.values.getIntList(0)} and their frame row ids into
+     * {@code storage.rows}.
+     */
+    private void filterDeltaLatestCandidates() {
+        final MorselSource source = this.source;
+        final FrameStorages.FrameStorage storage = source.storages.storage();
+        final DirectIntList rows = storage.rows;
+        final DirectIntList places = storage.values.getIntList(0);
+        final BatchLatestPredicate predicate = selections.latest.predicate();
+        assert predicate != null;
+        covered.publish(storage.values, source.batch, 0, 0, rowHi, storage);
+        predicate.prepare(source.batch);
+        if (!isDeltaLatestPrepared) {
+            isDeltaLatestPrepared = true;
+            row = 0;
+        }
+        int winners = row;
+        for (int i = deltaLatestCursor; i < rowHi; i++) {
+            deltaLatestCursor = i;
+            final int pos = places.get(i);
+            if (!deltaLatestScan.isFoundBefore(pos, deltaLatestSerial) && predicate.holds(i)) {
+                if (deltaLatestScan.markFound(pos, deltaLatestSerial)) {
+                    deltaLatestScan.addFound(pos, 1);
+                    places.set(winners, i);
+                    rows.set(winners, rows.get(i));
+                    winners++;
+                    row = winners;
+                }
+            }
+            deltaLatestCursor = i + 1;
+        }
+        deltaLatestScan = null;
+        isDeltaLatestPrepared = false;
+        isIndexed = true;
+        row = 0;
+        rowHi = winners;
     }
 }

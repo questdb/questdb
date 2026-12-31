@@ -74,7 +74,11 @@ public class IntervalPartitionFrameCursorFactory extends AbstractPartitionFrameC
         try {
             final int timestampIndex = getTableDescriptor().getTimestampIndex();
             if (reader.sharedPartitions == null) {
-                reader.setActiveColumns(columnIndexes, timestampIndex);
+                if (isDeferBaseColumns()) {
+                    reader.setActiveColumnsNone(timestampIndex);
+                } else {
+                    reader.setActiveColumns(columnIndexes, timestampIndex);
+                }
             }
             if (order == ORDER_ASC || ((order == ORDER_ANY || order < 0) && baseOrder != ORDER_DESC)) {
                 if (fwdCursor == null) {

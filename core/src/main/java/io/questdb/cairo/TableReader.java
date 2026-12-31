@@ -514,7 +514,8 @@ public class TableReader implements Closeable, SymbolTableSource {
             }
             return deltaReader;
         }
-        if (getPartitionFormat(partitionIndex) == PartitionFormat.PARQUET) {
+        final byte partitionFormat = getPartitionFormat(partitionIndex);
+        if (partitionFormat == PartitionFormat.PARQUET) {
             checkParquetIndexes(partitionIndex, columnIndex);
         }
         final int columnBase = getColumnBase(partitionIndex);
@@ -522,11 +523,32 @@ public class TableReader implements Closeable, SymbolTableSource {
         final long partitionTimestamp = txFile.getPartitionTimestampByIndex(partitionIndex);
         final long columnNameTxn = columnVersionReader.getColumnNameTxn(partitionTimestamp, metadata.getWriterIndex(columnIndex));
         final long partitionTxn = txFile.getPartitionNameTxn(partitionIndex);
+        final MemoryR col = columns.getQuick(index);
+        final boolean isColumnAbsent;
+        final long columnTop;
+        if (col instanceof NullMemoryCMR) {
+            isColumnAbsent = true;
+            columnTop = getColumnTop(columnBase, columnIndex);
+        } else if (partitionFormat == PartitionFormat.NATIVE && isColumnOpen(index, metadata.getColumnType(columnIndex))) {
+            isColumnAbsent = false;
+            columnTop = getColumnTop(columnBase, columnIndex);
+        } else {
+            long partitionSize = getPartitionRowCount(partitionIndex);
+            if (partitionSize < 0) {
+                partitionSize = getPartitionRowCountFromMetadata(partitionIndex);
+            }
+            final long fileRowCount = partitionFormat == PartitionFormat.PARQUET
+                    ? partitionSize
+                    : getFileRowCount(partitionIndex, partitionSize);
+            columnTop = getColumnFileTop(partitionTimestamp, columnIndex, fileRowCount);
+            columnTops.setQuick(columnBase / 2 + columnIndex, columnTop);
+            isColumnAbsent = columnTop >= fileRowCount;
+        }
         final IndexReader indexReader = getReusableIndexReader(
                 indexes,
                 direction == IndexReader.DIR_BACKWARD ? index : index + 1,
                 columnIndex,
-                columns.getQuick(index) instanceof NullMemoryCMR
+                isColumnAbsent
         );
         if (indexReader != null) {
             // Single choke point for refreshing the scoreboard pin on cached
@@ -546,7 +568,7 @@ public class TableReader implements Closeable, SymbolTableSource {
                             metadata.getColumnName(columnIndex),
                             columnNameTxn,
                             partitionTxn,
-                            getColumnTop(columnBase, columnIndex),
+                            columnTop,
                             metadata,
                             columnVersionReader,
                             partitionTimestamp
@@ -559,7 +581,19 @@ public class TableReader implements Closeable, SymbolTableSource {
             }
             return indexReader;
         }
-        return createIndexReaderAt(index, columnBase, columnIndex, columnNameTxn, direction, partitionTxn);
+        return createIndexReaderAt(index, columnBase, columnIndex, columnNameTxn, direction, partitionTxn, isColumnAbsent, columnTop);
+    }
+
+    /**
+     * Returns the index reader for {@code columnIndex} in {@code partitionIndex}, opening a non-Delta
+     * partition without mapping base column {@code .d}/{@code .i} files.
+     */
+    public IndexReader getIndexReaderMetadataOnly(int partitionIndex, int columnIndex, int direction) {
+        if (sharedPartitions != null || txFile.getPartitionHasDelta(partitionIndex)) {
+            return getIndexReader(partitionIndex, columnIndex, direction);
+        }
+        openPartitionWithoutColumns(partitionIndex);
+        return getIndexReader(partitionIndex, columnIndex, direction);
     }
 
     /**
@@ -1314,7 +1348,8 @@ public class TableReader implements Closeable, SymbolTableSource {
         }
         final int columnBase = getColumnBase(partitionIndex);
         final int primaryIndex = getPrimaryColumnIndex(columnBase, columnIndex);
-        if (isColumnOpen(primaryIndex, metadata.getColumnType(columnIndex))) {
+        final MemoryCMR existing = columns.getQuick(primaryIndex);
+        if (existing == NullMemoryCMR.INSTANCE || isColumnOpen(primaryIndex, metadata.getColumnType(columnIndex))) {
             return;
         }
         final long nameTxn = openPartitionInfo.getQuick(offset + PARTITIONS_SLOT_OFFSET_NAME_TXN);
@@ -1330,7 +1365,8 @@ public class TableReader implements Closeable, SymbolTableSource {
                     columnBase,
                     columnIndex,
                     getFileRowCount(partitionIndex, partitionSize),
-                    profile
+                    profile,
+                    true
             );
         } catch (Throwable th) {
             closePartitionColumn(columnBase, columnIndex);
@@ -1678,6 +1714,19 @@ public class TableReader implements Closeable, SymbolTableSource {
         // When all columns are referenced, skip per-column BitSet checks
         // in openPartitionColumns().
         hasActiveColumns = distinctCount < columnCount;
+    }
+
+    /**
+     * Restricts partition column opens to at most {@code requiredColumnIndex} (or no columns at all when {@code -1}),
+     * keeping {@code hasActiveColumns} enabled so covering and metadata-only index scans avoid opening base files.
+     */
+    public void setActiveColumnsNone(int requiredColumnIndex) {
+        resetAllColumnsOpenFlag();
+        activeColumns.clear();
+        if (requiredColumnIndex > -1) {
+            activeColumns.set(requiredColumnIndex);
+        }
+        hasActiveColumns = true;
     }
 
     public void setMemoryTracker(@Nullable MemoryTracker memoryTracker) {
@@ -2147,13 +2196,21 @@ public class TableReader implements Closeable, SymbolTableSource {
         return reader instanceof IndexFwdNullReader || reader instanceof IndexBwdNullReader;
     }
 
-    private IndexReader createIndexReaderAt(int globalIndex, int columnBase, int columnIndex, long columnNameTxn, int direction, long partitionTxn) {
+    private IndexReader createIndexReaderAt(
+            int globalIndex,
+            int columnBase,
+            int columnIndex,
+            long columnNameTxn,
+            int direction,
+            long partitionTxn,
+            boolean isColumnAbsent,
+            long columnTop
+    ) {
         IndexReader reader;
         if (!metadata.isColumnIndexed(columnIndex)) {
             throw CairoException.critical(0).put("Not indexed: ").put(metadata.getColumnName(columnIndex));
         }
-        MemoryR col = columns.getQuick(globalIndex);
-        if (col instanceof NullMemoryCMR) {
+        if (isColumnAbsent) {
             if (direction == IndexReader.DIR_BACKWARD) {
                 reader = new IndexBwdNullReader(columnNameTxn, partitionTxn);
                 indexes.setQuick(globalIndex, reader);
@@ -2175,7 +2232,7 @@ public class TableReader implements Closeable, SymbolTableSource {
                         metadata.getColumnName(columnIndex),
                         columnNameTxn,
                         partitionTxn,
-                        getColumnTop(columnBase, columnIndex),
+                        columnTop,
                         metadata,
                         columnVersionReader,
                         partitionTimestamp,
@@ -3320,6 +3377,21 @@ public class TableReader implements Closeable, SymbolTableSource {
             long partitionRowCount,
             ReaderScanProfile profile
     ) {
+        reloadColumnAt(partitionIndex, path, columns, columnTops, indexReaders, columnBase, columnIndex, partitionRowCount, profile, false);
+    }
+
+    private void reloadColumnAt(
+            int partitionIndex,
+            Path path,
+            ObjList<MemoryCMR> columns,
+            LongList columnTops,
+            ObjList<IndexReader> indexReaders,
+            int columnBase,
+            int columnIndex,
+            long partitionRowCount,
+            ReaderScanProfile profile,
+            boolean preserveIndexReaders
+    ) {
         final int plen = path.size();
         try {
             final CharSequence name = metadata.getColumnName(columnIndex);
@@ -3388,23 +3460,27 @@ public class TableReader implements Closeable, SymbolTableSource {
                 // reader cached before the partition's first Delta write must not reopen the folder's index files,
                 // which the catalog removes once their base retires. A metadata reload runs before the partitions
                 // are reconciled, so find the partition by its timestamp.
-                if (metadata.isColumnIndexed(columnIndex) && !hasDelta(partitionTimestamp)) {
-                    final IndexReader indexReader = getReusableIndexReader(indexReaders, primaryIndex, columnIndex, false);
-                    // A closed reader is only kept for reuse: getIndexReader() opens it when a query needs the index.
-                    if (indexReader != null && indexReader.isOpen()) {
-                        indexReader.of(configuration, path.trimTo(plen), name, columnTxn, partitionTxn, columnTop, metadata, columnVersionReader, partitionTimestamp);
+                if (!preserveIndexReaders) {
+                    if (metadata.isColumnIndexed(columnIndex) && !hasDelta(partitionTimestamp)) {
+                        final IndexReader indexReader = getReusableIndexReader(indexReaders, primaryIndex, columnIndex, false);
+                        // A closed reader is only kept for reuse: getIndexReader() opens it when a query needs the index.
+                        if (indexReader != null && indexReader.isOpen()) {
+                            indexReader.of(configuration, path.trimTo(plen), name, columnTxn, partitionTxn, columnTop, metadata, columnVersionReader, partitionTimestamp);
+                        }
+                    } else {
+                        Misc.free(indexReaders.getAndSetQuick(primaryIndex, null));
+                        Misc.free(indexReaders.getAndSetQuick(secondaryIndex, null));
                     }
-                } else {
-                    Misc.free(indexReaders.getAndSetQuick(primaryIndex, null));
-                    Misc.free(indexReaders.getAndSetQuick(secondaryIndex, null));
                 }
             } else {
                 Misc.free(columns.getAndSetQuick(primaryIndex, NullMemoryCMR.INSTANCE));
                 Misc.free(columns.getAndSetQuick(secondaryIndex, NullMemoryCMR.INSTANCE));
-                // the appropriate index for NUllColumn will be created lazily when requested
-                // these indexes have state and may not always be required
-                Misc.free(indexReaders.getAndSetQuick(primaryIndex, null));
-                Misc.free(indexReaders.getAndSetQuick(secondaryIndex, null));
+                if (!preserveIndexReaders) {
+                    // the appropriate index for NUllColumn will be created lazily when requested
+                    // these indexes have state and may not always be required
+                    Misc.free(indexReaders.getAndSetQuick(primaryIndex, null));
+                    Misc.free(indexReaders.getAndSetQuick(secondaryIndex, null));
+                }
 
                 // Column is not present in the partition. Set column top to be the size of the partition.
                 columnTops.setQuick(columnBase / 2 + columnIndex, partitionRowCount);

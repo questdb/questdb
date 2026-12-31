@@ -492,7 +492,8 @@ final class BatchLimit implements BatchOperator {
         dropLastRowCount = 0;
         isLagging = false;
         isScanLimited = false;
-        final long size = !isScanRowCount || lo >= 0 && hi >= 0 ? -1 : access != null ? access.calculateSize() : inputSize;
+        final boolean canUseSize = isScanRowCount && !(lo >= 0 && hi >= 0) && (lo >= 0 || access == null || access.canLimitRows());
+        final long size = !canUseSize ? -1 : access != null ? access.calculateSize() : inputSize;
         if (lo == hi) {
             takeRowCount = 0;
         } else if (lo >= 0 && hi >= 0) {

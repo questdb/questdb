@@ -94,7 +94,7 @@ public final class SegmentRows implements QuietCloseable {
         this.inputPhaseCount = input.getPhaseCount();
         this.ownedCount = spec.getBorrowedFrom() >= 0 ? spec.getBorrowedFrom() : first.size();
         final MorselScan scan = input.getScan();
-        this.isRowPreserving = (scan == null || !scan.isIndexed()) && traits.isRowPreserving() && !spec.hasWaitingGate();
+        this.isRowPreserving = (scan == null || scan.canCountRows()) && traits.isRowPreserving() && !spec.hasWaitingGate();
         final long inputBytes = input.ownedRowBytes();
         this.ownedRowBytes = inputBytes < 0 || traits.ownedRowBytes() < 0 ? -1 : inputBytes + traits.ownedRowBytes();
         if (handedInput == null && input.needsPreparation(0)) {

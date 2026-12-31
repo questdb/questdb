@@ -61,6 +61,7 @@ public abstract class AbstractPartitionFrameCursorFactory implements PartitionFr
     private @Nullable Snapshot snapshot;
     private @Nullable IntList snapshotColumns;
     private boolean canSharePartitions;
+    private boolean isDeferBaseColumns;
     private boolean snapshotRequired;
 
     AbstractPartitionFrameCursorFactory(
@@ -177,12 +178,20 @@ public abstract class AbstractPartitionFrameCursorFactory implements PartitionFr
         return snapshot;
     }
 
+    public boolean isDeferBaseColumns() {
+        return isDeferBaseColumns;
+    }
+
     public boolean isSnapshotRequired() {
         return snapshotRequired;
     }
 
     public void requireSnapshot() {
         snapshotRequired = true;
+    }
+
+    public void setDeferBaseColumns(boolean deferBaseColumns) {
+        this.isDeferBaseColumns = deferBaseColumns;
     }
 
     public void setSnapshotColumns(IntList columnIndexes, boolean canSharePartitions) {

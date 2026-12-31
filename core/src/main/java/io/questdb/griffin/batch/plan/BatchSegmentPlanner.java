@@ -60,6 +60,7 @@ import io.questdb.griffin.batch.window.WindowSteps;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
+import io.questdb.cairo.IndexType;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.lv.LiveViewInMemoryBuffer;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -185,7 +186,9 @@ final class BatchSegmentPlanner {
     }
 
     private static boolean canSampleIndex(ScanPlan scan) {
-        if (scan.getIndexRead() == ScanPlan.IndexRead.COVERING || scan.getIndexOrder() == IndexOrder.KEY
+        final boolean isForcedCovering = scan.getIndexRead() == ScanPlan.IndexRead.COVERING
+                && (scan.getAccessPath() != ScanPlan.AccessPath.SYMBOL_PATTERN || scan.hasHint(ScanPlan.HINT_FORCE_USE_COVERING));
+        if (isForcedCovering || scan.getIndexOrder() == IndexOrder.KEY
                 || scan.getIntervalScan() == ScanPlan.IntervalScan.RUNTIME) {
             return false;
         }
@@ -299,7 +302,8 @@ final class BatchSegmentPlanner {
             final BoundExpression driverResidual = split.parallel();
             consumerResidual = split.serial();
             final boolean isResidualParallel = consumerResidual == null && !fetchIndexRows;
-            boolean preservesScanSize = residual == null && (gate == null || !BatchOpen.canSuspend(gate, null)) && !isIndexed;
+            final boolean canCountScan = !isIndexed || described.canCountIndexedRows();
+            boolean preservesScanSize = residual == null && (gate == null || !BatchOpen.canSuspend(gate, null)) && canCountScan;
             int top = state.chain.size() - 1;
             for (; isResidualParallel && top >= base; top--) {
                 final LogicalPlan stage = state.chain.getQuick(top);
@@ -426,6 +430,9 @@ final class BatchSegmentPlanner {
             )
                     : null;
             final boolean isCountFromScan = countFromScan && rfLeaf == null;
+            if (isCountFromScan && ownedScan.canCountIndexedRows()) {
+                ownedScan.setCountOnly();
+            }
             final String effectiveSerialReason = countFromScan && !isCountFromScan
                     ? (parallelism.getWalReason() != null ? parallelism.getWalReason()
                        : candidatePredicate != null && isSerial(candidatePredicate) ? "evaluates the latest by predicate in scan order" : null)
@@ -555,7 +562,7 @@ final class BatchSegmentPlanner {
                 generator.attachLevel4RuntimeFilters(rows, leaf);
             }
             explainDictionaries(scanNode, rows.getStages());
-            if (scan != null && !state.context().isOverriddenIntrinsics(scan.getTableToken()) && canSampleIndex(scan)) {
+            if (scan != null && !isCountFromScan && !state.context().isOverriddenIntrinsics(scan.getTableToken()) && canSampleIndex(scan)) {
                 state.adaptiveIndexes.add(input.sampleIndex());
             }
             if (isLatestBy && scan != null && isIndexedLatestBy(scan) && ChainTraits.ofPhysical(rows.getStages()).isStream()) {
@@ -2193,7 +2200,11 @@ final class BatchSegmentPlanner {
         final boolean isLatest = isIndexedLatestBy(scan);
         final boolean isBackward = isLatest || scan.getIndexDirection() == SortDirection.DESCENDING;
         final boolean isCoveringForced = scan.getIndexRead() == ScanPlan.IndexRead.COVERING && scan.hasHint(ScanPlan.HINT_FORCE_USE_COVERING);
-        return PhysicalScan.Index.of(kind, keyColumnIndex, isCoveringForced, coveringMapping, values, pattern,
+        final int tableKeyCol = scan.getSourceColumnIndexes().getQuick(keyColumnIndex);
+        final boolean isPostingCountable = !isLatest && !scan.isUpdate()
+                && isIndexRead(scan.getAccessPath())
+                && IndexType.isPosting(table.getIndexType(tableKeyCol));
+        return PhysicalScan.Index.of(kind, keyColumnIndex, isCoveringForced, isPostingCountable, coveringMapping, values, pattern,
                 pattern != null && MatchSymbolFunctionFactory.isNegatedPattern(pattern), isKeyOrder, isRankDescending, isBackward, isLatest,
                 indexLimit(generator.deliveries.of(scan).limit()));
     }

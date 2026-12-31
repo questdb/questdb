@@ -500,7 +500,7 @@ public final class ColumnBuffer implements QuietCloseable {
         data.putLong256(value);
     }
 
-    void appendBinary(BinarySequence value) {
+    public void appendBinary(BinarySequence value) {
         aux.putLong(data.putBin(value));
     }
 

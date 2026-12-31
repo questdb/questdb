@@ -811,10 +811,40 @@ public class BatchEngineTimeJoinTest extends AbstractBatchEngineTest {
                           tolerance: 10s
                     """;
             assertExplain("SELECT t.id, u.v FROM t ASOF JOIN u ON (k) TOLERANCE 10s", plan, 3);
-            // a hint that names a legacy search changes nothing
+            // hints for unindexed tables or legacy-only searches leave the plan on standard Frame Lookup
             for (String hint : new String[]{"asof_dense", "asof_index", "asof_linear", "asof_memoized", "asof_memoized_driveby"}) {
                 assertExplain("SELECT /*+ " + hint + "(t u) */ t.id, u.v FROM t ASOF JOIN u ON (k) TOLERANCE 10s", plan, 3);
             }
+            // asof_index on an indexed right SYMBOL column switches to indexed Frame Lookup for both ASOF and LT
+            execute("CREATE TABLE ui (v INT, k SYMBOL INDEX TYPE POSTING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            assertExplain("SELECT /*+ asof_index(t ui) */ t.id, ui.v FROM t ASOF JOIN ui ON (k) TOLERANCE 10s", """
+                    -------------------------------------------------------------
+                    | Id | Operation                          | Table | Workers |
+                    -------------------------------------------------------------
+                    |  0 | Projection                         |       |       1 |
+                    |* 1 | └─Asof Join Frame Lookup (Indexed) |       |       1 |
+                    |  2 |   ├─Table Scan                     | t     |       1 |
+                    |  3 |   └─Table Scan                     | ui    |       1 |
+                    -------------------------------------------------------------
+                    
+                      0 - columns: [t.id, ui.v]
+                      1 - condition: t.k = ui.k
+                          tolerance: 10s
+                    """, 3);
+            assertExplain("SELECT /*+ asof_index(t ui) */ t.id, ui.v FROM t LT JOIN ui ON (k) TOLERANCE 10s", """
+                    -----------------------------------------------------------
+                    | Id | Operation                        | Table | Workers |
+                    -----------------------------------------------------------
+                    |  0 | Projection                       |       |       1 |
+                    |* 1 | └─Lt Join Frame Lookup (Indexed) |       |       1 |
+                    |  2 |   ├─Table Scan                   | t     |       1 |
+                    |  3 |   └─Table Scan                   | ui    |       1 |
+                    -----------------------------------------------------------
+                    
+                      0 - columns: [t.id, ui.v]
+                      1 - condition: t.k = ui.k
+                          tolerance: 10s
+                    """, 3);
             assertExplain("SELECT t.id, u.v FROM t LT JOIN u", """
                     -------------------------------------------------
                     | Id | Operation              | Table | Workers |

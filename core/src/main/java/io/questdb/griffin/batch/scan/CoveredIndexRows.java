@@ -30,10 +30,12 @@ import io.questdb.griffin.batch.ColumnBuffer;
 import io.questdb.griffin.batch.ColumnView;
 import io.questdb.griffin.batch.ExecutionMemory;
 import io.questdb.griffin.batch.KeptBlock;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.idx.CoveredValues;
+import io.questdb.cairo.idx.CoveringRow;
 import io.questdb.cairo.idx.CoveringRowCursor;
 import io.questdb.cairo.sql.CoveredColumnDecoder;
 import io.questdb.cairo.sql.RecordMetadata;
@@ -123,9 +125,50 @@ final class CoveredIndexRows implements QuietCloseable {
     }
 
     /**
+     * Appends one covered row from {@code cursor} (such as a {@code SourceRowCursor} over a residual Delta
+     * partition), whose raw symbol key is {@code symbolKey}, directly into the buffers of {@code output}.
+     */
+    void appendCoveringRow(BatchView output, CoveringRow cursor, int symbolKey) {
+        for (int i = 0; i < mapping.length; i++) {
+            final int include = mapping[i];
+            final int type = metadata.getColumnType(i);
+            final ColumnBuffer buffer = output.getBuffer(i, type);
+            if (include == -1) {
+                Unsafe.putInt(buffer.appendFixedRows(1), symbolKey);
+            } else if (latestWidths[i] > 0) {
+                final long addr = buffer.appendFixedRows(1);
+                final int tag = latestTags[i];
+                switch (tag) {
+                    case ColumnType.DOUBLE -> Unsafe.putDouble(addr, cursor.getCoveredDouble(include));
+                    case ColumnType.LONG, ColumnType.TIMESTAMP, ColumnType.DATE, ColumnType.GEOLONG,
+                         ColumnType.DECIMAL64 -> Unsafe.putLong(addr, cursor.getCoveredLong(include));
+                    case ColumnType.INT, ColumnType.SYMBOL, ColumnType.IPv4, ColumnType.GEOINT, ColumnType.DECIMAL32 ->
+                            Unsafe.putInt(addr, cursor.getCoveredInt(include));
+                    default -> CoveredColumnDecoder.writeFixedWidthCovered(addr, 0, tag, cursor, include);
+                }
+            } else {
+                final int tag = latestTags[i];
+                switch (tag) {
+                    case ColumnType.VARCHAR -> buffer.appendVarchar(cursor.getCoveredVarcharA(include));
+                    case ColumnType.STRING -> buffer.appendStr(cursor.getCoveredStrA(include));
+                    case ColumnType.BINARY -> buffer.appendBinary(cursor.getCoveredBin(include));
+                    case ColumnType.ARRAY -> {
+                        final ArrayView value = cursor.getCoveredArray(include, type);
+                        buffer.appendArray(value == null ? ArrayConstant.NULL : value);
+                    }
+                    default -> throw CairoException.critical(0)
+                            .put("unsupported covered column type [tag=").put(tag).put(']');
+                }
+            }
+        }
+    }
+
+    /**
      * Empties the columns of {@code output}.
      */
     void begin(BatchView output) {
+        usesLatestSlab = false;
+        latestRowsAddr = 0;
         for (int i = 0; i < mapping.length; i++) {
             output.getBuffer(i, metadata.getColumnType(i)).clear();
         }

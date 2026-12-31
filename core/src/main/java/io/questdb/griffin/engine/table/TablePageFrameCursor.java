@@ -103,6 +103,21 @@ public interface TablePageFrameCursor extends PageFrameCursor {
         return null;
     }
 
+    /**
+     * Defers populating native column page addresses (and base {@code .i} aux dereferences) on emitted native page
+     * frames until {@link #ensureNativeColumnAddresses()} is called. Used by covering and metadata-only index scans
+     * so covered frames never page-fault or open base table column files.
+     */
+    default void setDeferNativeColumnAddresses(boolean defer) {
+    }
+
+    /**
+     * Lazily opens any unopened base native columns and populates native column page addresses for the current frame
+     * when deferred native address population is active (for example when a covering scan falls back to base columns).
+     */
+    default void ensureNativeColumnAddresses() {
+    }
+
     default int getPageFrameMaxRows() {
         return Integer.MAX_VALUE;
     }

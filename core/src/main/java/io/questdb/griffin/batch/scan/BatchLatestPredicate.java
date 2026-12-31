@@ -88,6 +88,14 @@ public final class BatchLatestPredicate implements QuietCloseable {
         return -1;
     }
 
+    void prepare(BatchView batch) {
+        predicate.prepare(batch);
+    }
+
+    boolean holds(int row) {
+        return predicate.holds(row);
+    }
+
     void leaveMorsel() {
         next = 0;
         predicate.leaveMorsel();

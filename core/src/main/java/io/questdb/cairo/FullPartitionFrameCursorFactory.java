@@ -77,7 +77,11 @@ public class FullPartitionFrameCursorFactory extends AbstractPartitionFrameCurso
         final TableReader reader = getReader(executionContext);
         try {
             if (reader.sharedPartitions == null) {
-                reader.setActiveColumns(columnIndexes);
+                if (isDeferBaseColumns()) {
+                    reader.setActiveColumnsNone(-1);
+                } else {
+                    reader.setActiveColumns(columnIndexes);
+                }
             }
             if (order == ORDER_ASC || ((order == ORDER_ANY || order < 0) && baseOrder != ORDER_DESC)) {
                 if (fwdCursor == null) {
@@ -137,7 +141,11 @@ public class FullPartitionFrameCursorFactory extends AbstractPartitionFrameCurso
         final TableReader reader = getReader(executionContext);
         try {
             if (reader.sharedPartitions == null) {
-                reader.setActiveColumns(columnIndexes);
+                if (isDeferBaseColumns()) {
+                    reader.setActiveColumnsNone(getTableDescriptor().getTimestampIndex());
+                } else {
+                    reader.setActiveColumns(columnIndexes);
+                }
             }
             if (fwdRangeCursor == null) {
                 fwdRangeIntervals = new LongList(2);
@@ -190,7 +198,11 @@ public class FullPartitionFrameCursorFactory extends AbstractPartitionFrameCurso
         final TableReader reader = getReader(executionContext);
         try {
             if (reader.sharedPartitions == null) {
-                reader.setActiveColumns(columnIndexes);
+                if (isDeferBaseColumns()) {
+                    reader.setActiveColumnsNone(getTableDescriptor().getTimestampIndex());
+                } else {
+                    reader.setActiveColumns(columnIndexes);
+                }
             }
             if (bwdRangeCursor == null) {
                 bwdRangeIntervals = new LongList(2);

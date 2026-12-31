@@ -91,6 +91,8 @@ public final class PhysicalScan extends PhysicalTableScan {
     private final boolean isIntervalWaiting;
     private final boolean hasParquetPartitions;
     private final boolean isUpdate;
+    private boolean isCountOnly;
+    private boolean isTailSnapshotRequired;
     private final @Nullable TableToken liveView;
     private final RecordMetadata metadata;
     private final int partitionBy;
@@ -284,6 +286,23 @@ public final class PhysicalScan extends PhysicalTableScan {
     }
 
     @Override
+    public boolean canCountIndexedRows() {
+        return index != null && index.isPostingCountable && !isUpdate;
+    }
+
+    @Override
+    public void requireTailSnapshot() {
+        checkDescribing();
+        isTailSnapshotRequired = true;
+    }
+
+    @Override
+    public void setCountOnly() {
+        checkDescribing();
+        isCountOnly = true;
+    }
+
+    @Override
     public boolean isParquetRead() {
         return hasParquetPartitions;
     }
@@ -328,7 +347,7 @@ public final class PhysicalScan extends PhysicalTableScan {
                 indexScan = index.build(scan, metadata, keys, instantiator, configuration, context);
             }
             final TableScan tableScan = new TableScan(getReadPath(), metadata, frames, columnIndexes, columnSizeShifts, isBackward, indexScan, liveView, isUpdate,
-                    isIntervalWaiting || keys != null && keys.waitsAtOpen(), isFrameSplitFixed());
+                    isIntervalWaiting || keys != null && keys.waitsAtOpen(), isFrameSplitFixed(), isCountOnly, isTailSnapshotRequired);
             tableScan.setDictColumns(getDictColumns());
             tableScan.setAuxOnlyColumns(getAuxOnlyColumns());
             return tableScan;
@@ -378,13 +397,22 @@ public final class PhysicalScan extends PhysicalTableScan {
      * The index read of a scan, see {@link IndexScan}: the key set of {@code kind}, from the values, the pattern or the
      * sub-query that the plan holds, and the order it delivers.
      */
-    public record Index(int kind, int keyColumnIndex, boolean isCoveringForced, @Nullable int[] coveringMapping,
+    public record Index(int kind, int keyColumnIndex, boolean isCoveringForced, boolean isPostingCountable,
+                        @Nullable int[] coveringMapping,
                         ObjList<BoundExpression> values,
                         @Nullable FunctionExpression pattern, boolean isNegated, boolean isKeyOrder,
                         boolean isRankDescending, boolean isRowBackward,
                         boolean isLatest, @Nullable LimitPlan limit) {
 
         public static Index of(int kind, int keyColumnIndex, boolean isCoveringForced, @Nullable int[] coveringMapping, ObjList<BoundExpression> values,
+                               @Nullable FunctionExpression pattern, boolean isNegated, boolean isKeyOrder, boolean isRankDescending, boolean isRowBackward,
+                               boolean isLatest, @Nullable LimitPlan limit) throws SqlException {
+            return of(kind, keyColumnIndex, isCoveringForced, false, coveringMapping, values, pattern, isNegated, isKeyOrder,
+                    isRankDescending, isRowBackward, isLatest, limit);
+        }
+
+        public static Index of(int kind, int keyColumnIndex, boolean isCoveringForced, boolean isPostingCountable, @Nullable int[] coveringMapping,
+                               ObjList<BoundExpression> values,
                                @Nullable FunctionExpression pattern, boolean isNegated, boolean isKeyOrder, boolean isRankDescending, boolean isRowBackward,
                                boolean isLatest, @Nullable LimitPlan limit) throws SqlException {
             for (int i = 0, n = values.size(); i < n; i++) {
@@ -396,7 +424,7 @@ public final class PhysicalScan extends PhysicalTableScan {
             if (limit != null) {
                 PhysicalLimit.checkBounds(limit);
             }
-            return new Index(kind, keyColumnIndex, isCoveringForced, coveringMapping, values, pattern, isNegated, isKeyOrder, isRankDescending,
+            return new Index(kind, keyColumnIndex, isCoveringForced, isPostingCountable, coveringMapping, values, pattern, isNegated, isKeyOrder, isRankDescending,
                     isRowBackward, isLatest, limit);
         }
 
@@ -423,7 +451,7 @@ public final class PhysicalScan extends PhysicalTableScan {
                 if (limit != null) {
                     bounds = PhysicalLimit.bounds(limit, limit.getChild().getOutput(), instantiator, context);
                 }
-                return new IndexScan(keyColumnIndex, isCoveringForced, coveringMapping, kind, functions, match, isNegated, keys, isKeyOrder,
+                return new IndexScan(keyColumnIndex, isCoveringForced, isPostingCountable, coveringMapping, kind, functions, match, isNegated, keys, isKeyOrder,
                         isRankDescending, isRowBackward, isLatest, bounds);
             } catch (Throwable th) {
                 Misc.freeObjList(functions, th);

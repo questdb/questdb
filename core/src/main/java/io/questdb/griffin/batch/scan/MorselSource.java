@@ -36,6 +36,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.idx.AbstractPostingIndexReader;
 import io.questdb.cairo.idx.IndexReader;
+import io.questdb.cairo.idx.SourceRowCursor;
 import io.questdb.cairo.sql.ColumnMapping;
 import io.questdb.cairo.sql.MmapPrefetchCoordinator;
 import io.questdb.cairo.sql.PageFrame;
@@ -44,6 +45,7 @@ import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.PageFrameMemory;
 import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.PartitionFormat;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.SqlException;
@@ -723,10 +725,23 @@ public final class MorselSource extends MorselReaderBase {
             long frameScanOffset,
             @Nullable MmapPrefetchCoordinator prefetchCoordinator
     ) {
+        claim(frame, serial, isDecoded, rowLo, rowHi, frameScanOffset, prefetchCoordinator, false);
+    }
+
+    void claim(
+            PageFrame frame,
+            int serial,
+            boolean isDecoded,
+            int rowLo,
+            int rowHi,
+            long frameScanOffset,
+            @Nullable MmapPrefetchCoordinator prefetchCoordinator,
+            boolean skipNativeAddresses
+    ) {
         // the decoders of the storages and the measures of windows map the columns that open() copies from the scan
         assert addressCache == null : "a source that views the frames of an operator's address cache claims no morsel";
         clearCoalesced();
-        morselFrame.of(frame, serial);
+        morselFrame.of(frame, serial, skipNativeAddresses);
         morselFrame.setPrefetchCoordinator(prefetchCoordinator);
         claimed(serial, isDecoded, rowLo, rowHi, frameScanOffset);
     }
@@ -837,6 +852,27 @@ public final class MorselSource extends MorselReaderBase {
      */
     void ofBitmap(LongList snapshots, int slot, DirectIntList keys, int keyLo, int keyHi, long indexRowLo) {
         selection = keySelections().indexKeys.ofBitmap(snapshots, slot, keys, keyLo, keyHi, indexRowLo);
+    }
+
+    /**
+     * Drains up to {@code maxRows} covered rows from a residual Delta {@link SourceRowCursor} under the scan claim
+     * lock into this source's writable storage.
+     */
+    void ofDeltaCovered(SourceRowCursor cursor, int maxRows, @Nullable SqlExecutionCircuitBreaker cb) {
+        ensureStoragesOpen();
+        storages.ensureWritable();
+        selection = keySelections().covered.drainSourceCursor(cursor, maxRows, cb);
+    }
+
+    /**
+     * Drains up to {@code maxRows} latest covered rows from a residual Delta {@link SourceRowCursor} under the scan
+     * claim lock into this source's writable storage.
+     */
+    void ofDeltaCoveredLatest(SourceRowCursor cursor, int maxRows, @Nullable SqlExecutionCircuitBreaker cb, IndexScan latest) {
+        ensureStoragesOpen();
+        storages.ensureWritable();
+        final KeySelections ks = keySelections();
+        selection = ks.covered.drainSourceCursorLatest(cursor, maxRows, cb, latest, claimedSerial, ks.latest.predicate() != null);
     }
 
     /**

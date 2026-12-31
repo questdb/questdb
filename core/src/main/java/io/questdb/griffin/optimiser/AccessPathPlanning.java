@@ -664,7 +664,7 @@ final class AccessPathPlanning implements Mutable {
                 isNegated = true;
             }
         }
-        if (patternIndex < 0 || limitCount(scan) != null && LogicalPlans.mayBeNegativeLimit(scan.getLimitLo())) {
+        if (patternIndex < 0 || !context.isBatch() && limitCount(scan) != null && LogicalPlans.mayBeNegativeLimit(scan.getLimitLo())) {
             return false;
         }
         final FunctionExpression pattern = (FunctionExpression) conjuncts.getQuick(patternIndex);

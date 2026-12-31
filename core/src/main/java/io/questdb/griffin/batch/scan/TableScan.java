@@ -132,6 +132,9 @@ public final class TableScan extends AbstractTableScan {
     // the live view whose in-memory tier the frames are routed through, or null
     private final @Nullable TableToken liveView;
     private final boolean isUpdate;
+    private final boolean isCountOnly;
+    private final boolean isTailSnapshotRequired;
+    private final boolean isDeferBaseColumns;
     // the runtime intervals of the frames or the keys of the index read can wait for WAL progress as the scan opens
     private final boolean isOpenWaiting;
     private final PartitionFrameCursorFactory partitionFrames;
@@ -202,16 +205,33 @@ public final class TableScan extends AbstractTableScan {
     public TableScan(ReadPathPolicy.ReadPath readPath, RecordMetadata metadata, PartitionFrameCursorFactory partitionFrames, IntList columnIndexes,
                      IntList columnSizeShifts, boolean isBackward, @Nullable IndexScan index, @Nullable TableToken liveView, boolean isUpdate,
                      boolean isOpenWaiting, boolean isFrameSplitFixed) {
+        this(readPath, metadata, partitionFrames, columnIndexes, columnSizeShifts, isBackward, index, liveView, isUpdate,
+                isOpenWaiting, isFrameSplitFixed, false, false);
+    }
+
+    public TableScan(ReadPathPolicy.ReadPath readPath, RecordMetadata metadata, PartitionFrameCursorFactory partitionFrames, IntList columnIndexes,
+                     IntList columnSizeShifts, boolean isBackward, @Nullable IndexScan index, @Nullable TableToken liveView, boolean isUpdate,
+                     boolean isOpenWaiting, boolean isFrameSplitFixed, boolean isCountOnly, boolean isTailSnapshotRequired) {
         super(metadata, columnIndexes, isBackward, isFrameSplitFixed);
         readPath.onBuild(ReadPathPolicy.Path.MAPPED);
         assert liveView == null || index == null;
         this.isUpdate = isUpdate;
         this.isOpenWaiting = isOpenWaiting;
+        this.isCountOnly = isCountOnly;
+        this.isTailSnapshotRequired = isTailSnapshotRequired;
+        this.isDeferBaseColumns = index != null && !isUpdate && liveView == null
+                && (index.getCoveringMapping() != null || isCountOnly);
         assert !isUpdate || !isBackward;
         this.liveView = liveView;
         this.partitionFrames = partitionFrames;
         if (partitionFrames instanceof AbstractPartitionFrameCursorFactory factory && !factory.getTableToken().isLiveView()) {
             factory.setSnapshotColumns(columnIndexes, index == null && !isUpdate);
+            if (index != null && !isUpdate && isTailSnapshotRequired) {
+                factory.requireSnapshot();
+            }
+            if (isDeferBaseColumns) {
+                factory.setDeferBaseColumns(true);
+            }
         }
         this.columnSizeShifts = columnSizeShifts;
         this.index = index;
@@ -232,6 +252,9 @@ public final class TableScan extends AbstractTableScan {
         this.columnSizeShifts = null;
         this.isUpdate = false;
         this.isOpenWaiting = false;
+        this.isCountOnly = false;
+        this.isTailSnapshotRequired = false;
+        this.isDeferBaseColumns = false;
         this.index = index;
         this.liveView = null;
     }
@@ -492,6 +515,17 @@ public final class TableScan extends AbstractTableScan {
      * before the first claim. No LIMIT counts them from the tail, as {@link #calculateSize()} counts every such scan.
      */
     @Override
+    public boolean canCountRows() {
+        return index == null
+                || (!index.isLatest() && index.isPostingCountable() && !isUpdate && liveView == null && frames == null);
+    }
+
+    @Override
+    public boolean canLimitRows() {
+        return index == null && tailCursor == null;
+    }
+
+    @Override
     public void limitRows(long lo, long hi) {
         assert 0 <= lo && lo <= hi && frameSerial == 0 && index == null && tailCursor == null;
         rowLo = lo;
@@ -519,7 +553,7 @@ public final class TableScan extends AbstractTableScan {
         isIndexOpen = false;
         clearTopKPruner();
         origPartitionFrameCursor = null;
-        openContext = runtimeFilters.hasFilters() ? executionContext : null;
+        openContext = executionContext;
         runtimeFilters.resetForOpen(!isSamplingIndex);
         if (frames != null) {
             openCursor = frames.open(executionContext);
@@ -538,6 +572,15 @@ public final class TableScan extends AbstractTableScan {
             if (index != null) {
                 if (hasRuntimeFilters() && !index.isLatest() && !isOpenWaiting && !isSamplingIndex) {
                     isIndexOpen = false;
+                } else if (isCountOnly && !index.isLatest() && !isSamplingIndex) {
+                    try {
+                        index.openKeysOnly(tableCursor, executionContext);
+                        isIndexOpen = true;
+                    } catch (QueryPendingException e) {
+                        // the open of the key sub-query waits: the scan opens again once the wait ends
+                        releaseScan();
+                        throw e;
+                    }
                 } else {
                     try {
                         index.open(tableCursor, executionContext);
@@ -861,7 +904,7 @@ public final class TableScan extends AbstractTableScan {
 
     @Override
     public long preDynamicFilterReportedSize() {
-        return openCursor.hasActivePushdownFilter() ? -1 : openCursor.intervalSize();
+        return index != null || openCursor.hasActivePushdownFilter() ? -1 : openCursor.intervalSize();
     }
 
     /**
@@ -869,7 +912,7 @@ public final class TableScan extends AbstractTableScan {
      */
     @Override
     public long reportedSize() {
-        return hasRuntimeFilters() || openCursor.hasActivePushdownFilter() ? -1 : openCursor.size();
+        return index != null || hasRuntimeFilters() || openCursor.hasActivePushdownFilter() ? -1 : openCursor.size();
     }
 
     @Override
@@ -919,6 +962,9 @@ public final class TableScan extends AbstractTableScan {
         if (openCursor.hasActivePushdownFilter()) {
             return -1;
         }
+        if (index != null) {
+            return calculateIndexedSize();
+        }
         final long size = openCursor.intervalSize();
         if (size > -1) {
             return size;
@@ -927,6 +973,23 @@ public final class TableScan extends AbstractTableScan {
         openCursor.calculateSize(counter);
         openCursor.toTop();
         return counter.get();
+    }
+
+    private long calculateIndexedSize() {
+        if (index.isLatest() || !index.isPostingCountable() || isUpdate || liveView != null || frames != null
+                || openCursor != pageFrameCursor || tailCursor != null) {
+            return -1;
+        }
+        if (!isIndexOpen) {
+            if (openContext == null) {
+                return -1;
+            }
+            openDeferredIndexKeysOnly(pageFrameCursor);
+        }
+        if (index.isEmpty()) {
+            return 0;
+        }
+        return index.calculateSize(pageFrameCursor, openContext != null ? openContext.getCircuitBreaker() : null);
     }
 
     /**
@@ -1077,6 +1140,13 @@ public final class TableScan extends AbstractTableScan {
         if (index != null && !isIndexOpen && pageFrameCursor != null && openContext != null) {
             openDeferredIndex(pageFrameCursor);
         }
+        if (index != null && isIndexOpen && !index.isCountRowsDone() && pageFrameCursor != null && openContext != null) {
+            try {
+                index.finishCountRows(pageFrameCursor, openContext);
+            } catch (SqlException e) {
+                throw CairoException.nonCritical().put(e.getFlyweightMessage());
+            }
+        }
         if (rowsLeft == 0 || index != null && index.isComplete()) {
             return false;
         }
@@ -1088,13 +1158,15 @@ public final class TableScan extends AbstractTableScan {
                 return false;
             }
         }
+        final boolean isDeltaCovered = index != null && index.isDeltaCoveredFrame();
+        final boolean isCoveredFrame = coveredReader != null || isDeltaCovered;
         final boolean isAdmittingSlice = isSinkAdmitting
                 && !target.isWholeFrameRequired()
                 && index == null
                 && tailCursor == null
                 && admittingClaimedRows < ADMITTING_PARQUET_SLICE_LIMIT;
-        final boolean isWholeFrame = target.isWholeFrameRequired() || index != null && index.isLatest()
-                || coveredReader == null && isFrameDecoded && !isAdmittingSlice;
+        final boolean isWholeFrame = target.isWholeFrameRequired() || isDeltaCovered || index != null && index.isLatest()
+                || !isCoveredFrame && isFrameDecoded && !isAdmittingSlice;
         final long rowLimit = isAdmittingSlice
                 ? Math.min(maxRows, 4L * target.getBatchRows())
                 : index == null ? maxRows : index.rowLimit(coveredReader == null ? maxRows : index.coveredRowLimit(maxRows, target.getBatchRows()));
@@ -1109,12 +1181,14 @@ public final class TableScan extends AbstractTableScan {
             hi = (int) Math.min(isWholeFrame ? frameRowHi : Math.min(frameRowHi, (long) frameRow + rowLimit), frameRow + rowsLeft);
         }
         assert lo < hi;
-        final @Nullable MmapPrefetchCoordinator prefetchCoord = isFrameDecoded ? resolveMmapPrefetchCoordinator(frame, target) : null;
-        target.claim(frame, frameSerial, isFrameDecoded, lo, hi, !isTail && requestedRowIds == RowIds.ORDINAL ? claimedScanRows() - lo : -1, prefetchCoord);
+        final @Nullable MmapPrefetchCoordinator prefetchCoord = isFrameDecoded && !isCoveredFrame ? resolveMmapPrefetchCoordinator(frame, target) : null;
+        target.claim(frame, frameSerial, isFrameDecoded, lo, hi, !isTail && requestedRowIds == RowIds.ORDINAL ? claimedScanRows() - lo : -1, prefetchCoord, isCoveredFrame);
         final boolean hasMoreKeyUnits = index != null
-                && index.claim(frame, target, coveredReader, rowIds() == RowIds.FRAME && (coveredReader != null || !isFrameDecoded));
+                && index.claim(frame, target, coveredReader, rowIds() == RowIds.FRAME && (coveredReader != null || !isFrameDecoded), maxRows);
         if (analysis != null) {
-            if (index == null || !index.isLatest()) {
+            if (isCoveredFrame) {
+                hasAnalyzedClaim = true;
+            } else if (index == null || !index.isLatest()) {
                 countAnalyzedMorselBytes(frame, isFrameDecoded, lo, hi);
             } else if (frameSerial != analyzedLastFrameSerial) {
                 analyzedLastFrameSerial = frameSerial;
@@ -1313,13 +1387,26 @@ public final class TableScan extends AbstractTableScan {
     @Override
     public boolean openTail(SqlExecutionContext context) throws SqlException {
         if (hasRuntimeFilters() || !(partitionFrames instanceof AbstractPartitionFrameCursorFactory factory) || factory.getSnapshot() == null
-                || index != null || liveView != null || isUpdate || isEndFixed || requestedRowIds == RowIds.ORDINAL || rowLo != 0 || rowHi != Long.MAX_VALUE
+                || liveView != null || isUpdate || isEndFixed || requestedRowIds == RowIds.ORDINAL || rowLo != 0 || rowHi != Long.MAX_VALUE
                 || partitionFrames.isNonDeterministic() || openCursor.hasActivePushdownFilter()) {
             return false;
         }
+        if (index != null) {
+            if (!isIndexOpen || !index.canOpenTail(isBackward)) {
+                return false;
+            }
+            final TableReader r = pageFrameCursor != null ? pageFrameCursor.getTableReader() : null;
+            if (r != null && r.hasAnyDelta()) {
+                return false;
+            }
+        }
         assert frameSerial == 0 && tailCursor == null;
+        if (index != null) {
+            index.resetPartitionState();
+        }
         tailCursor = newPageCursor(!isBackward, context);
         try {
+            applyCoveringCursorMode(tailCursor);
             tailCursor.of(context, partitionFrames.getCursor(context, columnIndexes,
                     isBackward ? PartitionFrameCursorFactory.ORDER_ASC : PartitionFrameCursorFactory.ORDER_DESC));
         } catch (Throwable th) {
@@ -1328,6 +1415,12 @@ public final class TableScan extends AbstractTableScan {
             throw th;
         }
         return true;
+    }
+
+    private void applyCoveringCursorMode(TablePageFrameCursor cursor) {
+        if (isDeferBaseColumns) {
+            cursor.setDeferNativeColumnAddresses(true);
+        }
     }
 
     private TablePageFrameCursor newPageCursor(boolean backward, SqlExecutionContext context) {
@@ -1354,8 +1447,19 @@ public final class TableScan extends AbstractTableScan {
         }
     }
 
+    private void openDeferredIndexKeysOnly(TablePageFrameCursor tableCursor) {
+        try {
+            index.openKeysOnly(tableCursor, openContext);
+            isIndexOpen = true;
+            rowsLeft = index.isEmpty() ? 0 : rowHi - rowLo;
+        } catch (SqlException e) {
+            throw CairoException.nonCritical().put(e.getFlyweightMessage());
+        }
+    }
+
     private TablePageFrameCursor openTableCursor(SqlExecutionContext executionContext) throws SqlException {
         try {
+            applyCoveringCursorMode(pageFrameCursor);
             return pageFrameCursor.of(executionContext, partitionFrames.getCursor(executionContext, columnIndexes,
                     isBackward ? PartitionFrameCursorFactory.ORDER_DESC : PartitionFrameCursorFactory.ORDER_ASC));
         } catch (Throwable th) {
@@ -1856,9 +1960,16 @@ public final class TableScan extends AbstractTableScan {
             frame = next;
             boolean hasRows = true;
             if (index != null) {
-                hasRows = index.openFrame(next, openCursor instanceof TablePageFrameCursor table
+                final PageFrameCursor activeCursor = tailCursor != null ? tailCursor : openCursor;
+                hasRows = index.openFrame(next, activeCursor instanceof TablePageFrameCursor table
                         ? table.getTableReader().getPartitionRowCount(next.getPartitionIndex()) : rowCount);
                 coveredReader = index.coveringReader(next);
+                if (next.getFormat() == PartitionFormat.NATIVE
+                        && activeCursor instanceof TablePageFrameCursor table
+                        && ((hasRows && coveredReader == null && !index.isDeltaCoveredFrame())
+                        || (retainer != null && retainer.isRecording()))) {
+                    table.ensureNativeColumnAddresses();
+                }
             }
             if (retainer != null) {
                 retainer.add(frameSerial, next);

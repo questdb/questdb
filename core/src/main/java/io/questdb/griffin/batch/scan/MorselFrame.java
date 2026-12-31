@@ -68,6 +68,7 @@ public final class MorselFrame implements PageFrameMemory {
     private long claim = -1;
     private byte format = -1;
     private long frameSize;
+    private boolean hasNativeAddresses;
     private @Nullable ParquetDecoder parquetDecoder;
     private @Nullable MmapPrefetchCoordinator prefetchCoordinator;
     private int parquetRowGroup;
@@ -84,7 +85,7 @@ public final class MorselFrame implements PageFrameMemory {
 
     @Override
     public long getAuxPageAddress(int columnIndex) {
-        assert format == PartitionFormat.NATIVE : NOT_NATIVE;
+        assert format == PartitionFormat.NATIVE && hasNativeAddresses : NOT_NATIVE;
         return pages[columnIndex * PAGE_LONGS + AUX_ADDRESS];
     }
 
@@ -95,7 +96,7 @@ public final class MorselFrame implements PageFrameMemory {
 
     @Override
     public long getAuxPageSize(int columnIndex) {
-        assert format == PartitionFormat.NATIVE : NOT_NATIVE;
+        assert format == PartitionFormat.NATIVE && hasNativeAddresses : NOT_NATIVE;
         return pages[columnIndex * PAGE_LONGS + AUX_SIZE];
     }
 
@@ -126,7 +127,7 @@ public final class MorselFrame implements PageFrameMemory {
 
     @Override
     public long getPageAddress(int columnIndex) {
-        assert format == PartitionFormat.NATIVE : NOT_NATIVE;
+        assert format == PartitionFormat.NATIVE && hasNativeAddresses : NOT_NATIVE;
         return pages[columnIndex * PAGE_LONGS + DATA_ADDRESS];
     }
 
@@ -137,7 +138,7 @@ public final class MorselFrame implements PageFrameMemory {
 
     @Override
     public long getPageSize(int columnIndex) {
-        assert format == PartitionFormat.NATIVE : NOT_NATIVE;
+        assert format == PartitionFormat.NATIVE && hasNativeAddresses : NOT_NATIVE;
         return pages[columnIndex * PAGE_LONGS + DATA_SIZE];
     }
 
@@ -181,10 +182,11 @@ public final class MorselFrame implements PageFrameMemory {
      * Copies a previously captured native {@link MorselFrame} without touching a {@link PageFrame}.
      */
     void copyFrom(MorselFrame other) {
-        assert other.format == PartitionFormat.NATIVE;
+        assert other.format == PartitionFormat.NATIVE && other.hasNativeAddresses;
         claim++;
         format = other.format;
         frameSize = other.frameSize;
+        hasNativeAddresses = true;
         rowIdOffset = other.rowIdOffset;
         parquetDecoder = null;
         prefetchCoordinator = null;
@@ -202,6 +204,7 @@ public final class MorselFrame implements PageFrameMemory {
         claim++;
         format = PartitionFormat.NATIVE;
         frameSize = atomic.getFrameSize();
+        hasNativeAddresses = true;
         rowIdOffset = atomic.getRowIdOffset();
         parquetDecoder = null;
         prefetchCoordinator = null;
@@ -228,6 +231,7 @@ public final class MorselFrame implements PageFrameMemory {
         claim++;
         format = PartitionFormat.NATIVE;
         frameSize = sliceHi - sliceLo;
+        hasNativeAddresses = true;
         rowIdOffset = Rows.toRowID(partitionIndex, sliceLo);
         parquetDecoder = null;
         prefetchCoordinator = null;
@@ -282,6 +286,7 @@ public final class MorselFrame implements PageFrameMemory {
      */
     void forget() {
         format = -1;
+        hasNativeAddresses = false;
         serial = -1;
         parquetDecoder = null;
         prefetchCoordinator = null;
@@ -346,7 +351,12 @@ public final class MorselFrame implements PageFrameMemory {
      * Whether the claim before took {@code frame}, a native frame at {@code serial} of the scan.
      */
     boolean isOf(PageFrame frame, int serial) {
+        return isOf(frame, serial, false);
+    }
+
+    private boolean isOf(PageFrame frame, int serial, boolean skipNativeAddresses) {
         return this.serial == serial && format == PartitionFormat.NATIVE && frame.getFormat() == PartitionFormat.NATIVE
+                && (skipNativeAddresses || hasNativeAddresses)
                 && frameSize == frame.getPartitionHi() - frame.getPartitionLo()
                 && rowIdOffset == Rows.toRowID(frame.getPartitionIndex(), frame.getPartitionLo());
     }
@@ -355,9 +365,17 @@ public final class MorselFrame implements PageFrameMemory {
      * Copies {@code frame}, which is valid only during this call, the frame at {@code serial} of the scan.
      */
     void of(PageFrame frame, int serial) {
+        of(frame, serial, false);
+    }
+
+    /**
+     * Copies {@code frame}, skipping native column page address reads when {@code skipNativeAddresses} is true
+     * (covering index reads whose values come from index sidecars rather than base native pages).
+     */
+    void of(PageFrame frame, int serial, boolean skipNativeAddresses) {
         assert frame.getCoveredIncludeIndices() == null : "a covering index read publishes its values through CoveredIndexRows, not the frame";
         claim++;
-        if (isOf(frame, serial)) {
+        if (isOf(frame, serial, skipNativeAddresses)) {
             return;
         }
         format = frame.getFormat();
@@ -369,7 +387,8 @@ public final class MorselFrame implements PageFrameMemory {
         parquetRowGroupLo = frame.getParquetRowGroupLo();
         parquetRowGroupHi = frame.getParquetRowGroupHi();
         this.serial = serial;
-        if (format == PartitionFormat.NATIVE) {
+        if (format == PartitionFormat.NATIVE && !skipNativeAddresses) {
+            hasNativeAddresses = true;
             for (int i = 0, page = 0; i < columnCount; i++, page += PAGE_LONGS) {
                 pages[page + DATA_ADDRESS] = frame.getPageAddress(i);
                 pages[page + DATA_SIZE] = frame.getPageSize(i);
@@ -377,6 +396,8 @@ public final class MorselFrame implements PageFrameMemory {
                 pages[page + AUX_ADDRESS] = isVarSize ? frame.getAuxPageAddress(i) : 0;
                 pages[page + AUX_SIZE] = isVarSize ? frame.getAuxPageSize(i) : 0;
             }
+        } else {
+            hasNativeAddresses = false;
         }
     }
 
@@ -395,6 +416,7 @@ public final class MorselFrame implements PageFrameMemory {
     void of(ParquetDecoder decoder, int rowGroup, int rowGroupLo, int rowGroupHi, long rowIdOffset, int serial) {
         format = PartitionFormat.PARQUET;
         frameSize = rowGroupHi - rowGroupLo;
+        hasNativeAddresses = false;
         this.rowIdOffset = rowIdOffset;
         parquetDecoder = decoder;
         prefetchCoordinator = null;

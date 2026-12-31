@@ -187,6 +187,10 @@ final class LatestSelection extends RowSelection {
         return predicate != null && predicate.columns.size() > 0 ? predicate.columns : null;
     }
 
+    @Nullable BatchLatestPredicate predicate() {
+        return predicate;
+    }
+
     /**
      * Frees the candidate predicate.
      */

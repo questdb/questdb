@@ -184,6 +184,13 @@ public interface MorselScan extends QuietCloseable {
     boolean isIndexed();
 
     /**
+     * Whether {@link #calculateSize()} can count this scan's rows without reading table data.
+     */
+    default boolean canCountRows() {
+        return !isIndexed();
+    }
+
+    /**
      * Whether the scan reads the rows of the table through its index in this execution.
      */
     boolean isUsingIndex();

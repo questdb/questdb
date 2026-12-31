@@ -139,6 +139,14 @@ public final class PhysicalScanInput extends PhysicalSegmentInput {
     }
 
     /**
+     * Requests a pinned table reader snapshot on the underlying scan for negative {@code LIMIT -N} tail scans.
+     */
+    public void requireTailSnapshot() {
+        checkDescribing();
+        scan.requireTailSnapshot();
+    }
+
+    /**
      * Samples the index read of the scan in the execution that renders EXPLAIN, which reads the scan of the table's
      * frames under the handle this returns, see {@link #getTableScanHandle}.
      */
@@ -221,7 +229,7 @@ public final class PhysicalScanInput extends PhysicalSegmentInput {
      */
     @Override
     public boolean countsRows() {
-        return !scan.isIndexed() && !scan.hasRuntimeFilters();
+        return (!scan.isIndexed() || scan.canCountIndexedRows()) && !scan.hasRuntimeFilters();
     }
 
     /**

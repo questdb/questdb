@@ -162,6 +162,17 @@ public final class PhysicalSegment extends PhysicalSource<DriverSegment> {
         return rows.isScanProjection();
     }
 
+    /**
+     * Requests a pinned table reader snapshot on an underlying scan so negative {@code LIMIT -N} tail scans can open
+     * a reverse cursor at the same transaction snapshot.
+     */
+    void requireTailSnapshot() {
+        checkDescribing();
+        if (rows.getInput() instanceof PhysicalScanInput scan) {
+            scan.requireTailSnapshot();
+        }
+    }
+
     @Override
     public @Nullable PhysicalScanInput rowIdScan() {
         return rows.getTraits().isKeepingRowIds() ? rows.getInput().rowIdScan() : null;

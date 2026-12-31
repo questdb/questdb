@@ -26,27 +26,31 @@ package io.questdb.griffin.batch.join;
 
 import io.questdb.griffin.batch.BatchOperator;
 import io.questdb.griffin.batch.ExecutionScope;
+import io.questdb.griffin.batch.expr.NativePredicate;
 import io.questdb.griffin.batch.plan.ExplainNode;
 import io.questdb.griffin.batch.plan.PhysicalOperator;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * The description of a {@link BatchAsofJoin}: what its rows match by, and its slave, see {@link TimeSide}.
  */
 public final class PhysicalAsofJoin extends PhysicalOperator<BatchOperator> {
     private final AsofSide asof;
+    private final @Nullable AsofIndexSpec indexSpec;
     // the columns of the master that the join puts out
     private final IntList masterColumns;
     // what computes the values of the pairs, see PairLayout#addTo
     private final ObjList<PhysicalOperator<?>> pairStages;
     private final TimeSide slave;
 
-    private PhysicalAsofJoin(AsofSide asof, IntList masterColumns, ObjList<PhysicalOperator<?>> pairStages, TimeSide slave) {
+    private PhysicalAsofJoin(AsofSide asof, IntList masterColumns, ObjList<PhysicalOperator<?>> pairStages, TimeSide slave, @Nullable AsofIndexSpec indexSpec) {
         super(BatchAsofJoin.TRAITS);
         this.asof = asof;
+        this.indexSpec = indexSpec;
         this.masterColumns = masterColumns;
         this.pairStages = pairStages;
         this.slave = slave;
@@ -57,14 +61,30 @@ public final class PhysicalAsofJoin extends PhysicalOperator<BatchOperator> {
      * which the planner describes in {@code scope}. Takes {@code slave}, on success or failure.
      */
     public static PhysicalAsofJoin of(AsofSide asof, IntList masterColumns, TimeSide slave, ExecutionScope scope) throws SqlException {
+        return of(asof, masterColumns, slave, null, scope);
+    }
+
+    /**
+     * The join of the rows of {@code asof}, whose columns {@code masterColumns} it puts out, with those of {@code slave},
+     * using {@code indexSpec} for indexed frame lookup when non-null. Takes {@code slave} and {@code indexSpec},
+     * on success or failure.
+     */
+    public static PhysicalAsofJoin of(
+            AsofSide asof,
+            IntList masterColumns,
+            TimeSide slave,
+            @Nullable AsofIndexSpec indexSpec,
+            ExecutionScope scope
+    ) throws SqlException {
         final ObjList<PhysicalOperator<?>> pairStages = new ObjList<>();
         try {
             if (asof.pairs() != null) {
                 asof.pairs().addTo(pairStages, scope);
             }
-            return new PhysicalAsofJoin(asof, masterColumns, pairStages, slave);
+            return new PhysicalAsofJoin(asof, masterColumns, pairStages, slave, indexSpec);
         } catch (Throwable th) {
             Misc.freeObjList(pairStages, th);
+            Misc.free(indexSpec, th);
             Misc.free(slave, th);
             throw th;
         }
@@ -82,11 +102,25 @@ public final class PhysicalAsofJoin extends PhysicalOperator<BatchOperator> {
     @Override
     protected void freeOwned() {
         Misc.freeObjList(pairStages);
+        Misc.free(indexSpec);
         slave.close();
     }
 
     @Override
-    protected BatchAsofJoin build(ExecutionScope scope, int driver) throws SqlException {
+    protected BatchOperator build(ExecutionScope scope, int driver) throws SqlException {
+        if (indexSpec != null && asof.pairs() == null && slave instanceof TimeSide.Table tableSide) {
+            final FrameReader reader = (FrameReader) tableSide.newSlave(scope);
+            NativePredicate slavePredicate = null;
+            try {
+                final FrameTable frames = tableSide.getFrames(scope);
+                slavePredicate = indexSpec.newSlavePredicate(scope);
+                return BatchAsofJoin.ofIndexed(frames, reader, indexSpec, slavePredicate, masterColumns, slave.getRight().newColumns(asof.metadata()));
+            } catch (Throwable th) {
+                Misc.free(slavePredicate, th);
+                Misc.free(reader, th);
+                throw th;
+            }
+        }
         final TimeSlave rows = slave.newSlave(scope);
         PairValues filter = null;
         try {

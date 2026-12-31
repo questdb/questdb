@@ -600,6 +600,9 @@ public final class BatchOperatorLowering {
      */
     PhysicalLimit limit(LimitPlan limit, @Nullable PhysicalSegment segment, RecordMetadata metadata, ObjList<PhysicalOperator<?>> operators)
             throws SqlException {
+        if (segment != null && LogicalPlans.mayKeepLastRows(limit)) {
+            segment.requireTailSnapshot();
+        }
         final boolean isScanRowCount = segment != null && segment.isScanProjection() && ChainTraits.ofPhysical(operators).isProjection();
         // SubqueryCatalog prepares any scalar subquery in the runtime-constant bounds and BatchPlanExplainer claims it
         return new PhysicalLimit(limit, BatchCopier.forExecution(metadata), metadata.getColumnCount(), isScanRowCount);
