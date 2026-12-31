@@ -74,7 +74,6 @@ import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
-import io.questdb.std.Rnd;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.StringSink;
@@ -1266,55 +1265,6 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testUnionPointsMatchesUnionOfEachPoint() {
-        final Rnd rnd = TestUtils.generateRandom(LOG);
-        final long[] specials = {Numbers.LONG_NULL, Numbers.LONG_NULL + 1, -1, 0, 1, Long.MAX_VALUE - 1, Long.MAX_VALUE};
-        final LongList points = new LongList();
-        final LongList pointsCopy = new LongList();
-        for (int iteration = 0; iteration < 2_000; iteration++) {
-            final RuntimeIntervalModelBuilder each = newBuilder();
-            final RuntimeIntervalModelBuilder batch = newBuilder();
-            final int prior = rnd.nextInt(5);
-            final CloseCountingFunction eachFunction = new CloseCountingFunction();
-            final CloseCountingFunction batchFunction = new CloseCountingFunction();
-            for (RuntimeIntervalModelBuilder builder : new RuntimeIntervalModelBuilder[]{each, batch}) {
-                final Rnd priorRnd = new Rnd(iteration, prior);
-                switch (prior) {
-                    case 1 -> builder.intersectEmpty();
-                    case 2 -> {
-                        for (int i = 0, n = 1 + priorRnd.nextInt(4); i < n; i++) {
-                            final long lo = priorRnd.nextLong(40) - 10;
-                            builder.union(lo, lo + priorRnd.nextLong(5));
-                        }
-                    }
-                    case 3 -> builder.intersect(-5, 20);
-                    case 4 -> builder.unionRuntimeTimestamp(builder == each ? eachFunction : batchFunction, 0);
-                    default -> {
-                    }
-                }
-            }
-            points.clear();
-            for (int i = 0, n = rnd.nextInt(30); i < n; i++) {
-                points.add(rnd.nextInt(8) == 0 ? specials[rnd.nextInt(specials.length)] : rnd.nextLong(40) - 10);
-            }
-            pointsCopy.clear();
-            pointsCopy.add(points);
-            for (int i = 0, n = points.size(); i < n; i++) {
-                each.union(points.getQuick(i), points.getQuick(i));
-            }
-            batch.unionPoints(pointsCopy);
-            Assert.assertEquals(each.getStaticIntervals(), batch.getStaticIntervals());
-            Assert.assertEquals(each.hasIntervalFilters(), batch.hasIntervalFilters());
-            Assert.assertEquals(each.isStatic(), batch.isStatic());
-            Assert.assertEquals(each.isEmptySet(), batch.isEmptySet());
-            each.clear();
-            batch.clear();
-            Assert.assertEquals(prior == 4 ? 1 : 0, eachFunction.closeCount);
-            Assert.assertEquals(prior == 4 ? 1 : 0, batchFunction.closeCount);
-        }
-    }
-
-    @Test
     public void testWindowJoinMergeIgnoresMixedTimestampPrecision() throws Exception {
         final LongList masterIntervals = new LongList();
         masterIntervals.add(150_000L, 160_000L);
@@ -1637,88 +1587,6 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
             Assert.assertEquals(1, aliasCursor.cursorClosedCount);
         }
         Assert.assertEquals(1, aliasCursor.closeCount);
-    }
-
-    @Test
-    public void testSubtractPointsMatchesSubtractIntervalOfEachPoint() throws Exception {
-        final Rnd rnd = new Rnd(0x5B7A1234L, 0x9E3779B9L);
-        final long[] specials = {
-                Long.MIN_VALUE,
-                Long.MIN_VALUE + 1,
-                -1,
-                0,
-                1,
-                Long.MAX_VALUE - 1,
-                Long.MAX_VALUE
-        };
-        final LongList points = new LongList();
-        final LongList pointsCopy = new LongList();
-
-        // 1. Static, empty, flat-dynamic, and tree-mode random oracle comparison
-        for (int iteration = 0; iteration < 1_000; iteration++) {
-            final RuntimeIntervalModelBuilder each = newBuilder();
-            final RuntimeIntervalModelBuilder batch = newBuilder();
-            final int prior = rnd.nextInt(6);
-            final CloseCountingFunction eachFn1 = new CloseCountingFunction(5);
-            final CloseCountingFunction batchFn1 = new CloseCountingFunction(5);
-            final CloseCountingFunction eachFn2 = new CloseCountingFunction(12);
-            final CloseCountingFunction batchFn2 = new CloseCountingFunction(12);
-            for (RuntimeIntervalModelBuilder builder : new RuntimeIntervalModelBuilder[]{each, batch}) {
-                final Rnd priorRnd = new Rnd(iteration, prior);
-                switch (prior) {
-                    case 1 -> builder.intersectEmpty();
-                    case 2 -> {
-                        for (int i = 0, n = 1 + priorRnd.nextInt(4); i < n; i++) {
-                            final long lo = priorRnd.nextLong(40) - 10;
-                            builder.union(lo, lo + priorRnd.nextLong(5));
-                        }
-                    }
-                    case 3 -> builder.intersect(-5, 20);
-                    case 4 -> builder.intersect(builder == each ? eachFn1 : batchFn1, 30L, (short) 0, 0);
-                    case 5 -> addDynamicOr(
-                            builder,
-                            builder == each ? eachFn1 : batchFn1,
-                            builder == each ? eachFn2 : batchFn2
-                    );
-                    default -> {
-                    }
-                }
-            }
-            points.clear();
-            for (int i = 0, n = rnd.nextInt(25); i < n; i++) {
-                points.add(rnd.nextInt(8) == 0 ? specials[rnd.nextInt(specials.length)] : rnd.nextLong(40) - 10);
-            }
-            pointsCopy.clear();
-            pointsCopy.add(points);
-            for (int i = 0, n = points.size(); i < n; i++) {
-                each.subtractInterval(points.getQuick(i), points.getQuick(i));
-            }
-            batch.subtractPoints(pointsCopy);
-            // Caller's points list must not be mutated
-            Assert.assertEquals(points, pointsCopy);
-            Assert.assertEquals(each.hasIntervalFilters(), batch.hasIntervalFilters());
-            Assert.assertEquals(each.isEmptySet(), batch.isEmptySet());
-            try (
-                    RuntimeIntrinsicIntervalModel eachModel = each.build();
-                    RuntimeIntrinsicIntervalModel batchModel = batch.build()
-            ) {
-                each.clear();
-                batch.clear();
-                Assert.assertEquals(
-                        eachModel.calculateIntervals(sqlExecutionContext),
-                        batchModel.calculateIntervals(sqlExecutionContext)
-                );
-            }
-            if (prior == 4) {
-                Assert.assertEquals(1, eachFn1.closeCount);
-                Assert.assertEquals(1, batchFn1.closeCount);
-            } else if (prior == 5) {
-                Assert.assertEquals(1, eachFn1.closeCount);
-                Assert.assertEquals(1, batchFn1.closeCount);
-                Assert.assertEquals(1, eachFn2.closeCount);
-                Assert.assertEquals(1, batchFn2.closeCount);
-            }
-        }
     }
 
     @Test
@@ -3448,7 +3316,7 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
             Assert.assertEquals(1, d2.closeCount);
         }
 
-        // 3. union(long, long), unionPoints(LongList), and unionIntervals(LongList) in tree mode
+        // 3. union(long, long) and unionIntervals(LongList) in tree mode
         {
             final RuntimeIntervalModelBuilder builder = newFailingBuilder();
             final long day2Start = MicrosFormatUtils.parseTimestamp("2024-01-02T00:00:00.000000Z");
@@ -3457,17 +3325,14 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
             final CloseCountingFunction d2 = new CloseCountingFunction(300);
             addDynamicOr(builder, d1, d2);
             builder.union(100, 200);
-            builder.unionPoints(new LongList(new long[]{400, 75, 400}));
             applySearch(builder, IntervalOperation.UNION, "2024-01-02", 0);
 
             try (RuntimeIntrinsicIntervalModel model = builder.build()) {
                 assertIntervals(
                         model.calculateIntervals(sqlExecutionContext),
                         50, 50,
-                        75, 75,
                         100, 200,
                         300, 300,
-                        400, 400,
                         day2Start, day2End
                 );
             }

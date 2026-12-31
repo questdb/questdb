@@ -65,7 +65,7 @@ import org.jetbrains.annotations.Nullable;
 /**
  * Timestamp bounds for a single generated scan occurrence.
  */
-public final class IntervalExtractor implements Mutable {
+public class IntervalExtractor implements Mutable {
     private static final int BRANCH_EMPTY_EXACT = 1;
     private static final int BRANCH_EMPTY_INEXACT = 2;
     private static final int BRANCH_EXACT = 3;
@@ -84,17 +84,17 @@ public final class IntervalExtractor implements Mutable {
     private final ObjList<BoundExpression> conjuncts = new ObjList<>();
     private final ObjList<BoundExpression> flattenStack = new ObjList<>();
     private final ColumnExpression identityColumn = new ColumnExpression();
+    private final LongList inIntervals = new LongList();
     private final Interval interval;
     private final boolean isNestedOffset;
     private final ObjList<BoundExpression> orTreeNodes = new ObjList<>();
-    private final LongList points = new LongList();
-    private final RuntimeIntervalModelBuilder rootIntervals = new RuntimeIntervalModelBuilder();
+    private final RuntimeIntervalModelBuilder rootIntervals;
     private final LongList tempInvertedIntervals = new LongList();
     private final IntList traverseArgIndices = new IntList();
     private IntervalAnalysis analysis;
     private IntervalBoundSource bounds;
     private boolean hasParquetPartitions;
-    private RuntimeIntervalModelBuilder intervals = rootIntervals;
+    private RuntimeIntervalModelBuilder intervals;
     private boolean isBoundSpeculationAllowed;
     private boolean isInOrSubtree;
     private boolean isIntrinsicFalse;
@@ -105,11 +105,29 @@ public final class IntervalExtractor implements Mutable {
         this(configuration, new Interval(), false);
     }
 
-    private IntervalExtractor(CairoConfiguration configuration, Interval interval,
-                              boolean isNestedOffset) {
+    /**
+     * Allows subclasses in tests to supply a custom root {@link RuntimeIntervalModelBuilder}
+     * without reflection.
+     */
+    protected IntervalExtractor(CairoConfiguration configuration, RuntimeIntervalModelBuilder rootIntervals) {
+        this(configuration, new Interval(), false, rootIntervals);
+    }
+
+    private IntervalExtractor(CairoConfiguration configuration, Interval interval, boolean isNestedOffset) {
+        this(configuration, interval, isNestedOffset, new RuntimeIntervalModelBuilder());
+    }
+
+    private IntervalExtractor(
+            CairoConfiguration configuration,
+            Interval interval,
+            boolean isNestedOffset,
+            RuntimeIntervalModelBuilder rootIntervals
+    ) {
         this.configuration = configuration;
         this.interval = interval;
         this.isNestedOffset = isNestedOffset;
+        this.rootIntervals = rootIntervals;
+        this.intervals = rootIntervals;
     }
 
     public RuntimeIntrinsicIntervalModel build(int partitionBy) {
@@ -129,7 +147,7 @@ public final class IntervalExtractor implements Mutable {
         intervals = rootIntervals;
         conjuncts.clearAndTrim(Trimmable.MAX_RETAINED_CAPACITY);
         identityColumn.clear();
-        points.clearAndTrim(Trimmable.MAX_RETAINED_CAPACITY);
+        inIntervals.clearAndTrim(MAX_RETAINED_SCRATCH_CAPACITY);
         tempInvertedIntervals.clearAndTrim(MAX_RETAINED_SCRATCH_CAPACITY);
         flattenStack.clear();
         if (flattenStack.capacity() > MAX_RETAINED_SCRATCH_CAPACITY) {
@@ -217,6 +235,14 @@ public final class IntervalExtractor implements Mutable {
         assert timestampType != 0 : "interval extractor not initialized";
         executionContext.overrideWhereIntervals(tableToken, intervals, timestampType);
         isIntrinsicFalse |= intervals.isEmptySet();
+    }
+
+    /**
+     * Creates a scratch {@link RuntimeIntervalModelBuilder} for the builder pool. Overridable so
+     * tests can count interval builder operations without reflection.
+     */
+    protected RuntimeIntervalModelBuilder newIntervalModelBuilder() {
+        return new RuntimeIntervalModelBuilder();
     }
 
     private static long constantBoundValue(ConstantExpression constant, TimestampDriver driver) {
@@ -395,7 +421,7 @@ public final class IntervalExtractor implements Mutable {
     private RuntimeIntervalModelBuilder borrowBuilder() {
         final RuntimeIntervalModelBuilder builder = builderPool.size() > 0
                 ? builderPool.popLast()
-                : new RuntimeIntervalModelBuilder();
+                : newIntervalModelBuilder();
         builder.of(timestampType, PartitionBy.NONE, configuration);
         return builder;
     }
@@ -403,6 +429,23 @@ public final class IntervalExtractor implements Mutable {
     private Function boundFunction(BoundExpression bound, OutputSchema input, SqlExecutionContext executionContext) throws SqlException {
         return bound instanceof CursorExpression cursor ? bounds.instantiateTimestampCursor(cursor, input, executionContext)
                 : runtimeBound(bound, input, executionContext);
+    }
+
+    private void collectStaticInIntervals(FunctionExpression predicate, boolean isNullIncluded) {
+        for (int i = 1, count = predicate.getArgumentCount(); i < count; i++) {
+            final BoundExpression element = predicate.argumentAt(i);
+            if (element instanceof ConstantExpression constant) {
+                final LongList elementIntervals = elementIntervals(constant);
+                if (elementIntervals != null) {
+                    inIntervals.add(elementIntervals);
+                } else if (isExactTimestampElement(constant)) {
+                    final long value = timestampValue(constant);
+                    if (isNullIncluded || value != Numbers.LONG_NULL) {
+                        inIntervals.add(value, value);
+                    }
+                }
+            }
+        }
     }
 
     private BoundExpression extract(BoundExpression predicate, int timestampColumnId, int timestampType, boolean hasParquetPartitions,
@@ -1253,76 +1296,46 @@ public final class IntervalExtractor implements Mutable {
             }
         }
         if (negated) {
-            points.clear();
-            for (int i = count - 1; i > 0; i--) {
-                final ConstantExpression constant = (ConstantExpression) predicate.argumentAt(i);
-                final LongList elementIntervals = elementIntervals(constant);
-                if (elementIntervals != null) {
-                    intervals.subtractIntervals(elementIntervals);
-                } else if (isExactTimestampElement(constant)) {
-                    points.add(timestampValue(constant));
-                }
-            }
-            if (points.size() > 0) {
-                intervals.subtractPoints(points);
+            inIntervals.clear();
+            try {
+                collectStaticInIntervals(predicate, true);
+                assert inIntervals.size() > 0;
+                IntervalUtils.sortAndUnionInPlace(inIntervals, 0);
+                intervals.subtractIntervals(inIntervals);
+            } finally {
+                inIntervals.clearAndTrim(MAX_RETAINED_SCRATCH_CAPACITY);
             }
             isIntrinsicFalse |= intervals.isEmptySet();
             return null;
         }
-        if (!hasRuntime && !intervals.hasIntervalFilters()) {
-            points.clear();
-            boolean hasMatchable = false;
-            for (int i = count - 1; i > 0; i--) {
-                final ConstantExpression constant = (ConstantExpression) predicate.argumentAt(i);
-                final LongList elementIntervals = elementIntervals(constant);
-                if (elementIntervals != null) {
-                    if (points.size() > 0) {
-                        intervals.unionPoints(points);
-                        points.clear();
-                    }
-                    intervals.unionIntervals(elementIntervals);
-                    hasMatchable = true;
-                } else if (isExactTimestampElement(constant)) {
-                    final long value = timestampValue(constant);
-                    if (value != Numbers.LONG_NULL) {
-                        points.add(value);
-                        hasMatchable = true;
-                    }
+        if (!hasRuntime && intervals.isStatic()) {
+            inIntervals.clear();
+            try {
+                collectStaticInIntervals(predicate, false);
+                if (inIntervals.size() == 0) {
+                    intersectEmpty();
+                } else {
+                    IntervalUtils.sortAndUnionInPlace(inIntervals, 0);
+                    intervals.intersectIntervals(inIntervals);
+                    isIntrinsicFalse |= intervals.isEmptySet();
                 }
+            } finally {
+                inIntervals.clearAndTrim(MAX_RETAINED_SCRATCH_CAPACITY);
             }
-            if (!hasMatchable) {
-                intersectEmpty();
-            } else if (points.size() > 0) {
-                intervals.unionPoints(points);
-            }
-            isIntrinsicFalse |= intervals.isEmptySet();
             return null;
         }
         final RuntimeIntervalModelBuilder inBuilder = borrowBuilder();
         Throwable primaryFailure = null;
         try {
-            points.clear();
-            for (int i = 1; i < count; i++) {
-                final BoundExpression element = predicate.argumentAt(i);
-                if (element instanceof ConstantExpression constant) {
-                    final LongList elementIntervals = elementIntervals(constant);
-                    if (elementIntervals != null) {
-                        if (points.size() > 0) {
-                            inBuilder.unionPoints(points);
-                            points.clear();
-                        }
-                        inBuilder.unionIntervals(elementIntervals);
-                    } else if (isExactTimestampElement(constant)) {
-                        final long value = timestampValue(constant);
-                        if (value != Numbers.LONG_NULL) {
-                            points.add(value);
-                        }
-                    }
+            inIntervals.clear();
+            try {
+                collectStaticInIntervals(predicate, false);
+                if (inIntervals.size() > 0) {
+                    IntervalUtils.sortAndUnionInPlace(inIntervals, 0);
+                    inBuilder.unionIntervals(inIntervals);
                 }
-            }
-            if (points.size() > 0) {
-                inBuilder.unionPoints(points);
-                points.clear();
+            } finally {
+                inIntervals.clearAndTrim(MAX_RETAINED_SCRATCH_CAPACITY);
             }
             if (hasRuntime) {
                 for (int i = 1; i < count; i++) {

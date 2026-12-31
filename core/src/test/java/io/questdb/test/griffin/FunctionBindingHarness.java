@@ -298,6 +298,10 @@ public final class FunctionBindingHarness implements Closeable {
         return rewriter.copyRemappedColumns(expression, projection);
     }
 
+    public FunctionInstantiator getInstantiator() {
+        return instantiator;
+    }
+
     public BoundExpressionRewriter getRewriter() {
         return rewriter;
     }

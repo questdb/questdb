@@ -25,16 +25,31 @@
 package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.FunctionParser;
+import io.questdb.griffin.InstantiatedIntervalBounds;
+import io.questdb.griffin.IntervalBoundSource;
+import io.questdb.griffin.IntervalExtractor;
+import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.test.TestTimestampDriftFactory;
+import io.questdb.griffin.model.RuntimeIntervalModel;
+import io.questdb.griffin.model.RuntimeIntervalModelBuilder;
+import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.FilterPlan;
+import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.std.Chars;
+import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
 import io.questdb.std.Rnd;
 import io.questdb.std.datetime.microtime.Micros;
@@ -4356,9 +4371,10 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                     execute("ALTER TABLE t_in_empty_us CONVERT PARTITION TO PARQUET WHERE ts >= '2024-01-01'");
                 }
 
-                // All-NULL multi-element IN with an outer timestamp filter: IntervalExtractor.intersectIn
-                // evaluates ts >= '2024-01-01' first, enters the inBuilder path, skips all NULL elements,
-                // and hits the !inBuilder.hasIntervalFilters() empty guard instead of treating IN as a no-op.
+                // All-NULL multi-element IN with a static outer timestamp filter: IntervalExtractor.intersectIn
+                // evaluates ts >= '2024-01-01' first, enters the static path (intervals.isStatic()),
+                // skips all NULL elements so inIntervals stays empty, and calls intersectEmpty()
+                // instead of treating IN as a no-op.
                 final String[] emptyNullQueries = {
                         "SELECT v, ts FROM t_in_empty_us WHERE %s IN (NULL, NULL) AND %s >= '2024-01-01'",
                         "SELECT v, ts FROM t_in_empty_us WHERE %s IN (NULL::timestamp, NULL::long, NULL::date) AND %s >= '2024-01-01'"
@@ -4374,9 +4390,9 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                             .returns("v\tts\n");
                 }
 
-                // Empty day-filtered tick literal with NULL and an outer filter: IntervalExtractor.intersectIn
-                // passes the empty elementIntervals list to inBuilder.unionIntervals (marking inBuilder empty
-                // with intervalApplied=true) and skips NULL.
+                // Empty day-filtered tick literal with NULL and a static outer filter:
+                // collectStaticInIntervals appends the empty elementIntervals list and skips NULL,
+                // leaving inIntervals empty so the static path calls intersectEmpty().
                 final String emptyTickWithNullSql = "SELECT v, ts FROM t_in_empty_us WHERE ts IN ('2024-01-02#Mon', NULL) AND ts >= '2024-01-01'";
                 final String emptyTickWithNullOracle = "SELECT v, ts FROM t_in_empty_us WHERE nts IN ('2024-01-02#Mon', NULL) AND nts >= '2024-01-01'";
                 assertMatchesOracle(emptyTickWithNullSql, emptyTickWithNullOracle);
@@ -4513,8 +4529,8 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                     execute("ALTER TABLE t_in_tick CONVERT PARTITION TO PARQUET WHERE ts >= '2024-01-01'");
                 }
 
-                // Point before tick interval with outer filter: flushes accumulated points into
-                // inBuilder before calling inBuilder.unionIntervals(elementIntervals).
+                // Point before tick interval with outer filter: intersectIn batches both into
+                // inIntervals before intersecting with the static outer range.
                 final String pointThenTick = "SELECT v, ts FROM t_in_tick WHERE ts IN ('2024-01-01T12:00:00.000000Z', '2024-01-02;1h') AND ts >= '2024-01-01'";
                 final String pointThenTickOracle = "SELECT v, ts FROM t_in_tick WHERE nts IN ('2024-01-01T12:00:00.000000Z', '2024-01-02;1h') AND nts >= '2024-01-01'";
                 assertMatchesOracle(pointThenTick, pointThenTickOracle);
@@ -4544,8 +4560,7 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                                 4\t2024-01-02T00:45:00.000000Z
                                 """);
 
-                // Tick interval before point with outer filter (empty points buffer before unionIntervals)
-                // and without outer filter (fast-path reverse loop flush before unionIntervals).
+                // Tick interval before point with and without an outer filter.
                 final String tickThenPoint = "SELECT v, ts FROM t_in_tick WHERE ts IN ('2024-01-02;1h', '2024-01-03T12:00:00.000000Z') AND ts >= '2024-01-02'";
                 final String tickThenPointOracle = "SELECT v, ts FROM t_in_tick WHERE nts IN ('2024-01-02;1h', '2024-01-03T12:00:00.000000Z') AND nts >= '2024-01-02'";
                 assertMatchesOracle(tickThenPoint, tickThenPointOracle);
@@ -4732,7 +4747,7 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                         (3, '2024-01-02T00:45:00.000000500Z', '2024-01-02T00:45:00.000000500Z'),
                         (4, '2024-01-02T02:00:00.000000000Z', '2024-01-02T02:00:00.000000000Z')
                     """);
-            // Outer range keeps both the flushed nanosecond point (v=1, excluding v=0) and the tick-interval rows (v=2, v=3).
+            // Outer range keeps both the nanosecond point (v=1, excluding v=0) and the tick-interval rows (v=2, v=3).
             final String nsPointAndTickSql = "SELECT v, ts FROM t_in_tick_ns WHERE ts IN ('2024-01-01T12:00:00.000000100Z', '2024-01-02;1h') AND ts >= '2024-01-01T00:00:00.000000000Z'";
             final String nsPointAndTickOracle = "SELECT v, ts FROM t_in_tick_ns WHERE nts IN ('2024-01-01T12:00:00.000000100Z', '2024-01-02;1h') AND nts >= '2024-01-01T00:00:00.000000000Z'";
             assertMatchesOracle(nsPointAndTickSql, nsPointAndTickOracle);
@@ -4762,6 +4777,587 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                             3\t2024-01-02T00:45:00.000000500Z
                             """);
         });
+    }
+
+    @Test
+    public void testLargeDescendingAndInterleavedTickInLists() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_large_tick (v INT, ts TIMESTAMP, nts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t_large_tick VALUES
+                        (1, '2020-01-01T00:30:00.000000Z', '2020-01-01T00:30:00.000000Z'),
+                        (2, '2020-01-02T00:30:00.000000Z', '2020-01-02T00:30:00.000000Z'),
+                        (3, '2020-01-02T02:00:00.000000Z', '2020-01-02T02:00:00.000000Z'),
+                        (4, '2022-09-27T00:30:00.000000Z', '2022-09-27T00:30:00.000000Z'),
+                        (5, '2025-06-22T00:30:00.000000Z', '2025-06-22T00:30:00.000000Z'),
+                        (6, '2025-06-23T00:30:00.000000Z', '2025-06-23T00:30:00.000000Z')
+                    """);
+
+            final int count = 2_000;
+            final long baseDay = MicrosFormatUtils.parseTimestamp("2020-01-01T00:00:00.000000Z");
+            final String[] tickExprs = new String[count];
+            final StringSink daySink = new StringSink();
+            for (int i = 0; i < count; i++) {
+                daySink.clear();
+                MicrosFormatUtils.appendDateTimeUSec(daySink, baseDay + i * Micros.DAY_MICROS);
+                // Keep YYYY-MM-DD prefix and append ";1h"
+                tickExprs[i] = "'" + daySink.subSequence(0, 10) + ";1h'";
+            }
+
+            final StringBuilder descList = new StringBuilder(count * 16);
+            final StringBuilder ascList = new StringBuilder(count * 16);
+            final StringBuilder interleavedList = new StringBuilder(count * 16);
+            int lo = 0;
+            int hi = count - 1;
+            for (int i = 0; i < count; i++) {
+                if (i > 0) {
+                    descList.append(',');
+                    ascList.append(',');
+                    interleavedList.append(',');
+                }
+                descList.append(tickExprs[count - 1 - i]);
+                ascList.append(tickExprs[i]);
+                interleavedList.append(tickExprs[(i & 1) == 0 ? lo++ : hi--]);
+            }
+
+            final String expectedWithOuter = """
+                    v\tts
+                    2\t2020-01-02T00:30:00.000000Z
+                    4\t2022-09-27T00:30:00.000000Z
+                    5\t2025-06-22T00:30:00.000000Z
+                    """;
+
+            // Descending tick-expression IN with static outer filter (exceeds MAX_RETAINED_SCRATCH_CAPACITY).
+            final String descOuterSql = "SELECT v, ts FROM t_large_tick WHERE ts IN (" + descList + ") AND ts >= '2020-01-02'";
+            final String descOuterOracle = "SELECT v, ts FROM t_large_tick WHERE nts IN (" + descList + ") AND nts >= '2020-01-02'";
+            assertMatchesOracle(descOuterSql, descOuterOracle);
+            assertQuery(descOuterSql)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t_large_tick")
+                    .withPlanNotContaining("Filter", "filter:")
+                    .returns(expectedWithOuter);
+
+            // Interleaved tick-expression IN with static outer filter.
+            final String interleavedOuterSql = "SELECT v, ts FROM t_large_tick WHERE ts IN (" + interleavedList + ") AND ts >= '2020-01-02'";
+            final String interleavedOuterOracle = "SELECT v, ts FROM t_large_tick WHERE nts IN (" + interleavedList + ") AND nts >= '2020-01-02'";
+            assertMatchesOracle(interleavedOuterSql, interleavedOuterOracle);
+            assertQuery(interleavedOuterSql)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t_large_tick")
+                    .withPlanNotContaining("Filter", "filter:")
+                    .returns(expectedWithOuter);
+
+            // Ascending tick-expression IN without outer filter (static IN path).
+            final String ascFastSql = "SELECT v, ts FROM t_large_tick WHERE ts IN (" + ascList + ")";
+            final String ascFastOracle = "SELECT v, ts FROM t_large_tick WHERE nts IN (" + ascList + ")";
+            assertMatchesOracle(ascFastSql, ascFastOracle);
+            assertQuery(ascFastSql)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t_large_tick")
+                    .withPlanNotContaining("Filter", "filter:")
+                    .returns("""
+                            v\tts
+                            1\t2020-01-01T00:30:00.000000Z
+                            2\t2020-01-02T00:30:00.000000Z
+                            4\t2022-09-27T00:30:00.000000Z
+                            5\t2025-06-22T00:30:00.000000Z
+                            """);
+
+            // Descending tick-expression IN with dynamic outer filter (!intervals.isStatic() inBuilder path).
+            final long t2 = MicrosFormatUtils.parseTimestamp("2020-01-02T00:00:00.000000Z");
+            final long tMid = MicrosFormatUtils.parseTimestamp("2022-01-01T00:00:00.000000Z");
+            final String descDynOuterSql = "SELECT v, ts FROM t_large_tick WHERE ts IN (" + descList + ") AND ts >= $1";
+            final String descDynOuterOracle = "SELECT v, ts FROM t_large_tick WHERE nts IN (" + descList + ") AND nts >= $1";
+            assertFactoryMatchesNonDesignatedOracle(
+                    descDynOuterSql,
+                    descDynOuterOracle,
+                    new long[][]{{t2}, {tMid}, {Numbers.LONG_NULL}}
+            );
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, t2);
+            assertQuery(descDynOuterSql)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t_large_tick")
+                    .withPlanNotContaining("Filter", "filter:")
+                    .returns(expectedWithOuter);
+
+            // Descending tick-expression IN mixed with a runtime bind variable and static outer filter.
+            final long t6 = MicrosFormatUtils.parseTimestamp("2025-06-23T00:30:00.000000Z");
+            final long t1 = MicrosFormatUtils.parseTimestamp("2020-01-01T00:30:00.000000Z");
+            final String descBindOuterSql = "SELECT v, ts FROM t_large_tick WHERE ts IN (" + descList + ", $1) AND ts >= '2020-01-02'";
+            final String descBindOuterOracle = "SELECT v, ts FROM t_large_tick WHERE nts IN (" + descList + ", $1) AND nts >= '2020-01-02'";
+            assertFactoryMatchesNonDesignatedOracle(
+                    descBindOuterSql,
+                    descBindOuterOracle,
+                    new long[][]{{t6}, {t1}, {Numbers.LONG_NULL}}
+            );
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, t6);
+            assertQuery(descBindOuterSql)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t_large_tick")
+                    .withPlanNotContaining("Filter", "filter:")
+                    .returns("""
+                            v\tts
+                            2\t2020-01-02T00:30:00.000000Z
+                            4\t2022-09-27T00:30:00.000000Z
+                            5\t2025-06-22T00:30:00.000000Z
+                            6\t2025-06-23T00:30:00.000000Z
+                            """);
+
+            // Descending tick-expression NOT IN with static outer filter.
+            final String notInDescSql = "SELECT v, ts FROM t_large_tick WHERE ts NOT IN (" + descList + ") AND ts >= '2020-01-02'";
+            final String notInDescOracle = "SELECT v, ts FROM t_large_tick WHERE nts NOT IN (" + descList + ") AND nts >= '2020-01-02'";
+            assertMatchesOracle(notInDescSql, notInDescOracle);
+            assertQuery(notInDescSql)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t_large_tick")
+                    .withPlanNotContaining("Filter", "filter:")
+                    .returns("""
+                            v\tts
+                            3\t2020-01-02T02:00:00.000000Z
+                            6\t2025-06-23T00:30:00.000000Z
+                            """);
+
+            // Descending tick-expression NOT IN with dynamic outer filter.
+            final String notInDescDynSql = "SELECT v, ts FROM t_large_tick WHERE ts NOT IN (" + descList + ") AND ts >= $1";
+            final String notInDescDynOracle = "SELECT v, ts FROM t_large_tick WHERE nts NOT IN (" + descList + ") AND nts >= $1";
+            assertFactoryMatchesNonDesignatedOracle(
+                    notInDescDynSql,
+                    notInDescDynOracle,
+                    new long[][]{{t2}, {tMid}, {Numbers.LONG_NULL}}
+            );
+
+            // Deterministically verify O(K log K) batching across all intersectIn paths: each K-element
+            // IN/NOT IN list must perform a single bulk builder operation instead of O(K) per-element merges.
+            final IntervalOpCounters counters = new IntervalOpCounters();
+            final CountingIntervalExtractor extractor = new CountingIntervalExtractor(configuration, counters);
+            try (
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    FunctionBindingHarness harness = new FunctionBindingHarness(engine, new FunctionParser(configuration, engine.getFunctionFactoryCache()))
+            ) {
+                final IntervalBoundSource bindSource = new InstantiatedIntervalBounds(harness.getInstantiator());
+                bindVariableService.clear();
+                bindVariableService.setTimestamp(0, t2);
+                assertBatchedInExtraction(compiler, harness, extractor, counters, bindSource, ascFastSql, 1, 0, 0, count * 2, -1);
+                assertBatchedInExtraction(compiler, harness, extractor, counters, bindSource, descOuterSql, 1, 0, 0, (count - 1) * 2, -1);
+                assertBatchedInExtraction(compiler, harness, extractor, counters, bindSource, interleavedOuterSql, 1, 0, 0, (count - 1) * 2, -1);
+                assertBatchedInExtraction(compiler, harness, extractor, counters, bindSource, descDynOuterSql, 0, 1, 0, (count - 1) * 2, -1);
+                bindVariableService.setTimestamp(0, t6);
+                assertBatchedInExtraction(compiler, harness, extractor, counters, bindSource, descBindOuterSql, 0, 1, 0, count * 2, -1);
+                bindVariableService.setTimestamp(0, t2);
+                assertBatchedInExtraction(compiler, harness, extractor, counters, bindSource, notInDescSql, 0, 0, 1, (count - 1) * 2, -1);
+                // Batched NOT IN over K disjoint ticks produces one dynamic outer bound + (K + 1) inverted
+                // slots in dynamicRangeList, rather than 1 + 2*K from per-element subtraction.
+                assertBatchedInExtraction(compiler, harness, extractor, counters, bindSource, notInDescDynSql, 0, 0, 1, (count - 1) * 2, 1 + (count + 1));
+            } finally {
+                extractor.clear();
+            }
+        });
+    }
+
+    @Test
+    public void testMultiElementInDescendingInterleavedOverlappingAndNotInTickIntervals() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_in_edge (v INT, ts TIMESTAMP, nts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t_in_edge VALUES
+                        (1, '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000Z'),
+                        (2, '2024-01-01T00:59:59.999999Z', '2024-01-01T00:59:59.999999Z'),
+                        (3, '2024-01-01T01:30:00.000000Z', '2024-01-01T01:30:00.000000Z'),
+                        (4, '2024-01-02T00:00:00.000000Z', '2024-01-02T00:00:00.000000Z'),
+                        (5, '2024-01-02T00:45:00.000000Z', '2024-01-02T00:45:00.000000Z'),
+                        (6, '2024-01-02T01:15:00.000000Z', '2024-01-02T01:15:00.000000Z'),
+                        (7, '2024-01-02T02:30:00.000000Z', '2024-01-02T02:30:00.000000Z'),
+                        (8, '2024-01-03T00:30:00.000000Z', '2024-01-03T00:30:00.000000Z'),
+                        (9, '2024-01-04T00:30:00.000000Z', '2024-01-04T00:30:00.000000Z'),
+                        (10, '2024-01-05T00:30:00.000000Z', '2024-01-05T00:30:00.000000Z')
+                    """);
+
+            final long t2Start = MicrosFormatUtils.parseTimestamp("2024-01-02T00:00:00.000000Z");
+            final long t2Mid = MicrosFormatUtils.parseTimestamp("2024-01-02T01:00:00.000000Z");
+            final long t5 = MicrosFormatUtils.parseTimestamp("2024-01-05T00:30:00.000000Z");
+
+            for (int pass = 0; pass < 2; pass++) {
+                if (pass == 1) {
+                    execute("ALTER TABLE t_in_edge CONVERT PARTITION TO PARQUET WHERE ts >= '2024-01-01'");
+                }
+
+                // Overlapping, adjacent, duplicate, bracket-expanded tick intervals mixed with points
+                // (including boundary points), NULL, empty tick interval, and sub-microsecond constant.
+                final String complexInSql = """
+                        SELECT v, ts FROM t_in_edge
+                        WHERE ts IN (
+                            '2024-01-[02,04];1h',
+                            '2024-01-02T00:30;1h',
+                            '2024-01-01T01:00;1h',
+                            '2024-01-01;1h',
+                            '2024-01-01;1h',
+                            '2024-01-01T00:00:00.000000Z',
+                            '2024-01-01T00:59:59.999999Z',
+                            '2024-01-02#Mon',
+                            NULL,
+                            '2024-01-02T02:30:00.0000001Z',
+                            '2024-01-[01,03];1h'
+                        ) AND ts >= '2024-01-01T00:30:00.000000Z'
+                        """;
+                final String complexInOracle = complexInSql.replace("ts IN", "nts IN").replace("ts >=", "nts >=");
+                assertMatchesOracle(complexInSql, complexInOracle);
+                assertQuery(complexInSql)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("Interval forward scan on: t_in_edge")
+                        .withPlanNotContaining("Filter", "filter:")
+                        .returns("""
+                                v\tts
+                                2\t2024-01-01T00:59:59.999999Z
+                                3\t2024-01-01T01:30:00.000000Z
+                                4\t2024-01-02T00:00:00.000000Z
+                                5\t2024-01-02T00:45:00.000000Z
+                                6\t2024-01-02T01:15:00.000000Z
+                                8\t2024-01-03T00:30:00.000000Z
+                                9\t2024-01-04T00:30:00.000000Z
+                                """);
+
+                // Negated NOT IN with descending, overlapping, adjacent, duplicate, and bracket-expanded
+                // tick intervals, points, NULL, empty tick interval, and sub-microsecond constant.
+                final String complexNotInSql = """
+                        SELECT v, ts FROM t_in_edge
+                        WHERE ts NOT IN (
+                            '2024-01-[02,04];1h',
+                            '2024-01-04;1h',
+                            '2024-01-04;1h',
+                            '2024-01-02T01:00;1h',
+                            '2024-01-02T00:30;1h',
+                            '2024-01-02;1h',
+                            '2024-01-01T00:59:59.999999Z',
+                            '2024-01-02#Mon',
+                            '2024-01-02T02:30:00.0000001Z',
+                            NULL
+                        ) AND ts >= '2024-01-01'
+                        """;
+                final String complexNotInOracle = complexNotInSql.replace("ts NOT IN", "nts NOT IN").replace("ts >=", "nts >=");
+                assertMatchesOracle(complexNotInSql, complexNotInOracle);
+                assertQuery(complexNotInSql)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("Interval forward scan on: t_in_edge")
+                        .withPlanNotContaining("Filter", "filter:")
+                        .returns("""
+                                v\tts
+                                1\t2024-01-01T00:00:00.000000Z
+                                3\t2024-01-01T01:30:00.000000Z
+                                7\t2024-01-02T02:30:00.000000Z
+                                8\t2024-01-03T00:30:00.000000Z
+                                10\t2024-01-05T00:30:00.000000Z
+                                """);
+
+                // Sub-microsecond constant beside a tick interval in NOT IN: TemporalLiteralBinder
+                // retains the sub-microsecond constant to avoid leaving a single STRING member,
+                // and IntervalExtractor skips it via isExactTimestampElement() == false.
+                final String subMicroNotInSql = "SELECT v, ts FROM t_in_edge WHERE ts NOT IN ('2024-01-01T00:00:00.0000001Z', '2024-01-02;1h') AND ts >= '2024-01-01'";
+                final String subMicroNotInOracle = "SELECT v, ts FROM t_in_edge WHERE nts NOT IN ('2024-01-01T00:00:00.0000001Z', '2024-01-02;1h') AND nts >= '2024-01-01'";
+                assertMatchesOracle(subMicroNotInSql, subMicroNotInOracle);
+                assertQuery(subMicroNotInSql)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("Interval forward scan on: t_in_edge")
+                        .withPlanNotContaining("Filter", "filter:")
+                        .returns("""
+                                v\tts
+                                1\t2024-01-01T00:00:00.000000Z
+                                2\t2024-01-01T00:59:59.999999Z
+                                3\t2024-01-01T01:30:00.000000Z
+                                6\t2024-01-02T01:15:00.000000Z
+                                7\t2024-01-02T02:30:00.000000Z
+                                8\t2024-01-03T00:30:00.000000Z
+                                9\t2024-01-04T00:30:00.000000Z
+                                10\t2024-01-05T00:30:00.000000Z
+                                """);
+
+                // All-unmatchable NOT IN (empty tick interval + sub-microsecond constant):
+                // TemporalLiteralBinder folds the IN predicate to false (and NOT IN to true) at bind
+                // time before IntervalExtractor runs, yielding a full frame scan with no filter.
+                final String unmatchableNotInSql = "SELECT v, ts FROM t_in_edge WHERE ts NOT IN ('2024-01-02#Mon', '2024-01-01T00:00:00.0000001Z')";
+                final String unmatchableNotInOracle = "SELECT v, ts FROM t_in_edge WHERE nts NOT IN ('2024-01-02#Mon', '2024-01-01T00:00:00.0000001Z')";
+                final String allEdgeRows = """
+                        v\tts
+                        1\t2024-01-01T00:00:00.000000Z
+                        2\t2024-01-01T00:59:59.999999Z
+                        3\t2024-01-01T01:30:00.000000Z
+                        4\t2024-01-02T00:00:00.000000Z
+                        5\t2024-01-02T00:45:00.000000Z
+                        6\t2024-01-02T01:15:00.000000Z
+                        7\t2024-01-02T02:30:00.000000Z
+                        8\t2024-01-03T00:30:00.000000Z
+                        9\t2024-01-04T00:30:00.000000Z
+                        10\t2024-01-05T00:30:00.000000Z
+                        """;
+                assertMatchesOracle(unmatchableNotInSql, unmatchableNotInOracle);
+                assertQuery(unmatchableNotInSql)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .withPlanContaining("Frame forward scan on: t_in_edge")
+                        .withPlanNotContaining("Interval forward scan", "Filter", "filter:")
+                        .returns(allEdgeRows);
+
+                // All-NULL NOT IN reaches IntervalExtractor.intersectIn with isNullIncluded=true,
+                // subtracting [LONG_NULL, LONG_NULL] so the scan interval excludes MIN rather than
+                // spanning ("MIN","MAX").
+                final String[] allNullNotInTemplates = {
+                        "SELECT v, ts FROM t_in_edge WHERE %s NOT IN (NULL, NULL)",
+                        "SELECT v, ts FROM t_in_edge WHERE %s NOT IN ('2024-01-02#Mon', NULL)"
+                };
+                for (String template : allNullNotInTemplates) {
+                    final String sql = template.replace("%s", "ts");
+                    final String oracleSql = template.replace("%s", "nts");
+                    assertMatchesOracle(sql, oracleSql);
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .withPlan("""
+                                    PageFrame
+                                        Row forward scan
+                                        Interval forward scan on: t_in_edge
+                                          intervals: [("-290308-12-21T19:59:05.224193Z","MAX")]
+                                    """)
+                            .returns(allEdgeRows);
+                }
+
+                // Standalone all-NULL IN (no outer filter) reaches the static intersectIn path with
+                // isNullIncluded=false and collapses directly to Empty table rather than scanning ["MIN","MIN"].
+                final String[] standaloneNullInTemplates = {
+                        "SELECT v, ts FROM t_in_edge WHERE %s IN (NULL, NULL)",
+                        "SELECT v, ts FROM t_in_edge WHERE %s IN ('2024-01-02#Mon', NULL)"
+                };
+                for (String template : standaloneNullInTemplates) {
+                    final String sql = template.replace("%s", "ts");
+                    final String oracleSql = template.replace("%s", "nts");
+                    assertMatchesOracle(sql, oracleSql);
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .withPlan("Empty table\n")
+                            .returns("v\tts\n");
+                }
+
+                // Disjoint static multi-element IN + static outer filter (with and without a residual
+                // filter) sets isIntrinsicFalse on the static IN branch and folds to Empty table.
+                final String[] disjointStaticInTemplates = {
+                        "SELECT v, ts FROM t_in_edge WHERE %s IN ('2024-01-01;1h', '2024-01-02;1h') AND %s >= '2024-01-05'",
+                        "SELECT v, ts FROM t_in_edge WHERE %s IN ('2024-01-01;1h', '2024-01-02;1h') AND %s >= '2024-01-05' AND v = 10"
+                };
+                for (String template : disjointStaticInTemplates) {
+                    final String sql = template.replace("%s", "ts");
+                    final String oracleSql = template.replace("%s", "nts");
+                    assertMatchesOracle(sql, oracleSql);
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .withPlan("Empty table\n")
+                            .returns("v\tts\n");
+                }
+
+                // NOT IN that eliminates the entire outer range collapses to Empty table when evaluated last.
+                final String notInCollapseSql = "SELECT v, ts FROM t_in_edge WHERE ts NOT IN ('2024-01-02T01:00;1h', '2024-01-02;1h') AND ts >= '2024-01-02' AND ts < '2024-01-02T02:00:00'";
+                final String notInCollapseOracle = "SELECT v, ts FROM t_in_edge WHERE nts NOT IN ('2024-01-02T01:00;1h', '2024-01-02;1h') AND nts >= '2024-01-02' AND nts < '2024-01-02T02:00:00'";
+                assertMatchesOracle(notInCollapseSql, notInCollapseOracle);
+                assertQuery(notInCollapseSql)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlan("Empty table\n")
+                        .returns("v\tts\n");
+
+                // Single-partition static IN combined with dynamic outer filter promotes through
+                // inBuilder and preserves the static upper bound.
+                final String singlePartDynSql = "SELECT v, ts FROM t_in_edge WHERE ts IN ('2024-01-02T02:00;1h', '2024-01-02;1h') AND ts >= $1";
+                final String singlePartDynOracle = "SELECT v, ts FROM t_in_edge WHERE nts IN ('2024-01-02T02:00;1h', '2024-01-02;1h') AND nts >= $1";
+                assertFactoryMatchesNonDesignatedOracle(
+                        singlePartDynSql,
+                        singlePartDynOracle,
+                        new long[][]{{t2Start}, {t2Mid}, {t5}, {Numbers.LONG_NULL}}
+                );
+                bindVariableService.clear();
+                bindVariableService.setTimestamp(0, t2Mid);
+                assertQuery(singlePartDynSql)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("Interval forward scan on: t_in_edge")
+                        .withPlanNotContaining("Filter", "filter:")
+                        .returns("""
+                                v\tts
+                                7\t2024-01-02T02:30:00.000000Z
+                                """);
+
+                // Nested OR subtree with descending tick IN on one branch and interleaved tick + dynamic
+                // bind variable on the other branch.
+                final String orNestedSql = """
+                        SELECT v, ts FROM t_in_edge
+                        WHERE (ts >= '2024-01-02T00:30:00Z' AND ts IN ('2024-01-04;1h', '2024-01-02;1h', '2024-01-01;1h'))
+                           OR (ts >= $1 AND ts IN ('2024-01-03;1h', '2024-01-01T01:00;1h', $2))
+                        """;
+                final String orNestedOracle = """
+                        SELECT v, ts FROM t_in_edge
+                        WHERE (nts >= '2024-01-02T00:30:00Z' AND nts IN ('2024-01-04;1h', '2024-01-02;1h', '2024-01-01;1h'))
+                           OR (nts >= $1 AND nts IN ('2024-01-03;1h', '2024-01-01T01:00;1h', $2))
+                        """;
+                assertFactoryMatchesNonDesignatedOracle(
+                        orNestedSql,
+                        orNestedOracle,
+                        new long[][]{{t2Start, t5}, {t2Mid, t2Start}, {Numbers.LONG_NULL, t5}}
+                );
+                bindVariableService.clear();
+                bindVariableService.setTimestamp(0, t2Start);
+                bindVariableService.setTimestamp(1, t5);
+                assertQuery(orNestedSql)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("Interval forward scan on: t_in_edge")
+                        .withPlanNotContaining("Filter", "filter:")
+                        .returns("""
+                                v\tts
+                                5\t2024-01-02T00:45:00.000000Z
+                                8\t2024-01-03T00:30:00.000000Z
+                                9\t2024-01-04T00:30:00.000000Z
+                                10\t2024-01-05T00:30:00.000000Z
+                                """);
+
+                // Projected dateadd offset over descending tick-expression IN and outer range.
+                final String offsetSql = """
+                        SELECT shifted, v FROM (
+                            SELECT dateadd('h', 1, ts) AS shifted, v FROM t_in_edge
+                        ) WHERE shifted IN ('2024-01-04T01:00;1h', '2024-01-02T01:00;1h', '2024-01-03T01:30:00.000000Z')
+                          AND shifted >= '2024-01-02T01:30:00.000000Z'
+                        """;
+                final String offsetOracle = """
+                        SELECT shifted, v FROM (
+                            SELECT dateadd('h', 1, nts) AS shifted, v FROM t_in_edge
+                        ) WHERE shifted IN ('2024-01-04T01:00;1h', '2024-01-02T01:00;1h', '2024-01-03T01:30:00.000000Z')
+                          AND shifted >= '2024-01-02T01:30:00.000000Z'
+                        """;
+                assertMatchesOracle(offsetSql, offsetOracle);
+                assertQuery(offsetSql)
+                        .noLeakCheck()
+                        .timestamp("shifted")
+                        .withPlanContaining("Interval forward scan on: t_in_edge")
+                        .withPlanNotContaining("Filter", "filter:")
+                        .returns("""
+                                shifted\tv
+                                2024-01-02T01:45:00.000000Z\t5
+                                2024-01-03T01:30:00.000000Z\t8
+                                2024-01-04T01:30:00.000000Z\t9
+                                """);
+            }
+
+            // Indexed SYMBOL single-partition ORDER BY sym with static multi-element IN + dynamic
+            // outer filter: intervals.isStatic() is false after ts >= $1, so intersectIn promotes
+            // through inBuilder and preserves the single-partition static upper bound, avoiding
+            // Encode sort light in favor of DeferredSingleSymbolFilterPageFrame.
+            execute("CREATE TABLE t_in_idx (sym SYMBOL INDEX, v INT, ts TIMESTAMP, nts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t_in_idx VALUES
+                        ('A', 1, '2024-01-01T00:30:00.000000Z', '2024-01-01T00:30:00.000000Z'),
+                        ('A', 2, '2024-01-02T00:45:00.000000Z', '2024-01-02T00:45:00.000000Z'),
+                        ('B', 3, '2024-01-02T01:15:00.000000Z', '2024-01-02T01:15:00.000000Z'),
+                        ('A', 4, '2024-01-02T02:30:00.000000Z', '2024-01-02T02:30:00.000000Z'),
+                        ('B', 5, '2024-01-02T02:45:00.000000Z', '2024-01-02T02:45:00.000000Z'),
+                        ('A', 6, '2024-01-03T00:30:00.000000Z', '2024-01-03T00:30:00.000000Z')
+                    """);
+            final String singlePartIdxSql = """
+                    SELECT sym, v, ts
+                    FROM t_in_idx
+                    WHERE sym = 'A'
+                      AND ts IN ('2024-01-02T02:00;1h', '2024-01-02;1h')
+                      AND ts >= $1
+                    ORDER BY sym
+                    """;
+            final String singlePartIdxOracle = """
+                    SELECT sym, v, ts
+                    FROM t_in_idx
+                    WHERE sym = 'A'
+                      AND nts IN ('2024-01-02T02:00;1h', '2024-01-02;1h')
+                      AND nts >= $1
+                    ORDER BY sym
+                    """;
+            assertFactoryMatchesNonDesignatedOracle(
+                    singlePartIdxSql,
+                    singlePartIdxOracle,
+                    new long[][]{{t2Start}, {t2Mid}, {t5}, {Numbers.LONG_NULL}}
+            );
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, t2Start);
+            assertQuery(singlePartIdxSql)
+                    .noLeakCheck()
+                    .withPlan("""
+                            DeferredSingleSymbolFilterPageFrame
+                                Index forward scan on: sym deferred: true
+                                  filter: sym='A'
+                                Interval forward scan on: t_in_idx
+                                  intervals: [("2024-01-02T00:00:00.000000Z","2024-01-02T00:59:59.999999Z"),("2024-01-02T02:00:00.000000Z","2024-01-02T02:59:59.999999Z")]
+                            """)
+                    .returns("""
+                            sym\tv\tts
+                            A\t2\t2024-01-02T00:45:00.000000Z
+                            A\t4\t2024-01-02T02:30:00.000000Z
+                            """);
+
+            // TIMESTAMP_NS descending/overlapping tick intervals + nanosecond points + NOT IN.
+            execute("CREATE TABLE t_in_edge_ns (v INT, ts TIMESTAMP_NS, nts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t_in_edge_ns VALUES
+                        (1, '2024-01-01T00:30:00.000000100Z', '2024-01-01T00:30:00.000000100Z'),
+                        (2, '2024-01-02T00:45:00.000000200Z', '2024-01-02T00:45:00.000000200Z'),
+                        (3, '2024-01-02T01:15:00.000000300Z', '2024-01-02T01:15:00.000000300Z'),
+                        (4, '2024-01-03T00:30:00.000000400Z', '2024-01-03T00:30:00.000000400Z')
+                    """);
+            final String nsDescInSql = "SELECT v, ts FROM t_in_edge_ns WHERE ts IN ('2024-01-03;1h', '2024-01-02T00:30;1h', '2024-01-02;1h', '2024-01-01T00:30:00.000000100Z') AND ts >= '2024-01-02'";
+            final String nsDescInOracle = "SELECT v, ts FROM t_in_edge_ns WHERE nts IN ('2024-01-03;1h', '2024-01-02T00:30;1h', '2024-01-02;1h', '2024-01-01T00:30:00.000000100Z') AND nts >= '2024-01-02'";
+            assertMatchesOracle(nsDescInSql, nsDescInOracle);
+            assertQuery(nsDescInSql)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t_in_edge_ns")
+                    .withPlanNotContaining("Filter", "filter:")
+                    .returns("""
+                            v\tts
+                            2\t2024-01-02T00:45:00.000000200Z
+                            3\t2024-01-02T01:15:00.000000300Z
+                            4\t2024-01-03T00:30:00.000000400Z
+                            """);
+
+            final String nsNotInSql = "SELECT v, ts FROM t_in_edge_ns WHERE ts NOT IN ('2024-01-03;1h', '2024-01-02T00:30;30m', '2024-01-02;1h', '2024-01-01T00:30:00.000000100Z') AND ts >= '2024-01-01'";
+            final String nsNotInOracle = "SELECT v, ts FROM t_in_edge_ns WHERE nts NOT IN ('2024-01-03;1h', '2024-01-02T00:30;30m', '2024-01-02;1h', '2024-01-01T00:30:00.000000100Z') AND nts >= '2024-01-01'";
+            assertMatchesOracle(nsNotInSql, nsNotInOracle);
+            assertQuery(nsNotInSql)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t_in_edge_ns")
+                    .withPlanNotContaining("Filter", "filter:")
+                    .returns("""
+                            v\tts
+                            3\t2024-01-02T01:15:00.000000300Z
+                            """);
+        });
+    }
+
+    private static FilterPlan findScanFilter(LogicalPlan plan) {
+        if (plan instanceof FilterPlan filter && filter.inputAt(0) instanceof ScanPlan) {
+            return filter;
+        }
+        for (int i = 0, n = plan.inputCount(); i < n; i++) {
+            final FilterPlan filter = findScanFilter(plan.inputAt(i));
+            if (filter != null) {
+                return filter;
+            }
+        }
+        return null;
     }
 
     private static String generateRandomExpr(Rnd rnd, String[] dates, String[] days, int depth) {
@@ -4803,6 +5399,55 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
             case 13 -> "date_trunc('day', ts) = '" + day + "'";
             default -> "to_timezone(ts, '+02:00') >= '" + d1 + "'";
         };
+    }
+
+    private void assertBatchedInExtraction(
+            SqlCompilerImpl compiler,
+            FunctionBindingHarness harness,
+            CountingIntervalExtractor extractor,
+            IntervalOpCounters counters,
+            IntervalBoundSource bindSource,
+            String sql,
+            int expectedIntersectCalls,
+            int expectedUnionCalls,
+            int expectedSubtractCalls,
+            int expectedCalculatedLongs,
+            int expectedDynamicRangeSize
+    ) throws Exception {
+        try (RecordCursorFactory ignored = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+            final FilterPlan filter = findScanFilter(compiler.getPlanForTesting());
+            Assert.assertNotNull(filter);
+            final ScanPlan scan = (ScanPlan) filter.inputAt(0);
+            counters.reset();
+            final BoundExpression residual = extractor.extract(
+                    filter.getPredicate(),
+                    scan.getNativeTimestampColumnId(),
+                    scan.getOutput(),
+                    false,
+                    bindSource,
+                    harness.getRewriter(),
+                    0,
+                    sqlExecutionContext
+            );
+            Assert.assertNull(residual);
+            Assert.assertEquals("intersectIntervals calls", expectedIntersectCalls, counters.intersectIntervalsCalls);
+            Assert.assertEquals("unionIntervals calls", expectedUnionCalls, counters.unionIntervalsCalls);
+            Assert.assertEquals("subtractIntervals calls", expectedSubtractCalls, counters.subtractIntervalsCalls);
+            try (RuntimeIntrinsicIntervalModel model = extractor.build(PartitionBy.DAY)) {
+                Assert.assertNotNull(model);
+                final LongList calculated = model.calculateIntervals(sqlExecutionContext);
+                Assert.assertEquals("calculated interval longs", expectedCalculatedLongs, calculated.size());
+                if (expectedDynamicRangeSize >= 0) {
+                    Assert.assertEquals(
+                            "dynamicRangeList size",
+                            expectedDynamicRangeSize,
+                            ((RuntimeIntervalModel) model).getDynamicRangeList().size()
+                    );
+                }
+            } finally {
+                extractor.clear();
+            }
+        }
     }
 
     private void assertCompiledFactoriesEqual(RecordCursorFactory oracle, RecordCursorFactory actual) throws SqlException {
@@ -4934,5 +5579,57 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                     ('A', 11, '2024-01-06T00:00:00.000000Z', '2024-01-06T00:00:00.000000Z'),
                     ('B', 12, '2024-01-06T12:00:00.000000Z', '2024-01-06T12:00:00.000000Z')
                 """);
+    }
+
+    private static final class CountingIntervalExtractor extends IntervalExtractor {
+        private final IntervalOpCounters counters;
+
+        CountingIntervalExtractor(CairoConfiguration configuration, IntervalOpCounters counters) {
+            super(configuration, new CountingIntervalModelBuilder(counters));
+            this.counters = counters;
+        }
+
+        @Override
+        protected RuntimeIntervalModelBuilder newIntervalModelBuilder() {
+            return new CountingIntervalModelBuilder(counters);
+        }
+    }
+
+    private static final class CountingIntervalModelBuilder extends RuntimeIntervalModelBuilder {
+        private final IntervalOpCounters counters;
+
+        CountingIntervalModelBuilder(IntervalOpCounters counters) {
+            this.counters = counters;
+        }
+
+        @Override
+        public void intersectIntervals(LongList intervals) {
+            counters.intersectIntervalsCalls++;
+            super.intersectIntervals(intervals);
+        }
+
+        @Override
+        public void subtractIntervals(LongList intervals) {
+            counters.subtractIntervalsCalls++;
+            super.subtractIntervals(intervals);
+        }
+
+        @Override
+        public void unionIntervals(LongList intervals) {
+            counters.unionIntervalsCalls++;
+            super.unionIntervals(intervals);
+        }
+    }
+
+    private static final class IntervalOpCounters {
+        int intersectIntervalsCalls;
+        int subtractIntervalsCalls;
+        int unionIntervalsCalls;
+
+        void reset() {
+            intersectIntervalsCalls = 0;
+            subtractIntervalsCalls = 0;
+            unionIntervalsCalls = 0;
+        }
     }
 }

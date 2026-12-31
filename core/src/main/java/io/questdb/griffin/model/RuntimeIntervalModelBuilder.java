@@ -1095,32 +1095,6 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         }
     }
 
-    /**
-     * Subtracts the point interval of each value in {@code points} in one O(N log N) sorted pass,
-     * leaving {@code points} unmodified.
-     */
-    public void subtractPoints(LongList points) {
-        if (isEmptySet()) {
-            return;
-        }
-        final int n = points.size();
-        if (n == 0) {
-            return;
-        }
-        try {
-            parsedIntervals.clear();
-            parsedIntervals.checkCapacity(2 * n);
-            for (int i = 0; i < n; i++) {
-                final long value = points.getQuick(i);
-                parsedIntervals.add(value, value);
-            }
-            IntervalUtils.sortAndUnionInPlace(parsedIntervals, 0);
-            subtractParsedIntervals();
-        } finally {
-            parsedIntervals.clear();
-        }
-    }
-
     public void subtractRuntimeIntervals(Function intervalFunction, int functionPosition) {
         if (isEmptySet()) {
             // the model is already an empty set, but this builder owns the incoming function
@@ -1268,43 +1242,6 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         } finally {
             parsedIntervals.clear();
         }
-    }
-
-    /**
-     * Unions the point interval of each of {@code values}, with the result of {@link #union(long, long)} for each
-     * value in turn; static and tree builders merge them in one sorted pass instead of one pass per value.
-     */
-    public void unionPoints(LongList values) {
-        final int n = values.size();
-        if (n == 0) {
-            return;
-        }
-        if (intervalExpr != null) {
-            final LongList pointIntervals = new LongList(2 * n);
-            for (int i = 0; i < n; i++) {
-                final long v = values.getQuick(i);
-                pointIntervals.add(v, v);
-            }
-            IntervalUtils.sortAndUnionInPlace(pointIntervals, 0);
-            unionWithExpr(new IntervalExpr.StaticIntervalsExpr(pointIntervals), 0);
-            return;
-        }
-        if (dynamicRangeList.size() > 0) {
-            for (int i = 0; i < n; i++) {
-                union(values.getQuick(i), values.getQuick(i));
-            }
-            return;
-        }
-        final int size = staticIntervals.size();
-        staticIntervals.checkCapacity(size + 2 * n);
-        for (int i = 0; i < n; i++) {
-            staticIntervals.add(values.getQuick(i), values.getQuick(i));
-        }
-        IntervalUtils.sortAndUnionInPlace(staticIntervals, size);
-        if (intervalApplied) {
-            IntervalUtils.unionInPlace(staticIntervals, size);
-        }
-        intervalApplied = true;
     }
 
     public void unionRuntimeTimestamp(Function function, int functionPosition) {
